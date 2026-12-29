@@ -1,0 +1,115 @@
+namespace grad
+
+priv fn encode_ink_norm(mut b: MetalBatch, x: Binding, d: u64, eps: f32, scale: Option<Binding> = .None,
+                        limit: f32 = 0.0, log_scale: bool = false, dest: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let weighted = scale is .Some(_)
+    let channels = if scale is .Some(v) { v.bytes/4 } else { d }
+    if d == 0 || channels == 0 || channels%d != 0 || x.bytes%(4*channels) != 0 { fail bad("Invalid Inkling norm shape") }
+    let n = x.bytes/(4*d)
+    let weight = scale ?? x
+    let dims: [u32;6] = [d.to_u32(),channels.to_u32(),if weighted { 1 } else { 0 },limit.to_bits(),eps.to_bits(),if log_scale { 1 } else { 0 }]
+    let sums = if weighted && limit > 0.0 { dispatch_fields(mut b,b.m.ink_squares,[x,weight],dims,1,n,1,2)? }
+        else { dispatch_fields(mut b,b.m.squares,[x],dims,1,n,1,2)? }
+    let y = dispatch_fields(mut b,b.m.ink_norm,[x,weight,sums],dims,n*d,1,1,4,false,dest)?
+    b.retire(sums)
+    y
+}
+
+priv fn encode_ink_conv(mut b: MetalBatch, x: Binding, taps: Binding, d: u64,
+                        dynamic: Option<Binding> = .None, hd: u64 = 0, dest: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    if d == 0 || x.bytes%(d*4) != 0 || taps.bytes != 16*d { fail bad("Invalid short convolution width") }
+    if dynamic is .Some(v) {
+        if hd == 0 || d%hd != 0 || v.bytes != 4*x.bytes/hd { fail bad("Invalid dynamic convolution taps") }
+    } else if hd != 0 { fail bad("Missing dynamic convolution taps") }
+    let inv: f32 = 1.0/5.0f32.sqrt()
+    let dims: [u32;3] = [d.to_u32(),hd.to_u32(),inv.to_bits()]
+    dispatch_fields(mut b,b.m.ink_conv,[x,taps,dynamic ?? x],dims,x.bytes/4,1,1,4,false,dest)?
+}
+
+priv fn encode_ink_kv(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, name: str,
+                      x: Binding, states: Binding) -> Binding needs { Apple } fails { Problem } {
+    let a = "layers.$layer.attn.${name}_sconv"
+    let path = "layers.$layer.self_attn"
+    let key = "$path.${name}_sconv"
+    let packed = "$path.${name}_proj.sconv"
+    let d = s.kv*s.hd
+    if layer%6 != 5 {
+        let taps = metal_vector(mut b,w,ink_key(w,"$a.weight","$key.conv.weight","$packed.conv1d.weight"),4*d)?
+        return encode_ink_conv(mut b,states,taps,d)?
+    }
+    let taps = metal_vector(mut b,w,ink_key(w,"$a.static_w","$key.static_weight","$packed.static_weight"),4*d)?
+    let param = ink_key(w,"$a.weight_proj","$key.weight_proj.weight","$packed.weight_proj.weight")
+    let dynamic = encode_matrix(mut b,w,matrix(w,param,s.hidden)?,x,0,s.kv*4,false)?
+    let result = encode_ink_conv(mut b,states,taps,d,.Some(dynamic),s.hd)?
+    b.retire(dynamic)
+    result
+}
+
+priv fn ink_context(mut b: MetalBatch, s: Shape, q: Binding, k: Binding, v: Binding,
+                    rel: Binding, profiles: Binding, sink: Binding, global: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let n = q.bytes/(4*s.heads*128)
+    if s.hd != 128 || s.heads%s.kv != 0 || q.bytes != 4*n*s.heads*128 || k.bytes != 4*n*s.kv*128 ||
+       k.bytes != v.bytes || rel.bytes != 4*n*s.heads*16 || sink.bytes != 4*n*s.heads || profiles.bytes != 4*16*1024 {
+        fail bad("Invalid Inkling context shape")
+    }
+    let scale: f32 = 1.0/s.hd.to_f32().sqrt()
+    let dims: [u32;4] = [s.heads.to_u32(),s.kv.to_u32(),if global { 0 } else { 1024 },scale.to_bits()]
+    dispatch_fields(mut b,b.m.ink_context,[q,k,v,rel,profiles,sink],dims,s.heads,n,128,7)?
+}
+
+priv struct InkMetalTrace {
+    qp: Binding, kp: Binding, vp: Binding, rp: Binding, kc: Binding, vc: Binding,
+    qs: Binding, rs: Binding, q: Binding, k: Binding, v: Binding, rel: Binding,
+    table: Binding, sink: Binding, gate: Binding, ctx: Binding, gated: Binding, result: Binding,
+}
+
+// Scale vectors and relative-position tables belong to the immutable
+// weight cache. The caller owns the output and all three inputs.
+priv fn retire_ink_trace(mut b: MetalBatch, t: InkMetalTrace) {
+    for v in [t.qp,t.kp,t.vp,t.rp,t.kc,t.vc,t.q,t.k,t.v,t.rel,t.sink,t.gate,t.ctx,t.gated] { b.retire(v) }
+}
+
+// A training prefill starts at position zero and has no KV history to
+// retain. All six projections, local or global convolution, relative
+// attention, gating and the output projection share a command buffer.
+priv fn encode_ink_attention(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
+                             qin: Binding, kin: Binding, vin: Binding, shared: bool)
+    -> InkMetalTrace needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let qd = s.heads*s.hd
+    let kv = s.kv*s.hd
+    let a = "layers.$layer.attn"
+    let path = "layers.$layer.self_attn"
+    let global = layer%6 == 5
+    let sn = ink_key(w,"$a.attn_sink_proj","$path.sink_proj","$path.sink_proj")
+    let qr = rotated_ink(mut b,w,layer,qin,d,"attn_in")?
+    let kr = if shared { qr } else { rotated_ink(mut b,w,layer,kin,d,"attn_in")? }
+    let vr = if shared { qr } else { rotated_ink(mut b,w,layer,vin,d,"attn_in")? }
+    let qp = encode_ink(mut b,w,layer,"q",qin,qr,d,qd,0)?
+    let kp = encode_ink(mut b,w,layer,"k",kin,kr,d,kv,0)?
+    let vp = encode_ink(mut b,w,layer,"v",vin,vr,d,kv,0)?
+    let rp = encode_ink(mut b,w,layer,"rel",qin,qr,d,s.heads*16,0)?
+    let sink = encode_projection(mut b,w,sn,qin,d,s.heads,0)?
+    let gate = encode_ink(mut b,w,layer,"og",qin,qr,d,qd,0)?
+    if !w.pack.is_empty() {
+        b.retire(qr)
+        if !shared { b.retire(kr); b.retire(vr) }
+    }
+    let kc = encode_ink_kv(mut b,w,s,layer,"k",kin,kp)?
+    let vc = encode_ink_kv(mut b,w,s,layer,"v",vin,vp)?
+    let qs = metal_vector(mut b,w,ink_key(w,"$a.q_l2_clip.scale","$path.q_scale","$path.q_proj.norm.scale"),qd)?
+    let rs = metal_vector(mut b,w,ink_key(w,"$a.rel_l2_clip.scale","$path.rel_scale","$path.relative_position_bias.norm.scale"),s.heads*16)?
+    let table = metal_vector(mut b,w,ink_key(w,"$a.rel_logits_proj.proj","$path.rel_proj","$path.relative_position_bias.proj"),16*1024,true)?
+    let q = encode_ink_norm(mut b,qp,s.hd,s.eps,.Some(qs),22.627417,global)?
+    let k = encode_ink_norm(mut b,kc,s.hd,s.eps,.None,22.627417)?
+    let v = encode_ink_norm(mut b,vc,s.hd,s.eps)?
+    let rel = encode_ink_norm(mut b,rp,16,s.eps,.Some(rs),8.0,global)?
+    let ctx = ink_context(mut b,s,q,k,v,rel,table,sink,global)?
+    let gated = dispatch_fields(mut b,b.m.gate,[ctx,gate],[],ctx.bytes/4,1,1,2,false)?
+    let rotated = rotated_ink(mut b,w,layer,gated,qd,"o_in")?
+    let result = encode_ink(mut b,w,layer,"o",gated,rotated,qd,d,0)?
+    if !w.pack.is_empty() { b.retire(rotated) }
+    InkMetalTrace { qp,kp,vp,rp,kc,vc,qs,rs,q,k,v,rel,table,sink,gate,ctx,gated,result }
+}

@@ -1,0 +1,156 @@
+namespace metal
+
+priv struct Block { code: str, returns: bool }
+
+priv fn declare(mut p: Parser, move v: Variable) fails { Error } {
+    for old in p.vars {
+        if old.name == v.name { fail err(p,"Device variable '${v.name}' shadows another variable") }
+    }
+    p.vars.push(move v)
+}
+
+priv fn loop_guard(p: Parser, tab: str) -> str {
+    if !p.checked { return "" }
+    let zero = if p.result == "block16" { "b_float16{}" } else if p.result == "oct" { "b_float8{}" } else if p.result == "quad" { "float4(0.0f)" } else if p.result == "bool" { "false" } else if p.result == "f32" { "0.0f" } else { "0u" }
+    "$tab    if (fuel == 0) { fault = true; return $zero; } --fuel;\n"
+}
+
+priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } {
+    expect(mut p,"{")?
+    if indent.len() > 256 { fail err(p,"Block nesting limit reached") }
+    let before = p.vars.len()
+    let out = "{\n"
+    if guard { out.push(loop_guard(p,indent)) }
+    let tab = "$indent    "
+    let returns = false
+    while !take(mut p,"}") {
+        if returns { fail err(p,"Unreachable statement after return") }
+        out.push(tab)
+        let word = peek(p)
+        if take(mut p,"let") {
+            let name = ident(mut p)?
+            let kind = if take(mut p,":") { scalar(mut p)? } else { "" }
+            expect(mut p,"=")?
+            let init = expr(mut p,1)?
+            if kind.is_empty() { kind = init.kind.clone() }
+            check_type(p,init,kind)?
+            declare(mut p,Variable { name: name.clone(), kind: kind.clone() })?
+            out.push("${msl_type(kind)} v_$name = ${init.code};\n")
+        } else if take(mut p,"if") || take(mut p,"while") {
+            let cond = expr(mut p,1)?
+            check_type(p,cond,"bool")?
+            let body = block(mut p,tab,word == "while")?
+            out.push("$word (${cond.code}) ${body.code}")
+            if word == "if" && take(mut p,"else") {
+                let other = block(mut p,tab,false)?
+                out.push(" else ${other.code}")
+                returns = body.returns && other.returns
+            }
+            out.push("\n")
+        } else if take(mut p,"for") {
+            let var = ident(mut p)?
+            expect(mut p,"in")?
+            let lo = expr(mut p,1)?
+            check_type(p,lo,"u32")?
+            expect(mut p,"..")?
+            let hi = expr(mut p,1)?
+            check_type(p,hi,"u32")?
+            let at = p.vars.len()
+            declare(mut p,Variable { name: var.clone(), kind: "u32", fixed: true })?
+            let body = block(mut p,tab,true)?
+            p.vars.truncate(at)
+            out.push("for (uint v_$var = ${lo.code}, end_$var = ${hi.code}; v_$var < end_$var; ++v_$var) ${body.code}\n")
+        } else if take(mut p,"return") {
+            let x = expr(mut p,1)?
+            check_type(p,x,p.result)?
+            out.push("return ${x.code};\n")
+            returns = true
+        } else if !word.is_empty() && letter(word.byte(0)) && (p.at+1 < p.stream.len()) &&
+            is_assignment(p.stream[p.at+1].word) {
+            let id = ident(mut p)?
+            let v = lookup(p,id)?
+            if v.fixed || v.slice { fail err(p,"Cannot assign to '$id'") }
+            let op = peek(p)
+            p.at += 1
+            let x = expr(mut p,1)?
+            check_type(p,x,v.kind)?
+            if op == "=" {
+                out.push("v_$id = ${x.code};\n")
+            } else {
+                let value = binary(p,Value { code: "v_$id", kind: v.kind.clone() },op[0..1],x)?
+                out.push("v_$id = ${value.code};\n")
+            }
+        } else {
+            // Blood permits the final expression to supply the return value.
+            let value = expr(mut p,1)?
+            if peek(p) != "}" { fail err(p,"Only the last expression may omit return") }
+            check_type(p,value,p.result)?
+            out.push("return ${value.code};\n")
+            returns = true
+        }
+        let _ = take(mut p,";")
+    }
+    p.vars.truncate(before)
+    out.push("$indent}")
+    Block { code: move out, returns }
+}
+
+priv fn function(mut p: Parser) -> str fails { Error } {
+    if take(mut p,"@") {
+        expect(mut p,"overflow")?
+        expect(mut p,"(")?
+        expect(mut p,"wrap")?
+        expect(mut p,")")?
+    }
+    let _ = take(mut p,"pub") || take(mut p,"priv")
+    expect(mut p,"fn")?
+    let name = ident(mut p)?
+    if p.functions.contains(name) { fail err(p,"Duplicate function '$name'") }
+    expect(mut p,"(")?
+    let params = ""
+    p.vars.clear()
+    while !take(mut p,")") {
+        let id = ident(mut p)?
+        expect(mut p,":")?
+        let slice = take(mut p,"[")
+        let kind = scalar(mut p)?
+        if slice {
+            if kind == "bool" { fail err(p,"Boolean buffers are unsupported") }
+            expect(mut p,"]")?
+        }
+        let v = Variable { name: id.clone(), kind, slice, fixed: true }
+        if !params.is_empty() { params.push(", ") }
+        params.push(arg_text(v))
+        if p.checked && slice { params.push(", uint n_$id") }
+        declare(mut p,move v)?
+        if take(mut p,")") { break }
+        expect(mut p,",")?
+    }
+    if p.checked {
+        if !params.is_empty() { params.push(", ") }
+        params.push("thread bool &fault, thread uint &fuel")
+    }
+    expect(mut p,"->")?
+    p.cooperative = name.starts_with("simd_") || name.starts_with("reduce_")
+    if take(mut p,"[") {
+        if name.starts_with("map_") || name.starts_with("grid_") {
+            fail err(p,"Use a reduce_, simd_ or matmul_ entry point to return a vector")
+        }
+        expect(mut p,"f32")?
+        expect(mut p,";")?
+        if take(mut p,"16") { p.result = "block16" }
+        else if take(mut p,"8") { p.result = "oct" }
+        else { expect(mut p,"4")?; p.result = "quad" }
+        expect(mut p,"]")?
+    } else { p.result = scalar(mut p)? }
+    let sig = Signature { name: name.clone(), params: p.vars.clone(), kind: p.result.clone() }
+    let wrapper = emit_entry(mut p,sig)?
+    let body = block(mut p,"",false)?
+    if !body.returns { fail err(p,"Expected a return on every path of '$name'") }
+    p.functions.insert(name.clone(),move sig)
+    "inline ${msl_type(p.result)} b_$name($params) ${body.code}\n$wrapper"
+}
+
+priv fn is_assignment(word: str) -> bool {
+    match word { "=" | "+=" | "-=" | "*=" | "/=" => true, _ => false }
+}

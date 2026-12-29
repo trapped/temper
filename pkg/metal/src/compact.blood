@@ -1,0 +1,88 @@
+namespace metal
+
+// Short groups often have fewer than 16 samples. Spend the threadgroup
+// storage on a deeper contraction instead of a second block of samples.
+// Every lane still reaches every barrier. Reuse the left tile at the end.
+priv fn compact_body(call: str, transpose: bool, checked: bool) -> str {
+    let source = r#"    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+"#
+    if checked { source.push("    if (tile.y + 1 >= limits[4]) return;\n") }
+    source.push(r#"    const uint group = tile.y, r0 = 32 * tile.x;
+    const uint rows = extent[0], depth = extent[2];
+    const uint first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    threadgroup float4 scratch[848];
+    threadgroup float *left = reinterpret_cast<threadgroup float *>(scratch);
+    threadgroup float *right = left + 1088;
+    for (uint t0 = first; t0 < samples; t0 += 16) {
+        simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+"#)
+    if checked { source.push("        uint fuel = 1048576u;\n") }
+    source.push(r#"        for (uint start = 0; start < depth; start += 64) {
+            for (uint i = tid; i < 256; i += 128) {
+                uint a = i / 16, j = i % 16, b = 4*j, t = t0+a;
+                float4 x = 0.0f;
+                if (t < samples && start+b < depth) {
+                    uint address = t*depth+start+b;
+                    if (depth % 4 == 0) {
+                        x = reinterpret_cast<device const float4 *>(lhs)[address/4];
+                    } else {
+                        for (uint f = 0; f < 4 && start+b+f < depth; f++) x[f] = lhs[address+f];
+                    }
+                }
+                scratch[17*a+j] = x;
+            }
+            for (uint i = tid; i < 512; i += 128) {
+"#)
+    if transpose { source.push("                uint k = start + i%64, row = r0 + 4*(i/64);\n") }
+    else { source.push("                uint k = start + 4*(i/32), row = r0 + i%32;\n") }
+    if checked { source.push("                bool fault = false;\n") }
+    source.push("                float4 v = k < depth && row < rows ? $call : float4(0.0f);\n")
+    if checked { source.push("                if (fault) v = float4(as_type<float>(0x7fc00000u));\n") }
+    if transpose { source.push("                scratch[272+9*(i%64)+i/64] = v;\n") }
+    else { source.push("                scratch[272+17*(i%32)+i/32] = v;\n") }
+    source.push(r#"            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0; j < 64; j += 8) {
+                simdgroup_matrix<float,8,8> x0, x1, w;
+"#)
+    if transpose { source.push("                simdgroup_load(w, right+j*36+sg*8, 36, ulong2(0), false);\n") }
+    else { source.push("                simdgroup_load(w, right+sg*544+j, 68, ulong2(0), true);\n") }
+    source.push(r#"                simdgroup_load(x0, left+j, 68, ulong2(0), false);
+                simdgroup_load(x1, left+544+j, 68, ulong2(0), false);
+                simdgroup_multiply_accumulate(c0, x0, w, c0);
+                simdgroup_multiply_accumulate(c1, x1, w, c1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(c0, left+8*sg, 32, ulong2(0), false);
+        simdgroup_store(c1, left+256+8*sg, 32, ulong2(0), false);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 512; i += 128) {
+            uint t = t0 + i/32, row = r0 + i%32;
+            if (t < samples && row < rows) result[t*rows+row] = left[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+"#)
+    move source
+}
+
+test "short grouped products preserve checked decoder bounds and tile both layouts" {
+    let source = r#"fn matmul_grouped_compact_a(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> [f32;4] { [w[k],w[k+1],w[k+2],w[k+3]] }
+fn matmul_transposed_grouped_compact_b(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> [f32;4] { [w[row],w[row+1],w[row+2],w[row+3]] }"#
+    let lib = compile(source)?
+    for k in lib.kernels {
+        assert k.checked && k.grouped && k.tile == 32 && k.coefficient_width == 4 && k.lanes == 128
+    }
+    assert lib.msl().contains("tile.y + 1 >= limits[4]")
+    assert lib.msl().contains("t0 += 16") && lib.msl().contains("start += 64")
+    assert lib.msl().contains("right+j*36+sg*8") && lib.msl().contains("right+sg*544+j")
+    assert (try compile("fn matmul_grouped_compact_bad(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> f32 { w[k] }")).is_err()
+}

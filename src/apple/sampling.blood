@@ -1,0 +1,143 @@
+namespace grad
+
+// Bounds use the host's monotone capped-logit transform at adjacent
+// representable bin endpoints. No approximate logits are sampled. A
+// token is accepted only when the entire interval chooses it. Near a
+// boundary we use the original full-row sampler with the same draw.
+priv const SAMPLE_BINS: u64 = 20*4096
+priv const SAMPLE_POINTS: u64 = SAMPLE_BINS+3
+
+priv fn sample_bounds_fit(s: Shape, temperature: f32) -> bool {
+    let exponent = (s.logit_scale.to_bits()>>23)&255
+    s.softcap > 0.0 && temperature > 0.0 && s.softcap/temperature <= 40.0 &&
+        s.logit_scale > 0.0 && exponent > 16 && exponent < 238
+}
+
+priv fn sample_floor(s: Shape) -> u32 {
+    // Use twelve fraction bits within each exponent. Shift the table
+    // with the checkpoint's output multiplier. The two outside bins
+    // cover the rest of the finite domain, including signed zeros.
+    let exponent = (s.logit_scale.to_bits()>>23)&255
+    (242-exponent)<<23
+}
+
+priv fn sample_table(s: Shape, temperature: f32) -> Vec<f32> {
+    let values = zeros(SAMPLE_POINTS*2)
+    let first = sample_floor(s)
+    for i in 0..SAMPLE_POINTS {
+        let v = if i == 0 { 0.0f32 }
+            else if i == SAMPLE_POINTS-1 { s.softcap/temperature }
+            else { vocab_logit(s,std.f32.from_bits(first+((i-1).to_u32()<<11)),temperature) }
+        values[i] = v.exp()
+        values[i+SAMPLE_POINTS] = (-v).exp()
+    }
+    move values
+}
+
+priv fn sample_view(mut b: MetalBatch, s: Shape, temperature: f32) -> Binding needs { Apple } fails { Problem } {
+    let key = ns_string("sampling/${s.logit_scale.to_bits()}/${s.softcap.to_bits()}/${temperature.to_bits()}")?
+    let bytes = 2*SAMPLE_POINTS*4
+    if Apple.cached(b.m.mapped,key) is .Some(view) { return Binding { buffer: view,bytes } }
+    let table = sample_table(s,temperature)
+    let buffer = Apple.buffer(b.m.device,bytes,0) ?? return b.upload(table)?
+    defer Apple.drop_obj(buffer)
+    let view = Binding { buffer,bytes }
+    write_plane(view,table)?
+    Apple.assign(b.m.mapped,buffer,key)
+    let stats = load_stats(b.m)
+    stats[8] += bytes
+    save_stats(b.m,stats)
+    b.uploads += bytes
+    view
+}
+
+priv fn encode_sample_bounds(mut b: MetalBatch, raw: Binding, s: Shape, n: u64, temperature: f32)
+    -> Binding needs { Apple } fails { Problem } {
+    if !sample_bounds_fit(s,temperature) || n == 0 || s.vocab == 0 || s.vocab > 0xffffff ||
+       raw.bytes != 4*n*s.vocab { fail bad("Invalid bounded sampler dimensions") }
+    let columns = (s.vocab+VOCAB_TILE-1)/VOCAB_TILE
+    let table = sample_view(mut b,s,temperature)?
+    let dims: [u32;4] = [s.vocab.to_u32(),VOCAB_TILE.to_u32(),sample_floor(s),SAMPLE_POINTS.to_u32()]
+    dispatch_fields(mut b,b.m.sample_bounds,[raw,table],dims,columns,n,4,2)?
+}
+
+priv fn bounded_draw(b: MetalBatch, s: Shape, raw: Binding, bounds: [f32], temperature: f32, draw: f32)
+    -> Option<u64> needs { Apple } fails { Problem } {
+    let cols = (s.vocab+VOCAB_TILE-1)/VOCAB_TILE
+    if bounds.len != 4*cols || raw.bytes != 4*s.vocab { fail bad("Invalid sampling bounds") }
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    for i in 0..cols {
+        let count = std.num.min(VOCAB_TILE,s.vocab-i*VOCAB_TILE)
+        if bounds[2*cols+i] != 0.0 || bounds[3*cols+i] != count.to_f32() { fail bad("Nonfinite or incomplete policy logits") }
+        if !(bounds[i] > 0.0 && bounds[cols+i] >= bounds[i]) || !bounds[cols+i].is_finite() { return .None }
+        low += bounds[i].to_f64()
+        high += bounds[cols+i].to_f64()
+    }
+    // With capped scores in [-40,40] the largest difference is 80.
+    // The guard covers f32 rounding of the shifted exponent, SIMD sums,
+    // inverse mass and normalized probabilities. Accumulate in f64 here.
+    let a = draw.to_f64()*low*0.9999
+    let z = draw.to_f64()*high*1.0001
+    low = 0.0
+    high = 0.0
+    for i in 0..cols {
+        if high >= a { return .None }
+        if low+bounds[i].to_f64() > z {
+            let from = i*VOCAB_TILE
+            let count = std.num.min(VOCAB_TILE,s.vocab-from)
+            let tile = read_result(b,float_slice(raw,from,count)?)?
+            for j in 0..count {
+                let v = vocab_logit(s,tile[j],temperature).to_f64().exp()
+                if high < a && low+v > z { return .Some(from+j) }
+                low += v
+                high += v
+                if high >= a { return .None }
+            }
+            return .None
+        }
+        low += bounds[i].to_f64()
+        high += bounds[cols+i].to_f64()
+    }
+    .None
+}
+
+priv fn full_policy_draw(mut raw: [f32], s: Shape, temperature: f32, draw: f32) -> u64 fails { Problem } {
+    finish_logits(s,mut raw)
+    for x in raw { if !x.is_finite() { fail bad("Nonfinite group logit") } }
+    policy_token(mut raw,temperature,draw)
+}
+
+priv fn sample_projected(m: Metal, w: Weights, s: Shape, y: [f32], temperature: f32, draws: [f32], done: [bool])
+    -> Vec<u64> needs { Apple } fails { Problem } {
+    let n = draws.len
+    if n == 0 || n > 4 || done.len != n || y.len != s.hidden*n { fail bad("Invalid policy draws") }
+    let ids = Vec.filled<u64>(n,0)
+    if s.vocab >= 4096 && sample_bounds_fit(s,temperature) && vocab_matrix(w,s)? is .Some(head) {
+        let b = begin_metal(m)?
+        defer b.close()
+        b.replay = true
+        let input = b.upload(y)?
+        let raw = project_vocab(mut b,w,s,head,input,false)?
+        let counts = encode_sample_bounds(mut b,raw,s,n,temperature)?
+        b.finish()?
+        let bounds = read_result(b,counts)?
+        let stride = bounds.len()/n
+        for i in 0..n {
+            if done[i] { continue }
+            let row = float_slice(raw,i*s.vocab,s.vocab)?
+            let pick = bounded_draw(b,s,row,bounds.slice(i*stride,(i+1)*stride),temperature,draws[i])?
+            if pick is .Some(id) { ids[i] = id }
+            else {
+                let logits = read_result(b,row)?
+                ids[i] = full_policy_draw(mut logits.slice_mut(0,s.vocab),s,temperature,draws[i])?
+            }
+        }
+        return move ids
+    }
+    let logits = base_scores(w,s,y)?
+    for i in 0..n {
+        if !done[i] { ids[i] = full_policy_draw(mut logits.slice_mut(i*s.vocab,(i+1)*s.vocab),s,temperature,draws[i])? }
+    }
+    move ids
+}

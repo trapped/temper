@@ -1,0 +1,206 @@
+namespace grad
+
+@derive(Copy)
+pub enum Ink { Text, Quiet, Strong, Cyan, Pink, Good, Warn, Bad }
+
+pub fn style(ink: Ink) -> terminal.Style {
+    let fg: terminal.Color = match ink {
+        .Cyan => .Ansi { idx: 6 }
+        .Pink => .Ansi { idx: 5 }
+        .Good => .Ansi { idx: 2 }
+        .Warn => .Ansi { idx: 3 }
+        .Bad => .Ansi { idx: 1 }
+        _ => .Default
+    }
+    let attr = match ink {
+        .Quiet => terminal.ATTR_DIM
+        .Strong | .Bad => terminal.ATTR_BOLD
+        _ => terminal.ATTR_NONE
+    }
+    terminal.Style { fg, bg: .Default, attr }
+}
+
+pub fn width(s: str) -> u64 { ui.tokens.str_width_with(s,.Unicode) }
+pub fn fit(s: str, max: u64) -> str { ui.tokens.fit(s,max,.Right) }
+pub fn sub(x: u64, y: u64) -> u64 { x-std.num.min(x,y) }
+pub fn right(s: str, n: u64) -> str { "${std.text.repeat(" ",sub(n,width(s)))}$s" }
+pub fn left(s: str, n: u64) -> str { "$s${std.text.repeat(" ",sub(n,width(s)))}" }
+
+pub fn put(mut g: terminal.Grid, x: u64, y: u64, value: str, ink: Ink = .Text) -> u64 {
+    terminal.put_str(mut g,x,y,value,style(ink))
+}
+
+pub fn display(mut g: terminal.Grid, x: u64, y: u64, value: str, ink: Ink = .Text) {
+    if y < g.rows && x < g.cols { let _ = put(mut g,x,y,value,ink) }
+}
+
+pub fn flush_right(mut g: terminal.Grid, end: u64, y: u64, value: str, ink: Ink = .Text) {
+    display(mut g,sub(end,width(value)),y,value,ink)
+}
+
+pub fn panel(mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64, label: str) {
+    if cols < 2 || rows < 2 { return }
+    let bar = std.text.repeat("─",cols-2)
+    display(mut g,x,y,"╭$bar╮",.Quiet)
+    display(mut g,x,y+rows-1,"╰$bar╯",.Quiet)
+    for row in y+1..y+rows-1 {
+        display(mut g,x,row,"│",.Quiet)
+        display(mut g,x+cols-1,row,"│",.Quiet)
+    }
+    if cols > 5 { display(mut g,x+1,y,fit(" $label ",cols-2),.Strong) }
+}
+
+pub fn grid_text(g: terminal.Grid) -> str {
+    let out = ""
+    for y in 0..g.rows {
+        let line = ""
+        for x in 0..g.cols {
+            if terminal.cell_width(g,x,y) > 0 { line.push(terminal.cell_text(g,x,y)) }
+        }
+        if y != 0 { out.push("\n") }
+        out.push(line)
+    }
+    move out
+}
+
+priv struct Plot {
+    w: u64, h: u64, total: u64, low: f32, high: f32,
+    dots: Vec<u8>, eval: Vec<u8>,
+}
+
+priv fn Plot.dot_at(mut p: Plot, x: i64, y: i64, evaluation: bool) {
+    let col = x.to_u64()
+    let row = y.to_u64()
+    let at = col/2 + p.w*(row/4)
+    let bits: [u8;8] = [1,2,4,64,8,16,32,128]
+    let mask = bits[(col%2)*4+row%4]
+    if evaluation { p.eval[at] |= mask } else { p.dots[at] |= mask }
+}
+
+priv fn Plot.x(p: Plot, step: u64) -> i64 {
+    (std.num.min(step,p.total)*(p.w*2-1)/p.total).to_i64()
+}
+
+priv fn Plot.y(p: Plot, value: f32) -> i64 {
+    let r = (p.high-value)/(p.high-p.low)
+    let frac = if r <= 0.0 { 0.0 } else if r >= 1.0 { 1.0 } else { r }
+    (frac*(p.h*4-1).to_f32()+0.5).to_i64()
+}
+
+// Rasterize straight segments at 2 × 4 dots per cell, preserving vertical
+// excursions even when thousands of steps map to the same column.
+priv fn Plot.series(mut p: Plot, metrics: Vec<Metric>, evaluation: bool) {
+    let x: i64 = 0
+    let y: i64 = 0
+    let first = true
+    for m in metrics {
+        let v = chart_value(m,evaluation)
+        if (evaluation && m.eval_loss < 0.0) || !v.is_finite() { continue }
+        let x1 = p.x(m.step)
+        let y1 = p.y(v)
+        if first { x = x1; y = y1; first = false }
+        let dx = if x1 >= x { x1-x } else { x-x1 }
+        let dy = if y1 >= y { y-y1 } else { y1-y }
+        let sx: i64 = if x1 >= x { 1 } else { -1 }
+        let sy: i64 = if y1 >= y { 1 } else { -1 }
+        let err = dx+dy
+        loop {
+            p.dot_at(x,y,evaluation)
+            if x == x1 && y == y1 { break }
+            let twice = 2*err
+            if twice >= dy { err += dy; x += sx }
+            if twice <= dx { err += dx; y += sy }
+        }
+    }
+}
+
+pub fn spark(values: Vec<f32>, n: u64) -> str {
+    if values.is_empty() || n == 0 { return "" }
+    let bars = ["▁","▂","▃","▄","▅","▆","▇","█"]
+    let low = values[0]
+    let high = low
+    for v in values {
+        if v > high { high = v }
+        if v < low { low = v }
+    }
+    let out = ""
+    for i in 0..n {
+        let at = if n == 1 { values.len()-1 } else { i*(values.len()-1)/(n-1) }
+        let level = if high == low { 3u64 } else { ((values[at]-low)*7.0/(high-low)+0.5).to_u64() }
+        out.push(bars[std.num.min(level,7)])
+    }
+    move out
+}
+
+priv fn chart_value(m: Metric, evaluation: bool) -> f32 {
+    if m.generations > 0 { return if evaluation { m.eval_reward } else { m.reward } }
+    if evaluation { m.eval_loss } else { m.loss }
+}
+
+pub fn loss_chart(mut g: terminal.Grid, s: Snapshot, top: u64, bottom: u64) {
+    let r = s.run
+    let end = g.cols-2
+    let policy = reinforcement(r.config.recipe)
+    panel(mut g,1,top,g.cols-2,bottom-top+1,if policy { "Reward" } else { "Loss" })
+    if s.metrics.is_empty() {
+        let waiting = "Waiting for the first training step"
+        display(mut g,(g.cols-width(waiting))/2,(top+bottom)/2,waiting,.Quiet)
+        return
+    }
+    let current = if policy { r.reward } else { r.loss }
+    let valid = if policy { r.eval_reward } else { r.eval_loss }
+    let winner = if policy { r.best_reward } else { r.best_loss }
+    let train = " ━ train ${fixed(current,4)} "
+    let eval = if r.eval_loss >= 0.0 { "  ━ eval ${fixed(valid,4)} " } else { "" }
+    let best = if r.best_step > 0 { "  ● best ${fixed(winner,4)} @ ${digits(r.best_step)} " } else { "" }
+    if width(best)+width(train)+width(eval)+10 > end { best = "" }
+    let legend = sub(end,width(train)+width(eval)+width(best))
+    let xx = put(mut g,legend,top,train,.Cyan)
+    let ex = put(mut g,xx,top,eval,.Pink)
+    display(mut g,ex,top,best,.Good)
+
+    let low = chart_value(s.metrics[0],false)
+    let high = low
+    let rates: Vec<f32> = []
+    for m in s.metrics {
+        for is_eval in [false,true] {
+            if is_eval && m.eval_loss < 0.0 { continue }
+            let v = chart_value(m,is_eval)
+            if v < low { low = v }
+            if v > high { high = v }
+        }
+        rates.push(m.lr)
+    }
+    let pad = if high == low { 0.05 } else { (high-low)*0.07 }
+    high += pad
+    low -= pad
+    let axis = bottom-2
+    let h = axis-top-1
+    let w = end-10
+    let p = Plot { w,h,total: std.num.max(1u64,r.steps),low,high,dots: Vec.filled(w*h,0),eval: Vec.filled(w*h,0) }
+    p.series(s.metrics,false)
+    p.series(s.metrics,true)
+    for y in 0..h {
+        if y == 0 || y == h/2 || y+1 == h {
+            let v = high-(high-low)*y.to_f32()/(h-1).to_f32()
+            flush_right(mut g,8,top+1+y,fixed(v,if high >= 100.0 { 1 } else if high >= 10.0 { 2 } else { 3 }),.Quiet)
+        }
+        for x in 0..w {
+            let at = y*w+x
+            let dots = p.dots[at] | p.eval[at]
+            if dots == 0 { continue }
+            let ink: Ink = if p.eval[at] != 0 { .Pink } else { .Cyan }
+            display(mut g,9+x,top+1+y,std.text.from_scalar(0x2800+dots.to_u32()),ink)
+        }
+    }
+    if r.best_step > 0 { display(mut g,9+p.x(r.best_step).to_u64()/2,top+1+p.y(winner).to_u64()/4,"•",.Good) }
+    display(mut g,8,axis,"0",.Quiet)
+    display(mut g,8+w/2-2,axis,"step",.Quiet)
+    flush_right(mut g,end-1,axis,digits(r.steps),.Quiet)
+
+    let lr = std.text.fmt_f32_sci(rates[rates.len()-1],1)
+    let span = std.num.max(1u64,(w-width(lr)-1)*std.num.min(r.step,r.steps)/p.total)
+    display(mut g,6,axis+1,"lr",.Quiet)
+    display(mut g,9,axis+1,spark(rates,span),.Quiet)
+    display(mut g,10+span,axis+1,lr)
+}

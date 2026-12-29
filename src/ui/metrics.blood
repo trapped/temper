@@ -1,0 +1,80 @@
+namespace grad
+
+// Read one window of recorded iterations. Timings are measured in the
+// worker. The UI never infers device time from wall-clock progress.
+priv fn metric_row(mut g: terminal.Grid, mut row: u64, history: [Metric], label: str, value: str, ink: Ink,
+                   measure: |Metric| -> f32) {
+    if row+1 >= g.rows { return }
+    let columns = sub(g.cols,2)
+    if columns < 44 {
+        display(mut g,1,row,fit("$label  $value",columns),ink)
+    } else {
+        let series: Vec<f32> = []
+        for m in history { series.push(measure(m)) }
+        let right = std.num.max(15u64,width(value))
+        display(mut g,1,row,fit(label,19),.Quiet)
+        flush_right(mut g,g.cols-1,row,fit(value,columns-20),.Strong)
+        let n = sub(columns,22+right)
+        if n > 2 { display(mut g,21,row,spark(series,std.num.min(series.len(),n)),ink) }
+    }
+    row += 1
+}
+
+priv fn mib(bytes: u64) -> f32 { bytes.to_f32()/1048576.0 }
+
+priv fn metrics_dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
+    let r = s.run
+    let w = sub(g.cols,2)
+    display(mut g,1,0,fit("Metrics   ${clean(r.config.name)}   ·   ${clean(r.device)}   ·   step ${digits(r.step)} / ${digits(r.steps)}",w),.Strong)
+    if g.rows < 2 { return }
+    shortcuts(mut g,r,view,1)
+    if g.rows < 4 { return }
+    if s.metrics.is_empty() {
+        display(mut g,1,2,fit("Waiting for the first training step",w),.Quiet)
+        return
+    }
+    let n = s.metrics.len()
+    let last = s.metrics[n-1]
+    let history = s.metrics.view_of()[sub(n,256)..]
+    let policy = reinforcement(r.config.recipe)
+    let step = if policy { last.policy_updates } else { last.optimizer_step }
+    let caption = "${mode(r.config)}   ·   ${digits(step)} updates   ·   ${digits(r.tokens)} tokens"
+    display(mut g,1,1,fit(caption,w),.Quiet)
+    let row: u64 = 3
+    if policy {
+        metric_row(mut g,mut row,history,"Reward",fixed(last.reward,5),.Good,{ m => m.reward })
+        metric_row(mut g,mut row,history,"Reward std. dev.",fixed(last.reward_std,5),.Cyan,{ m => m.reward_std })
+        metric_row(mut g,mut row,history,"Estimated KL",fixed(last.kl,6),.Pink,{ m => m.kl })
+        metric_row(mut g,mut row,history,"Clip fraction","${fixed(last.clip_fraction*100.0,2)}%",.Pink,{ m => m.clip_fraction })
+    }
+    metric_row(mut g,mut row,history,if policy { "Policy loss" } else { "Train loss" },fixed(last.loss,5),.Cyan,{ m => m.loss })
+    let validation: Vec<Metric> = []
+    for m in history { if m.eval_loss >= 0.0 { validation.push(m.clone()) } }
+    if !validation.is_empty() {
+        let v = validation[validation.len()-1]
+        if policy { metric_row(mut g,mut row,validation,"Eval reward",fixed(v.eval_reward,5),.Good,{ m => m.eval_reward }) }
+        else { metric_row(mut g,mut row,validation,"Eval loss",fixed(v.eval_loss,5),.Pink,{ m => m.eval_loss }) }
+    }
+    metric_row(mut g,mut row,history,if policy { "Positive rewards" } else { "Accuracy" },"${fixed(last.accuracy*100.0,2)}%",.Good,{ m => m.accuracy })
+    metric_row(mut g,mut row,history,"Gradient norm",fixed(last.grad_norm,5),.Pink,{ m => m.grad_norm })
+    metric_row(mut g,mut row,history,"Learning rate",std.text.fmt_f32_sci(last.lr,3),.Quiet,{ m => m.lr })
+    metric_row(mut g,mut row,history,"Throughput","${quantity(last.tok_s)} tok/s",.Good,{ m => m.tok_s })
+    metric_row(mut g,mut row,history,"Step time","${fixed(last.step_ms,2)} ms",.Cyan,{ m => m.step_ms })
+    if last.metal_dispatches > 0 && row+2 < g.rows {
+        row += 1
+        display(mut g,1,row,fit("Metal   ·   ${digits(last.metal_dispatches)} dispatches   ·   ${digits(last.metal_submissions)} submissions",w),.Strong)
+        row += 1
+        metric_row(mut g,mut row,history,"GPU time","${fixed(last.metal_gpu_ms,2)} ms",.Cyan,{ m => m.metal_gpu_ms })
+        metric_row(mut g,mut row,history,"Scratch peak","${fixed(mib(last.metal_peak_scratch),1)} MiB",.Cyan,{ m => mib(m.metal_peak_scratch) })
+        if last.metal_peak_kv > 0 {
+            metric_row(mut g,mut row,history,"Generation KV","${fixed(mib(last.metal_peak_kv),1)} MiB",.Cyan,{ m => mib(m.metal_peak_kv) })
+        }
+        metric_row(mut g,mut row,history,"Extra allocations",digits(last.metal_overflow),.Warn,{ m => m.metal_overflow.to_f32() })
+        metric_row(mut g,mut row,history,"Host to GPU","${fixed(mib(last.metal_upload),1)} MiB",.Quiet,{ m => mib(m.metal_upload) })
+        metric_row(mut g,mut row,history,"GPU to host","${fixed(mib(last.metal_readback),1)} MiB",.Quiet,{ m => mib(m.metal_readback) })
+    }
+    if r.best_step > 0 && row+2 < g.rows {
+        let score = if policy { "reward ${fixed(r.best_reward,5)}" } else { "loss ${fixed(r.best_loss,5)}" }
+        display(mut g,1,row+1,fit("● Best validation $score at step ${r.best_step}",w),.Good)
+    }
+}

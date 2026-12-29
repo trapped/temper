@@ -1,0 +1,183 @@
+namespace grad
+
+// Rank zero represents a trainable dense delta. Positive ranks implement
+// W' = W + (alpha/r) B A. The frozen projection is never overwritten.
+pub struct Adapter {
+    input: u64,
+    output: u64,
+    rank: u64,
+    alpha: f32,
+    dropout: f32,
+    a: Vec<f32>,
+    b: Vec<f32>,
+}
+
+pub struct Moments { grad: Vec<f32>, m: Vec<f32>, v: Vec<f32> }
+pub struct Optimizer { a: Moments, b: Moments }
+
+pub fn adapter(d: u64, vocab: u64, rank: u64, alpha: f32, dropout: f32, seed: u64) -> Adapter {
+    let rng = Generator { state: seed }
+    let a = rng.init(rank*d,1.0/d.to_f32().sqrt())
+    let b = zeros(vocab * if rank > 0 { rank } else { d })
+    Adapter { input: d, output: vocab, rank, alpha, dropout, a: move a, b: move b }
+}
+
+pub fn Adapter.gain(l: Adapter) -> f32 {
+    if l.rank == 0 { 1.0 } else { l.alpha/l.rank.to_f32() }
+}
+
+priv fn moments(n: u64) -> Moments { Moments { grad: zeros(n), m: zeros(n), v: zeros(n) } }
+
+pub fn optimizer(l: Adapter) -> Optimizer {
+    Optimizer { a: moments(l.a.len()), b: moments(l.b.len()) }
+}
+
+// Accumulate the two outer products before updating either factor.
+pub fn backward(l: Adapter, mut opt: Optimizer, x: [f32], z: [f32], dy: [f32]) {
+    let dz = zeros(z.len)
+    let scale = l.gain()
+    for i in 0..l.output {
+        let start = i*z.len
+        let g = scale*dy[i]
+        axpy(mut opt.b.grad.slice_mut(start,start+z.len),z,g)
+        if l.rank > 0 { axpy(mut dz.slice_mut(0,z.len),l.b.view_of()[start..start+z.len],g) }
+    }
+    for i in 0..l.rank { axpy(mut opt.a.grad.slice_mut(i*x.len,(i+1)*x.len),x,dz[i]) }
+}
+
+pub fn dropped(l: Adapter, x: [f32], mut rng: Generator) -> Vec<f32> {
+    let y = x.to_vec()
+    if l.dropout > 0.0 {
+        let inv: f32 = 1.0/(1.0-l.dropout)
+        for i in 0..y.len() { y[i] = if rng.uniform() < l.dropout { 0.0 } else { x[i]*inv } }
+    }
+    move y
+}
+
+priv fn adamw(mut params: Vec<f32>, mut opt: Moments, step: u64, lr: f32, scale: f32, decay: f32) {
+    let b1: f32 = 0.9
+    let b2: f32 = 0.999
+    let c1: f32 = 1.0/(1.0-b1.pow(step.to_f32()))
+    let c2: f32 = 1.0/(1.0-b2.pow(step.to_f32()))
+    for i in 0..params.len() {
+        let g = opt.grad[i]*scale
+        let m = b1*opt.m[i]+(1.0-b1)*g
+        let v = b2*opt.v[i]+(1.0-b2)*g*g
+        opt.m[i] = m
+        opt.v[i] = v
+        opt.grad[i] = 0.0
+        params[i] -= lr*(m*c1/((v*c2).sqrt()+0.00000001)+decay*params[i])
+    }
+}
+
+pub fn finish_logits(s: Shape, mut y: [f32]) {
+    if s.softcap > 0.0 {
+        for j in 0..y.len { y[j] = s.softcap*(y[j]*s.logit_scale/s.softcap).tanh() }
+    } else if s.logit_scale != 1.0 {
+        for j in 0..y.len { y[j] *= s.logit_scale }
+    }
+}
+
+// A tile can use the current log probability to choose its own loss
+// coefficient before the vocabulary adjoint. This keeps policy training
+// to one differentiable decoder pass per trajectory and inner update.
+priv struct Distribution { nll: f64, target_dx: f32, derivative: Vec<f32> }
+
+priv fn distribution(s: Shape, mut logits: [f32], target: u64, temperature: f32, backward: bool) -> Distribution {
+    finish_logits(s,mut logits)
+    let deriv: Vec<f32> = []
+    if backward && s.softcap > 0.0 {
+        for v in logits {
+            let u = v/s.softcap
+            deriv.push(1.0-u*u)
+        }
+    }
+    if temperature != 1.0 { for i in 0..logits.len { logits[i] /= temperature } }
+    let y = logits[target]
+    let (peak,tail) = normalize_logits(mut logits)
+    // If the target wins, p-1 loses its low bits. The summed probability
+    // of all other outputs gives the same derivative without cancellation.
+    let target_dx = if y == peak { (-tail/(1.0+tail)).to_f32() } else { logits[target]-1.0 }
+    Distribution { nll: peak.to_f64()-y.to_f64()+tail.log1p(), target_dx, derivative: move deriv }
+}
+
+priv fn nll_gradient(s: Shape, mut logits: [f32], target: u64, weight: f32, temperature: f32, d: Distribution) {
+    logits[target] = d.target_dx
+    for j in 0..logits.len {
+        logits[j] *= weight*s.logit_scale/temperature
+        if s.softcap > 0.0 { logits[j] *= d.derivative[j] }
+    }
+}
+
+priv fn cross_entropy(s: Shape, mut logits: [f32], target: u64, weight: f32, temperature: f32) -> f64 {
+    let v = distribution(s,mut logits,target,temperature,true)
+    nll_gradient(s,mut logits,target,weight,temperature,v)
+    v.nll
+}
+
+test "log partition preserves small NLL differences before rounding" {
+    let v: Vec<f32> = [20.0,0.0]
+    let loss = cross_entropy(tiny_shape(),mut v.slice_mut(0,2),0,1.0,1.0)
+    // f32(20 + log1p(exp(-20))) - 20 rounds to zero.
+    assert (loss-0.000000002061153620314381).abs() < 0.00000000000001
+    assert v[0] < 0.0 && v[0] == -v[1]
+    let certain: Vec<f32> = [0.0,45.0,-1.0]
+    let tiny = cross_entropy(tiny_shape(),mut certain.slice_mut(0,3),1,1.0,1.0)
+    let expected = (-45.0f64).exp()+(-46.0f64).exp()
+    assert (tiny/expected-1.0).abs() < 0.000001
+    assert (certain[1].to_f64()/expected+1.0).abs() < 0.000001
+}
+
+priv fn trial_loss(l: Adapter, x: [f32]) -> f32 needs { Apple } fails { Problem } {
+    let logits = zeros(l.output)
+    let _ = adapter_forward(.Cpu,l,x,mut logits)?
+    let s = tiny_shape()
+    s.softcap = 2.0
+    s.logit_scale = 0.7
+    cross_entropy(s,mut logits.slice_mut(0,l.output),1,1.0,1.0).to_f32()
+}
+
+test "analytical LoRA gradients match both central differences through a soft cap" {
+    provide { Apple } {
+        let l = adapter(3,4,2,6.0,0.0,42)
+        let o = optimizer(l)
+        l.b[2] = 0.4
+        l.b[3] = 0.2
+        let x: Vec<f32> = [0.2,0.8,-1.0]
+        let logits = zeros(4)
+        let z = adapter_forward(.Cpu,l,x,mut logits)?
+        let s = tiny_shape()
+        s.softcap = 2.0
+        s.logit_scale = 0.7
+        let loss = cross_entropy(s,mut logits.slice_mut(0,4),1,1.0,1.0).to_f32()
+        backward(l,mut o,x,z,logits)
+        for i in 0..l.a.len() {
+            let a = l.a[i]
+            l.a[i] = a+0.001
+            let above = trial_loss(l,x)?
+            l.a[i] = a-0.001
+            let below = trial_loss(l,x)?
+            l.a[i] = a
+            assert ((above-below)/0.002 - o.a.grad[i]).abs() < 0.0003
+        }
+        for i in 0..l.b.len() {
+            let b = l.b[i]
+            l.b[i] = b+0.001
+            let above = trial_loss(l,x)?
+            l.b[i] = b-0.001
+            let below = trial_loss(l,x)?
+            l.b[i] = b
+            assert ((above-below)/0.002 - o.b.grad[i]).abs() < 0.0003
+        }
+        let w = Weights.empty()
+        defer w.close()
+        let tuning = Tuning { params: [move l], targets: [Target { name: "layers.0.self_attn.q_proj", input: 3, output: 4 }] }
+        let state = Updates { states: [move o], rng: Generator { state: 42 } }
+        let _ = update_tuning(mut tuning,mut state,0.01,1.0,0.0,1.0)?
+        assert trial_loss(tuning.params[0],x)? < loss
+        w.add(std.ReadMap.from_bytes(tuning_state(tuning,state)))?
+        let restored = Tuning { targets: tuning.targets.clone(), params: [adapter(3,4,2,6.0,0.0,1)] }
+        restore_tuning(mut restored,w)?
+        assert restored.params[0].a == tuning.params[0].a && restored.params[0].b == tuning.params[0].b
+    }
+}

@@ -1,0 +1,55 @@
+namespace grad
+
+test "router groups traces before splitting and never trains on a candidate answer" {
+    provide { std.sys.Host } {
+        let c = Config { recipe: "router", dataset: "examples/router.jsonl", model: "test/tiny-qwen3", eval_split: 0.25 }
+        let raw = read_text(c.dataset)?
+        let p = plan_run(c,raw,"","")?
+        assert p.records == 3 && p.eval_records == 1 && p.config.router.fallback == "large"
+        let rows = router_rows(raw,p.config.router)?
+        let token = Tokenizer { family: "tiny" }
+        for i in 0..rows.len() {
+            let item = rows[i].route ?? fail bad("Missing route")
+            assert item.winner == i%2
+            let seq = prepare(token,rows[i],512,false)?
+            let prompt = route_encoding(token,rows[i].messages,2,512)?
+            let n = prompt.ids.len()
+            assert seq.ids.slice(0,n) == prompt.ids && seq.ids[n] == prompt.classes[i%2]
+            assert seq.mask[n] && !seq.mask.slice(0,n).contains(true)
+        }
+        let only = r#"{"messages":[{"role":"user","content":"where"},{"role":"assistant","content":"SENSITIVE"}],"model":"A","scores":{"quality":4.9}}
+{"messages":[{"role":"user","content":"where"},{"role":"assistant","content":"LEAK"}],"model":"B","scores":{"quality":5}}"#
+        let judge = Routing { rubric: "quality", low: 1.0, high: 5.0, pricing: r#"{"A":1,"B":9}"#, max_quality_drop: 0.03 }
+        let sample = router_rows(only,judge)?[0]
+        let label = sample.route ?? fail bad("Missing route")
+        assert label.winner == 0 && sample.messages.len() == 1 && sample.messages[0].content == "where"
+        judge.max_quality_drop = 0.01
+        let strict = router_rows(only,judge)?[0].route ?? fail bad("Missing strict route")
+        assert strict.winner == 1
+        let incomplete = raw.clone()
+        incomplete.push("\n{\"prompt\":\"unseen\",\"model\":\"small\",\"scores\":{\"resolved\":1},\"cost_usd\":0.01}")
+        assert (try router_rows(incomplete,p.config.router)).is_err()
+        let held = route_eval_rows(raw,p.config.router,0,p.records)?
+        assert held.len() == p.eval_records && held[0].index == p.records+1 && held[0].category == "large"
+        assert (try route_eval_rows(raw,p.config.router,0,rows.len())).is_err()
+        judge.pricing = r#"{"A":1,"B":9,"other":2}"#
+        assert (try router_rows(only,judge)).is_err()
+        assert (try check_routing(Routing { candidates: ["A","A"] },false)).is_err()
+    }
+}
+
+test "router cross-entropy differentiates decoder adapters through a frozen vocabulary shortlist" {
+    provide { std.sys.Host, Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let t = Tokenizer { family: "tiny" }
+        let s = tiny_shape()
+        let rows = router_rows(read_text("examples/router.jsonl")?,Routing {})?
+        let seq = prepare(t,rows[0],512,false)?
+        check_decoder_grad(mut w,s,Config { recipe: "router", rank: 4, num_layers: 2 },seq)?
+        let v: Vec<f32> = [200.0,1.0,2.0,10.0]
+        let (loss,correct) = route_loss(s,mut v.slice_mut(0,4),[1,2],2,1.0,1.0)?
+        assert correct && loss > 0.31 && loss < 0.32
+        assert v[0] == 0.0 && v[3] == 0.0 && v[1] > 0.0 && v[2] < 0.0
+    }
+}

@@ -1,0 +1,185 @@
+namespace grad
+
+@derive(std.Json)
+priv struct Derivative {
+    module: str, factor: str, elements: u64,
+    analytic: f32, observed: f32, epsilon: f32, relative_error: f32,
+    central_differences: Vec<f64>,
+}
+
+@derive(std.Json)
+priv struct GradientReport {
+    model: str, device: str, rank: u64, layers: u64, tokens: Vec<u64>, loss: f32, checks: Vec<Derivative> = [],
+    tolerance: f32 = 0.01, max_relative_error: f32 = 0.0, max_first_pair_error: f64 = 0.0, passed: bool = true,
+}
+
+priv fn shift_factor(mut p: Adapter, a: bool, original: [f32], g: [f32], scale: f32) {
+    for j in 0..g.len {
+        let v = original[j]+scale*g[j]
+        if a { p.a[j] = v } else { p.b[j] = v }
+    }
+}
+
+// At very small predicted changes, f32 logit roundoff can dominate a
+// single subtraction. Choose a fixed stencil from the unperturbed loss.
+// Keep every +/- jh pair, including the original radius. Least squares
+// through the origin weights each central slope by (jh)^2.
+priv fn derivative_pairs(norm: f32, step: f32, loss: f64) -> u64 {
+    let signal = norm.to_f64()*step.to_f64()
+    let scale = std.num.min(1.0f64,loss)
+    if signal < 0.00005*scale { 4 } else if signal < 0.0005*scale { 2 } else { 1 }
+}
+
+priv fn central_slope(slopes: [f64]) -> f64 {
+    assert slopes.len == 1 || slopes.len == 2 || slopes.len == 4
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for i in 0..slopes.len {
+        let j = (i+1).to_f64()
+        num += j*j*slopes[i]
+        den += j*j
+    }
+    num/den
+}
+
+// Test the first pair separately so the command cannot report success
+// when the fitted slope hides a discrepancy at the original radius.
+priv fn record_derivative(mut result: GradientReport, move key: str, factor: str, elements: u64,
+                          norm: f32, step: f32, move slopes: Vec<f64>) fails { Problem } {
+    let observed = central_slope(slopes).to_f32()
+    let err = (observed-norm).abs()/norm
+    let first = (slopes[0]/norm.to_f64()-1.0).abs()
+    if !err.is_finite() || !first.is_finite() { fail bad("Nonfinite numerical derivative of $key.$factor") }
+    result.checks.push(Derivative { module: move key, factor: factor.clone(), elements, analytic: norm, observed,
+                                   epsilon: step, relative_error: err, central_differences: move slopes })
+    result.max_relative_error = std.num.max(result.max_relative_error,err)
+    result.max_first_pair_error = std.num.max(result.max_first_pair_error,first)
+    if err > result.tolerance || first > result.tolerance.to_f64() { result.passed = false }
+}
+
+// Use a unit direction per factor. Its dot product with dL/dW is the
+// Frobenius norm. This gives a measurable loss difference even for an
+// individual key/value coefficient with a very small derivative.
+// Component-wise finite differences are tested separately in decoder_tests.
+priv fn verify_derivatives(mut w: Weights, s: Shape, c: Config, ids: Vec<u64>) -> GradientReport needs { Apple } fails { Problem } {
+    if ids.len() < 3 || ids.len() > s.context { fail bad("Pass at least three IDs within the model's context") }
+    for id in ids { if id >= s.vocab { fail bad("Token $id outside vocabulary") } }
+    let mask = Vec.filled(ids.len(),false)
+    mask[ids.len()-1] = true
+    let seq = Sequence { ids: ids.clone(), mask: move mask }
+    w.tuning = build_tuning(s,c)?
+    let rng = Generator { state: 287 }
+    for i in 0..w.tuning.params.len() {
+        let size = w.tuning.params[i].b.len()
+        w.tuning.params[i].b = rng.init(size,0.005)
+    }
+    let u = updates(w.tuning,c.seed)
+    let cache = Prefix {}
+    let ref = decoder_objective(w,s,seq,mut cache,mut u,1.0)?
+    let result = GradientReport {
+        model: c.model.clone(), device: device_name(w.backend), rank: c.rank,
+        layers: c.num_layers, tokens: ids.clone(), loss: ref.loss,
+    }
+    for i in 0..w.tuning.params.len() {
+        for a in [true,false] {
+            let g = if a { u.states[i].a.grad.clone() } else { u.states[i].b.grad.clone() }
+            let original = if a { w.tuning.params[i].a.clone() } else { w.tuning.params[i].b.clone() }
+            let norm = dot(g,g).sqrt()
+            let key = w.tuning.targets[i].name.clone()
+            let factor = if a { "A" } else { "B" }
+            if !norm.is_finite() || norm <= 0.0 { fail bad("No usable gradient on $key.$factor") }
+            let step = std.num.min(0.01f32,0.002/norm)
+            let pairs = derivative_pairs(norm,step,ref.total_nll)
+            let slopes: Vec<f64> = []
+            for j in 0..pairs {
+                let h = step*(j+1).to_f32()
+                shift_factor(mut w.tuning.params[i],a,original,g,h/norm)
+                let hi = decoder_objective(w,s,seq,mut cache,mut u,0.0)?.total_nll
+                shift_factor(mut w.tuning.params[i],a,original,g,-h/norm)
+                let lo = decoder_objective(w,s,seq,mut cache,mut u,0.0)?.total_nll
+                slopes.push((hi-lo)/(2.0*h.to_f64()))
+            }
+            shift_factor(mut w.tuning.params[i],a,original,g,0.0)
+            record_derivative(mut result,move key,factor,g.len(),norm,step,move slopes)?
+        }
+    }
+    move result
+}
+
+priv fn gradient_cli(a: Args, scratch: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Apple, objc.BlockRuntime } fails { Problem } {
+    a.accept(1,"device gradients model model-dir rank num-layers target-modules token-ids")?
+    let opts = a.clone()
+    if !a.has("model") { opts.put("model","test/tiny-qwen3")? }
+    localize_model(mut opts)?
+    let m = lookup(opts.opt("model"))?
+    let dir = model_path(endpoint(opts)?.root,m,opts.opt("model-dir"))?
+    if !weights_ready(m,dir) { fail bad("Missing model ${m.repo} at $dir") }
+    let shape = read_shape(m,dir)?
+    let rank = opts.uint("rank",4)?
+    if rank == 0 || rank > 256 { fail bad("Choose a positive rank up to 256") }
+    let c = Config { model: m.id.clone(), rank, alpha: 2.0*rank.to_f32(), num_layers: opts.uint("num-layers",2)?, target_modules: opts.opt("target-modules","all") }
+    let ids: Vec<u64> = []
+    let default_ids = if m.family == "tiny" { "8,2,6,15,51" } else if m.family.starts_with("qwen") { "9707,11,1879,0" } else { "13225,11,2375,0" }
+    for item in std.text.split(a.opt("token-ids",default_ids),",") {
+        ids.push(std.num.parse_u64(item.trim()) ?? fail bad("Invalid token ID"))
+    }
+    let shards = open_shards()
+    defer shards.close()
+    let device = resolve_device(a.opt("device","auto"))?
+    let w = if m.family == "tiny" && dir.is_empty() { tiny_weights()? } else { read_weights(dir,mut shards,device == "metal")? }
+    defer w.close()
+    let b = open_backend(device,scratch)?
+    defer close_backend(b)
+    w.backend = b
+    let report = verify_derivatives(mut w,shape,c,ids)?
+    if a.has("json") { json_out(report)? }
+    else {
+        for d in report.checks {
+            let raw = (d.central_differences[0]/d.analytic.to_f64()-1.0).abs().to_f32()
+            say("${d.module}.${d.factor}   analytical ${d.analytic}   numerical ${d.observed}   first ${fixed(raw*100.0,4)}%   fit ${fixed(d.relative_error*100.0,4)}%")?
+        }
+        let status = if report.passed { "passed" } else { "failed" }
+        say("${report.checks.len()} factor checks   ${report.device}   max first ${fixed(report.max_first_pair_error.to_f32()*100.0,4)}%   max fit ${fixed(report.max_relative_error*100.0,4)}%   $status")?
+    }
+    if report.passed { 0 } else { 1 }
+}
+
+test "a passing fitted slope cannot conceal a failed first pair or the reverse" {
+    let report = GradientReport { model: "test",device: "cpu",rank: 4,layers: 1,tokens: [],loss: 1.0 }
+    let raw = report.clone()
+    record_derivative(mut raw,"layers.0.q_proj","A",2,1.0,0.01,[1.02,0.995])?
+    assert raw.max_first_pair_error > 0.019 && raw.max_relative_error < 0.000001 && !raw.passed
+    let fitted = report.clone()
+    record_derivative(mut fitted,"layers.0.q_proj","B",2,1.0,0.01,[1.0,1.025])?
+    assert fitted.max_first_pair_error == 0.0 && fitted.max_relative_error > 0.019 && !fitted.passed
+}
+
+test "small expected loss changes use both symmetric pairs with a fixed slope fit" {
+    assert derivative_pairs(0.002,0.01,8.0) == 4
+    assert derivative_pairs(0.01,0.01,8.0) == 2
+    assert derivative_pairs(1.0,0.002,8.0) == 1
+    assert derivative_pairs(0.00000000002,0.01,0.0000000001) == 1
+    assert central_slope([3.0,5.0,7.0,4.0]) == 5.0
+    assert central_slope([3.0]) == 3.0
+    assert central_slope([3.0,8.0]) == 7.0
+    assert central_slope([8.0,3.0]) == 4.0
+}
+
+test "directional finite differences measure all decoder LoRA matrices on CPU and Metal" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let c = Config { model: "test/tiny-qwen3", rank: 4, alpha: 8.0, num_layers: 2 }
+        let ids: Vec<u64> = [8,2,6,15,51]
+        let cpu = verify_derivatives(mut w,tiny_shape(),c,ids)?
+        assert cpu.checks.len() == 28 && cpu.passed
+        if std.os.macos() {
+            let dev = open_metal()?
+            defer close_metal(dev)
+            w.backend = .Metal(dev)
+            let gpu = verify_derivatives(mut w,tiny_shape(),c,ids)?
+            assert gpu.checks.len() == 28 && gpu.passed
+            for i in 0..28u64 { assert (gpu.checks[i].analytic-cpu.checks[i].analytic).abs() < 0.00005 }
+        }
+    }
+}

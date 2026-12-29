@@ -1,0 +1,60 @@
+namespace grad
+
+// SSH forwards can use a different local port from the worker. Check the
+// authority itself and never resolve a Host supplied by the caller.
+priv fn loopback_authority(authority: str) -> bool {
+    if authority.len() > 15 { return false }
+    let host = lower(authority)
+    for name in ["127.0.0.1","localhost","[::1]"] {
+        if host == name { return true }
+        if !host.starts_with("$name:") { continue }
+        let port = host[name.len()+1..]
+        if port.is_empty() || port.len() > 5 { return false }
+        for i in 0..port.len() {
+            if port.byte(i) < '0' || port.byte(i) > '9' { return false }
+        }
+        let n = std.num.parse_u64(port) ?? return false
+        return n > 0 && n <= 65535
+    }
+    false
+}
+
+priv fn api_client(host: Option<str>, origin: Option<str>, site: Option<str>) -> bool {
+    if origin is .Some(_) || site is .Some(_) { return false }
+    loopback_authority(host ?? "")
+}
+
+priv fn json_media_type(header: Option<str>) -> bool {
+    let kind = header ?? return false
+    let end = kind.find(";") ?? kind.len()
+    lower(kind[0..end].trim()) == "application/json"
+}
+
+// Validate the origin before loading an upload. Limit plain HTTP to a
+// literal loopback address, including when the user types localhost.
+priv fn remote_url(value: str) -> str fails { Problem } {
+    let invalid = "Use an HTTPS server URL or http://127.0.0.1:PORT over SSH, without credentials, query or fragment"
+    if value.len() > 2048 || !(value.starts_with("https://") || value.starts_with("http://")) { fail bad(invalid) }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 33 || c > 126 || c == '@' || c == '?' || c == '#' || c == '\\' || c == '%' { fail bad(invalid) }
+    }
+    let u = http.parse_url(value) ?? fail bad(invalid)
+    let off: u64 = if u.scheme is .Https { 8 } else { 7 }
+    let rest = value[off..]
+    let end = rest.find("/") ?? rest.len()
+    let authority = rest[0..end]
+    if authority.is_empty() || authority.ends_with(":") { fail bad(invalid) }
+    let path = rest[end..].clone()
+    for part in std.text.split(path,"/") {
+        if part == ".." || part == "." { fail bad(invalid) }
+    }
+    if path.contains("//") { fail bad(invalid) }
+    let target = if path.ends_with("/") { path[0..path.len()-1].clone() } else { path.clone() }
+    if u.scheme is .Http {
+        if !loopback_authority(authority) { fail bad(invalid) }
+        let ip = if authority.starts_with("[") { "[::1]" } else { "127.0.0.1" }
+        return "http://$ip:${u.port}$target"
+    }
+    "https://$authority$target"
+}

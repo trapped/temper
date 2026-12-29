@@ -1,0 +1,87 @@
+namespace grad
+
+priv fn example_snapshot() -> Snapshot {
+    let c = Config { name: "support-sft", dataset: "support-demo@1", model: "test/tiny-qwen3", epochs: 3 }
+    let s = Snapshot {
+        run: Run { id: "run_000000000000000000000000", config: move c, device: "mlx",
+            created: "2026-01-01T14:11:12Z", created_ms: 0, steps: 1062, per_epoch: 354,
+            records: 354, eval_records: 20, status: "running", phase: "Training", step: 640,
+            tokens: 9600, elapsed_ms: 10000, loss: 0.6194, eval_loss: 0.6195, best_loss: 0.6195, best_step: 640,
+        }
+    }
+    for i in 1..641u64 {
+        let v = 0.6194+(640-i).to_f32()*0.00012
+        let eval = if i%20 == 0 { v+0.0001 } else { -1.0 }
+        s.metrics.push(Metric { step: i, epoch: i.to_f32()/354.0, tokens: i*15, elapsed_ms: i*10000/640, tok_s: 262700.0,
+            loss: v, lr: 0.0001-i.to_f32()*0.0000001, grad_norm: 1.0, accuracy: 0.9, eval_loss: eval })
+        if i%20 == 0 { s.checkpoints.push(Checkpoint { step: i,tokens: i*15,rng: i,sha256: "abc",size: 0,loss: v,eval_loss: eval,elapsed_ms: i*10000/640 }) }
+    }
+    for title in ["Run created","Starting","Training"] {
+        s.events.push(Event { step: 0, elapsed_ms: 0, message: title.clone() })
+    }
+    move s
+}
+
+test "dashboard fits the original monitor sizes and switches layouts on resize" {
+    let s = example_snapshot()
+    for dims in [[80u64,24u64],[100,28],[60,18],[79,24],[80,23],[25,7],[1,1],[144,45]] {
+        let g = terminal.new_grid(dims[0],dims[1])
+        dashboard(mut g,s,View { tick: 4 })
+        assert terminal.verify_invariants(g)
+        let text = grid_text(g)
+        let count: u64 = 0
+        for line in text.lines() {
+            assert width(line) == dims[0]
+            count += 1
+        }
+        assert count == dims[1]
+        if dims[0] >= 80 && dims[1] >= 24 {
+            assert text.contains("╭ Loss ") && text.contains("● best 0.6195 @ 640") && text.contains("╭ Checkpoints")
+            assert text.contains("started 2026-01-01 14:11 UTC")
+            assert text.contains("640 / 1,062")
+            assert text.contains("262.7k tok/s")
+        } else { assert !text.contains("╭ Loss") }
+    }
+}
+
+test "dashboard treats labels as plain text and shows no invented points during load" {
+    let s = example_snapshot()
+    s.metrics = []
+    s.run.config.dataset = "\u{1b}[2Jファイル\u{1b}[1;31m"
+    s.run.phase = "Loading model"
+    s.run.step = 0
+    let frame = text_frame(s,80,24)?
+    assert !frame.contains("\u{1b}") && frame.contains("Waiting for the first training step")
+    assert !frame.contains("tok/s")
+}
+test "metrics view exposes measured Metal timing and GRPO clipping and tolerates a narrow terminal" {
+    let s = example_snapshot()
+    s.run.config.recipe = "rlvr"
+    s.metrics[639].metal_gpu_ms = 12.5
+    s.metrics[639].metal_dispatches = 320
+    s.metrics[639].metal_submissions = 13
+    s.metrics[639].clip_fraction = 0.125
+    let v = View {}
+    let _ = key_press(mut v,'m',0,false,0)
+    assert v.metrics
+    let text = text_frame(s,90,25,true)?
+    assert text.contains("12.50 ms") && text.contains("12.50%") && text.contains("320 dispatches")
+    let _ = key_press(mut v,terminal.KEY_ESCAPE,0,false,0)
+    assert !v.metrics
+    for dims in [[1u64,1u64],[1,2],[8,5],[45,10],[80,24]] {
+        let frame = text_frame(s,dims[0],dims[1],true)?
+        for line in frame.lines() { assert width(line) == dims[0] }
+    }
+}
+
+test "SVG snapshots render dashboard dots and escape labels in the grid and title" {
+    let s = example_snapshot()
+    s.run.config.name = "<script>&"
+    let svg = svg_dashboard(s,100,28,false)?
+    assert !svg.contains("<script>") && svg.contains("&lt;script&gt;&amp;")
+    assert svg.contains("width=\"1032\" height=\"592\"") && svg.contains("<path") && svg.contains(">Loss</text>")
+    assert !svg.contains("⣿") && svg.contains("h3v3h-3z")
+    let detail = svg_dashboard(s,100,28,true)?
+    assert detail != svg && detail.contains(">Metrics</text>")
+    assert (try svg_dashboard(s,513,10,false)).is_err()
+}

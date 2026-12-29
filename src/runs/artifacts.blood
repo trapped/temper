@@ -1,0 +1,243 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Artifact {
+    id: str, run_id: str, model: str, base: str, step: u64,
+    sha256: str, bytes: u64, format: str, dataset_sha256: str,
+    mlx_sha256: str = "", mlx_bytes: u64 = 0, retrieval: Option<Retrieval> = .None,
+    router: Option<Routing> = .None,
+}
+
+@derive(std.Json)
+pub struct PeftConfig {
+    base_model_name_or_path: str,
+    r: u64,
+    lora_alpha: f32,
+    lora_dropout: f32,
+    target_modules: Vec<str> = [],
+    peft_type: str = "LORA",
+    task_type: str = "CAUSAL_LM",
+    bias: str = "none",
+    inference_mode: bool = true,
+}
+
+@derive(std.Json)
+pub struct LoraParameters { rank: u64, scale: f32, dropout: f32, keys: Vec<str> }
+
+@derive(std.Json)
+pub struct MlxConfig {
+    model: str, fine_tune_type: str = "lora", num_layers: u64,
+    lora_parameters: LoraParameters, grad_checkpoint: bool = true, mask_prompt: bool = true,
+}
+
+pub fn save_checkpoint(dir: str, mut run: Run, l: Tuning, o: Updates, validation: f32, partial: Option<Batch> = .None) needs { std.sys.Fs } fails { Problem } {
+    if !o.sums.active.is_empty() { fail bad("Cannot checkpoint pending GPU gradients") }
+    // Never overwrite the completed (possibly best) step with pending
+    // gradients. The interruption file can exist before update one.
+    if partial is .None && (run.step == 0 || run.checkpoint == run.step) { return }
+    let file = tuning_state(l,o)
+    let cp = Checkpoint {
+        reference_sha256: run.reference_sha256.clone(),
+        step: run.step, microbatch: run.microbatch, partial, optimizer_step: o.step, policy_updates: o.policy_updates, pending: o.pending, loss: run.loss, tokens: run.tokens, elapsed_ms: run.elapsed_ms,
+        eval_loss: validation, reward: run.reward, eval_reward: run.eval_reward, rng: o.rng.state, size: file.len(), sha256: digest(file.view_of()),
+    }
+    let path = if partial is .Some(_) { "$dir/checkpoints/partial" } else { "$dir/checkpoints/step-${run.step}" }
+    atom("$path.safetensors",file.view_of())?
+    atom("$path.json",std.json.encode(cp))?
+    if partial is .Some(_) { return save_run(dir,run)? }
+    append_line("$dir/checkpoints.jsonl",std.json.encode(cp))?
+    run.checkpoint = run.step
+    save_run(dir,run)?
+}
+
+pub fn read_checkpoint(dir: str, step: u64) -> Checkpoint needs { std.sys.Fs } fails { Problem } {
+    let path = "$dir/checkpoints/step-$step.json"
+    let cp = std.json.decode<Checkpoint>(read_text(path)?) ?? fail bad("Invalid checkpoint record")
+    if cp.step != step { fail bad("Checkpoint step mismatch") }
+    move cp
+}
+
+priv fn interrupted_checkpoint(dir: str) -> Checkpoint needs { std.sys.Fs } fails { Problem } {
+    let path = "$dir/checkpoints/partial.json"
+    let cp = std.json.decode<Checkpoint>(read_text(path)?) ?? fail bad("Invalid interrupted checkpoint")
+    if cp.partial is .None || cp.pending == 0 || cp.pending > cp.microbatch || cp.step != cp.optimizer_step {
+        fail bad("Inconsistent interrupted update")
+    }
+    move cp
+}
+
+pub fn load_verified(path: str, sha: str) -> Weights needs { std.sys.Fs } fails { Problem } {
+    let w = Weights.empty()
+    errdefer w.close()
+    w.load_file(path)?
+    if digest(w.files[0].view_of()) != sha { fail bad("Checksum mismatch for $path") }
+    move w
+}
+
+pub fn restore_checkpoint(root: str, p: Plan, mut run: Run, mut l: Tuning, mut o: Updates) -> Batch needs { std.sys.Fs } fails { Problem } {
+    let dir = run_dir(root,p.resume_from)?
+    let base = read_plan(dir)?
+    if base.sha256 != p.sha256 || base.eval_sha256 != p.eval_sha256 || base.model.id != p.model.id || base.base_path != p.base_path {
+        fail bad("Resume requires an unchanged base model and dataset")
+    }
+    let cp = if p.resume_partial { interrupted_checkpoint(dir)? } else { read_checkpoint(dir,p.resume_step)? }
+    if cp.reference_sha256 != p.reference_sha256 || base.reference_sha256 != p.reference_sha256 ||
+       base.config.policy.kl_ref != p.config.policy.kl_ref { fail bad("KL reference changed during resume") }
+    if cp.step != p.resume_step || cp.pending >= p.config.accumulation { fail bad("Inconsistent accumulation state") }
+    if cp.step >= p.steps { fail bad("Increase --epochs or --max-steps to train past step ${cp.step}") }
+    let label = if p.resume_partial { "partial" } else { "step-${cp.step}" }
+    let w = load_verified("$dir/checkpoints/$label.safetensors",cp.sha256)?
+    defer w.close()
+    restore_tuning(mut l,w)?
+    restore_updates(mut o,l,w,cp)?
+    if reinforcement(p.config.recipe) {
+        o.policy_updates = if cp.policy_updates == std.u64.MAX { o.step*p.config.policy.updates } else { cp.policy_updates }
+    }
+    run.step = cp.step
+    run.microbatch = if p.microbatches == 0 { cp.step } else { cp.microbatch }
+    run.loss = cp.loss
+    run.tokens = cp.tokens
+    run.eval_loss = cp.eval_loss
+    run.reward = cp.reward
+    run.eval_reward = cp.eval_reward
+    // Include only evaluations that existed at the chosen point in time.
+    // Copy the winning checkpoint so this run remains self-contained.
+    for old in get_checkpoints(dir)? {
+        if old.step > cp.step || old.eval_loss < 0.0 { continue }
+        let better = if reinforcement(p.config.recipe) { old.eval_reward > run.best_reward } else { old.eval_loss < run.best_loss }
+        if run.best_step == 0 || better {
+            run.best_reward = old.eval_reward
+            run.best_loss = old.eval_loss
+            run.best_step = old.step
+        }
+    }
+    if run.best_step > 0 {
+        let best = read_checkpoint(dir,run.best_step)?
+        let path = "checkpoints/step-${run.best_step}"
+        let source = load_verified("$dir/$path.safetensors",best.sha256)?
+        defer source.close()
+        let child = run_dir(root,run.id)?
+        atom("$child/$path.safetensors",source.files[0].view_of())?
+        atom("$child/$path.json",std.json.encode(best))?
+        append_line("$child/checkpoints.jsonl",std.json.encode(best))?
+    }
+    cp.partial ?? Batch {}
+}
+
+pub fn adapter_name(rank: u64) -> str {
+    if rank == 0 { "delta.safetensors" } else { "adapter_model.safetensors" }
+}
+
+priv fn promote_adapter(dir: str, run: Run, mut l: Tuning) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if run.best_step == 0 || run.best_step == run.step { return run.step }
+    let cp = read_checkpoint(dir,run.best_step)?
+    let w = load_verified("$dir/checkpoints/step-${cp.step}.safetensors",cp.sha256)?
+    defer w.close()
+    restore_tuning(mut l,w)?
+    cp.step
+}
+
+pub fn publish_adapter(dir: str, mut run: Run, p: Plan, mut l: Tuning) needs { std.sys.Fs } fails { Problem } {
+    let c = p.config
+    let out = "$dir/artifact"
+    make_dir(out)?
+    let step = promote_adapter(dir,run,mut l)?
+    let name = adapter_name(c.rank)
+    let manifest = Artifact {
+        id: "art_${run.id[4..]}", run_id: run.id.clone(), step,
+        model: p.model.id.clone(), base: p.model.repo.clone(),
+        sha256: "", bytes: 0, dataset_sha256: p.sha256.clone(),
+        format: if c.rank > 0 { "peft" } else { "dense_delta" },
+    }
+    {
+        if c.recipe == "router" { manifest.router = .Some(c.router.clone()) }
+        if c.recipe == "embedding" { manifest.retrieval = .Some(c.retrieval.clone()) }
+        let file = tuning_file(l,p.model.family,false)
+        manifest.sha256 = digest(file.view_of())
+        manifest.bytes = file.len()
+        atom("$out/$name",file.view_of())?
+    }
+    if c.rank > 0 {
+        let file = tuning_file(l,p.model.family,true)
+        manifest.mlx_sha256 = digest(file.view_of())
+        manifest.mlx_bytes = file.len()
+        atom("$out/adapters.safetensors",file.view_of())?
+        let config = PeftConfig {
+            base_model_name_or_path: p.model.repo.clone(), r: c.rank, lora_alpha: c.alpha, lora_dropout: c.dropout,
+        }
+        if c.recipe == "embedding" { config.task_type = "FEATURE_EXTRACTION" }
+        let modules: Vec<str> = []
+        for t in l.targets {
+            config.target_modules.push("${adapter_prefix(p.model.family)}${t.name}")
+            let tail = std.text.split_once(t.name,".") ?? fail bad("Invalid adapter name")
+            let key = std.text.split_once(tail.after,".") ?? fail bad("Invalid layer in adapter")
+            if !modules.contains(key.after) { modules.push(key.after.clone()) }
+        }
+        let mlx = MlxConfig {
+            model: if p.serial || p.base_path.is_empty() { p.model.repo.clone() } else { p.base_path.clone() },
+            num_layers: c.num_layers, mask_prompt: c.mask_prompt, lora_parameters: LoraParameters {
+                rank: c.rank, scale: c.alpha/c.rank.to_f32(), dropout: c.dropout, keys: move modules,
+            },
+        }
+        atom("$out/peft_config.json",std.json.encode(config))?
+        atom("$out/adapter_config.json",std.json.encode(mlx))?
+    }
+    atom("$out/manifest.json",std.json.encode(manifest))?
+    run.artifact = manifest.id.clone()
+    if run.best_step != 0 { event(dir,run,"Promoted evaluation checkpoint $step")? }
+}
+
+priv fn publish_mlx(dir: str, dest: str, id: str) needs { std.sys.Fs, Apple } fails { Problem } {
+    if exists(dest) { fail bad("Refusing to overwrite adapter directory $dest") }
+    let parent = std.path.parent(dest) ?? fail bad("Invalid adapter directory")
+    if !parent.is_empty() { make_dir(parent)? }
+    let stage = "$dest.$id.part"
+    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot create $stage")
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    for name in ["adapters.safetensors","adapter_config.json","manifest.json"] {
+        copy_checkpoint_file("$dir/artifact/$name","$stage/$name")?
+    }
+    publish_directory(stage,dest)?
+}
+
+pub fn read_artifact(dir: str) -> Artifact needs { std.sys.Fs } fails { Problem } {
+    let raw = read_text("$dir/artifact/manifest.json")?
+    std.json.decode<Artifact>(raw) ?? fail bad("Invalid artifact manifest")
+}
+
+pub fn load_adapter(dir: str, s: Shape, model: Model) -> Tuning needs { std.sys.Fs } fails { Problem } {
+    let p = read_plan(dir)?
+    let a = read_artifact(dir)?
+    if a.model != model.id { fail bad("This adapter requires ${a.base}") }
+    let l = build_tuning(s,p.config)?
+    let w = load_verified("$dir/artifact/${adapter_name(p.config.rank)}",a.sha256)?
+    defer w.close()
+    restore_tuning(mut l,w)?
+    move l
+}
+
+pub fn artifact_files(format: str) -> Vec<str> {
+    if format == "peft" { ["manifest.json","adapter_config.json","adapters.safetensors","peft_config.json","adapter_model.safetensors"] }
+    else { ["manifest.json","delta.safetensors"] }
+}
+
+pub fn artifact_file(dir: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    let a = read_artifact(dir)?
+    if !artifact_files(a.format).contains(file) { fail bad("Unknown artifact file") }
+    let bytes = std.sys.Fs.read("$dir/artifact/$file") ?? fail bad("Cannot read $file")
+    let sha = if file == "adapters.safetensors" { a.mlx_sha256 } else { a.sha256 }
+    if file.ends_with(".safetensors") && digest(bytes) != sha { fail bad("Artifact checksum mismatch") }
+    move bytes
+}
+
+pub fn bundle(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    let a = read_artifact(dir)?
+    let out: Vec<u8> = []
+    let writer = tar.Writer.new()
+    for name in artifact_files(a.format) {
+        let bytes = artifact_file(dir,name)?
+        writer.write_entry(tar.Header.file(name,bytes.len()),bytes,mut out) ?? fail bad("Cannot archive $name")
+    }
+    writer.finish(mut out) ?? fail bad("Cannot finish archive")
+    std.compress.gzip.compress_level(out,1)
+}

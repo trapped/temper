@@ -1,0 +1,212 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Retrieval {
+    pool: str = "mean", temperature: f32 = 0.05, query_prefix: str = "", doc_prefix: str = "",
+    dimensions: Vec<u64> = [],
+}
+
+@derive(std.Json)
+pub struct TextPair { query: str, positive: str, negatives: Vec<str> = [] }
+
+priv fn parse_pair(row: std.json.Cursor) -> TextPair fails { Problem } {
+    let v = row.decode<TextPair>() ?? fail bad("Expected query and positive strings and optional negatives array")
+    if v.query.trim().is_empty() || v.positive.trim().is_empty() || v.negatives.len() > 256 {
+        fail bad("Expected nonempty query and positive, and at most 256 negatives")
+    }
+    for text in v.negatives {
+        if text.trim().is_empty() || text == v.positive { fail bad("Each negative must contain text distinct from the positive") }
+    }
+    move v
+}
+
+priv fn check_retrieval(v: Retrieval, d: u64) fails { Problem } {
+    if v.pool != "mean" && v.pool != "last" && v.pool != "cls" { fail bad("Choose --pool mean, last or cls") }
+    if !v.temperature.is_finite() || v.temperature < 0.0001 || v.temperature > 10.0 { fail bad("Expected a contrastive temperature between 0.0001 and 10") }
+    if v.query_prefix.len() > 4096 || v.doc_prefix.len() > 4096 { fail bad("Embedding prefix too long") }
+    if v.dimensions.len() > 32 { fail bad("Use at most 32 Matryoshka dimensions") }
+    let previous: u64 = 0
+    for size in v.dimensions {
+        if size < 2 || size > d || size <= previous { fail bad("Expected unique increasing embedding dimensions up to $d") }
+        previous = size
+    }
+}
+
+priv fn retrieval_text(t: Tokenizer, prefix: str, text: str, limit: u64) -> Vec<u64> fails { Problem } {
+    let ids = encode(t,"$prefix$text")
+    if ids.is_empty() || ids.len() > limit { fail bad("Embedding text needs ${ids.len()} tokens. Expected between 1 and $limit.") }
+    move ids
+}
+
+priv fn retrieval_example(t: Tokenizer, row: Record, c: Config) -> Example fails { Problem } {
+    let v = row.pair ?? fail bad("Missing query/positive pair")
+    let opt = c.retrieval
+    let query = retrieval_text(t,opt.query_prefix,v.query,c.max_length)?
+    let positive = retrieval_text(t,opt.doc_prefix,v.positive,c.max_length)?
+    let negatives: Vec<Vec<u64>> = []
+    for text in v.negatives {
+        let ids = retrieval_text(t,opt.doc_prefix,text,c.max_length)?
+        if ids == positive { fail bad("A negative became identical to a positive after tokenization") }
+        negatives.push(move ids)
+    }
+    Example { choice: Sequence { ids: move query }, other: Sequence { ids: move positive }, weight: row.weight, negatives: move negatives }
+}
+
+priv fn pooled(x: [f32], d: u64, mode: str) -> Vec<f32> fails { Problem } {
+    if d == 0 || x.len == 0 || x.len%d != 0 { fail bad("Incorrect embedding dimensions") }
+    if mode == "last" { return x[x.len-d..].to_vec() }
+    if mode == "cls" { return x[0..d].to_vec() }
+    if mode != "mean" { fail bad("Unknown pooling mode") }
+    let n = x.len/d
+    let v = zeros(d)
+    for i in 0..n { axpy(mut v.slice_mut(0,d),x[i*d..i*d+d],1.0/n.to_f32()) }
+    move v
+}
+
+priv fn pool_gradient(g: [f32], n: u64, mode: str) -> Vec<f32> {
+    let d = g.len
+    let out = zeros(n*d)
+    if mode == "mean" {
+        for i in 0..n { axpy(mut out.slice_mut(i*d,i*d+d),g,1.0/n.to_f32()) }
+    } else {
+        let i = if mode == "cls" { 0u64 } else { n-1 }
+        axpy(mut out.slice_mut(i*d,i*d+d),g,1.0)
+    }
+    move out
+}
+
+priv struct UnitVector {
+    value: Vec<f32>, inverse: f32,
+}
+
+priv fn normalized_pool(v: [f32]) -> UnitVector fails { Problem } {
+    let length = dot(v,v).sqrt()
+    if length <= 0.0 || !length.is_finite() { fail bad("Invalid embedding norm") }
+    let value = v.to_vec()
+    for i in 0..v.len { value[i] /= length }
+    UnitVector { value: move value, inverse: 1.0/length }
+}
+
+// For z = h / ||h||, dz/dh = (I - zzᵀ) / ||h||. The dimension may
+// cover a prefix, in which case all larger dimensions receive zero.
+priv fn unit_gradient(mut out: [f32], normalized: UnitVector, grad: [f32]) {
+    let projection = dot(normalized.value,grad)
+    for i in 0..grad.len { out[i] += (grad[i]-projection*normalized.value[i])*normalized.inverse }
+}
+
+priv struct EncodedText {
+    ids: Vec<u64>, seed: u64 = 0, prefix: Prefix = Prefix {},
+    value: Vec<f32> = [], grad: Vec<f32> = [],
+}
+
+priv struct RetrievalBatch {
+    texts: Vec<EncodedText> = [], labels: Vec<u64> = [], weights: Vec<f32> = [],
+    documents: Map<str,u64> = Map.new(), queries: u64, total: f32 = 0.0,
+}
+
+priv fn add_document(mut b: RetrievalBatch, ids: Vec<u64>) -> u64 {
+    let key = std.json.encode(ids)
+    if (try b.documents.get(key)) is .Ok(i) { return i }
+    let i = b.texts.len()-b.queries
+    b.documents.insert(move key,i)
+    b.texts.push(EncodedText { ids: ids.clone() })
+    i
+}
+
+priv fn retrieval_batch(data: Vec<Example>, indices: [u64], start: u64, end: u64) -> RetrievalBatch fails { Problem } {
+    if indices.len == 0 { fail bad("Empty retrieval batch") }
+    let b = RetrievalBatch { queries: indices.len }
+    for i in indices {
+        b.texts.push(EncodedText { ids: data[i].choice.ids.clone() })
+        b.weights.push(data[i].weight)
+        b.total += data[i].weight
+    }
+    for i in indices {
+        let label = add_document(mut b,data[i].other.ids)
+        b.labels.push(label)
+        for negative in data[i].negatives { let _ = add_document(mut b,negative) }
+    }
+    if b.documents.len() < 2 {
+        // A final singleton needs a second candidate from its own split.
+        for i in start..end {
+            if data[i].other.ids != b.texts[b.queries].ids {
+                let _ = add_document(mut b,data[i].other.ids)
+                break
+            }
+        }
+    }
+    if b.documents.len() < 2 { fail bad("Add negatives or distinct positive documents to each retrieval split") }
+    if b.texts.len() > 16384 { fail bad("Too many retrieval candidates. Reduce batch size or the number of hard negatives.") }
+    move b
+}
+
+// Shared document embeddings receive the sum of all positive and negative
+// derivatives in the batch. Duplicate positives do not become false negatives.
+priv fn infonce(mut b: RetrievalBatch, d: u64, temperature: f32, scale: f32, factor: f32, mut result: Batch) fails { Problem } {
+    let n = b.texts.len()
+    let count = n-b.queries
+    let values: Vec<UnitVector> = []
+    let gradients: Vec<Vec<f32>> = []
+    for x in b.texts {
+        values.push(normalized_pool(x.value.view_of()[0..d])?)
+        if factor != 0.0 { gradients.push(zeros(d)) }
+    }
+    let scores = zeros(count)
+    for i in 0..b.queries {
+        for j in 0..count { scores[j] = dot(values[i].value,values[b.queries+j].value)/temperature }
+        let label = b.labels[i]
+        if argmax(scores) == label { result.correct += 1 }
+        let pos = scores[label]
+        let nll = softmax(mut scores.slice_mut(0,count))-pos
+        result.loss += scale*b.weights[i]*nll
+        if factor != 0.0 {
+            scores[label] -= 1.0
+            let weight = factor*b.weights[i]*scale/temperature
+            for j in 0..count {
+                let k = b.queries+j
+                axpy(mut gradients[i].slice_mut(0,d),values[k].value,weight*scores[j])
+                axpy(mut gradients[k].slice_mut(0,d),values[i].value,weight*scores[j])
+            }
+        }
+    }
+    if factor != 0.0 {
+        for i in 0..n { unit_gradient(mut b.texts[i].grad.slice_mut(0,d),values[i],gradients[i]) }
+    }
+}
+
+priv fn retrieval_step(mut w: Weights, s: Shape, c: Config, mut u: Updates, data: Vec<Example>,
+                       indices: [u64], start: u64, end: u64, train: bool, mut result: Batch) needs { Apple } fails { Problem } {
+    let b = retrieval_batch(data,indices,start,end)?
+    let remaining = c.cache_mib*1048576
+    w.tuning.training = train
+    let v = c.retrieval
+    let d = s.hidden
+    check_retrieval(v,d)?
+    for i in 0..b.texts.len() {
+        let tape = Checkpoints {}
+        if train { b.texts[i].seed = u.rng.next(); w.tuning.seed = b.texts[i].seed }
+        let ids = b.texts[i].ids.clone()
+        let x = training_forward(w,s,ids,mut b.texts[i].prefix,mut tape)?
+        b.texts[i].value = pooled(x,d,v.pool)?
+        let cost = nbytes(b.texts[i].prefix)
+        if train && cost <= remaining { remaining -= cost } else { b.texts[i].prefix = Prefix {} }
+        if train { b.texts[i].grad = zeros(d) }
+        result.tokens += ids.len()
+    }
+    let dims: Vec<u64> = if v.dimensions.is_empty() { [d] } else { v.dimensions.clone() }
+    let factor = if !train { 0.0f32 } else if c.accumulation == 1 { 1.0f32 } else { 1.0/b.total }
+    for length in dims { infonce(mut b,length,v.temperature,1.0/dims.len().to_f32(),factor,mut result)? }
+    result.count += b.total
+    result.decisions += indices.len*dims.len()
+    if !train { return }
+    // Rematerialize one sequence at a time. This bounds decoder tape memory
+    // independently of the number of in-batch documents.
+    for i in 0..b.texts.len() {
+        let tape = Checkpoints { record: true }
+        w.tuning.seed = b.texts[i].seed
+        let ids = b.texts[i].ids.clone()
+        let _ = training_forward(w,s,ids,mut b.texts[i].prefix,mut tape)?
+        let dy = pool_gradient(b.texts[i].grad,ids.len(),v.pool)
+        training_reverse(w,s,ids,b.texts[i].prefix,tape,dy,mut u)?
+    }
+}

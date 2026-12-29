@@ -1,0 +1,104 @@
+namespace grad
+
+@derive(std.Json)
+priv struct WorkspaceState { id: str, port: u64, pid: u32, url: str, running: bool = true }
+
+priv fn workspace_state(dir: str) -> WorkspaceState needs { std.sys.Fs } fails { Problem } {
+    let v = std.json.decode<WorkspaceState>(read_text("$dir/state.json")?) ?? fail bad("Invalid workspace state")
+    if !safe_name(v.id) || !v.id.starts_with("ui_") || v.url != "http://127.0.0.1:${v.port}" {
+        fail bad("Invalid workspace address")
+    }
+    move v
+}
+
+priv fn workspace_worker(root: str, dir: str, port: u64, id: str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Signals, std.sys.Net } fails { Problem } {
+    let guard = std.sys.Fs.try_lock_path("$dir/active") ?? fail bad("Cannot lock local dashboard")
+    let .Some(lock) = move guard else { fail bad("Workspace is already open") }
+    defer lock.release()
+    let host = "127.0.0.1:$port"
+    let listener = http.listen(port.to_u16()) ?? fail bad("Cannot open $host. Try another --port.")
+    defer std.sys.Net.close(move listener) ?? ()
+    let signals = std.sys.Signals.open([.Int,.Term]) ?? fail bad("Cannot watch shutdown signals")
+    defer signals.close() ?? ()
+    let state = WorkspaceState { id: id.clone(), port, pid: std.sys.Process.pid(), url: "http://$host" }
+    let stop = "$dir/$id.stop"
+    defer { std.sys.Fs.remove(stop) ?? () }
+    atom("$dir/state.json",std.json.encode(state))?
+    defer { std.sys.Fs.remove("$dir/state.json") ?? () }
+    let options = http.ServeOptions {
+        max_conns: 12, tick_ms: .Some(200), config: http.Config { max_body: 4096, write_ms: 180000 },
+    }
+    provide { WorkspaceUI(root.clone(),move host) } {
+        http.serve_on_signals(listener,signals,options,{ _ => if exists(stop) { .Stop } else { .Continue } }) ?? fail bad("Dashboard transport error")
+    }
+}
+
+priv fn start_workspace(e: Endpoint, dir: str, port: u64) -> WorkspaceState
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { Problem } {
+    let id = new_id("ui")?
+    let failure = "$dir/$id.error"
+    let pid = background_task(["ui","--startup",id.clone(),"--home",e.root.clone(),"--port","$port"],"$dir/server.log","workspace")?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < 15_000_000_000 {
+        if exists(failure) {
+            let error = read_text(failure)?
+            std.sys.Fs.remove(failure) ?? ()
+            fail bad(move error)
+        }
+        if exists("$dir/state.json") && (try workspace_state(dir)) is .Ok { value: state } {
+            if state.id == id && state.pid == pid { return state }
+        }
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    fail bad("Dashboard startup timed out. Check $dir/server.log.")
+}
+
+priv fn workspace_cli(e: Endpoint, a: Args) needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Poll,
+    std.sys.Signals, std.sys.Net, std.sys.Random, std.sys.Stdio,
+} fails { Problem } {
+    a.accept(2,"port no-open stop startup local")?
+    if !e.remote.is_empty() { fail bad("Open the dashboard on the host that owns the runs") }
+    let dir = "${e.root}/workspace"
+    make_dir(dir)?
+    let port = a.uint("port",18786)?
+    if port == 0 || port > 65535 { fail bad("Invalid dashboard port") }
+    if a.has("startup") {
+        let id = a.opt("startup")
+        if !safe_name(id) || !id.starts_with("ui_") { fail bad("Invalid workspace ID") }
+        workspace_worker(e.root,dir,port,id) catch { Problem { message } => {
+            atom("$dir/$id.error",message) ?? ()
+            fail bad(move message)
+        } }
+        return
+    }
+    let target = a.word(1)
+    let path = if target.is_empty() { "/" } else { "/runs/${resolve_run(e.root,target)?.id}" }
+    let running = active_server(dir)?
+    if a.has("stop") {
+        if !target.is_empty() || a.has("no-open") { fail bad("Use grad ui --stop on its own") }
+        if running {
+            let state = workspace_state(dir)?
+            atom("$dir/${state.id}.stop","stop")?
+            let start = std.sys.Clock.now()
+            while active_server(dir)? {
+                if std.sys.Clock.now()-start > 10_000_000_000 { fail bad("Dashboard is finishing an active request") }
+                std.sys.Clock.sleep(std.time.millis(80))
+            }
+        }
+        if a.has("json") { json_out(false)? } else { say("Dashboard stopped")? }
+        return
+    }
+    let state = if running { workspace_state(dir)? } else { start_workspace(e,dir,port)? }
+    if a.has("port") && state.port != port { fail bad("Dashboard is already on ${state.url}. Run grad ui --stop before changing its port.") }
+    state.url.push(path)
+    if a.has("json") { json_out(state)? } else { say(state.url)? }
+    if !a.has("no-open") && !a.has("json") {
+        let browser = std.sys.Env.var("BROWSER") ?? if std.os.macos() { "/usr/bin/open" } else { "xdg-open" }
+        let cmd = std.sys.command(browser)
+        std.sys.arg(mut cmd,state.url)
+        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if result is .None { std.sys.Stdio.eprintln("Could not open a browser. Use the URL above.") }
+    }
+}

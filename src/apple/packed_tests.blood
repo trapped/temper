@@ -1,0 +1,408 @@
+namespace grad
+
+test "packed weights agree between CPU and generated Metal at all seven precisions" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 844 }
+        let x = rng.init(3*192,0.12)
+        for kind in [1u32,2u32,3u32,4u32,8u32,14u32,18u32] {
+            let data = std.bytes.Bytes.new()
+            let scales = std.bytes.Bytes.new()
+            let offsets = std.bytes.Bytes.new()
+            let group = if kind == 14 { 16u32 } else { 32u32 }
+            let factor = 0.125f32
+            let dims: [u32;6] = [192,7,kind,group,2,factor.to_bits()]
+            for i in 0..(192*7/group) {
+                if kind <= 8 {
+                    scales.push_u16_le(0x3c80)
+                    offsets.push_u16_le(0xbf00)
+                } else { scales.push_byte(if kind == 14 { 0x38 } else { 0x7d }) }
+                for j in 0..group {
+                    let v = (rng.uniform()-0.5)*0.25
+                    if kind == 1 { data.push_u32_le(v.to_bits()) }
+                    else if kind == 2 { data.push_u16_le((v.to_bits() >> 16).to_u16()) }
+                    else if kind == 3 { data.push_u16_le(v.to_f16().to_bits()) }
+                    else if kind == 4 || kind == 14 {
+                        if j%2 == 0 { data.push_byte((rng.next()&255).to_u8()) }
+                    } else { data.push_byte((rng.next()&0x7b).to_u8()) }
+                }
+            }
+            let tiled_x = rng.init(35*192,0.12)
+            let tiled_y = zeros(35*7)
+            metal_packed(dev,tiled_x,data,dims,scales,offsets,mut tiled_y.slice_mut(0,35*7))?
+            for t in 0..35u32 {
+                for j in 0..7u32 {
+                    let ref: f32 = 0.0
+                    for lane in 0..32u32 { ref += reduce_packed(tiled_x,data,dims,scales,offsets,j,t,lane) }
+                    assert (ref-tiled_y[t*7+j]).abs() < 0.0002
+                }
+            }
+            let y = zeros(21)
+            metal_packed(dev,x,data,dims,scales,offsets,mut y.slice_mut(0,21))?
+            for t in 0..3u32 {
+                for j in 0..7u32 {
+                    let ref: f32 = 0.0
+                    for lane in 0..32u32 { ref += reduce_packed(x,data,dims,scales,offsets,j,t,lane) }
+                    assert (ref-y[t*7+j]).abs() < 0.0002
+                }
+            }
+        }
+        let a = reduce_dot([0.25,2.0],[0.5,3.0],[2,1],0,0,1)
+        assert a == 6.0
+        for i in 0..256u32 { assert gpu_fp8(i) == fp8_e4m3(i.to_u8()) }
+        for i in 0..16u32 { assert gpu_fp4(i) == fp4(i.to_u8()) }
+    }
+}
+
+test "MLX affine matmul consumes uint32 groups of four and eight bit weights" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let stream = open_mlx()?
+        defer close_mlx(stream)
+        let x: Vec<f32> = Vec.filled(2*64,1.0)
+        let scales = std.bytes.Bytes.new()
+        let biases = std.bytes.Bytes.new()
+        for i in 0..4u64 {
+            scales.push_u16_le(0x3f00)
+            biases.push_u16_le(0xbf80)
+        }
+        for bits in [4u64,8u64] {
+            let m = Matrix { kind: bits, rows: 4, cols: 64, data: Span {}, group: 64, scale_kind: 2 }
+            let data: Vec<u8> = Vec.filled(64*4*bits/8,if bits == 4 { 0x44 } else { 4 })
+            let out = zeros(8)
+            mlx_packed(stream,m,x,data,4,scales,biases,mut out.slice_mut(0,8))?
+            for v in out { assert v == 64.0 }
+        }
+    }
+}
+
+test "the embedded Metal library is the current compiler output of the CPU kernels" {
+    provide { std.sys.Host } {
+        let lanes = read_text("src/apple/lanes.blood")?
+        let lib = metal.compile_with(lanes,metal.Options { checked: false })?
+        assert lib.msl() == METAL_SOURCE
+    }
+}
+
+priv fn example_kernel(program: metal.Library, name: str) -> metal.Kernel fails { Problem } {
+    for k in program.kernels { if k.name == name { return k.clone() } }
+    fail bad("Missing example kernel $name")
+}
+
+test "checked kernels execute map, grid and reduction dispatches and reject invalid reads" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let program = metal.compile(read_text("examples/metal/kernels.blood")?)?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,program.msl(),true)?
+        defer Apple.drop_obj(module)
+        let x = r#"{"x":[1,2,3],"y":[4,5,6],"scale":[2]}"#
+        let y = r#"{"x":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3]}"#
+        let map = example_kernel(program,"map_axpy")?
+        let grid = example_kernel(program,"grid_outer")?
+        let reduce = example_kernel(program,"reduce_product")?
+        let z = run_kernel(device,module,map,kernel_grid(map,"3")?,x)?
+        assert z == [6.0,9.0,12.0]
+        let other = run_kernel(device,module,grid,kernel_grid(grid,"3x2")?,x)?
+        assert other == [4.0,8.0,12.0,5.0,10.0,15.0]
+        let prod = run_kernel(device,module,reduce,kernel_grid(reduce,"2x2")?,y)?
+        assert prod == [4.0,2.0,10.0,5.0]
+        let rows = example_kernel(program,"reduce_4x1_dot")?
+        let block = example_kernel(program,"reduce_4x4_dot")?
+        let xs = zeros(256)
+        let ws = zeros(256)
+        for i in 0..256u64 { xs[i] = (i%7).to_f32(); ws[i] = (i%13).to_f32() }
+        let dense = "{\"x\":${std.json.encode(xs)},\"w\":${std.json.encode(ws)}}"
+        let expect = matmul(xs,ws,32,8)
+        assert run_kernel(device,module,rows,kernel_grid(rows,"2x8")?,dense)? == expect
+        assert run_kernel(device,module,block,kernel_grid(block,"2x2")?,dense)? == expect
+        assert (try run_kernel(device,module,block,kernel_grid(block,"3x2")?,dense)).is_err()
+        let gemm = example_kernel(program,"matmul_dense")?
+        let good = r#"{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3,2]}"#
+        let short = r#"{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1],"dims":[3,2]}"#
+        let shape = kernel_grid(gemm,"2x2")?
+        assert run_kernel(device,module,gemm,shape,good)? == prod
+        assert (try run_kernel(device,module,gemm,shape,short)).is_err()
+        assert (try run_kernel(device,module,gemm,kernel_grid(gemm,"3x2")?,good)).is_err()
+        let grouped = example_kernel(program,"matmul_grouped_dense")?
+        let data = r#"{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0,0,0,0,0,0,0,2,0,0,0,0,3],"dims":[3,2],"groups":[0,1,1,2]}"#
+        assert run_kernel(device,module,grouped,shape,data)? == [4.0,2.0,8.0,18.0]
+        for offsets in ["[1,2]","[0,1]","[0,2,1,2]","[0,3]","[0]"] {
+            let invalid = std.text.replace(data,"[0,1,1,2]",offsets)
+            assert (try run_kernel(device,module,grouped,shape,invalid)).is_err()
+        }
+        let all = Vec.filled<f32>(71,1.0)
+        let many = "{\"lhs\":${std.json.encode(all)},\"w\":[2,4,6],\"dims\":[1,1],\"groups\":[0,1,68,71]}"
+        let segmented = run_kernel(device,module,grouped,kernel_grid(grouped,"1x71")?,many)?
+        for i in 0..71u64 { assert segmented[i] == (if i == 0 { 2.0f32 } else if i < 68 { 4.0f32 } else { 6.0f32 }) }
+        let compact = example_kernel(program,"matmul_grouped_compact_quad")?
+        let reverse = example_kernel(program,"matmul_transposed_grouped_compact_quad")?
+        let rows = Vec.filled<f32>(71*4,1.0)
+        let blocks = "{\"lhs\":${std.json.encode(rows)},\"w\":[1,2,3,4,0,0,0,0,5,6,7,8,2,4,6,8],\"dims\":[4,1],\"groups\":[0,1,1,68,71]}"
+        let scores = run_kernel(device,module,compact,kernel_grid(compact,"1x71")?,blocks)?
+        let g = "{\"lhs\":${std.json.encode(all)},\"w\":[1,2,3,4,0,0,0,0,5,6,7,8,2,4,6,8],\"dims\":[1,4],\"groups\":[0,1,1,68,71]}"
+        let dx = run_kernel(device,module,reverse,kernel_grid(reverse,"4x71")?,g)?
+        for i in 0..71u64 {
+            assert scores[i] == (if i == 0 { 10.0f32 } else if i < 68 { 26.0f32 } else { 20.0f32 })
+            for j in 0..4u64 {
+                let v = if i == 0 { j+1 } else if i < 68 { j+5 } else { 2*j+2 }
+                assert dx[4*i+j] == v.to_f32()
+            }
+        }
+        let missing = std.text.replace(blocks,"2,4,6,8]","2,4,6]")
+        assert (try run_kernel(device,module,compact,kernel_grid(compact,"1x71")?,missing)).is_err()
+        let quad = example_kernel(program,"matmul_quad")?
+        let words = r#"{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[4,2]}"#
+        let fewer = r#"{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4],"dims":[4,2]}"#
+        assert run_kernel(device,module,quad,shape,words)? == [9.0,23.0,5.0,13.0]
+        assert (try run_kernel(device,module,quad,shape,good)).is_err()
+        assert (try run_kernel(device,module,quad,shape,fewer)).is_err()
+        let wide = example_kernel(program,"matmul_wide_quad")?
+        assert run_kernel(device,module,wide,shape,words)? == [9.0,23.0,5.0,13.0]
+        assert (try run_kernel(device,module,wide,shape,good)).is_err()
+        assert (try run_kernel(device,module,wide,shape,fewer)).is_err()
+        let eight = example_kernel(program,"matmul_wide_eight")?
+        let eight_dx = example_kernel(program,"matmul_transposed_wide_eight")?
+        let forward = r#"{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[8,1]}"#
+        let adjoint = r#"{"lhs":[2],"w":[2,0,1,1,3,2,4,1],"dims":[1,8]}"#
+        assert run_kernel(device,module,eight,kernel_grid(eight,"1x1")?,forward)? == [22.0]
+        assert run_kernel(device,module,eight_dx,kernel_grid(eight_dx,"8x1")?,adjoint)? == [4.0,0.0,2.0,2.0,6.0,4.0,8.0,2.0]
+        assert (try run_kernel(device,module,eight,shape,words)).is_err()
+        let incomplete = std.text.replace(forward,"3,2,4,1]","3,2,4]")
+        assert (try run_kernel(device,module,eight,kernel_grid(eight,"1x1")?,incomplete)).is_err()
+        let rect = example_kernel(program,"matmul_128x64_eight")?
+        let rect_dx = example_kernel(program,"matmul_transposed_128x64_eight")?
+        assert run_kernel(device,module,rect,kernel_grid(rect,"1x1")?,forward)? == [22.0]
+        assert run_kernel(device,module,rect_dx,kernel_grid(rect_dx,"8x1")?,adjoint)? == [4.0,0.0,2.0,2.0,6.0,4.0,8.0,2.0]
+        assert (try run_kernel(device,module,rect,kernel_grid(rect,"1x1")?,incomplete)).is_err()
+        let pick = example_kernel(program,"reduce_argmax")?
+        let candidates = r#"{"x":[1,2,2,8,2,3],"dims":[3,2]}"#
+        let empty = r#"{"x":[1,2,2,8,2,3],"dims":[0,2]}"#
+        assert run_kernel(device,module,pick,kernel_grid(pick,"2x1")?,candidates)? == [1.0,0.0]
+        assert (try run_kernel(device,module,pick,kernel_grid(pick,"2x1")?,empty)).is_err()
+        assert (try run_kernel(device,module,pick,kernel_grid(pick,"3x1")?,candidates)).is_err()
+        let invalid = kernel_grid(map,"4")?
+        assert (try run_kernel(device,module,map,invalid,x)).is_err()
+    }
+}
+
+test "normal-float Metal kernels recover both planes in the FV51 layout" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 1001 }
+        let x = rng.init(2*256,0.125)
+        for bits in [3u64,4u64,5u64] {
+            let g = if bits == 5 { 64u64 } else { 128u64 }
+            let dims: [u32;4] = [256,64,bits.to_u32(),g.to_u32()]
+            let data = std.bytes.Bytes.new()
+            let scales = std.bytes.Bytes.new()
+            for _ in 0..64*256*bits/8 { data.push_byte((rng.next()&255).to_u8()) }
+            for _ in 0..64*256/g { scales.push_u16_le(rng.uniform().to_f16().to_bits()) }
+            let table: Vec<f32> = []
+            if bits == 3 { for v in NF3 { table.push(v) } }
+            if bits == 4 { for v in NF4 { table.push(v) } }
+            if bits == 5 { for v in NF5 { table.push(v) } }
+            verify_codebook_tiles(dev,false,data,dims,scales,table)?
+            let y = metal_codes(dev,dev.nf,x,data,dims,scales,table)?
+            let v = zeros(256)
+            for i in 0..64u64 {
+                nf_row(data,scales,bits,i,mut v.slice_mut(0,256))
+                for t in 0..2u64 {
+                    assert (y[t*64+i]-dot(x.view_of()[t*256..t*256+256],v)).abs() < 0.00001
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_codebook_tiles(m: Metal, trellis: bool, data: [u8], dims: [u32],
+                              scales: [u8], lut: [f32]) needs { Apple } fails { Problem } {
+    let rng = Generator { state: 287 }
+    for backward in [false,true] {
+        let shape: [u32;4] = [dims[0],dims[1],dims[2],dims[3]]
+        if backward { shape[0] = dims[1]; shape[1] = dims[0] }
+        let x = rng.init(67*shape[0].to_u64(),0.05)
+        let ref = metal_codes(m,code_kernel(m,trellis,backward,false,false),x,data,shape,scales,lut)?
+        let normal = metal_codes(m,code_kernel(m,trellis,backward,true,false),x,data,shape,scales,lut,true)?
+        let wide = metal_codes(m,code_kernel(m,trellis,backward,true,true),x,data,shape,scales,lut,true)?
+        assert max_difference(ref,normal) < 0.00001
+        assert max_difference(normal,wide) == 0.0
+    }
+}
+
+test "parallel trellis state lookup matches serial decoding at every bit rate" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 57 }
+        let x = rng.init(1152,0.08)
+        let lut = rng.init(65536*4,32.0)
+        let alpha = std.bytes.Bytes.new()
+        for i in 0..64u64 { alpha.push_u16_le(rng.uniform().to_f16().to_bits()) }
+        for rate in 4..9u64 {
+            let data = std.bytes.Bytes.new()
+            for _ in 0..2*1152*rate { data.push_byte((rng.next()&255).to_u8()) }
+            let dims: [u32;4] = [1152,64,rate.to_u32(),128]
+            verify_codebook_tiles(dev,true,data,dims,alpha,lut)?
+            let y = metal_codes(dev,dev.trellis,x,data,dims,alpha,lut)?
+            let v = zeros(1152)
+            for i in 0..64u64 {
+                trellis_row(data,lut,rate,0,i,half(alpha,2*i)/32.0,mut v.slice_mut(0,1152))
+                assert (y[i]-dot(x,v)).abs() < 0.00001
+            }
+        }
+    }
+}
+
+test "word-addressed affine contractions match the scalar decoder in both directions for every scale format" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 6277 }
+        let x = rng.init(33*256,0.12)
+        let dy = rng.init(33*35,0.1)
+        let data = std.bytes.Bytes.new()
+        for _ in 0..1120u64 { data.push_u32_le((rng.next()>>32).to_u32()) }
+        for kind in [2u32,3u32] {
+            for group in [32u32,64u32,128u32] {
+                let scales = std.bytes.Bytes.new()
+                let offsets = std.bytes.Bytes.new()
+                for _ in 0..(35*256/group) {
+                    for val in [rng.uniform()*0.04,-rng.uniform()*0.2] {
+                        let bits = if kind == 2 { (val.to_bits()>>16).to_u16() } else { val.to_f16().to_bits() }
+                        if val < 0.0 { offsets.push_u16_le(bits) } else { scales.push_u16_le(bits) }
+                    }
+                }
+                let dims: [u32;6] = [256,35,4,group,kind,0]
+                let dt: [u32;6] = [35,256,4,group,kind,0]
+                let b = begin_metal(dev)?
+                defer b.close()
+                let a = b.upload(x)?
+                let g = b.upload(dy)?
+                let w = b.raw(data)?
+                let s = b.raw(scales)?
+                let z = b.raw(offsets)?
+                let y = b.encode(dev.affine,a,w,dims,s,z,true)?
+                let mv = b.encode(dev.affine_mv,a,w,dims,s,z,false)?
+                let four = Binding { buffer: a.buffer, offset: a.offset, bytes: 4*256*4 }
+                let grouped = b.encode(dev.affine_mv,four,w,dims,s,z,false)?
+                let even: [u32;6] = [256,32,4,group,kind,0]
+                let outputs: Vec<Binding> = []
+                for n in 1..8u64 {
+                    let part = float_slice(a,0,n*256)?
+                    let fast = packed_pipeline(dev,even,w,s,z,false,false)
+                    assert fast == dev.affine_rows && packed_pipeline(dev,dims,w,s,z,false,false) == dev.affine_mv
+                    outputs.push(b.encode(dev.affine_mv,part,w,even,s,z,false)?)
+                    outputs.push(b.encode(fast,part,w,even,s,z,false)?)
+                }
+                assert (try b.encode(dev.affine_rows,four,w,dims,s,z,false)).is_err()
+                let dx = b.encode(dev.affine_dx,g,w,dt,s,z,true)?
+                let wider = b.encode(dev.wide,a,w,dims,s,z,true)?
+                let wider_dx = b.encode(dev.wide_dx,g,w,dt,s,z,true)?
+                let word = b.encode(dev.q4,a,w,dims,s,z,true)?
+                let word_dx = b.encode(dev.q4_dx,g,w,dt,s,z,true)?
+                let rect = b.encode(dev.q4_rect,a,w,dims,s,z,true)?
+                let rect_dx = b.encode(dev.q4_rect_dx,g,w,dt,s,z,true)?
+                b.finish()?
+                let res = zeros(33*35)
+                let grad = zeros(33*256)
+                b.download(y,mut res.slice_mut(0,res.len()))?
+                b.download(dx,mut grad.slice_mut(0,grad.len()))?
+                let single = zeros(33*35)
+                b.download(mv,mut single.slice_mut(0,single.len()))?
+                let plain = zeros(35*256)
+                for i in 0..plain.len() { plain[i] = gpu_value(data,scales,offsets,dims,i.to_u32()) }
+                assert max_difference(res,read_result(b,wider)?) == 0.0
+                assert max_difference(grad,read_result(b,wider_dx)?) == 0.0
+                assert max_difference(res,read_result(b,word)?) == 0.0
+                assert max_difference(grad,read_result(b,word_dx)?) == 0.0
+                assert max_difference(res,read_result(b,rect)?) == 0.0
+                assert max_difference(grad,read_result(b,rect_dx)?) == 0.0
+                assert max_difference(res,matmul(x,plain,256,35)) < 0.00001
+                assert max_difference(single,matmul(x,plain,256,35)) < 0.00001
+                for i in 0..7u64 {
+                    let scalar = read_result(b,outputs[2*i])?
+                    assert read_result(b,outputs[2*i+1])? == scalar
+                    for t in 0..i+1 { assert scalar.slice(32*t,32*(t+1)) == single.slice(35*t,35*t+32) }
+                }
+                let ys = read_result(b,grouped)?
+                assert ys.len() == 4*35 && max_difference(ys,single.view_of()[0..4*35]) < 0.000001
+                assert max_difference(grad,matmul(dy,transpose(plain,256),35,256)) < 0.00001
+            }
+        }
+    }
+}
+
+priv fn expert_scales(w: Weights) needs { Apple } fails { Problem } {
+    let name = "stack.weight"
+    let x = Vec.filled(16,1.0f32)
+    assert project_rows(w,name,x,16,4,0)? == [32.0,32.0,8.0,8.0]
+    assert project_rows(w,name,x,16,2,2)? == [8.0,8.0]
+    assert row_adjoint(w,name,[1.0,2.0],16,2,1)? == Vec.filled(16,3.0f32)
+    assert row_adjoint(w,name,[1.0,2.0],16,2,2)? == Vec.filled(16,1.5f32)
+    let m = matrix(w,name,16)?
+    for i in 0..4u64 {
+        let row = zeros(16)
+        unpack(w,m,i,mut row.slice_mut(0,16))
+        let tile = FusedTile {}
+        encode_row(w,m,i,row,mut tile)?
+        assert tile.scales.view_of()[0] == 0x38 && tile.data.len() == 8
+        for b in tile.data.view_of() { assert b == 0x22 }
+    }
+}
+
+test "stacked MLX NVFP4 experts use independent outer scales in products, gradients and fused rows" {
+    provide { Apple } {
+        for suffix in ["weight_scale_2","global_scale"] {
+            let f = TensorFile {}
+            f.header = r#"{"stack.weight":{"dtype":"U32","shape":[2,2,2],"data_offsets":[0,32]},"stack.scales":{"dtype":"U8","shape":[2,2,1],"data_offsets":[32,36]}"#
+            for i in 0..8u64 { f.body.push_u32_le(0x22222222) }
+            f.body.push_u32_le(0x38383838)
+            let direct = suffix == "weight_scale_2"
+            f.put("stack.$suffix",[2],if direct { [2.0f32,0.5] } else { [0.5f32,2.0] })
+            let w = Weights.empty()
+            defer w.close()
+            w.add(std.ReadMap.from_bytes(f.finish()))?
+            expert_scales(w)?
+            if std.os.macos() {
+                let dev = open_metal()?
+                defer close_metal(dev)
+                w.backend = .Metal(dev)
+                expert_scales(w)?
+            }
+        }
+    }
+}
+
+test "the parallel trellis decoder matches serial state at every label, plane and tail boundary" {
+    let rng = Generator { state: 918 }
+    for rate in 4..9u64 {
+        let data = std.bytes.Bytes.new()
+        let base: u64 = 20
+        for _ in 0..(base+576*rate)/4 { data.push_u32_le((rng.next()&0xffffffff).to_u32()) }
+        let stride = 64*rate
+        let mask = (1u64<<rate)-1
+        for r in 0..32u64 {
+            let (_,last) = trellis_group(data,base+8*stride,r,rate)
+            let state = last&65535
+            for group in 0..9u64 {
+                let (a,b) = trellis_group(data,base+group*stride,r,rate)
+                for i in 0..16u64 {
+                    let word = if i < 8 { a } else { b }
+                    let bits = (word >> ((7-i%8)*rate)) & mask
+                    state = ((state << rate) | bits)&65535
+                    assert trellis_code(data,base.to_u32(),rate.to_u32(),r.to_u32(),(group*16+i).to_u32()) == state.to_u32()
+                }
+            }
+        }
+    }
+}

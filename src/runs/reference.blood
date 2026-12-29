@@ -1,0 +1,64 @@
+namespace grad
+
+// Normalize the initial adapter once at submission. The worker and every
+// resumed run load the same coefficients even if the caller moves or
+// replaces the input directory. Only the small decoder delta is copied.
+priv fn warm_tuning(root: str, p: Plan, s: Shape) -> Tuning needs { std.sys.Fs } fails { Problem } {
+    let c = p.config
+    let l = if !p.initial_path.is_empty() { initial_tuning(p.initial_path,s,c)? }
+        else if !p.adapter_from.is_empty() { load_adapter(run_dir(root,p.adapter_from)?,s,p.model)? }
+        else { return build_tuning(s,c)? }
+    for i in 0..l.params.len() { l.params[i].dropout = c.dropout }
+    move l
+}
+
+priv fn uses_snapshot(p: Plan) -> bool {
+    let c = p.config
+    reinforcement(c.recipe) && c.policy.kl > 0.0 && c.policy.kl_ref == "initial" &&
+        (!p.initial_path.is_empty() || !p.adapter_from.is_empty() || !p.reference_sha256.is_empty())
+}
+
+priv fn snapshot_reference(root: str, dir: str, p: Plan) -> str needs { std.sys.Fs } fails { Problem } {
+    if !uses_snapshot(p) {
+        if !p.reference_sha256.is_empty() { fail bad("Unexpected KL reference for this recipe") }
+        return ""
+    }
+    let out = "$dir/reference"
+    make_dir(out)?
+    let name = adapter_name(p.config.rank)
+    if !p.resume_from.is_empty() {
+        let parent = run_dir(root,p.resume_from)?
+        let f = load_verified("$parent/reference/$name",p.reference_sha256)?
+        defer f.close()
+        atom("$out/$name",f.files[0].view_of())?
+        if p.config.rank > 0 { atom("$out/adapter_config.json",read_text("$parent/reference/adapter_config.json")?)? }
+        return p.reference_sha256.clone()
+    }
+    let s = read_shape(p.model,p.base_path)?
+    let l = warm_tuning(root,p,s)?
+    let file = tuning_file(l,p.model.family,false)
+    atom("$out/$name",file.view_of())?
+    if p.config.rank > 0 {
+        let config = PeftConfig {
+            base_model_name_or_path: p.model.repo.clone(), r: p.config.rank, lora_alpha: p.config.alpha, lora_dropout: 0.0,
+        }
+        for t in l.targets { config.target_modules.push("${adapter_prefix(p.model.family)}${t.name}") }
+        atom("$out/adapter_config.json",std.json.encode(config))?
+    }
+    digest(file.view_of())
+}
+
+priv fn starting_tuning(root: str, dir: str, p: Plan, s: Shape) -> Tuning needs { std.sys.Fs } fails { Problem } {
+    if uses_snapshot(p) {
+        if p.reference_sha256.is_empty() { fail bad("Missing frozen KL reference checksum") }
+        let source = load_verified("$dir/reference/${adapter_name(p.config.rank)}",p.reference_sha256)?
+        defer source.close()
+        let l = build_tuning(s,p.config)?
+        restore_tuning(mut l,source)?
+        return move l
+    }
+    if !p.reference_sha256.is_empty() { fail bad("Unexpected frozen KL reference") }
+    // A resumed live policy will be populated by restore_checkpoint.
+    if !p.resume_from.is_empty() { return build_tuning(s,p.config)? }
+    warm_tuning(root,p,s)?
+}

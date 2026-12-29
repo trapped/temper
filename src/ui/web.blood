@@ -1,0 +1,143 @@
+namespace grad
+
+// The local workspace is rendered by the same binary as the terminal view.
+// Only static CSS is trusted. Dynamic fields use Blood's HTML interpolator.
+priv const WORKSPACE_CSS: str = r#"
+:root{color-scheme:dark;--bg:#111417;--surface:#191d21;--line:#323941;--ink:#ebeff3;--dim:#a1adb8;--mint:#83e5bb;--accent:#87c9f8;--bad:#ffa788}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+a{color:inherit;text-decoration:none}
+a:hover,a:focus-visible,td a{color:var(--accent);text-decoration:underline;text-underline-offset:4px}
+body{overflow-wrap:anywhere}
+header{border-bottom:1px solid var(--line);background:var(--surface)}
+nav,main{width:100%;min-width:0;max-width:1160px;margin:auto;padding:0 28px}
+nav,.tabs,.row{display:flex;align-items:center;gap:22px}
+nav{min-height:64px;overflow:auto}
+nav strong{font:700 22px ui-monospace,monospace;letter-spacing:-.06em}
+nav strong b{color:var(--mint)}
+nav a{white-space:nowrap;color:var(--dim);padding:19px 0;border-bottom:2px solid transparent}
+nav [aria-current=page]{color:var(--ink);border-color:var(--mint)}
+nav small,.end{margin-left:auto}
+main{padding-block:30px 60px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.04em;overflow-wrap:anywhere;line-height:1.2}
+h2{font-size:17px;font-weight:600;letter-spacing:-.02em;margin-top:30px;margin-bottom:12px}
+p,small,th,dt,.dim,summary,footer{color:var(--dim)}
+p{margin-top:7px;overflow-wrap:anywhere}
+small{font-size:13px}
+.row{flex-wrap:wrap;gap:12px}
+.tabs{gap:7px;flex-wrap:wrap;margin-top:20px}
+.tabs a,.tag{font-size:13px;padding:4px 11px;background:var(--surface);border:1px solid var(--line);border-radius:16px}
+.tabs [aria-current=page]{border-color:var(--mint);color:var(--mint)}
+.tag{color:var(--accent);white-space:nowrap;display:inline-block}
+.succeeded,.mint{color:var(--mint)}
+.failed,.cancelled{color:var(--bad)}
+.box,.chart,details,.empty{border:1px solid var(--line);border-radius:10px;overflow:auto;background:var(--surface)}
+.box{margin:14px 0 22px}
+table{width:100%;border-collapse:collapse;white-space:nowrap}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:16px;margin:26px 0}
+.summary>div{border-left:2px solid var(--line);padding-left:14px}
+dd{font:500 24px/1.3 ui-monospace,monospace;margin:4px 0}
+th,td{text-align:left;padding:13px 15px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:none}
+td a{font-weight:550;text-decoration:none}
+td small{display:block}
+th,dt{font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.07em}
+tbody tr:hover{background:#8080800a}
+code,pre,.number{font:14px/1.5 ui-monospace,monospace}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+progress{accent-color:var(--mint);width:100%;display:block;height:6px;margin-top:5px}
+.chart,details,.empty{padding:18px}
+.chart svg{display:block;width:100%;height:220px;margin:12px 0 6px}
+.chart .axis{stroke:var(--line);stroke-width:1}
+.chart polyline{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.chart .train{stroke:var(--mint)}
+.chart .val{stroke:var(--accent)}
+.val{color:var(--accent)}
+details{margin-top:20px}
+summary{cursor:pointer}
+details[open] summary{margin-bottom:12px}
+.empty{margin-top:20px;text-align:center;padding:35px}
+.empty code{display:block;margin:10px auto 0;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);padding-top:16px;margin-top:36px;font-size:13px}
+@media(max-width:620px){main,nav{padding-inline:16px}nav{gap:16px;font-size:14px}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}dd{font-size:20px;overflow-wrap:anywhere}.chart svg{height:150px}td,th{padding:10px}nav small{display:none}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f4f6f7;--surface:#fff;--line:#d5dde2;--ink:#17232a;--dim:#52626e;--accent:#215fa0;--mint:#05734f;--bad:#b13911}}
+"#
+
+priv fn web_tab(url: str, label: str, active: bool) -> html.Html {
+    if active { html"<a aria-current='page' href='$url'>$label</a>" }
+    else { html"<a href='$url'>$label</a>" }
+}
+
+priv fn web_page(tab: str, title: str, contents: html.Html, live: bool = false) -> html.Html {
+    let b = html.Buffer.new()
+    b.html(html"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>$title · grad.blood</title>")
+    if live { b.raw_trusted("<meta http-equiv='refresh' content='4'>") }
+    b.raw_trusted("<style>")
+    b.raw_trusted(WORKSPACE_CSS)
+    b.raw_trusted("</style></head><body><header><nav><strong>grad<b>.blood</b></strong>")
+    for pair in [["/","Runs"],["/datasets","Datasets"],["/evals","Evaluations"],["/artifacts","Adapters"],["/models","Models"]] {
+        b.html(web_tab(pair[0],pair[1],tab == pair[1]))
+    }
+    b.raw_trusted("<small>Local workspace</small></nav></header><main>")
+    b.html(contents)
+    let status = if live { "Refreshing every 4 seconds" } else { "Local workspace" }
+    b.html(html"<footer>grad.blood $VERSION · $status</footer></main></body></html>")
+    b.finish()
+}
+
+priv fn web_kpi(label: str, value: str) -> html.Html {
+    html"<div><dt>$label</dt><dd>$value</dd></div>"
+}
+
+priv fn web_badge(r: Run) -> html.Html {
+    html"<span class='tag ${r.status}'>${r.status}</span>"
+}
+
+priv fn web_table(cols: [str], rows: html.Html, empty: str, hint: str = "") -> html.Html {
+    if rows.is_empty() { return html"<div class='empty'>$empty<code>$hint</code></div>" }
+    let b = html.Buffer.new()
+    b.raw_trusted("<div class='box'><table><thead><tr>")
+    for col in cols { b.html(html"<th scope='col'>$col</th>") }
+    b.html(html"</tr></thead><tbody>$rows</tbody></table></div>")
+    b.finish()
+}
+
+priv fn web_objective(r: Run) -> str {
+    if r.step == 0 { return "—" }
+    if reinforcement(r.config.recipe) { "Reward ${fixed(r.reward,4)}" }
+    else { "Loss ${fixed(r.loss,4)}" }
+}
+
+priv fn web_runs(root: str, project: str) -> html.Html needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let all = list_runs(root)?
+    let rows = html.Buffer.new()
+    let content = html.Buffer.new()
+    let active: u64 = 0
+    let completed: u64 = 0
+    let total: u64 = 0
+    let tokens: u64 = 0
+    for r in all {
+        let c = r.config
+        if !project.is_empty() && c.project != project { continue }
+        total += 1
+        if !finished(r) { active += 1 }
+        if r.status == "succeeded" { completed += 1 }
+        tokens += r.tokens
+        rows.html(html"<tr><td><a href='/runs/${r.id}'>${c.name}</a><small>${timestamp(r.created)}</small></td><td>${web_badge(r)}</td><td>${c.model}<small>${c.recipe} · ${r.device} · ${c.project}</small></td>")
+        rows.html(html"<td class='number'>${digits(r.step)} / ${digits(r.steps)}<progress aria-label='Step' value='${r.step}' max='${r.steps}'></progress></td><td class='number'>${web_objective(r)}</td><td>${duration(r.elapsed_ms)}</td></tr>")
+    }
+    content.raw_trusted("<h1>Training runs</h1><div class='tabs'>")
+    content.html(web_tab("/","All projects",project.is_empty()))
+    for p in workspace_projects(root)? {
+        content.html(web_tab("/projects/${p.name}","${p.name}  ${p.runs}",project == p.name))
+    }
+    content.raw_trusted("</div><dl class='summary'>")
+    content.html(web_kpi("Runs",digits(total)))
+    content.html(web_kpi("Active",digits(active)))
+    content.html(web_kpi("Completed",digits(completed)))
+    content.html(web_kpi("Training tokens",quantity(tokens.to_f32())))
+    content.raw_trusted("</dl>")
+    content.html(web_table(["Run","State","Model","Progress","Objective","Elapsed"],rows.finish(),"No runs in this project yet.","grad train --dataset train.jsonl --model qwen3.5 --lora"))
+    web_page("Runs","Training runs",content.finish(),active > 0)
+}

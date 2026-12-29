@@ -1,0 +1,131 @@
+namespace grad
+
+priv fn encode_ink_norm_dx(mut b: MetalBatch, x: Binding, dy: Binding, d: u64, eps: f32, scale: Option<Binding> = .None,
+                           limit: f32 = 0.0, log_scale: bool = false) -> Binding needs { Apple } fails { Problem } {
+    let channels = if scale is .Some(v) { v.bytes/4 } else { d }
+    if d == 0 || channels == 0 || channels%d != 0 || x.bytes%(4*channels) != 0 || x.bytes != dy.bytes {
+        fail bad("Invalid Inkling norm adjoint")
+    }
+    let n = x.bytes/(4*d)
+    let weight = scale ?? x
+    let dims: [u32;6] = [d.to_u32(),channels.to_u32(),if scale is .Some(_) { 1 } else { 0 },limit.to_bits(),eps.to_bits(),if log_scale { 1 } else { 0 }]
+    let stats = dispatch_fields(mut b,b.m.ink_norm_terms,[x,dy,weight],dims,2,n,1,2)?
+    let dx = dispatch_fields(mut b,b.m.ink_norm_dx,[x,dy,weight,stats],dims,n*d,1,1,5,false)?
+    b.retire(stats)
+    dx
+}
+
+priv fn encode_ink_conv_dx(mut b: MetalBatch, dy: Binding, taps: Binding, d: u64, dynamic: Option<Binding> = .None,
+                           hd: u64 = 0) -> Binding needs { Apple } fails { Problem } {
+    if d == 0 || dy.bytes%(d*4) != 0 || taps.bytes != 16*d { fail bad("Invalid convolution gradient extent") }
+    if dynamic is .Some(v) {
+        if hd == 0 || d%hd != 0 || v.bytes != 4*dy.bytes/hd { fail bad("Invalid dynamic convolution adjoint") }
+    } else if hd != 0 { fail bad("Missing dynamic convolution adjoint taps") }
+    let inv: f32 = 1.0/5.0f32.sqrt()
+    let dims: [u32;4] = [d.to_u32(),hd.to_u32(),inv.to_bits(),(dy.bytes/(d*4)).to_u32()]
+    dispatch_fields(mut b,b.m.ink_conv_dx,[dy,taps,dynamic ?? dy],dims,dy.bytes/4,1,1,4,false)?
+}
+
+// The optional EORA residual is applied in the original basis. Rotate
+// only the compressed projection's input adjoint back to that basis.
+priv fn encode_ink_pull(mut b: MetalBatch, w: Weights, layer: u64, key: str, x: Binding, dy: Binding,
+                        d: u64, out: u64, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let base = if w.pack.is_empty() {
+        let path = ink_projection_name(w,layer,key)?
+        encode_matrix(mut b,w,matrix(w,"$path.weight",d)?,dy,0,out,true)?
+    } else {
+        let tag = "${layer_tag(layer)}.attn.$key"
+        let bits = if w.tensor("$tag.pay")?.size*8 == out*d*5 { 5u64 } else { 4u64 }
+        let g = encode_codebook(mut b,w,nf_layout(w,"$tag.",bits,d,out)?,dy,true)?
+        let rotation = bind_rotation(mut b,w,layer,if key == "o" { "o_in" } else { "attn_in" },d)?
+        let raw = encode_rotation(mut b,rotation,g,true)?
+        b.retire(g)
+        if w.has("$tag.eora_A") {
+            let z = encode_matrix(mut b,w,matrix(w,"$tag.eora_A",32)?,dy,0,out,true)?
+            let extra = encode_matrix(mut b,w,matrix(w,"$tag.eora_B",d)?,z,0,32,true)?
+            b.retire(z)
+            add_grad(mut b,raw,extra)?
+        } else { raw }
+    }
+    projection_correction_dx(mut b,w,ink_target_name(layer,key),x,dy,d,out,base,mut factors)?
+}
+
+priv fn encode_ink_kv_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, name: str, states: Binding, x: Binding,
+                         dy: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let a = "layers.$layer.attn.${name}_sconv"
+    let path = "layers.$layer.self_attn"
+    let key = "$path.${name}_sconv"
+    let packed = "$path.${name}_proj.sconv"
+    let d = s.kv*s.hd
+    if layer%6 != 5 {
+        let taps = metal_vector(mut b,w,ink_key(w,"$a.weight","$key.conv.weight","$packed.conv1d.weight"),4*d)?
+        let ds = encode_ink_conv_dx(mut b,dy,taps,d)?
+        let g = encode_ink_pull(mut b,w,layer,name,x,ds,s.hidden,d,mut factors)?
+        b.retire(ds)
+        return g
+    }
+    if s.hd != 128 || states.bytes != dy.bytes { fail bad("Unexpected dynamic KV gradient shape") }
+    let taps = metal_vector(mut b,w,ink_key(w,"$a.static_w","$key.static_weight","$packed.static_weight"),4*d)?
+    let param = ink_key(w,"$a.weight_proj","$key.weight_proj.weight","$packed.weight_proj.weight")
+    let m = matrix(w,param,s.hidden)?
+    let dynamic = encode_matrix(mut b,w,m,x,0,s.kv*4,false)?
+    let ds = encode_ink_conv_dx(mut b,dy,taps,d,.Some(dynamic),s.hd)?
+    b.retire(dynamic)
+    let dg = dispatch_fields(mut b,b.m.ink_taps,[states,dy],[s.kv.to_u32()],4,dy.bytes/(4*s.hd),1,2)?
+    let extra = encode_matrix(mut b,w,m,dg,0,s.kv*4,true)?
+    b.retire(dg)
+    let dx = encode_ink_pull(mut b,w,layer,name,x,ds,s.hidden,d,mut factors)?
+    b.retire(ds)
+    add_grad(mut b,dx,extra)?
+}
+
+// The causal mask and logit offsets here are the same as in ink_context.
+// Accumulate K and V in query-head order, without cross-thread atomics.
+priv fn encode_ink_attention_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, inputs: [Binding],
+                                t: InkMetalTrace, dy: Binding, mut factors: FactorBatch)
+    -> [Binding;3] needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let qd = s.heads*s.hd
+    let n = dy.bytes/(4*d)
+    if inputs.len != 3 || dy.bytes != n*d*4 || t.q.bytes != n*qd*4 || t.q.bytes > ARENA_BYTES/4 {
+        fail bad("Unexpected attention replay shape")
+    }
+    let global = layer%6 == 5
+    let scale: f32 = 1.0/s.hd.to_f32().sqrt()
+    let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,if global { 0 } else { 1024 },scale.to_bits(),n.to_u32(),n.to_u32()]
+    let g = encode_ink_pull(mut b,w,layer,"o",t.gated,dy,qd,d,mut factors)?
+    let (dc,dg) = paired_grad(mut b,b.m.gate_dx,t.ctx,t.gate,g)?
+    b.retire(g)
+    let stats = dispatch_fields(mut b,b.m.ink_partition,[t.q,t.k,t.ctx,dc,t.rel,t.table,t.sink],dims,s.heads*2,n,1,2)?
+    let partial = dispatch_fields(mut b,b.m.ink_grad,[t.q,t.k,t.v,dc,stats,t.rel,t.table],dims,s.heads,4*n,128,8)?
+    let kv = dispatch_fields(mut b,b.m.collect,[partial],dims,2*t.k.bytes/4,1,1,2,false)?
+    let rel = dispatch_fields(mut b,b.m.ink_relative_dx,[partial],[(t.q.bytes/4).to_u32()],t.rel.bytes/4,1,1,2,false)?
+    let sink = dispatch_fields(mut b,b.m.ink_sink_dx,[t.sink,stats],dims,t.sink.bytes/4,1,1,3,false)?
+    b.retire(stats)
+    let q = Binding { buffer: partial.buffer,offset: partial.offset,bytes: t.q.bytes }
+    let k = Binding { buffer: kv.buffer,offset: kv.offset,bytes: t.k.bytes }
+    let v = Binding { buffer: kv.buffer,offset: kv.offset+t.k.bytes,bytes: t.v.bytes }
+    let dq = encode_ink_norm_dx(mut b,t.qp,q,s.hd,s.eps,.Some(t.qs),22.627417,global)?
+    b.retire(partial)
+    let dk = encode_ink_norm_dx(mut b,t.kc,k,s.hd,s.eps,.None,22.627417)?
+    let dv = encode_ink_norm_dx(mut b,t.vc,v,s.hd,s.eps)?
+    b.retire(kv)
+    let dr = encode_ink_norm_dx(mut b,t.rp,rel,16,s.eps,.Some(t.rs),8.0,global)?
+    b.retire(rel)
+    let dx = encode_ink_pull(mut b,w,layer,"q",inputs[0],dq,d,qd,mut factors)?
+    b.retire(dq)
+    let relative = encode_ink_pull(mut b,w,layer,"rel",inputs[0],dr,d,s.heads*16,mut factors)?
+    b.retire(dr)
+    dx = add_grad(mut b,dx,relative)?
+    let gate = encode_ink_pull(mut b,w,layer,"og",inputs[0],dg,d,qd,mut factors)?
+    dx = add_grad(mut b,dx,gate)?
+    let sn = ink_key(w,"layers.$layer.attn.attn_sink_proj","layers.$layer.self_attn.sink_proj","layers.$layer.self_attn.sink_proj")
+    let ds = encode_matrix(mut b,w,matrix(w,"$sn.weight",d)?,sink,0,s.heads,true)?
+    b.retire(sink)
+    dx = add_grad(mut b,dx,ds)?
+    let kin = encode_ink_kv_dx(mut b,w,s,layer,"k",t.kp,inputs[1],dk,mut factors)?
+    b.retire(dk)
+    let vin = encode_ink_kv_dx(mut b,w,s,layer,"v",t.vp,inputs[2],dv,mut factors)?
+    b.retire(dv)
+    [dx,kin,vin]
+}

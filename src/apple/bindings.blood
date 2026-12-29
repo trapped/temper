@@ -1,0 +1,147 @@
+namespace grad
+
+// mlx_array and mlx_stream are single-pointer structs in the MLX C ABI.
+// Shape buffers are used only during construction, which copies their data.
+@target(os: "macos")
+pub shareable extern service Apple {
+    fn available(mut yes: bool) -> i32 = "mlx_metal_is_available"
+    fn gpu() -> u64 = "mlx_default_gpu_stream_new"
+    fn release_stream(s: u64) -> i32 = "mlx_stream_free"
+    fn array(@ptr a: [f32], @ptr dims: [i32], n: i32, dtype: i32) -> u64 = "mlx_array_new_data"
+    fn raw_array(@ptr a: [u8], @ptr dims: [i32], n: i32, dtype: i32) -> u64 = "mlx_array_new_data"
+    fn qmm(mut out: u64, x: u64, w: u64, scales: u64, biases: u64, transpose: bool,
+           move group: MlxInt, move bits: MlxInt, mode: std.ffi.CStr, stream: u64) -> i32 = "mlx_quantized_matmul"
+    fn as_type(mut out: u64, x: u64, dtype: i32, stream: u64) -> i32 = "mlx_astype"
+    fn empty() -> u64 = "mlx_array_new"
+    fn release(a: u64) -> i32 = "mlx_array_free"
+    fn transpose(mut out: u64, x: u64, stream: u64) -> i32 = "mlx_transpose"
+    fn product(mut out: u64, x: u64, w: u64, stream: u64) -> i32 = "mlx_matmul"
+    fn scalar(x: f32) -> u64 = "mlx_array_new_float32"
+    fn array_equal(mut out: u64, x: u64, y: u64, equal_nan: bool, stream: u64) -> i32 = "mlx_array_equal"
+    fn array_bool(mut value: bool, x: u64) -> i32 = "mlx_array_item_bool"
+    fn times(mut out: u64, x: u64, y: u64, stream: u64) -> i32 = "mlx_multiply"
+    fn sum(mut out: u64, x: u64, y: u64, stream: u64) -> i32 = "mlx_add"
+    fn dequantize(mut out: u64, w: u64, scales: u64, biases: u64, move group: MlxInt, move bits: MlxInt,
+                  mode: std.ffi.CStr, global: u64, move dtype: MlxInt, stream: u64) -> i32 = "mlx_dequantize"
+    fn quantize(mut out: u64, w: u64, move group: MlxInt, move bits: MlxInt, mode: std.ffi.CStr,
+                global: u64, stream: u64) -> i32 = "mlx_quantize"
+    fn array_vector() -> u64 = "mlx_vector_array_new"
+    fn release_arrays(a: u64) -> i32 = "mlx_vector_array_free"
+    fn array_count(a: u64) -> u64 = "mlx_vector_array_size"
+    fn array_at(mut out: u64, a: u64, i: u64) -> i32 = "mlx_vector_array_get"
+    fn byte_count(a: u64) -> u64 = "mlx_array_nbytes"
+    fn array_type(a: u64) -> i32 = "mlx_array_dtype"
+    fn data_u32(a: u64) -> u64 = "mlx_array_data_uint32"
+    fn data_f16(a: u64) -> u64 = "mlx_array_data_float16"
+    fn data_bf16(a: u64) -> u64 = "mlx_array_data_bfloat16"
+    fn eval(a: u64) -> i32 = "mlx_array_eval"
+    fn data(a: u64) -> u64 = "mlx_array_data_float32"
+
+    fn clone_file(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "clonefile"
+    fn file_mask(mode: u16) -> u16 = "umask"
+    fn set_permissions(path: std.ffi.CStr, mode: u16) -> i32 = "chmod"
+    fn publish_exclusive(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "renamex_np"
+    fn copy_bytes(@ptr mut dst: [u8], ptr: u64, nbytes: u64) -> u64 = "memcpy"
+    fn copy(@ptr mut dst: [f32], ptr: u64, nbytes: u64) -> u64 = "memcpy"
+    fn push_pool() -> u64 = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: u64) = "objc_autoreleasePoolPop"
+    fn retain(obj: Obj) -> Obj = "objc_retain"
+    fn drop_obj(obj: Obj) = "objc_release"
+    fn default_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    @objc_class("NSString") fn strings() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, text: std.ffi.CStr) -> Obj
+    @objc("recommendedMaxWorkingSetSize") fn recommended_bytes(dev: Obj) -> u64
+    @objc("newCommandQueue") fn queue(dev: Obj) -> Option<Obj>
+    @objc_class("MTLCompileOptions") fn compiler_options() -> Obj
+    @objc("setMathMode:") fn math_mode(options: Obj, mode: u64)
+    @objc("localizedDescription") fn message(err: Obj) -> Obj
+    @objc("UTF8String") fn utf8(text: Obj) -> std.ffi.CStr
+    @objc("newLibraryWithSource:options:error:") fn library(dev: Obj, src: Obj, opts: Obj, mut err: u64) -> Option<Obj>
+    @objc("newFunctionWithName:") fn function(lib: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn pipeline(dev: Obj, f: Obj, err: u64) -> Option<Obj>
+    @objc("threadExecutionWidth") fn group_size(pipeline: Obj) -> u64
+    @objc("newBufferWithLength:options:") fn buffer(dev: Obj, bytes: u64, opts: u64) -> Option<Obj>
+    @objc("newBufferWithBytes:length:options:") fn floats(dev: Obj, @ptr data: [f32], bytes: u64, opts: u64) -> Option<Obj>
+    @objc("newBufferWithBytes:length:options:") fn packed(dev: Obj, @ptr data: [u8], bytes: u64, opts: u64) -> Option<Obj>
+    fn map_file(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap"
+    fn unmap(ptr: u64, nbytes: u64) -> i32 = "munmap"
+    fn page_size() -> i32 = "getpagesize"
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn pages(dev: Obj, @ptr data: [u8], length: u64, options: u64, release: u64) -> Option<Obj>
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn page_window(dev: Obj, address: u64, length: u64, options: u64, release: u64) -> Option<Obj>
+    @objc("length") fn buffer_length(buffer: Obj) -> u64
+    @objc("contents") fn contents(buffer: Obj) -> u64
+    @objc("commandBuffer") fn command(queue: Obj) -> Option<Obj>
+    @objc("computeCommandEncoder") fn encoder(cmd: Obj) -> Option<Obj>
+    @objc("setComputePipelineState:") fn bind(enc: Obj, pipeline: Obj)
+    @objc("setBuffer:offset:atIndex:") fn bind_buffer(enc: Obj, buf: Obj, offset: u64, slot: u64)
+    @objc("setBytes:length:atIndex:") fn bind_bytes(enc: Obj, @ptr data: [u32], bytes: u64, slot: u64)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn dispatch(enc: Obj, move grid: Grid, move block: Grid)
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn threads(enc: Obj, move grid: Grid, move block: Grid)
+    @objc("endEncoding") fn end_encoding(enc: Obj)
+    @objc("commit") fn commit(cmd: Obj)
+    @objc("waitUntilCompleted") fn wait_for(cmd: Obj)
+    @objc("GPUStartTime") fn gpu_start(cmd: Obj) -> f64
+    @objc("GPUEndTime") fn gpu_end(cmd: Obj) -> f64
+    fn read_stats(@ptr mut dst: [u64], ptr: u64, nbytes: u64) -> u64 = "memcpy"
+    fn write_stats(dst: u64, @ptr data: [u64], size: u64) -> u64 = "memmove"
+    @objc("status") fn status(cmd: Obj) -> u64
+    @objc("error") fn command_error(cmd: Obj) -> Option<Obj>
+    fn fill_bytes(dst: u64, @ptr data: [u8], size: u64) -> u64 = "memmove"
+    fn fill(dst: u64, @ptr data: [f32], size: u64) -> u64 = "memmove"
+    @objc_class("NSURL") fn urls() -> Obj
+    @objc_class("NSMutableArray") fn arrays() -> Obj
+    @objc_class("NSNumber") fn numbers() -> Obj
+    @objc_class("NSMutableDictionary") fn dictionaries() -> Obj
+    @objc_class("MLModelConfiguration") fn configurations() -> Obj
+    @objc_class("MLModel") fn models() -> Obj
+    @objc_class("MLMultiArray") fn tensors() -> Obj
+    @objc_class("MLDictionaryFeatureProvider") fn providers() -> Obj
+    @objc_class("MLComputePlan") fn plans() -> Obj
+    @objc_class("MLNeuralEngineComputeDevice") fn neural_engines() -> Obj
+    @objc_class("NSFileManager") fn file_managers() -> Obj
+    @objc("defaultManager") fn manager(cls: Obj) -> Obj
+    @objc("removeItemAtURL:error:") fn remove_url(manager: Obj, url: Obj, err: u64) -> bool
+    @objc("fileURLWithPath:") fn url(cls: Obj, path: Obj) -> Obj
+    @objc("new") fn new_object(cls: Obj) -> Obj
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("numberWithUnsignedLongLong:") fn number(cls: Obj, value: u64) -> Obj
+    @objc("addObject:") fn append(array: Obj, value: Obj)
+    @objc("count") fn count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn item(array: Obj, index: u64) -> Obj
+    @objc("objectForKey:") fn cached(dict: Obj, key: Obj) -> Option<Obj>
+    @objc("setObject:forKey:") fn assign(dict: Obj, value: Obj, key: Obj)
+    @objc("setComputeUnits:") fn units(cfg: Obj, value: u64)
+    @objc("compileModelAtURL:error:") fn compile(cls: Obj, url: Obj, err: u64) -> Option<Obj>
+    @objc("modelWithContentsOfURL:configuration:error:") fn load_model(cls: Obj, url: Obj, cfg: Obj, err: u64) -> Option<Obj>
+    @objc("initWithShape:dataType:error:") fn new_tensor(obj: Obj, dims: Obj, dtype: u64, err: u64) -> Option<Obj>
+    @objc("dataPointer") fn ptr(array: Obj) -> u64
+    @objc("initWithDictionary:error:") fn provider(obj: Obj, dict: Obj, err: u64) -> Option<Obj>
+    @objc("predictionFromFeatures:error:") fn predict(model: Obj, features: Obj, err: u64) -> Option<Obj>
+    @objc("featureValueForName:") fn feature(result: Obj, name: Obj) -> Option<Obj>
+    @objc("multiArrayValue") fn tensor_value(feature: Obj) -> Option<Obj>
+    @objc("modelStructure") fn structure(plan: Obj) -> Obj
+    @objc("neuralNetwork") fn network(structure: Obj) -> Option<Obj>
+    @objc("layers") fn layers(network: Obj) -> Obj
+    @objc("computeDeviceUsageForNeuralNetworkLayer:") fn device_usage(plan: Obj, layer: Obj) -> Option<Obj>
+    @objc("preferredComputeDevice") fn preferred(usage: Obj) -> Obj
+    @objc("isKindOfClass:") fn is_class(obj: Obj, cls: Obj) -> bool
+    fn semaphore(n: i64) -> u64 = "dispatch_semaphore_create"
+    fn signal(sem: u64) -> i64 = "dispatch_semaphore_signal"
+    fn wait(sem: u64, timeout: u64) -> i64 = "dispatch_semaphore_wait"
+    fn release_sem(sem: u64) = "dispatch_release"
+    @objc_block("once") fn plan_reply(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc("loadContentsOfURL:configuration:completionHandler:") fn inspect(cls: Obj, url: Obj, cfg: Obj, reply: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+}
+
+@derive(Copy,std.Eq)
+@repr(transparent)
+pub struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+pub struct Grid { x: u64, y: u64, z: u64 }
+
+// Exact C layout of mlx_optional_int and mlx_optional_dtype (a C enum).
+@derive(Copy)
+@repr(C)
+pub struct MlxInt { value: i32, has_value: bool = true }

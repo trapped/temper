@@ -1,0 +1,62 @@
+namespace grad
+
+// Independent MLX 0.33.0 reference on M4 Max. The digest covers all packed
+// words, then all scales and biases (raw little-endian arrays). Inputs are
+// dyadic rationals so the rank contraction is exact on every GPU.
+//   w = mx.dequantize(q, s, b, group_size=g, bits=k)
+//   delta = ((2 * lora_b.T) @ lora_a.T).astype(w.dtype)
+//   ref = mx.quantize(w + delta, group_size=g, bits=k)
+priv fn check_affine(stream: u64, bits: u64, group: u64, kind: u64, expected: str) needs { Apple } fails { Problem } {
+    let m = Matrix { data: Span {}, kind: bits, scale_kind: kind, group, cols: 128, rows: 5 }
+    let l = adapter(m.cols,m.rows,4,8.0,0.0,0)
+    for i in 0..l.a.len() { l.a[i] = ((i*13%31).to_f32()-15.0)/256.0 }
+    for i in 0..l.b.len() { l.b[i] = ((i*19%23).to_f32()-11.0)/128.0 }
+    let q = std.bytes.Bytes.new()
+    let s = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let width = m.cols*bits/8
+    let fields = m.cols/group*(if kind == 1 { 4u64 } else { 2u64 })
+    for i in 0..width*m.rows { q.push_byte(((i*37+11)%256).to_u8()) }
+    for i in 0..m.cols*m.rows/group {
+        let scale = (1+i%3).to_f32()*(if i%2 == 0 { 1.0f32 } else { -1.0f32 })/64.0
+        emit_float(mut s,scale,kind)
+        emit_float(mut b,scale*(if bits == 4 { -7.0f32 } else { -127.0f32 }),kind)
+    }
+    let at = affine_left(stream,l)?
+    defer { let _ = Apple.release(at) }
+    for tile in [5u64,3u64] {
+        let packed = std.bytes.Bytes.new()
+        let scales = std.bytes.Bytes.new()
+        let biases = std.bytes.Bytes.new()
+        let first = 0u64
+        while first < m.rows {
+            let end = std.num.min(first+tile,m.rows)
+            let result = affine_tile(stream,m,q.view_of()[first*width..end*width],
+                s.view_of()[first*fields..end*fields],b.view_of()[first*fields..end*fields],at,l,first,end-first)?
+            if result is .Some(t) {
+                packed.push_bytes(t.data)
+                scales.push_bytes(t.scales)
+                biases.push_bytes(t.biases)
+            } else { fail bad("Lost a representable delta") }
+            first = end
+        }
+        packed.push_bytes(scales.view_of())
+        packed.push_bytes(biases.view_of())
+        let actual = digest(packed.view_of())
+        if actual != expected { fail bad("Q$bits group $group format $kind tile $tile returned $actual") }
+    }
+    l.b = zeros(m.rows*l.rank)
+    assert affine_tile(stream,m,q.view_of(),s.view_of(),b.view_of(),at,l,0,m.rows)? is .None
+    assert (try affine_tile(stream,m,q.view_of()[0..width],s.view_of(),b.view_of(),at,l,0,m.rows)).is_err()
+}
+
+test "MLX affine fusion matches packed words, scales and biases across tile boundaries" {
+    provide { Apple } {
+        let stream = open_mlx()?
+        defer close_mlx(stream)
+        check_affine(stream,4,128,2,"e03d7c1347d36fd3de9df3888325cf50659d812ea1227f0883ad8b6be198baf0")?
+        check_affine(stream,4,64,3,"5d6b2d9b56a42e0abf543f38ed45d32fff3f1c603a1f89468452b14f79711b87")?
+        check_affine(stream,8,32,1,"f53e82b514ed7a5f7bdc0f89f5bafa392ef2c054da4bf597751ac16996e8d702")?
+        check_affine(stream,8,64,2,"1cef58f1e18f0dc1a6d3945ead732b82c1e086792f209ff2b4cebbd596d70503")?
+    }
+}

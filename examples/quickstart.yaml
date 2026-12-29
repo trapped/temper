@@ -1,0 +1,14 @@
+name: support-sft
+dataset: examples/support.jsonl
+model: test/tiny-qwen3
+recipe: sft
+adapter: {kind: lora, rank: 8, alpha: 16}
+batch_size: 2
+epochs: 18
+learning_rate: 0.008
+schedule: cosine
+warmup_steps: 5
+eval_split: 0.25
+eval_every: 5
+save_every: 10
+seed: 42

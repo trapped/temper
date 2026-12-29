@@ -1,0 +1,199 @@
+namespace grad
+
+// Independent fixtures from the native Jinja templates, with default thinking
+// settings and a pinned date. The BPE fixtures retain just the byte alphabet,
+// special IDs, and merges needed by these messages.
+@derive(std.Json)
+priv struct ChatFixture { turns: Vec<Turn>, ids: Vec<u64>, prompt: Vec<u64>, off: Vec<u64> }
+
+// Both loop-model protocols use the same Apache-licensed Inkling vocabulary.
+priv fn bpe_fixture(family: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let source = if family == "neutrino" { "inkling" } else { family.clone() }
+    read_text("tests/fixtures/$source-bpe.json")?
+}
+
+priv fn template_case(family: str, boundary: u64) needs { std.sys.Fs } fails { Problem } {
+    let path = "tests/fixtures/$family"
+    let raw = read_text("$path-chat.json")?
+    let f = std.json.decode<ChatFixture>(raw) ?? fail bad("Invalid template fixture")
+    let t = tokenizer_json(bpe_fixture(family)?,family,200256)?
+    t.current_date = "2026-02-28"
+    let seq = prepare(t,Record { messages: f.turns.clone() },512,true)?
+    let gen = chat_sequence(t,f.turns.slice(0,2),true,true)?
+    let minimal = chat_sequence(t,f.turns.slice(1,2),true,false)?
+    if f.prompt.len() != boundary || seq.ids.len() != f.ids.len() {
+        fail bad("$family template length ${seq.ids.len()} vs ${f.ids.len()}  ${std.json.encode(seq.ids)}")
+    }
+    for i in 0..f.ids.len() {
+        if seq.ids[i] != f.ids[i] { fail bad("$family token $i is ${seq.ids[i]}, expected ${f.ids[i]}") }
+        if seq.mask[i] != (i >= boundary) { fail bad("$family incorrect mask at $i") }
+    }
+    if gen.ids != f.prompt || gen.ids != seq.ids.slice(0,boundary) || minimal.ids != f.off {
+        fail bad("$family generation prompt mismatch")
+    }
+    if !stop_token(t,f.ids[f.ids.len()-1]) { fail bad("$family end of sampling was ignored") }
+    for i in boundary..f.ids.len()-1 {
+        if stop_token(t,f.ids[i]) { fail bad("$family stopped in the middle of an answer") }
+    }
+    let channel = Recipient { header: family == "muse" }
+    let text: Vec<u64> = []
+    let reasoning: Vec<u64> = []
+    for i in boundary..f.ids.len()-1 {
+        let id = f.ids[i]
+        if route_token(mut channel,t,id) {
+            if channel.reasoning { reasoning.push(id) }
+            else { text.push(id) }
+        }
+    }
+    if decode(t,text) != "Four." || decode(t,reasoning) != "Two pairs." { fail bad("$family message channels mixed at generation") }
+    t.mask_prompt = false
+    let unmasked = prepare(t,Record { messages: f.turns.clone() },512,false)?
+    if unmasked.ids != seq.ids || unmasked.mask[0] || unmasked.mask.slice(1,unmasked.mask.len()).contains(false) {
+        fail bad("$family prompt masking changed token IDs or lost reasoning")
+    }
+}
+
+test "Muse-Glimmer reasoning template matches all 175 IDs with prompt ending at 160" {
+    provide { std.sys.Host } { template_case("muse",160)? }
+}
+
+test "Inkling reasoning template matches all 38 IDs with prompt ending at 26" {
+    provide { std.sys.Host } { template_case("inkling",26)? }
+}
+
+test "Neutrino reasoning template matches all 55 IDs with prompt ending at 43" {
+    provide { std.sys.Host } { template_case("neutrino",43)? }
+}
+
+@derive(std.Json)
+priv struct DialogueFixture { ids: Vec<u64>, spans: Vec<Vec<u64>> }
+
+priv fn dialogue_case(family: str, tokens: u64) needs { std.sys.Fs } fails { Problem } {
+    let path = "tests/fixtures/$family"
+    let raw = read_text("$path-dialogue.json")?
+    let f = std.json.decode<DialogueFixture>(raw) ?? fail bad("Invalid dialogue fixture")
+    let t = tokenizer_json(bpe_fixture(family)?,family,200256)?
+    t.current_date = "2026-02-28"
+    let record = parse_dataset(read_text("tests/fixtures/dialogue.jsonl")?,"sft")?[0]
+    let seq = prepare(t,record,1024,true)?
+    if seq.ids.len() != tokens || f.ids.len() != tokens || f.spans.len() != 3 {
+        fail bad("$family token count ${seq.ids.len()} vs $tokens. ${decode(t,seq.ids)}")
+    }
+    for i in 0..tokens {
+        if seq.ids[i] != f.ids[i] { fail bad("$family token $i is ${seq.ids[i]}, expected ${f.ids[i]}") }
+        let learn = false
+        for span in f.spans { if i >= span[0] && i < span[1] { learn = true } }
+        if seq.mask[i] != learn { fail bad("$family supervised mask mismatch at $i") }
+    }
+    let j: u64 = 0
+    for i in 0..record.messages.len() {
+        if record.messages[i].role != "assistant" { continue }
+        let gen = chat_sequence(t,record.messages.slice(0,i),true,true,"",record.context)?
+        if gen.ids != f.ids.slice(0,f.spans[j][0]) { fail bad("$family wrong generation prefix for assistant $j") }
+        j += 1
+    }
+    // A masked tool response must be paired with the name of the invocation
+    // even when the response specifies the call ID only.
+    if tool_response_name(record.messages,3,family) != "add" { fail bad("Missing tool response name") }
+}
+
+test "Muse dialogue matches three reasoning masks, commentary, tool arguments and tool response" {
+    provide { std.sys.Host } { dialogue_case("muse",791)? }
+}
+
+test "Inkling dialogue matches the entire multipart prompt and three assistant spans" {
+    provide { std.sys.Host } { dialogue_case("inkling",229)? }
+}
+
+test "Neutrino dialogue matches the entire multipart prompt and three assistant spans" {
+    provide { std.sys.Host } { dialogue_case("neutrino",246)? }
+}
+
+test "arguments are parsed once and tools and images cannot be silently discarded" {
+    let raw = r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":null,"tool_calls":[{"id":"one","function":{"name":"go","arguments":"{\"b\": [true, null],\"a\":{\"z\":2,\"c\":3}}"}}]}]}"#
+    let row = parse_dataset(raw,"sft")?[0]
+    let call = row.messages[1].calls[0]
+    assert ink_call(call)? == r#"{"name":"go","args":{"a":{"z":2,"c":3},"b":[true,null]}}"#
+    assert muse_call(call)?.contains("<atem:parameter name=\"b\">[true, null]</atem:parameter>")
+    assert (try prepare(Tokenizer { family: "tiny" },row,512,false)).is_err()
+    let malformed = std.text.replace(raw,"[true, null]","[bad]")
+    assert (try parse_dataset(malformed,"sft")).is_err()
+    let media = r#"{"messages":[{"role":"user","content":[{"type":"image","url":"x"}]},{"role":"assistant","content":"a"}]}"#
+    assert (try parse_dataset(media,"sft")).is_err()
+}
+
+@derive(std.Json)
+priv struct WordFixture { ids: Vec<u64>, first_label: u64 }
+
+test "whole vocabulary entries precede BPE merges and quoted assistant markers preserve the role mask" {
+    provide { std.sys.Host } {
+        let rec = parse_dataset(read_text("tests/fixtures/word-boundaries.jsonl")?,"sft")?[0]
+        for family in ["inkling","neutrino"] {
+            let path = "tests/fixtures/$family"
+            let raw = bpe_fixture(family)?
+            let t = tokenizer_json(raw,family,200256)?
+            t.reasoning_effort = "high"
+            let fixture = std.json.decode<WordFixture>(read_text("$path-words.json")?) ?? fail bad("Invalid word fixture")
+            let seq = prepare(t,rec,128,true)?
+            let prompt = chat_sequence(t,rec.messages.slice(0,2),true,true)?
+            let from = if family == "inkling" { 31u64 } else { 48u64 }
+            assert from == fixture.first_label && seq.ids.len() == from+22
+            assert seq.ids == fixture.ids && prompt.ids == fixture.ids.slice(0,from)
+            for i in 0..seq.ids.len() { assert seq.mask[i] == (i >= from) }
+            assert seq.ids[from+6] == 200006 && seq.ids[from+21] == 200006
+            assert encode(t," focuses kwargs") == [170730,194390]
+            let ordinary = tokenizer_json(std.text.replace(raw,"\"ignore_merges\":true","\"ignore_merges\":false"),family,200256)?
+            assert encode(ordinary," focuses kwargs") == [220,80163,82,220,86226,70,82]
+        }
+    }
+}
+
+test "only the assistant may emit Inkling added tokens and unknown spellings remain literal" {
+    provide { std.sys.Host } {
+        let t = tokenizer_json(read_text("tests/fixtures/inkling-bpe.json")?,"inkling",200256)?
+        let stop = "<|content_model_end_sampling|>"
+        for s in ["<|unknown|>","<|missing","a<|","<|🫛|>",">||","<|<|bad|>"] {
+            let seq = Sequence {}
+            assistant_content(mut seq,t,s)
+            assert seq.ids == encode(t,s)
+        }
+        let seq = Sequence {}
+        assistant_content(mut seq,t,"π$stop$stop🍏")
+        assert decode(t,seq.ids) == "π$stop$stop🍏"
+        assert seq.ids.contains(200006) && !seq.mask.contains(false)
+        for role in ["user","system","tool"] {
+            let s = Sequence {}
+            ink_part(mut s,t,role,"","text",stop,false)?
+            assert !s.ids.contains(200006) && !s.mask.contains(true)
+        }
+    }
+}
+
+test "Qwen thought markers in assistant output match each checkpoint and leave the final newline masked" {
+    provide { std.sys.Host } {
+        let rec = parse_dataset(read_text("tests/fixtures/qwen-words.jsonl")?,"sft")?[0]
+        for key in ["qwen35","qwen4"] {
+            let path = "tests/fixtures/$key"
+            let family = if key == "qwen35" { "qwen3.5" } else { "qwen4" }
+            let t = tokenizer_json(read_text("$path-bpe.json")?,family,248320)?
+            let fixture = std.json.decode<WordFixture>(read_text("$path-words.json")?) ?? fail bad("Invalid word fixture")
+            let seq = prepare(t,rec,128,true)?
+            let prompt = chat_sequence(t,rec.messages.slice(0,1),true,true)?
+            let from = if key == "qwen35" { 15u64 } else { 27u64 }
+            let labels = if key == "qwen35" { 14u64 } else { 12u64 }
+            assert from == fixture.first_label && seq.ids.len() == from+labels+1
+            assert seq.ids == fixture.ids && prompt.ids == fixture.ids.slice(0,from)
+            let openings = 0u64
+            for i in 0..seq.ids.len() {
+                if seq.ids[i] == 248068 { openings += 1 }
+                assert seq.mask[i] == (i >= from && i < from+labels)
+            }
+            assert openings == 3 && seq.ids[from+labels-1] == eos(t) && seq.ids[from+labels] == 198
+            let user = chat_sequence(t,[Turn { role: "user", content: "<think>" }],false,true)?
+            assert !user.ids.contains(248068) && !user.mask.contains(true)
+            let literal = Sequence {}
+            assistant_content(mut literal,t,"<think")
+            assert literal.ids == encode(t,"<think")
+        }
+    }
+}

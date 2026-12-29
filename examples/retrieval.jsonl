@@ -1,0 +1,3 @@
+{"query":"Why was my card billed twice?","positive":"Refund duplicate payments","negatives":["Track a shipment","Install the mobile app"]}
+{"query":"Where is the package?","positive":"Track a shipment","negatives":["Refund duplicate payments","Install the mobile app"]}
+{"query":"How do I get this on my phone?","positive":"Install the mobile app","negatives":["Refund duplicate payments","Track a shipment"]}

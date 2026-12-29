@@ -1,0 +1,213 @@
+namespace grad
+
+// Select the largest actual derivative of each factor to avoid vacuous checks
+// at zeros. Central differences use separate forward calls and a fixed mask.
+priv fn max_abs_index(x: [f32]) -> u64 {
+    let at: u64 = 0
+    for i in 1..x.len { if x[i].abs() > x[at].abs() { at = i } }
+    at
+}
+
+priv fn check_decoder_grad(mut w: Weights, s: Shape, c: Config, seq: Sequence) needs { Apple } fails { Problem } {
+    w.tuning = build_tuning(s,c)?
+    w.tuning.training = true
+    w.tuning.seed = 8219
+    let r = Generator { state: 287 }
+    for i in 0..w.tuning.params.len() {
+        let n = w.tuning.params[i].b.len()
+        w.tuning.params[i].b = r.init(n,0.07)
+    }
+    let u = updates(w.tuning,91)
+    let cache = Prefix {}
+    let ref = decoder_objective(w,s,seq,mut cache,mut u,1.0)?
+    let state = decoder(w,s,seq.ids.view_of()[0..seq.ids.len()-1])?
+    let trace = Checkpoints { record: true }
+    let y = training_forward(w,s,seq.ids.view_of()[0..seq.ids.len()-1],mut cache,mut trace)?
+    if state != y { fail bad("Training forward diverged from inference") }
+    if ref.loss <= 0.0 { fail bad("Missing loss") }
+    let step: f32 = 0.002
+    for i in 0..w.tuning.params.len() {
+        for a in [true,false] {
+            let at = if a { max_abs_index(u.states[i].a.grad) } else { max_abs_index(u.states[i].b.grad) }
+            let grad = if a { u.states[i].a.grad[at] } else { u.states[i].b.grad[at] }
+            let v = if a { w.tuning.params[i].a[at] } else { w.tuning.params[i].b[at] }
+            if a { w.tuning.params[i].a[at] = v+step } else { w.tuning.params[i].b[at] = v+step }
+            let hi = decoder_objective(w,s,seq,mut cache,mut u,0.0)?.loss
+            if a { w.tuning.params[i].a[at] = v-step } else { w.tuning.params[i].b[at] = v-step }
+            let lo = decoder_objective(w,s,seq,mut cache,mut u,0.0)?.loss
+            if a { w.tuning.params[i].a[at] = v } else { w.tuning.params[i].b[at] = v }
+            let observed = (hi-lo)/(2.0*step)
+            if !grad.is_finite() || grad.abs() < 0.00001 || (grad-observed).abs() > 0.0015+0.006*grad.abs() {
+                fail bad("${w.tuning.targets[i].name} factor A=$a [$at] analytical $grad, numerical $observed")
+            }
+        }
+    }
+}
+
+test "finite differences on both factors of all seven decoder projections in both layers" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let c = Config { num_layers: 2, rank: 3, alpha: 4.5, dropout: 0.125 }
+        let seq = Sequence { ids: [8,2,6,15,51,177,49], mask: [false,false,false,false,true,true,true] }
+        check_decoder_grad(mut w,tiny_shape(),c,seq)?
+        assert w.tuning.params.len() == 14 && !w.tuning.index.contains("lm_head")
+    }
+}
+
+priv fn fixture_scale(move values: Vec<f32>, folded: bool) -> Vec<f32> {
+    if folded { for i in 0..values.len() { values[i] += 1.0 } }
+    move values
+}
+
+priv fn derivative_fixture(s: Shape, folded: bool = false) -> Weights fails { Problem } {
+    let r = Generator { state: 596 }
+    let f = TensorFile {}
+    let d = s.hidden
+    let h = s.inter
+    let qd = s.heads*s.hd
+    let kd = s.kv*s.hd
+    let muse = s.family == "muse"
+    random_matrix(mut f,mut r,"embed_tokens",s.vocab,d)
+    f.put("norm.weight",[d],fixture_scale(Vec.filled<f32>(d,if muse { 1.0 } else { 0.1 }),folded))
+    random_matrix(mut f,mut r,"lm_head",s.vocab,d)
+    for i in 0..s.layers {
+        let p = "layers.$i"
+        f.put("$p.input_layernorm.weight",[d],fixture_scale(r.init(d,0.12),folded))
+        f.put("$p.post_attention_layernorm.weight",[d],fixture_scale(r.init(d,0.12),folded))
+        if muse {
+            f.put("$p.pre_feedforward_layernorm.weight",[d],r.init(d,0.12))
+            f.put("$p.post_feedforward_layernorm.weight",[d],r.init(d,0.12))
+        }
+        random_matrix(mut f,mut r,"$p.mlp.gate_proj",h,d)
+        random_matrix(mut f,mut r,"$p.mlp.up_proj",h,d)
+        random_matrix(mut f,mut r,"$p.mlp.down_proj",d,h)
+        if s.kinds[i] == "linear_attention" {
+            let v = s.value_heads*s.vd
+            let m = 2*s.key_heads*s.kd+v
+            let k = "$p.linear_attn"
+            random_matrix(mut f,mut r,"$k.in_proj_qkv",m,d)
+            random_matrix(mut f,mut r,"$k.in_proj_z",v,d)
+            random_matrix(mut f,mut r,"$k.in_proj_a",s.value_heads,d)
+            random_matrix(mut f,mut r,"$k.in_proj_b",s.value_heads,d)
+            random_matrix(mut f,mut r,"$k.out_proj",d,v)
+            f.put("$k.conv1d.weight",if folded { [m,s.kernel,1] } else { [m,1,s.kernel] },r.init(m*s.kernel,0.4))
+            f.put("$k.norm.weight",[s.vd],Vec.filled<f32>(s.vd,1.0))
+            f.put("$k.dt_bias",[s.value_heads],r.init(s.value_heads,0.1))
+            f.put("$k.A_log",[s.value_heads],r.init(s.value_heads,0.5))
+        } else {
+            let k = "$p.self_attn"
+            if muse { random_matrix(mut f,mut r,"$k.gate_proj",qd,d) }
+            else {
+                f.put("$k.q_norm.weight",[s.hd],fixture_scale(r.init(s.hd,0.1),folded))
+                f.put("$k.k_norm.weight",[s.hd],fixture_scale(r.init(s.hd,0.1),folded))
+            }
+            random_matrix(mut f,mut r,"$k.q_proj",if muse { qd } else { 2*qd },d)
+            random_matrix(mut f,mut r,"$k.k_proj",kd,d)
+            random_matrix(mut f,mut r,"$k.v_proj",kd,d)
+            random_matrix(mut f,mut r,"$k.o_proj",d,qd)
+        }
+    }
+    let w = Weights.empty()
+    errdefer w.close()
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+test "Muse normalizes each embedding before residuals in inference and checkpoint replay" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "muse"
+        let w = derivative_fixture(s)?
+        defer w.close()
+        s.family = "tiny"
+        let ids: [u64;3] = [8,2,6]
+        let d = s.hidden
+        let base = embeddings(w,"embed_tokens.weight",ids,d)?
+        assert dense_embeddings(w,s,ids)? == base
+        s.family = "muse"
+        let x = dense_embeddings(w,s,ids)?
+        assert x != base
+        for t in 0..3u64 {
+            let square: f32 = 0.0
+            for i in t*d..(t+1)*d { square += base[i]*base[i] }
+            let scale = (square/d.to_f32()+s.eps).sqrt()
+            for i in t*d..(t+1)*d { assert (x[i]-base[i]/scale).abs() < 0.000002 }
+        }
+        let prefix = Prefix {}
+        let trace = Checkpoints { record: true }
+        let y = dense_suffix(w,s,ids,mut prefix,mut trace)?
+        assert y == decoder(w,s,ids)?
+        assert prefix.x == x
+    }
+}
+
+test "finite differences through Muse post-norms, sliding GQA and the output gate" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "muse"
+        s.kinds[0] = "sliding_attention"
+        s.window = 3
+        s.softcap = 20.0
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let c = Config { num_layers: 2, rank: 3, alpha: 4.5 }
+        let seq = Sequence { ids: [8,2,6,15,51,177,49], mask: [false,false,false,false,true,true,true] }
+        check_decoder_grad(mut w,s,c,seq)?
+        assert w.tuning.params.len() == 16
+    }
+}
+
+test "finite differences through Qwen gated DeltaNet, short convolution and packed Q gate" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.kinds[0] = "linear_attention"
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let c = Config { num_layers: 2, rank: 3, alpha: 4.5 }
+        let seq = Sequence { ids: [8,2,6,15,51,177,49], mask: [false,false,false,false,true,true,true] }
+        check_decoder_grad(mut w,s,c,seq)?
+        assert w.tuning.params.len() == 15
+    }
+}
+
+test "MLX folded RMS scales match original Qwen3.5 logits, with a finite difference check through both layers" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.kinds[0] = "linear_attention"
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let hf = derivative_fixture(s)?
+        defer hf.close()
+        let mlx = derivative_fixture(s,true)?
+        defer mlx.close()
+        assert !hf.folded_norm && mlx.folded_norm
+        let seq = Sequence { ids: [8,2,6,15,51,177,49], mask: [false,false,false,false,true,true,true] }
+        let lhs = decoder(hf,s,seq.ids)?
+        let rhs = decoder(mlx,s,seq.ids)?
+        assert lhs == rhs
+        assert base_scores(hf,s,lhs)? == base_scores(mlx,s,rhs)?
+        check_decoder_grad(mut mlx,s,Config { num_layers: 2, rank: 3, alpha: 4.5 },seq)?
+    }
+}
+
+test "Gated DeltaNet gradients span two recurrent checkpoint boundaries and a short tail" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.kinds[0] = "linear_attention"
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let c = Config { num_layers: 2, rank: 3, alpha: 4.5 }
+        let seq = Sequence {}
+        for j in 0..132u64 {
+            seq.ids.push((j*37+7)%s.vocab)
+            seq.mask.push(j == 65 || j == 129 || j == 131)
+        }
+        check_decoder_grad(mut w,s,c,seq)?
+        assert w.tuning.params.len() == 15
+    }
+}

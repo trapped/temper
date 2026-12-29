@@ -1,0 +1,107 @@
+namespace grad
+
+pub fn copy_floats(ptr: u64, mut y: [f32]) needs { Apple } fails { Problem } {
+    if ptr == 0 { fail bad("Accelerator returned a null result") }
+    if std.os.macos() {
+        let n = y.len*4
+        let _ = Apple.copy(mut y,ptr,n)
+    }
+}
+
+pub fn open_mlx() -> u64 needs { Apple } fails { Problem } {
+    if std.os.macos() {
+        let ok = false
+        if Apple.available(mut ok) != 0 || !ok { fail bad("MLX Metal GPU is unavailable") }
+        let stream = Apple.gpu()
+        if stream == 0 { fail bad("Cannot create MLX GPU stream") }
+        stream
+    } else { fail bad("MLX requires macOS") }
+}
+
+pub fn close_mlx(s: u64) needs { Apple } {
+    if std.os.macos() { let _ = Apple.release_stream(s) }
+}
+
+pub fn mlx_mm(stream: u64, x: [f32], weights: [f32], d: u64, mut out: [f32]) needs { Apple } fails { Problem } {
+    if std.os.macos() {
+        let n = x.len/d
+        let rows = weights.len/d
+        let shape_x: [i32;2] = [n.to_i32(),d.to_i32()]
+        let shape_w: [i32;2] = [rows.to_i32(),d.to_i32()]
+        let inputs = Apple.array(x,shape_x,2,10)
+        defer { let _ = Apple.release(inputs) }
+        let matrix = Apple.array(weights,shape_w,2,10)
+        defer { let _ = Apple.release(matrix) }
+        mlx_product(stream,inputs,matrix,mut out)?
+    }
+}
+
+priv fn mlx_product(stream: u64, inputs: u64, matrix: u64, mut out: [f32], backward: bool = false) needs { Apple } fails { Problem } {
+    if std.os.macos() {
+        let wt = Apple.empty()
+        defer { let _ = Apple.release(wt) }
+        let y = Apple.empty()
+        defer { let _ = Apple.release(y) }
+        if !backward && Apple.transpose(mut wt,matrix,stream) != 0 { fail bad("MLX transpose failed") }
+        if Apple.product(mut y,inputs,if backward { matrix } else { wt },stream) != 0 || Apple.eval(y) != 0 {
+            fail bad("MLX GPU matrix multiplication failed")
+        }
+        copy_floats(Apple.data(y),mut out)?
+    }
+}
+
+priv fn mlx_type(format: u64) -> i32 {
+    // MLX_FLOAT32, MLX_BFLOAT16, MLX_FLOAT16
+    match format { 1 => 10, 2 => 12, _ => 9 }
+}
+
+priv fn mlx_native(m: Matrix) -> bool {
+    if m.kind <= 3 { return true }
+    if m.kind != 4 && m.kind != 8 { return false }
+    (m.group == 32 || m.group == 64 || m.group == 128) && m.cols%32 == 0
+}
+
+priv fn mlx_packed(stream: u64, m: Matrix, x: [f32], data: [u8], rows: u64, scales: [u8], offsets: [u8],
+                   mut out: [f32], backward: bool = false) needs { Apple } fails { Problem } {
+    if !std.os.macos() { fail bad("MLX requires macOS") }
+    let d = m.cols
+    let cols = if backward { rows } else { d }
+    let shape: [i32;2] = [(x.len/cols).to_i32(),cols.to_i32()]
+    let inputs = Apple.array(x,shape,2,10)
+    defer { let _ = Apple.release(inputs) }
+    if m.kind <= 3 {
+        let dims: [i32;2] = [rows.to_i32(),d.to_i32()]
+        let w = Apple.raw_array(data,dims,2,mlx_type(m.kind))
+        defer { let _ = Apple.release(w) }
+        return mlx_product(stream,inputs,w,mut out,backward)?
+    }
+    let packed: [i32;2] = [rows.to_i32(),(d*m.kind/32).to_i32()]
+    let dims: [i32;2] = [rows.to_i32(),(d/m.group).to_i32()]
+    let w = Apple.raw_array(data,packed,2,3)
+    defer { let _ = Apple.release(w) }
+    let s = Apple.raw_array(scales,dims,2,mlx_type(m.scale_kind))
+    defer { let _ = Apple.release(s) }
+    let b = Apple.raw_array(offsets,dims,2,mlx_type(m.scale_kind))
+    defer { let _ = Apple.release(b) }
+    let y = Apple.empty()
+    defer { let _ = Apple.release(y) }
+    let f = Apple.empty()
+    defer { let _ = Apple.release(f) }
+    provide { std.mem.Arena } {
+        let mode = std.ffi.CStr.from_str("affine") ?? fail bad("Invalid MLX quantization mode")
+        if Apple.qmm(mut y,inputs,w,s,b,!backward,MlxInt { value: m.group.to_i32() },MlxInt { value: m.kind.to_i32() },mode,stream) != 0 ||
+            Apple.as_type(mut f,y,10,stream) != 0 || Apple.eval(f) != 0 { fail bad("MLX affine projection failed") }
+    }
+    copy_floats(Apple.data(f),mut out)?
+}
+
+test "MLX GPU multiplies non-square matrices" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+    let stream = open_mlx()?
+    defer close_mlx(stream)
+    let y = zeros(4)
+    mlx_mm(stream,[1.0,2.0,3.0,4.0,5.0,6.0],[1.0,0.0,1.0,0.0,1.0,0.0],3,mut y.slice_mut(0,4))?
+    assert y[0] == 4.0 && y[1] == 2.0 && y[2] == 10.0 && y[3] == 5.0
+}
+}

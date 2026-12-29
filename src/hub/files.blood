@@ -1,0 +1,176 @@
+namespace grad
+
+@derive(std.Json)
+priv struct HubFile { name: str, bytes: u64, hash: str }
+
+@derive(std.Json)
+priv struct SnapshotFiles {
+    repo: str, revision: str, files: Vec<HubFile> = [], bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Download {
+    model: str, path: str, snapshot: SnapshotFiles, remaining: u64, installed: bool = false,
+}
+
+priv fn files_from(repo: str, revision: str, list: str) -> SnapshotFiles fails { Problem } {
+    let _ = public_repo(repo)?
+    let result = SnapshotFiles { repo: repo.clone(), revision: revision.clone() }
+    let names: Set<str> = Set.new()
+    for line in list.lines() {
+        let v = std.text.split_whitespace(line)
+        if v.is_empty() { continue }
+        if v.len() != 3 || !safe_name(v[0]) || !names.insert(v[0].clone()) { fail bad("Invalid Hub file in $repo") }
+        let size = std.num.parse_u64(v[1]) ?? fail bad("Invalid file length in $repo")
+        if size == 0 || size > 200000000000 || (v[2].len() != 40 && v[2].len() != 64) { fail bad("Invalid Hub object in $repo") }
+        result.files.push(HubFile { name: v[0].clone(), bytes: size, hash: v[2].clone() })
+        result.bytes += size
+    }
+    move result
+}
+
+priv fn hub_hash(data: [u8], lfs: bool) -> str {
+    if lfs { return digest(data) }
+    let h = std.crypto.Sha1.new()
+    h.update("blob ${data.len}\0")
+    h.update(data)
+    std.enc.hex_str(h.finish())
+}
+
+priv fn hub_size(path: str) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if !exists(path) { return 0 }
+    let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot inspect $path")
+    if stat.kind != .File { fail bad("Expected a regular file at $path") }
+    stat.len
+}
+
+priv fn verify_file(path: str, file: HubFile) needs { std.sys.Fs } fails { Problem } {
+    if hub_size(path)? != file.bytes { fail bad("Incorrect size for $path") }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? fail bad("Cannot map $path")
+    defer map.close() ?? ()
+    let actual = hub_hash(map.view_of(),file.hash.len() == 64)
+    if actual != file.hash { fail bad("Checksum mismatch for $path. Expected ${file.hash}, got $actual.") }
+}
+
+priv fn hub_remaining(stage: str, data: SnapshotFiles) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if !exists(stage) { return data.bytes }
+    let stat = std.sys.Fs.stat(stage) ?? fail bad("Cannot inspect $stage")
+    if stat.kind != .Dir || (read_text("$stage/.grad-revision") ?? "") != "${data.repo}@${data.revision}" {
+        fail bad("Unrecognized partial download at $stage")
+    }
+    let bytes = data.bytes
+    for f in data.files {
+        let path = "$stage/${f.name}"
+        if exists(path) {
+            verify_file(path,f)?
+            bytes -= f.bytes
+        } else {
+            let n = hub_size("$path.part")?
+            if n > f.bytes { fail bad("Invalid partial file at $path.part") }
+            bytes -= n
+        }
+    }
+    bytes
+}
+
+priv fn hub_get(data: SnapshotFiles, stage: str, plain: bool) needs {
+    std.sys.Fs, http.Client, std.sys.Stdio, Apple,
+} fails { Problem } {
+    if !exists(stage) {
+        std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot create $stage")
+        atom("$stage/.grad-revision","${data.repo}@${data.revision}")?
+    }
+    for i in 0..data.files.len() {
+        let file = data.files[i]
+        let path = "$stage/${file.name}"
+        if exists(path) { continue }
+        let part = "$path.part"
+        let start = hub_size(part)?
+        if plain { say("  ${i+1}/${data.files.len()}  ${file.name}  ${digits(file.bytes-start)} bytes")? }
+        if start < file.bytes { stream_file(data,file,part,start,plain)? }
+        verify_file(part,file) catch { Problem { message } => {
+            std.sys.Fs.remove(part) ?? ()
+            fail bad(move message)
+        } }
+        publish_directory(part,path)?
+    }
+}
+
+priv fn pull_report(info: Download, json: bool) needs { std.sys.Stdio } fails { Problem } {
+    if json { json_out(info)?; return }
+    let state = if info.installed { "Verified" } else { "Planned" }
+    say("$state  ${info.snapshot.repo}  ${info.snapshot.revision}")?
+    say("  ${digits(info.snapshot.bytes)} bytes   ${digits(info.remaining)} to download")?
+    say("  ${clean(info.path)}")?
+}
+
+priv fn pull_model(e: Endpoint, a: Args) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, Apple,
+} fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Run models pull on the machine that will read the weights") }
+    a.accept(3,"local device quantization output plan max-download-gb offline")?
+    let m = lookup(a.required(2,"a model name")?)?
+    if m.family == "tiny" { fail bad("The tiny test fixture is already built in") }
+    if m.family == "neutrino" {
+        std.sys.Stdio.eprintln("Powered by Neutrino, Fermion Research. Review the model terms at https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md")
+    }
+    if a.has("device") { let _ = resolve_device(a.opt("device"))? }
+    let data = hub_snapshot(m,lower(a.opt("quantization","auto")))?
+    let root = std.sys.Env.var("GRAD_MODELS") ?? "${std.sys.Env.var("HOME") ?? "."}/models"
+    let path = expand_home(a.opt("output","$root/${public_repo(data.repo)?}"))
+    if path.ends_with("/") || path.is_empty() || path.contains("\0") { fail bad("Expected an output directory name") }
+    let stage = "$path.grad-download-${data.revision[0..12]}"
+    let info = Download { model: m.id.clone(), path: path.clone(), snapshot: data.clone(), remaining: data.bytes }
+    let cap = a.real("max-download-gb",1000.0)?
+    if cap < 0.0 { fail bad("Expected a nonnegative download limit") }
+    if a.has("plan") {
+        if exists(path) {
+            for file in data.files { verify_file("$path/${file.name}",file)? }
+            info.remaining = 0
+            info.installed = true
+        } else { info.remaining = hub_remaining(stage,data)? }
+        pull_report(info,a.has("json"))?
+        return
+    }
+    make_dir(std.path.parent(path) ?? ".")?
+    let lock = std.sys.Fs.lock_path("$path.grad-pull") ?? fail bad("Cannot acquire model download lock")
+    defer lock.release()
+    if exists(path) {
+        for file in data.files { verify_file("$path/${file.name}",file)? }
+    } else {
+        info.remaining = hub_remaining(stage,data)?
+        if info.remaining > 0 && a.has("offline") { fail bad("Missing files in offline mode") }
+        if info.remaining.to_f64() > (cap.to_f64()*1000000000.0).round() {
+            fail bad("Need ${digits(info.remaining)} bytes, above --max-download-gb $cap")
+        }
+        hub_get(data,stage,!a.has("json"))?
+        if !weights_ready(m,stage) { fail bad("Incomplete model snapshot") }
+        let shape = read_shape(m,stage)?
+        let _ = tokenizer(stage,shape)?
+        let w = load_weights(stage)?
+        w.close()
+        publish_directory(stage,path)?
+    }
+    register_model(e.root,m,path)?
+    info.installed = true
+    info.remaining = 0
+    pull_report(info,a.has("json"))?
+}
+
+test "all catalog revisions contain weights, tokenizer, config and verified object names" {
+    for m in catalog() {
+        if m.family == "tiny" { continue }
+        let data = hub_snapshot(m,"auto")?
+        let names: Vec<str> = []
+        let weights = false
+        for f in data.files {
+            names.push(f.name.clone())
+            if f.name.ends_with(".safetensors") || f.name.ends_with(".weights") { weights = true }
+        }
+        assert data.revision.len() == 40 && names.contains("config.json") && names.contains("tokenizer.json")
+        assert weights && data.bytes > 100000000
+        if m.family != "neutrino" { assert hub_snapshot(m,"q4")?.bytes > 100000000 }
+    }
+    assert hub_hash("hello\n",false) == "ce013625030ba8dba906f756967f9e9ca394464a"
+    assert hub_hash("hello\n",true) == digest("hello\n")
+}

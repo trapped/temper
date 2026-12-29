@@ -1,0 +1,96 @@
+namespace grad
+
+// Export the same grid that the terminal paints. Draw the chart cells as
+// paths so a browser can display them even without a Braille font.
+priv fn svg_color(st: terminal.Style) -> str {
+    if st.fg is .Ansi { idx } {
+        match idx {
+            1 => return "#ff8796"
+            2 => return "#80e5a5"
+            3 => return "#facc77"
+            5 => return "#ee97db"
+            6 => return "#65d3ee"
+            _ => {}
+        }
+    }
+    if st.attr == terminal.ATTR_DIM { "#8e99ab" } else { "#e5e9f1" }
+}
+
+priv fn svg_shape(glyph: str, x: u64, y: u64) -> str {
+    let path = "M$x ${y+10}"
+    match glyph {
+        "━" => return "M$x ${y+9}h10v3h-10z"
+        "─" => return "${path}h10v1h-10z"
+        "│" => return "M${x+5} ${y}v20h1v-20z"
+        "╭" => return "M${x+5} ${y+20}v-5q0 -5 5 -5v1q-4 0 -4 4v5z"
+        "╮" => return "${path}q6 0 6 5v5h-1v-5q0 -4 -5 -4z"
+        "╰" => return "M${x+5} ${y}v6q0 5 5 5v-1q-4 0 -4 -4v-6z"
+        "╯" => return "M${x+5} ${y}v6q0 4 -5 4v1q6 0 6 -5v-6z"
+        _ => {}
+    }
+    for ch in glyph.chars() {
+        if ch >= 0x2581 && ch <= 0x2588 {
+            let height = (ch.to_u64()-0x2580)*2
+            return "M$x ${y+18-height}h9v${height}h-9z"
+        }
+        if ch > 0x2800 && ch <= 0x28ff {
+            let bits: [u32;8] = [1,2,4,64,8,16,32,128]
+            let points = ""
+            for i in 0..8u64 {
+                if (ch-0x2800)&bits[i] != 0 {
+                    points.push("M${x+1+i/4*5} ${y+1+i%4*5}h3v3h-3z")
+                }
+            }
+            return move points
+        }
+        break
+    }
+    ""
+}
+
+priv fn svg_letters(mut out: str, x: u64, y: u64, text: str, ink: terminal.Style) {
+    if text.trim().is_empty() { return }
+    let bold = if ink.attr == terminal.ATTR_BOLD { " font-weight=\"bold\"" } else { "" }
+    out.push("<text x=\"$x\" y=\"${y+15}\" fill=\"${svg_color(ink)}\"$bold textLength=\"${width(text)*10}\" lengthAdjust=\"spacingAndGlyphs\">${html.escape_text(text)}</text>\n")
+}
+
+priv fn svg_dashboard(s: Snapshot, cols: u64, rows: u64, details: bool) -> str fails { Problem } {
+    if cols == 0 || cols > 512 || rows == 0 || rows > 256 { fail bad("Expected 1–512 columns and 1–256 rows") }
+    let g = terminal.new_grid(cols,rows)
+    dashboard(mut g,s,View { metrics: details })
+    let w = 10*cols+32
+    let h = 20*rows+32
+    let title = html.escape_text("Grad · ${clean(s.run.config.name)} · step ${s.run.step} of ${s.run.steps}")
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"0 0 $w $h\" role=\"img\">\n<title>$title</title>\n"
+    out.push("<rect width=\"$w\" height=\"$h\" rx=\"12\" fill=\"#10141d\"/>\n")
+    out.push("<g font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"16\" xml:space=\"preserve\">\n")
+    for row in 0..rows {
+        let y = 16+row*20
+        let first = 16u64
+        let ink = style(.Text)
+        let text = ""
+        let path = ""
+        for col in 0..cols {
+            if terminal.cell_width(g,col,row) == 0 { continue }
+            let x = 16+col*10
+            let glyph = terminal.cell_text(g,col,row)
+            let next = terminal.cell_style(g,col,row)
+            let shape = svg_shape(glyph,x,y)
+            if ink != next || !shape.is_empty() || glyph == " " {
+                svg_letters(mut out,first,y,text,ink)
+                text = ""
+            }
+            if ink != next && !path.is_empty() {
+                out.push("<path fill=\"${svg_color(ink)}\" d=\"$path\"/>\n")
+                path = ""
+            }
+            ink = next
+            if !shape.is_empty() { path.push(shape) }
+            else if glyph != " " { if text.is_empty() { first = x }; text.push(glyph) }
+        }
+        svg_letters(mut out,first,y,text,ink)
+        if !path.is_empty() { out.push("<path fill=\"${svg_color(ink)}\" d=\"$path\"/>\n") }
+    }
+    out.push("</g>\n</svg>\n")
+    move out
+}

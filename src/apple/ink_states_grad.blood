@@ -1,0 +1,164 @@
+namespace grad
+
+// Gradients from several branches reach the same completed blocks and
+// the same two previous-pass messages. Each element owns a full scratch
+// output. An accumulated binding can be reused after its last read.
+priv fn ink_accumulate(mut b: MetalBatch, mut entries: Vec<Binding>, i: u64, next: Binding)
+    needs { Apple } fails { Problem } {
+    if entries.len() == i { entries.push(next) }
+    else { entries[i] = add_grad(mut b,entries[i],next)? }
+}
+
+priv fn encode_mix_dx(mut b: MetalBatch, blocks: [Binding], partial: Binding, query: Binding,
+                      d: u64, dy: Binding, mut db: Vec<Binding>) -> Binding needs { Apple } fails { Problem } {
+    if blocks.len == 0 || blocks.len > 4 || d == 0 || partial.bytes%(d*4) != 0 ||
+       query.bytes != 4*d || dy.bytes != partial.bytes { fail bad("Invalid attention residual adjoint") }
+    let states = [partial,partial,partial,partial]
+    for i in 0..blocks.len {
+        if blocks[i].bytes != partial.bytes { fail bad("Attention residual length mismatch") }
+        states[i] = blocks[i]
+    }
+    let n = partial.bytes/(4*d)
+    let scale: f32 = 1.0/d.to_f32().sqrt()
+    let dims: [u32;3] = [d.to_u32(),blocks.len.to_u32(),scale.to_bits()]
+    let terms = dispatch_fields(mut b,b.m.mix_terms,[states[0],states[1],states[2],states[3],partial,query,dy],
+                                dims,2*(blocks.len+1),n,1,2)?
+    let coeff = dispatch_fields(mut b,b.m.mix_coeff,[terms],dims,terms.bytes/4,1,1,2,false)?
+    b.retire(terms)
+    let result = partial
+    for i in 0..blocks.len+1 {
+        dims[2] = i.to_u32()
+        let next = dispatch_fields(mut b,b.m.mix_dx,[dy,query,coeff],dims,n*d,1,1,4,false)?
+        if i == blocks.len { result = next }
+        else { ink_accumulate(mut b,mut db,i,next)? }
+    }
+    b.retire(coeff)
+    result
+}
+
+priv fn controller_dx(mut b: MetalBatch, w: Weights, layer: u64, branch: str, x: Binding,
+                      t: ControlPass, prior: InkPrior, d: u64, dy: Binding, mut messages: Vec<Binding>)
+    -> Binding needs { Apple } fails { Problem } {
+    let count = x.bytes/4
+    if dy.bytes != x.bytes || count%d != 0 || count*16 > ARENA_BYTES { fail bad("Invalid controller adjoint") }
+    let block = dispatch_fields(mut b,b.m.ink_control_dx,[x,t.msg,t.f,t.g,dy],[count.to_u32()],4*count,1,1,6,false)?
+    let dx = route_views(block,0,1,count)?
+    let dm = route_views(block,1,2,count)?
+    let df = route_views(block,2,3,count)?
+    let dg = route_views(block,3,4,count)?
+    let (down,forget,gain) = controller_keys(w,layer,branch)
+    let a = encode_matrix(mut b,w,matrix(w,forget,64)?,df,0,d,true)?
+    let c = encode_matrix(mut b,w,matrix(w,gain,64)?,dg,0,d,true)?
+    let mid = add_grad(mut b,a,c)?
+    let both = encode_matrix(mut b,w,matrix(w,down,2*d)?,mid,0,64,true)?
+    b.retire(mid)
+    let left = dispatch_fields(mut b,b.m.pair_column,[both],[d.to_u32(),0],count,1,1,2,false)?
+    let right = dispatch_fields(mut b,b.m.pair_column,[both],[d.to_u32(),1],count,1,1,2,false)?
+    b.retire(both)
+    let gx = encode_ink_norm_dx(mut b,x,left,d,0.000001)?
+    let gm = encode_ink_norm_dx(mut b,t.msg,right,d,0.000001)?
+    b.retire(left)
+    b.retire(right)
+    let result = metal_add(mut b,dx,gx,1.0)?
+    let msg = metal_add(mut b,dm,gm,1.0)?
+    b.retire(block)
+    b.retire(gx)
+    b.retire(gm)
+    let dp = encode_mix_dx(mut b,[prior.complete],prior.partial,t.query,d,msg,mut messages)?
+    ink_accumulate(mut b,mut messages,1,dp)?
+    b.retire(msg)
+    result
+}
+
+priv fn ink_branch_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, branch: str, x: Binding,
+                      prior: Option<InkPrior>, dy: Binding, mut messages: Vec<Binding>)
+    -> Binding needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let scale = ink_branch_scale(mut b,w,layer,branch,d)?
+    let .Some(prev) = prior else { return encode_ink_norm_dx(mut b,x,dy,d,s.eps,.Some(scale))? }
+    let t = controller_pass(mut b,w,layer,branch,x,prev,d)?
+    let dg = encode_ink_norm_dx(mut b,t.y,dy,d,s.eps,.Some(scale))?
+    let dx = controller_dx(mut b,w,layer,branch,x,t,prev,d,dg,mut messages)?
+    for view in [t.msg,t.f,t.g,t.y,dg] { b.retire(view) }
+    dx
+}
+
+priv struct InkDeltas {
+    input: Binding,
+    blocks: Vec<Binding>,
+    messages: Vec<Binding>,
+}
+
+// Replay one complete physical layer. The active expert list is saved
+// by the forward pass. Only the continuous mixture weights are
+// differentiated, including the sigmoid and selection normalization.
+priv fn ink_layer_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, store: InkStorage,
+                     x: Binding, blocks: [Binding], prior: Option<InkPrior>, banks: Vec<Bank>,
+                     dy: Binding, mut factors: FactorBatch) -> InkDeltas needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let p = "layers.$layer"
+    let boundary = layer%6 == 0
+    let pass = ink_block_attention(mut b,w,s,layer,x,blocks,prior,.None,ink_plane(store,9))?
+    let y = pass.y
+    let all = blocks.to_vec()
+    let partial = encode_ink_norm(mut b,x,d,0.000001)?
+    if boundary { all.push(partial) }
+    let input = ink_plane(store,10)
+    let logits = ink_router(mut b,w,s,layer,y,all,prior,input)?
+    let mlp = metal_vector(mut b,w,ink_key(w,"$p.mlp_sconv.weight","$p.mlp_sconv.conv.weight","$p.post_mlp_convolution.conv1d.weight"),4*d)?
+    let upstream = encode_ink_conv_dx(mut b,dy,mlp,d)?
+    let de = encode_experts_dx(mut b,w,s,layer,input,upstream,logits,banks,mut factors)?
+    b.retire(logits)
+    b.retire(upstream)
+    let db: Vec<Binding> = []
+    let messages: Vec<Binding> = []
+    let q = metal_vector(mut b,w,ink_key(w,"attn_res.mlp_queries.$layer","$p.mlp_input.query","$p.mlp_input.query"),d)?
+    let normalized = encode_ink_norm(mut b,y,d,0.000001)?
+    let mix = encode_mix(mut b,all,normalized,q,d)?
+    let dm = ink_branch_dx(mut b,w,s,layer,"mlp",mix,prior,de,mut messages)?
+    b.retire(de)
+    b.retire(mix)
+    let dn = encode_mix_dx(mut b,all,normalized,q,d,dm,mut db)?
+    b.retire(dm)
+    b.retire(normalized)
+    let da = encode_ink_norm_dx(mut b,y,dn,d,0.000001)?
+    b.retire(dn)
+    let total = metal_add(mut b,da,dy,1.0)?
+    b.retire(da)
+    let dx = total
+    if boundary {
+        let last = db.pop() ?? fail bad("Missing completed residual")
+        dx = encode_ink_norm_dx(mut b,x,last,d,0.000001)?
+        b.retire(last)
+    }
+    let taps = metal_vector(mut b,w,ink_key(w,"$p.attn_sconv.weight","$p.attn_sconv.conv.weight","$p.post_attention_convolution.conv1d.weight"),4*d)?
+    let dc = encode_ink_conv_dx(mut b,total,taps,d)?
+    if boundary { b.retire(total) }
+    let grad = encode_ink_attention_dx(mut b,w,s,layer,pass.inputs,pass.trace,dc,mut factors)?
+    b.retire(dc)
+    retire_block(mut b,pass)
+    let global = layer%6 == 5
+    let query = if layer > 0 {
+        let path = ink_key(w,"attn_res.attn_queries.${layer-1}","$p.attention_input.query","$p.attention_input.query")
+        metal_vector(mut b,w,path,if global { 3*d } else { d })?
+    } else { x }
+    let names = ["q","k","v"]
+    for i in 0..3u64 {
+        let index = if global { i } else { 0u64 }
+        let key = route_views(query,index,index+1,d)?
+        let source = if layer == 0 { x } else { encode_mix(mut b,blocks,partial,key,d)? }
+        let delta = ink_branch_dx(mut b,w,s,layer,names[i],source,prior,grad[i],mut messages)?
+        b.retire(grad[i])
+        if layer == 0 { dx = add_grad(mut b,dx,delta)? }
+        else {
+            b.retire(source)
+            let dp = encode_mix_dx(mut b,blocks,partial,key,d,delta,mut db)?
+            b.retire(delta)
+            let extra = encode_ink_norm_dx(mut b,x,dp,d,0.000001)?
+            b.retire(dp)
+            dx = add_grad(mut b,dx,extra)?
+        }
+    }
+    b.retire(partial)
+    InkDeltas { input: dx,blocks: move db,messages: move messages }
+}

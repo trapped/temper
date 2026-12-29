@@ -1,0 +1,1 @@
+{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"This test focuses on kwargs. What ends sampling?"},{"role":"assistant","reasoning_content":"The marker is `<|content_model_end_sampling|>`.","content":"The end-of-sampling token."}]}

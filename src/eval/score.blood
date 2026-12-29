@@ -1,0 +1,162 @@
+namespace grad
+
+@derive(std.Json)
+pub struct ItemScore {
+    index: u64, id: str, category: str, tokens: u64, elapsed_ms: u64 = 0, score: f32, correct: u64 = 0,
+    rank: u64 = 0, answer: str = "", reasoning_content: str = "", finish_reason: str = "",
+}
+
+@derive(std.Json)
+pub struct EvalResult {
+    model: str, device: str, records: u64 = 0, tokens: u64 = 0, elapsed_ms: u64 = 0,
+    routing: Option<RoutingMetrics> = .None,
+    candidates: u64 = 0, mean_reciprocal_rank: Option<f32> = .None,
+    score: f32 = 0.0, accuracy: f32 = 0.0, perplexity: Option<f32> = .None, items: Vec<ItemScore> = [],
+}
+
+@derive(std.Json)
+pub struct Evaluation {
+    id: str, name: str, metric: str, dataset: str, sha256: str, created: str,
+    model: str, baseline: str = "", records: u64, samples: u64,
+    adapter: str = "", seed: u64 = 42, mask_prompt: bool = true, recipe: str = "sft",
+    current_date: str = "", reasoning_effort: str = "", sampling: Option<Sampling> = .None,
+    result: Option<EvalResult> = .None, reference: Option<EvalResult> = .None,
+    improvement: Option<f32> = .None, passed: bool = true,
+}
+
+priv struct EvalRow {
+    index: u64, id: str, category: str, source: str, record: Record, expected: Option<str> = .None,
+}
+
+priv fn evaluation_rows(raw: str, metric: str, recipe: str, limit: u64) -> Vec<EvalRow> fails { Problem } {
+    let rows: Vec<EvalRow> = []
+    for line in raw.lines() {
+        let v = line.trim()
+        if v.is_empty() { continue }
+        if limit != 0 && rows.len() == limit { break }
+        let c = std.json.Cursor.new(v)
+        let i = rows.len()+1
+        let expected: Option<str> = .None
+        let record = if metric == "loss" || metric == "retrieval" {
+            parse_one(v,recipe) catch { Problem { message } => fail bad("Row $i — $message") }
+        } else {
+            // Targets are retained for the verifier but never enter the prompt.
+            let r = parse_one(v,"rlvr") catch { Problem { .. } => {
+                let sft = parse_one(v,"sft") catch { Problem { message } => fail bad("Row $i — $message") }
+                if sft.messages.is_empty() { fail bad("Expected a prompt or chat on row $i") }
+                let last = sft.messages.pop() ?? fail bad("Missing answer")
+                expected = .Some(last.content.clone())
+                move sft
+            } }
+            if (c.get_field("completion") ?? .None) is .Some(target) {
+                expected = .Some(target.as_str() ?? fail bad("Expected completion text on row $i"))
+            }
+            if metric == "exact" && expected is .None && (c.get_field("ground_truth") ?? .None) is .None &&
+               (c.get_field("expected_output") ?? .None) is .None { fail bad("Missing exact answer on row $i") }
+            move r
+        }
+        rows.push(EvalRow { index: i, id: get_text(c,"id"), category: get_text(c,"category"), source: v.clone(), record: move record, expected: move expected })
+    }
+    if rows.is_empty() { fail bad("Empty evaluation dataset") }
+    move rows
+}
+
+priv fn score_loss(session: Session, row: EvalRow, c: Sampling, limit: u64) -> ItemScore needs { Apple } fails { Problem } {
+    let length = if row.record.route is .Some(_) && session.router is .Some(v) { v.max_length } else { std.u64.MAX }
+    let seq = prepare(session.tok,row.record,length,c.thinking)?
+    if seq.ids.len() > limit { fail bad("Row ${row.index} needs ${seq.ids.len()} tokens. Evaluation never truncates an answer.") }
+    let prefix = Prefix {}
+    let unused = Updates { rng: Generator { state: 0 } }
+    let v = decoder_objective(session.weights,session.shape,seq,mut prefix,mut unused,0.0)?
+    ItemScore { index: row.index, id: row.id.clone(), category: row.category.clone(), tokens: v.tokens,
+        score: v.loss/v.tokens.to_f32(), correct: v.correct }
+}
+
+priv fn score_completion(session: Session, row: EvalRow, c: Sampling, argv: Vec<str>, timeout: u64)
+    -> ItemScore needs { Apple, std.sys.Process } fails { Problem } {
+    let seq = chat_sequence(session.tok,row.record.messages,true,c.thinking,"",row.record.context)?
+    let g = generation(session,seq.ids,c,0)?
+    let store = DecodeStorage {}
+    defer store.close()
+    while !g.done { let _ = g.next(session,mut store)? }
+    if g.stop_id is .Some(id) { g.result.ids.push(id) }
+    let result = move g.result
+    let prompt = std.json.encode(row.record.messages[row.record.messages.len()-1].content)
+    let answer = std.json.encode(result.text)
+    let reasoning = std.json.encode(result.reasoning_content)
+    let packet = "{\"record\":${row.source},\"prompt\":$prompt,\"completion\":$answer,\"reasoning_content\":$reasoning,\"token_ids\":${std.json.encode(result.ids)},\"finish_reason\":\"${result.finish_reason}\"}"
+    let score = if !argv.is_empty() { external_reward(argv,timeout,packet)? }
+        else if row.expected is .Some(wanted) { if result.text.trim() == wanted.trim() { 1.0f32 } else { 0.0f32 } }
+        else { exact_reward(packet)? }
+    ItemScore {
+        index: row.index, id: row.id.clone(), category: row.category.clone(), tokens: result.completion_tokens,
+        score, correct: if score > 0.0 { 1 } else { 0 },
+        answer: result.text.clone(), reasoning_content: result.reasoning_content.clone(), finish_reason: result.finish_reason.clone(),
+    }
+}
+
+priv fn evaluate_session(session: Session, rows: Vec<EvalRow>, plan: Evaluation, a: Args, argv: Vec<str>)
+    -> EvalResult needs { Apple, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if plan.metric == "router" { return routing_eval(session,rows,a.real("min-confidence",0.0)?)? }
+    if plan.metric == "retrieval" { return retrieval_eval(session,rows,a.uint("dimensions",session.shape.hidden)?)? }
+    let start = std.sys.Clock.now()
+    let out = EvalResult { model: session.model.id.clone(), device: device_name(session.weights.backend) }
+    let c = plan.sampling ?? sampling(a,session.tok.family)?
+    let seeds = Generator { state: c.seed }
+    let timeout = a.uint("verifier-timeout",30)?
+    let limit = std.num.min(session.shape.context,a.uint("max-length",8192)?)
+    if timeout < 1 || timeout > 600 || limit < 2 || limit > 8192 { fail bad("Invalid evaluation limit or verifier timeout") }
+    let total: f64 = 0.0
+    let denom: f64 = 0.0
+    let correct: u64 = 0
+    let loss = plan.metric == "loss"
+    for row in rows {
+        for _ in 0..plan.samples {
+            let time = std.sys.Clock.now()
+            if out.records > 0 { c.seed = seeds.next() }
+            let item = if loss { score_loss(session,row,c,limit)? } else { score_completion(session,row,c,argv,timeout)? }
+            item.elapsed_ms = elapsed(time)
+            out.records += 1
+            out.tokens += item.tokens
+            correct += item.correct
+            let count = if loss { item.tokens.to_f64() } else { 1.0f64 }
+            total += item.score.to_f64()*count*row.record.weight.to_f64()
+            denom += count*row.record.weight.to_f64()
+            if !a.has("json") && a.has("verbose") {
+                say("  ${row.index}/${rows.len()}   ${clean(row.id)}   ${plan.metric} ${fixed(item.score,5)}   ${item.tokens} tokens   ${item.elapsed_ms} ms")?
+            }
+            out.items.push(move item)
+        }
+    }
+    out.score = (total/denom).to_f32()
+    out.accuracy = correct.to_f32()/(if loss { out.tokens } else { out.records }).to_f32()
+    if loss && out.score < 88.0 { out.perplexity = .Some(out.score.exp()) }
+    out.elapsed_ms = elapsed(start)
+    move out
+}
+
+priv fn compare_scores(mut evaluation: Evaluation, result: EvalResult, base: Option<EvalResult>, a: Args) fails { Problem } {
+    let lower_better = evaluation.metric == "loss"
+    if a.has("pass-threshold") {
+        let threshold = a.real("pass-threshold",0.0)?
+        evaluation.passed = if lower_better { result.score <= threshold } else { result.score >= threshold }
+    }
+    if base is .Some(ref) {
+        let delta = if lower_better { ref.score-result.score } else { result.score-ref.score }
+        evaluation.improvement = .Some(delta)
+        if a.has("max-drop") {
+            let drop = a.real("max-drop",0.0)?
+            if drop < 0.0 { fail bad("--max-drop must be nonnegative") }
+            if delta < -drop { evaluation.passed = false }
+        }
+    } else if a.has("max-drop") { fail bad("--max-drop requires a baseline") }
+}
+
+test "evaluation never sends a reference completion to a generator" {
+    let rows = evaluation_rows(r#"{"messages":[{"role":"system","content":"a"},{"role":"user","content":"b"},{"role":"assistant","content":"answer"}]}"#,"exact","sft",0)?
+    assert rows[0].record.messages.len() == 2 && rows[0].record.messages[1].role == "user"
+    assert rows[0].expected == .Some("answer")
+    let p = evaluation_rows(r#"{"prompt":"q","completion":"target"}"#,"exact","sft",0)?
+    assert p[0].record.messages.len() == 1 && p[0].expected == .Some("target")
+    assert !(try evaluation_rows(r#"{"prompt":"q"}"#,"exact","sft",0)).is_ok()
+}

@@ -1,0 +1,56 @@
+namespace grad
+
+// 1,029 bytes straddle both the 256-byte SIMD body and the scalar tail.
+// Reverse shard order and use different prefixes as MLX-LM does.
+priv fn reference_fixture(dir: str, other: bool, flip: u64, wrong_shape: bool = false,
+                          extra: bool = false) needs { std.sys.Fs } fails { Problem } {
+    let file = TensorFile {}
+    let prefix = if other { "model.language_model." } else { "language_model.model." }
+    let shape = if wrong_shape { "[3,343]" } else { "[1029]" }
+    file.header.push("\"${prefix}layers.0.mlp.down_proj.weight\":{\"dtype\":\"U8\",\"shape\":$shape,\"data_offsets\":[0,1029]}")
+    for i in 0..1029u64 {
+        let v = (i%251).to_u8()
+        file.body.push_byte(if i == flip { v ^ 128 } else { v })
+    }
+    let out = TensorFile {}
+    out.put("${prefix}norm.weight",[3],[0.25,0.5,-1.0])
+    if extra { out.put("${prefix}extra.weight",[1],[1.0]) }
+    if !other { out.put("vision_adapter.weight",[1],[0.25]) }
+    let a = if other { "second" } else { "first" }
+    let b = if other { "first" } else { "second" }
+    atom("$dir/$a.safetensors",file.finish().view_of())?
+    atom("$dir/$b.safetensors",out.finish().view_of())?
+    atom("$dir/model.safetensors.index.json","{\"weight_map\":{\"${prefix}norm.weight\":\"$b.safetensors\",\"${prefix}layers.0.mlp.down_proj.weight\":\"$a.safetensors\"}}")?
+}
+
+test "fusion verification matches reordered text tensors and identifies a single bad byte even in the final tail" {
+    provide { std.sys.Host } {
+        let left = std.r#test.TempDir.with_prefix("grad-fusion-candidate")?
+        defer left.close() ?? ()
+        let right = std.r#test.TempDir.with_prefix("grad-fusion-reference")?
+        defer right.close() ?? ()
+        let a = left.path()
+        let b = right.path()
+        reference_fixture(a,false,1029)?
+        reference_fixture(b,true,1029)?
+        let info = Fusion { model: "test", rank: 4, alpha: 8.0, scale: 2.0, dtype: "source", adapter_sha256: "", output: "" }
+        check_fusion_reference(a,b,mut info)?
+        assert info.verified_tensors == 2 && info.verified_bytes == 1041
+        info.verified_tensors = 0
+        info.verified_bytes = 0
+        for offset in [0u64,31u64,32u64,63u64,127u64,255u64,256u64,511u64,1023u64,1024u64,1028u64] {
+            reference_fixture(b,true,offset)?
+            let found = false
+            check_fusion_reference(a,b,mut info) catch { Problem { message } => {
+                found = message.contains("layers.0.mlp.down_proj.weight byte $offset.")
+            } }
+            assert found
+        }
+        reference_fixture(b,true,1029,true)?
+        assert (try check_fusion_reference(a,b,mut info)).is_err()
+        reference_fixture(b,true,1029,false,true)?
+        assert (try check_fusion_reference(a,b,mut info)).is_err()
+        assert (try check_fusion_reference(b,a,mut info)).is_err()
+        assert info.verified_tensors == 0 && info.verified_bytes == 0
+    }
+}

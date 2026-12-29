@@ -1,0 +1,77 @@
+namespace grad
+
+priv fn merge_model(session: Session, move plan: FusionPlan, reference: str) -> Fusion needs { std.sys.Random, std.sys.Fs, Apple } fails { Problem } {
+    let FusionPlan { info, list, cfg } = move plan
+    let w = session.weights
+    let dest = info.output.clone()
+    if exists(dest) { fail bad("Refusing to overwrite $dest. Choose a new output directory.") }
+    let parent = std.path.parent(dest) ?? fail bad("Invalid output directory")
+    if !parent.is_empty() { make_dir(parent)? }
+    let stage = "$dest.${new_id("fuse")?}"
+    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot create $stage")
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    let expected = info.parameters
+    info.parameters = 0
+    info.planned = false
+    let paths = copy_checkpoint(session,stage)?
+    if !w.pack.is_empty() {
+        info.parameters = fuse_pack(w,paths)?
+        let check = load_weights(stage)?
+        defer check.close()
+        if check.tensors.len() != w.tensors.len() || tensor_payload(check) != info.output_tensor_bytes { fail bad("Incomplete fused checkpoint") }
+    } else { merge_shards(w,stage,paths,list,mut cfg,mut info)? }
+    if info.parameters != expected { fail bad("Fused parameter count differs from the fusion plan") }
+    if !reference.is_empty() { check_fusion_reference(stage,reference,mut info)? }
+    atom("$stage/grad_fusion.json",std.json.encode(info))?
+    if std.json.encode(session.retrieval) != std.json.encode(Retrieval {}) {
+        atom("$stage/grad_embedding.json",std.json.encode(session.retrieval))?
+    }
+    if session.router is .Some(v) { atom("$stage/grad_router.json",std.json.encode(v))? }
+    publish_directory(stage,dest)?
+    move info
+}
+
+pub fn fuse_cli(e: Endpoint, a: Args) needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(2,"model model-dir adapter adapter-path output save-path dtype plan verify-against")?
+    if !e.remote.is_empty() { fail bad("Run fuse beside the base checkpoint or export the remote adapter first") }
+    if a.has("model") && a.pos.len() == 2 { fail bad("Specify a single base model or run") }
+    let spec = a.opt("model",a.word(1))
+    if spec.is_empty() { fail bad("Expected grad fuse RUN -o DIR or grad fuse --model MODEL --adapter-path DIR --save-path DIR") }
+    if a.has("output") && a.has("save-path") { fail bad("The output path was supplied twice") }
+    let dest = expand_home(a.opt("output",a.opt("save-path")))
+    while dest.ends_with("/") && dest.len() > 1 { dest = dest[0..dest.len()-1].clone() }
+    if dest.is_empty() && !a.has("plan") { fail bad("Use -o DIR or --save-path DIR for the fused checkpoint") }
+    let reference = expand_home(a.opt("verify-against"))
+    if a.has("verify-against") && (reference.is_empty() || !exists(reference) || a.has("plan")) {
+        fail bad("Use --verify-against with an existing reference checkpoint when writing the fused model")
+    }
+    let opts = a.clone()
+    if a.has("adapter-path") { opts.put("adapter",a.opt("adapter-path"))? }
+    opts.put("device","cpu")?
+    let s = model_session(e.root,spec,opts,"${e.root}/scratch")?
+    defer s.close()
+    let dtype = match lower(a.opt("dtype","auto")) {
+        "auto" => "auto"
+        "source" => "source"
+        "float16" | "fp16" | "f16" => "F16"
+        "bfloat16" | "bf16" => "BF16"
+        "float32" | "fp32" | "f32" => "F32"
+        _ => fail bad("Expected --dtype auto, source, f16, bf16 or f32")
+    }
+    let plan = plan_fusion(s,dest,dtype)?
+    if !plan.info.warning.is_empty() { std.sys.Stdio.eprintln("grad  ${plan.info.warning}") }
+    let info = if a.has("plan") { move plan.info } else { merge_model(s,move plan,reference)? }
+    if a.has("json") { json_out(info)? }
+    else if info.planned {
+        say("${info.modules.len()} projections (${info.parameters} weights), ${info.effective_dtype} precision")?
+        say("${info.promoted} promoted, ${info.mlx_affine} MLX affine. Tensor storage ${tensor_size_label(info.source_tensor_bytes)} → ${tensor_size_label(info.output_tensor_bytes)}")?
+        for layout in info.affine_sources {
+            say("  ${layout.projections} source projections with Q${layout.bits}, groups of ${layout.group_size} and ${layout.scale_dtype} scales")?
+        }
+    } else {
+        say("Fused ${info.modules.len()} projections (${info.parameters} weights) into $dest")?
+        if info.verified_tensors > 0 { say("Verified ${info.verified_tensors} text tensors against the reference")? }
+    }
+}

@@ -1,0 +1,129 @@
+namespace grad
+
+// Each group stores 16 labels of 4–8 bits. Low-rate groups are split across
+// 32-lane planes. Reassemble the big-endian bit stream into two 8-label words.
+@inline(always)
+priv fn trellis_group(b: [u8], base: u64, lane: u64, rate: u64) -> (u64,u64) {
+    let at = base + lane*(if rate == 8 { 16u64 } else { 8u64 })
+    let a = le32(b,at).to_u64()
+    let v = le32(b,at+4).to_u64()
+    if rate == 4 { return (a,v) }
+    if rate == 5 {
+        let c = le16(b,base+256+lane*2).to_u64()
+        return ((a << 8) | (v >> 24), ((v&0xffffff) << 16) | c)
+    }
+    if rate == 8 {
+        let c = le32(b,at+8).to_u64()
+        let d = le32(b,at+12).to_u64()
+        return ((a << 32) | v,(c << 32) | d)
+    }
+    let c = le32(b,base+256+lane*4).to_u64()
+    if rate == 6 { return ((a << 16) | (v >> 16),((v&65535) << 32) | c) }
+    let d = le16(b,base+384+lane*2).to_u64()
+    ((a << 24) | (v >> 8),((v&255) << 48) | (c << 16) | d)
+}
+
+priv fn trellis_row(data: [u8], lut: [f32], rate: u64, base: u64, row: u64, scale: f32, mut out: [f32]) {
+    let lane = row%32
+    let tiles = out.len/576
+    let stride = 64*rate
+    let mask = (1u64 << rate)-1
+    for tile in 0..tiles {
+        let start = base + ((row/32)*tiles+tile)*9*stride
+        // Tail-biting state is the last 16 bits of this same tile.
+        let (_,last) = trellis_group(data,start+8*stride,lane,rate)
+        let state = last&65535
+        for group in 0..9u64 {
+            let (a,b) = trellis_group(data,start+group*stride,lane,rate)
+            for i in 0..16u64 {
+                let word = if i < 8 { a } else { b }
+                let bits = (word >> ((7-i%8)*rate)) & mask
+                state = ((state << rate) | bits)&65535
+                let at = tile*576+group*64+i*4
+                for j in 0..4u64 { out[at+j] = lut[4*state+j]*scale }
+            }
+        }
+    }
+}
+
+priv fn trellis_product(w: Weights, layout: CodeMatrix, lut: [f32], x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    if w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,x,false)? }
+    let data = code_data(w,layout)
+    let alpha = code_scales(w,layout)
+    let d = layout.d
+    let rows = layout.rows
+    let n = x.len/d
+    let out = zeros(rows*n)
+    let step = std.num.min(rows,1152u64)
+    let weights = zeros(step*d)
+    let buf = zeros(step*n)
+    let row: u64 = 0
+    while row < rows {
+        let m = std.num.min(step,rows-row)
+        for i in 0..m {
+            trellis_row(data,lut,layout.bits,0,row+i,half(alpha,2*(row+i))/32.0,mut weights.slice_mut(i*d,(i+1)*d))
+        }
+        multiply(w.backend,x,weights.view_of()[0..m*d],d,mut buf.slice_mut(0,m*n))?
+        for t in 0..n { for i in 0..m { out[t*rows+row+i] = buf[t*m+i] } }
+        row += m
+    }
+    move out
+}
+
+priv fn fv_expert_matrix(w: Weights, layer: u64, i: u64, down: bool, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let layout = expert_layout(w,layer,i,down)?
+    let input = rotate_pack(w,layer,if down { "dn" } else { "gu" },x,layout.d)?
+    trellis_product(w,layout,w.exp_codes,input)?
+}
+
+// Precompute the adjoint permutation. A repeated row would make the
+// reverse gather ambiguous and an out-of-range row is unsafe on Metal.
+priv fn vocab_permutation(inv: [u8]) -> std.bytes.Bytes fails { Problem } {
+    if inv.len != 200058*4 { fail bad("Invalid FV51 output vocabulary size") }
+    let ids = Vec.filled<u32>(200058,200058)
+    for i in 0..200058u64 {
+        let row = le32(inv,4*i).to_u64()
+        if row >= 200058 || ids[row] != 200058 { fail bad("Invalid FV51 output vocabulary permutation") }
+        ids[row] = i.to_u32()
+    }
+    let perm = std.bytes.Bytes.with_capacity(inv.len)
+    for id in ids { perm.push_u32_le(id) }
+    move perm
+}
+
+pub fn fv_scores(w: Weights, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d: u64 = 2304
+    let n = x.len/d
+    if w.backend is .Metal(m) && n <= 32 { return metal_fermion_head(m,w,x,false)? }
+    let sign = w.vector("head.sg",d)?
+    let q = w.vector("head.Q",81)?
+    let rotated = rotation(x,sign,q,9,false)
+    let a = nf_product(w,"head.t1","_",4,rotated,d,32768)?
+    let b = nf_product(w,"head.t2","_",3,rotated,d,65536)?
+    let c = trellis_product(w,trellis_head(w)?,w.vocab_codes,rotated)?
+    let tokens = project_rows(w,"head.t0_w",x,d,58,0)?
+    let inv = parts(w,pack_span(w,"head.inv_perm",200058*4)?)
+    let y = zeros(n*200058)
+    for j in 0..200058u64 {
+        let row = le32(inv,4*j).to_u64()
+        if row >= 200058 { fail bad("Invalid output vocabulary permutation") }
+        for t in 0..n {
+            y[t*200058+j] = if row < 32768 { a[t*32768+row] }
+                else if row < 98304 { b[t*65536+row-32768] }
+                else if row < 200000 { c[t*101696+row-98304] }
+                else { tokens[t*58+row-200000] }
+        }
+    }
+    move y
+}
+
+test "packed trellis group loads words in stream order across rate planes" {
+    let bytes: Vec<u8> = Vec.filled(512,0)
+    bytes[0] = 4; bytes[1] = 3; bytes[2] = 2; bytes[3] = 1
+    bytes[4] = 8; bytes[5] = 7; bytes[6] = 6; bytes[7] = 5
+    bytes[256] = 10; bytes[257] = 9
+    let (a,b) = trellis_group(bytes,0,0,5)
+    assert a == 0x0102030405 && b == 0x060708090a
+    let (c,d) = trellis_group(bytes,0,0,4)
+    assert c == 0x01020304 && d == 0x05060708
+}

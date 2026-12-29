@@ -1,0 +1,243 @@
+namespace grad
+
+pub struct Args {
+    pos: Vec<str> = [], names: Vec<str> = [], values: Map<str,str> = Map.new(),
+}
+
+pub fn Args.has(a: Args, key: str) -> bool { a.values.contains(key) }
+pub fn Args.opt(a: Args, key: str, fallback: str = "") -> str { (a.values.get(key) ?? fallback).clone() }
+pub fn Args.word(a: Args, i: u64, fallback: str = "") -> str { (a.pos.get(i) ?? fallback).clone() }
+
+pub fn Args.required(a: Args, i: u64, label: str) -> str fails { Problem } {
+    let v = a.word(i)
+    if v.is_empty() { fail bad("Expected $label. See grad --help.") }
+    move v
+}
+
+pub fn Args.uint(a: Args, key: str, fallback: u64 = 0) -> u64 fails { Problem } {
+    if !a.has(key) { return fallback }
+    std.num.parse_u64(a.opt(key)) ?? fail bad("--$key needs a nonnegative integer")
+}
+
+pub fn Args.real(a: Args, key: str, fallback: f32) -> f32 fails { Problem } {
+    if !a.has(key) { return fallback }
+    let val = std.num.parse_f64(a.opt(key)) ?? fail bad("--$key needs a number")
+    if !val.to_f32().is_finite() { fail bad("--$key needs a finite number") }
+    val.to_f32()
+}
+
+pub fn Args.accept(a: Args, count: u64, keys: str) fails { Problem } {
+    if a.pos.len() > count { fail bad("Unexpected argument ${a.pos[count]}") }
+    let valid = std.text.split_whitespace("$keys json plain no-color help home remote")
+    for key in a.names {
+        if !valid.contains(key) { fail bad("Unknown option --$key. See grad ${a.word(0)} --help.") }
+    }
+}
+
+priv fn option_name(raw: str) -> str {
+    let key = std.text.replace(raw,"_","-")
+    match key {
+        "models" => "candidates"
+        "config" => "file"
+        "data" => "dataset"
+        "steps-per-eval" => "eval-every"
+        "steps-per-report" => "report-every"
+        "grad-accumulation-steps" | "gradient-accumulation-steps" => "accumulation"
+        "verifier-command" | "verifier-cmd" => "verifier"
+        "kl-coef" => "grpo-beta"
+        "num-generations" => "group-size"
+        "dry-run" => "plan"
+        "direct" => "local"
+        "engine" => "device"
+        "lr" => "learning-rate"
+        "temp" => "temperature"
+        "pooling" => "pool"
+        "adapter-rank" | "lora-rank" => "rank"
+        "alpha" => "lora-alpha"
+        "scale" => "lora-scale"
+        "layers" => "num-layers"
+        "grad-checkpointing" | "gradient-checkpointing" => "grad-checkpoint"
+        "dropout" => "lora-dropout"
+        "clip" => "max-grad-norm"
+        "decay" => "weight-decay"
+        "eval-fraction" => "eval-split"
+        "eval-steps" => "eval-every"
+        "save-steps" => "save-every"
+        "max-seq-length" | "seq-length" => "max-length"
+        "lr-scheduler-type" => "schedule"
+        "base-url" => "remote"
+        _ => move key
+    }
+}
+
+priv fn flag(key: str) -> bool {
+    match key {
+        "version" | "help" | "preflight" | "gradients" | "metal-profile" | "wait" | "detach" | "plain" | "json" | "plan" | "no-color" | "no-tui" |
+        "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "stop" | "raw" |
+        "metrics" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
+        _ => false
+    }
+}
+
+pub fn Args.put(mut a: Args, key: str, value: str) fails { Problem } {
+    let name = option_name(key)
+    if a.has(name) { fail bad("Duplicate option --$name") }
+    if name.is_empty() || value.is_empty() { fail bad("Expected a value for --$name") }
+    a.names.push(name.clone())
+    a.values.insert(move name,value.clone())
+}
+
+pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
+    let a = Args {}
+    let i: u64 = 0
+    let positional = false
+    while i < argv.len() {
+        let word = argv[i]
+        i += 1
+        if !positional && word == "--" { positional = true; continue }
+        if positional || !word.starts_with("-") || word == "-" { a.pos.push(word.clone()); continue }
+        let raw = match word {
+            "-h" => "help"
+            "-V" => "version"
+            "-f" => "file"
+            "-o" => "output"
+            "-m" => "model"
+            "-d" => "dataset"
+            _ => {
+                if !word.starts_with("--") { fail bad("Unknown option $word") }
+                word[2..].clone()
+            }
+        }
+        if raw == "no-thinking" { a.put("thinking","off")?; continue }
+        if raw.contains("=") {
+            let pair = std.text.split_once(raw,"=") ?? fail bad("Invalid option")
+            if flag(pair.before) { fail bad("Flag --${pair.before} takes no value") }
+            a.put(pair.before,pair.after)?
+        } else if a.word(0) == "chat" && raw == "resume" && (i == argv.len() || argv[i].starts_with("-")) {
+            a.put("resume","latest")?
+        } else if flag(option_name(raw)) {
+            a.put(raw,"true")?
+        } else {
+            if i >= argv.len() || argv[i].starts_with("--") { fail bad("Missing value after $word") }
+            a.put(raw,argv[i])?
+            i += 1
+        }
+    }
+    if a.has("json") && a.has("progress-jsonl") { fail bad("Choose --json or --progress-jsonl") }
+    if a.has("detach") && (a.has("wait") || a.has("progress-jsonl")) { fail bad("--detach conflicts with --wait and --progress-jsonl") }
+    if a.has("local") && (a.has("remote") || a.opt("compute") == "remote") || a.has("remote") && a.opt("compute") == "local" { fail bad("Choose --local or --remote URL") }
+    move a
+}
+
+pub const ROUTER_KEYS: str = "rubric candidates fallback max-quality-drop score-range pricing"
+pub const TRAIN_KEYS: str = "model dataset name project recipe device epochs iters accumulation val-batches report-every adapter-path warmup-init min-lr schedule-steps batch-size max-steps max-length learning-rate warmup-steps schedule rank lora-alpha lora-scale lora-dropout num-layers target-modules grad-checkpoint beta seed weight-decay max-grad-norm eval-split eval-every save-every cache-mib thinking reasoning-effort current-date mask-prompt no-mask-prompt lora dense model-dir eval-dataset adapter-from verifier verifier-args verifier-timeout group-size rollout-batch-size max-new-tokens temperature clip-epsilon grpo-beta kl-ref policy-steps pool query-prefix doc-prefix matryoshka-dims $ROUTER_KEYS"
+
+pub fn on_off(value: str) -> bool fails { Problem } {
+    match lower(value) {
+        "on" | "true" | "1" | "yes" => true
+        "off" | "false" | "0" | "no" => false
+        _ => fail bad("Expected on or off")
+    }
+}
+
+priv fn text_config(a: Args) -> Config fails { Problem } {
+    let recipe = a.opt("recipe","sft")
+    if recipe == "decision-model" { recipe = "decision" }
+    let c = Config {}
+    c.name = a.opt("name",c.name)
+    c.model = lookup(a.opt("model",c.model))?.id.clone()
+    c.dataset = a.opt("dataset",a.word(1))
+    c.project = a.opt("project",c.project)
+    c.recipe = move recipe
+    c.max_length = a.uint("max-length",c.max_length)?
+    if a.has("mask-prompt") && a.has("no-mask-prompt") { fail bad("Conflicting prompt mask options") }
+    c.mask_prompt = !a.has("no-mask-prompt")
+    c.current_date = a.opt("current-date")
+    c.reasoning_effort = lower(a.opt("reasoning-effort"))
+    c.thinking = if a.has("thinking") { on_off(a.opt("thinking"))? } else { default_thinking(lookup(c.model)?.family) }
+    move c
+}
+
+pub fn training_config(a: Args) -> Config fails { Problem } {
+    if a.has("dense") && (a.has("rank") || a.has("lora")) { fail bad("Choose --dense or --lora") }
+    if a.has("dense") && (a.has("lora-alpha") || a.has("lora-scale")) { fail bad("LoRA scaling requires --lora") }
+    if a.has("rank") && a.uint("rank")? == 0 { fail bad("Use a positive rank or --dense") }
+    let c = text_config(a)?
+    c.device = lower(a.opt("device",c.device))
+    c.epochs = a.uint("epochs",c.epochs)?
+    if a.has("iters") && (a.has("epochs") || a.uint("iters")? == 0) { fail bad("Specify positive --iters or --epochs") }
+    c.iters = a.uint("iters")?
+    c.accumulation = a.uint("accumulation",c.accumulation)?
+    c.val_batches = a.uint("val-batches",c.val_batches)?
+    c.report_every = a.uint("report-every",c.report_every)?
+    c.warmup_init = a.real("warmup-init",c.warmup_init)?
+    c.min_lr = a.real("min-lr",c.min_lr)?
+    c.schedule_steps = a.uint("schedule-steps",c.schedule_steps)?
+    c.batch_size = a.uint("batch-size",c.batch_size)?
+    c.max_steps = a.uint("max-steps",c.max_steps)?
+    c.learning_rate = a.real("learning-rate",c.learning_rate)?
+    c.warmup_steps = a.uint("warmup-steps",c.warmup_steps)?
+    c.schedule = a.opt("schedule",c.schedule)
+    c.rank = if a.has("dense") { 0u64 } else { a.uint("rank",c.rank)? }
+    c.num_layers = a.uint("num-layers",c.num_layers)?
+    c.target_modules = a.opt("target-modules",c.target_modules)
+    if a.has("lora-alpha") && a.has("lora-scale") { fail bad("Use --lora-alpha or --lora-scale, which equals alpha / rank") }
+    c.alpha = if a.has("lora-scale") { a.real("lora-scale",1.0)?*c.rank.to_f32() } else { a.real("lora-alpha",c.alpha)? }
+    c.dropout = a.real("lora-dropout",c.dropout)?
+    c.router = routing_options(a)?
+    if c.recipe == "embedding" {
+        c.retrieval.pool = lower(a.opt("pool","mean"))
+        if c.retrieval.pool == "last-token" { c.retrieval.pool = "last" }
+        c.retrieval.temperature = a.real("temperature",0.05)?
+        c.retrieval.query_prefix = a.opt("query-prefix")
+        c.retrieval.doc_prefix = a.opt("doc-prefix")
+        if a.has("matryoshka-dims") {
+            for n in std.text.split(a.opt("matryoshka-dims"),",") {
+                c.retrieval.dimensions.push(std.num.parse_u64(n.trim()) ?? fail bad("Expected comma-separated integer dimensions"))
+            }
+        }
+    } else {
+        for key in ["pool","query-prefix","doc-prefix","matryoshka-dims"] {
+            if a.has(key) { fail bad("--$key requires --recipe embedding") }
+        }
+    }
+    if reinforcement(c.recipe) {
+        c.policy.verifier = verifier_argv(a)?
+        c.policy.group_size = a.uint("group-size",c.policy.group_size)?
+        c.policy.rollout_batch_size = a.uint("rollout-batch-size",4)?
+        c.policy.timeout = a.uint("verifier-timeout",c.policy.timeout)?
+        c.policy.max_new_tokens = a.uint("max-new-tokens",c.policy.max_new_tokens)?
+        c.policy.temperature = a.real("temperature",c.policy.temperature)?
+        c.policy.epsilon = a.real("clip-epsilon",c.policy.epsilon)?
+        c.policy.kl = a.real("grpo-beta",a.real("beta",c.policy.kl)?)?
+        c.policy.kl_ref = lower(a.opt("kl-ref",c.policy.kl_ref))
+        c.policy.updates = a.uint("policy-steps",c.policy.updates)?
+    } else {
+        for key in ["verifier","verifier-args","verifier-timeout","group-size","rollout-batch-size","max-new-tokens","temperature","clip-epsilon","grpo-beta","kl-ref","policy-steps"] {
+            if key == "temperature" && c.recipe == "embedding" { continue }
+            if a.has(key) { fail bad("--$key requires --recipe grpo or rlvr") }
+        }
+        c.beta = a.real("beta",c.beta)?
+    }
+    c.seed = a.uint("seed",c.seed)?
+    c.decay = a.real("weight-decay",c.decay)?
+    c.clip = a.real("max-grad-norm",c.clip)?
+    c.eval_split = a.real("eval-split",c.eval_split)?
+    c.eval_every = a.uint("eval-every",c.eval_every)?
+    c.save_every = a.uint("save-every",c.save_every)?
+    c.cache_mib = a.uint("cache-mib",c.cache_mib)?
+    validate_config(c)?
+    move c
+}
+
+test "parse training file and flags without accepting ignored parameters" {
+    let cfg = training_file("dataset: {name: test}\nname: news\nadapter: {kind: lora, rank: 5}\nlr: 2e-5\nthinking: off")?
+    let c = training_config(cfg)?
+    assert c.name == "news" && c.rank == 5 && c.dataset == "test" && !c.thinking
+    assert c.learning_rate == 0.00002
+    assert !(try training_file("learng_rate: 3")).is_ok()
+    let opts = parse_args(["train","my.jsonl","--device=mlx","--adapter-rank","3","--wait"])?
+    let other = training_config(opts)?
+    assert other.rank == 3 && other.device == "mlx" && other.dataset == "my.jsonl"
+    assert !(try parse_args(["train","--local","--remote","http://localhost:8000"])).is_ok()
+}

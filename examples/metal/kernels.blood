@@ -1,0 +1,130 @@
+namespace kernels
+
+// The same functions type-check as ordinary Blood and as Metal inputs.
+pub fn map_axpy(x: [f32], y: [f32], scale: [f32], index: u32) -> f32 {
+    x[index] * scale[0] + y[index]
+}
+
+pub fn grid_outer(x: [f32], y: [f32], col: u32, row: u32) -> f32 {
+    x[col] * y[row]
+}
+
+pub fn reduce_product(x: [f32], w: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let i = lane
+    let acc: f32 = 0.0
+    while i < width {
+        acc += x[sample*width+i] * w[row*width+i]
+        i += 32
+    }
+    return acc
+}
+
+// A matrix decoder defines the right-hand operand. The compiler provides
+// the dense left-hand input named "lhs" and contracts over k in SIMD tiles.
+pub fn matmul_dense(w: [f32], dims: [u32], k: u32, row: u32) -> f32 {
+    w[row*dims[0]+k]
+}
+
+// For contiguous blocks, the decoder can return four coefficients at once.
+pub fn matmul_quad(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = row*dims[0]+k
+    [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+// Opt into a wider 64 × 64 tile for long four-coefficient products.
+pub fn matmul_wide_quad(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    matmul_quad(w,dims,k,row)
+}
+
+// Reduce four samples with the same weights in one threadgroup.
+// Each y coordinate represents a group of four inputs.
+pub fn reduce_four(x: [f32], w: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let width = dims[0]
+    let i = lane
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let c: f32 = 0.0
+    let d: f32 = 0.0
+    while i < width {
+        let v = w[row*width+i]
+        let index = 4*sample*width+i
+        a += v*x[index]
+        b += v*x[index+width]
+        c += v*x[index+2*width]
+        d += v*x[index+3*width]
+        i += 32
+    }
+    return [a,b,c,d]
+}
+
+// The first maximum's position within each contiguous row.
+pub fn reduce_argmax(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let count = dims[0]
+    let base = (sample*dims[1]+row)*count
+    let best = simd_argmax(x,base,count,lane)
+    if lane == 0 { return as_float(best) }
+    0.0
+}
+
+// Every group has its own right-hand matrix and any number of samples.
+// The host and compiler consume the prefix offsets in groups.
+pub fn matmul_grouped_dense(w: [f32], dims: [u32], groups: [u32], group: u32, k: u32, row: u32) -> f32 {
+    w[(group*dims[1]+row)*dims[0]+k]
+}
+
+// For small groups, tile 16 samples against 32 columns at a time.
+pub fn matmul_grouped_compact_quad(w: [f32], dims: [u32], groups: [u32], group: u32, k: u32, row: u32) -> [f32;4] {
+    let i = (group*dims[1]+row)*dims[0]+k
+    [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+pub fn matmul_transposed_grouped_compact_quad(w: [f32], dims: [u32], groups: [u32], group: u32, k: u32, row: u32) -> [f32;4] {
+    let i = (group*dims[0]+k)*dims[1]+row
+    [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+// The eight adjacent values share one word in a packed 4-bit matrix.
+priv fn read_eight(w: [f32], i: u32) -> [f32;8] {
+    [w[i],w[i+1],w[i+2],w[i+3],w[i+4],w[i+5],w[i+6],w[i+7]]
+}
+
+pub fn matmul_wide_eight(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;8] {
+    read_eight(w,row*dims[0]+k)
+}
+
+pub fn matmul_transposed_wide_eight(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;8] {
+    read_eight(w,k*dims[1]+row)
+}
+
+pub fn matmul_128x64_eight(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;8] {
+    read_eight(w,row*dims[0]+k)
+}
+
+pub fn matmul_transposed_128x64_eight(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;8] {
+    read_eight(w,k*dims[1]+row)
+}
+
+// Dot products between 32-element rows. Each x coordinate selects
+// four adjacent weight rows. Each lane handles one coefficient.
+pub fn reduce_4x1_dot(x: [f32], w: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let v = x[sample*32+lane]
+    let at = row*128+lane
+    [v*w[at],v*w[at+32],v*w[at+64],v*w[at+96]]
+}
+
+// This variant also selects four sample rows. The compiler lays
+// out the sixteen reductions as four contiguous rows in the result.
+pub fn reduce_4x4_dot(x: [f32], w: [f32], row: u32, sample: u32, lane: u32) -> [f32;16] {
+    let i = sample*128+lane
+    let j = row*128+lane
+    let a = x[i]
+    let b = x[i+32]
+    let c = x[i+64]
+    let d = x[i+96]
+    let p = w[j]
+    let q = w[j+32]
+    let r = w[j+64]
+    let s = w[j+96]
+    [a*p,b*p,c*p,d*p, a*q,b*q,c*q,d*q, a*r,b*r,c*r,d*r, a*s,b*s,c*s,d*s]
+}

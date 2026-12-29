@@ -1,0 +1,269 @@
+namespace grad
+
+priv fn ink_attention_fixture(s: Shape, layer: u64, mut rng: Generator) -> Weights fails { Problem } {
+    let d = s.hidden
+    let q = s.hd*s.heads
+    let k = s.hd*s.kv
+    let f = TensorFile {}
+    let p = "layers.$layer.attn"
+    let names = ["wq_du","wk_dv","wv_dv","wr_du","attn_sink_proj","gate_attn"]
+    let rows = [q,k,k,16*s.heads,s.heads,q]
+    for j in 0..6u64 { random_matrix(mut f,mut rng,"$p.${names[j]}",rows[j],d) }
+    random_matrix(mut f,mut rng,"$p.wo_ud",d,q)
+    f.put("$p.q_l2_clip.scale",[s.heads,s.hd],rng.init(q,10.0))
+    f.put("$p.rel_l2_clip.scale",[s.heads,16],rng.init(16*s.heads,12.0))
+    f.put("$p.rel_logits_proj.proj",[16,1024],rng.init(16*1024,0.12))
+    for which in ["k","v"] {
+        let base = "$p.${which}_sconv"
+        if layer%6 == 5 {
+            f.put("$base.static_w",[4,k],rng.init(4*k,0.24))
+            f.put("$base.weight_proj",[4*s.kv,d],rng.init(4*s.kv*d,0.1))
+        } else { f.put("$base.weight",[k,4],rng.init(4*k,0.2)) }
+    }
+    let w = Weights.empty()
+    errdefer w.close()
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+test "Inkling local and global attention run in one submission with relative bias, sinks, clipping and dropout" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "inkling"
+        s.hd = 128
+        let n: u64 = 33
+        let rng = Generator { state: 1986 }
+        let m = open_metal()?
+        defer close_metal(m)
+        for layer in [2u64,5u64] {
+            s.layers = layer+1
+            let w = ink_attention_fixture(s,layer,mut rng)?
+            defer w.close()
+            w.tuning = build_tuning(s,Config { rank: 6,alpha: 5.0,num_layers: 1,dropout: 0.125 })?
+            for j in 0..w.tuning.params.len() { w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05) }
+            w.tuning.training = true
+            w.tuning.seed = 6116
+            let qin = rng.init(n*s.hidden,1.3)
+            let kin = rng.init(n*s.hidden,0.7)
+            let vin = rng.init(n*s.hidden,0.7)
+            let state = LayerState {}
+            let ref = ink_attention(w,s,layer,qin,kin,vin,0,mut state)?
+            clear_stats(.Metal(m))
+            let batch = begin_metal(m)?
+            defer batch.close()
+            let q = batch.upload(qin)?
+            let k = batch.upload(kin)?
+            let v = batch.upload(vin)?
+            let result = encode_ink_attention(mut batch,w,s,layer,q,k,v,false)?
+            batch.finish()?
+            let actual = read_result(batch,result.result)?
+            assert load_stats(m)[0] == 1 && load_stats(m)[5] == n*s.hidden*4
+            let err = max_difference(ref,actual)
+            if err >= 0.00001 { fail bad("Attention error $err in layer $layer") }
+        }
+    }
+}
+
+test "relative attention drops distant bias after 1024 positions and retains the global keys" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.heads = 2
+        s.kv = 1
+        s.hd = 128
+        let n: u64 = 1026
+        let m = open_metal()?
+        defer close_metal(m)
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let q = batch.upload(zeros(2*128*n))?
+        let k = batch.upload(zeros(n*128))?
+        let values = zeros(n*128)
+        for i in 0..128u64 { values[i] = 4.0 }
+        let v = batch.upload(values)?
+        let rel = batch.upload(Vec.filled<f32>(2*n*16,1.0))?
+        let bank = batch.upload(Vec.filled<f32>(16*1024,0.125))?
+        let sink = batch.upload(Vec.filled<f32>(n*2,2.0))?
+        let local = ink_context(mut batch,s,q,k,v,rel,bank,sink,false)?
+        let global = ink_context(mut batch,s,q,k,v,rel,bank,sink,true)?
+        batch.finish()?
+        let window = read_result(batch,local)?
+        let full = read_result(batch,global)?
+        for h in 0..2u64 {
+            let at = 1024*256+h*128
+            assert (window[at-256]-4.0/1025.0).abs() < 0.0000001
+            assert window[at] == 0.0 && window[at+256] == 0.0
+            assert (full[at]-4.0/(1.0+1025.0*2.0f32.exp())).abs() < 0.0000001
+            assert (full[at+256]-4.0/(2.0+1025.0*2.0f32.exp())).abs() < 0.0000001
+        }
+    }
+}
+
+test "completed residuals and all four previous-pass controllers match CPU replay" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let d: u64 = 128
+        let n: u64 = 27
+        let layer: u64 = 14
+        let rng = Generator { state: 1986 }
+        let f = TensorFile {}
+        let branches = ["q","k","v","mlp"]
+        let w = Weights.empty()
+        defer w.close()
+        for key in branches {
+            let (down,forget,gain) = controller_keys(w,layer,key)
+            f.put(down,[64,2*d],rng.init(64*2*d,0.12))
+            f.put(forget,[d,64],rng.init(d*64,0.25))
+            f.put(gain,[d,64],rng.init(d*64,0.25))
+        }
+        w.add(std.ReadMap.from_bytes(f.finish()))?
+        let m = open_metal()?
+        defer close_metal(m)
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let x = rng.init(n*d,0.8)
+        let prior = PriorPass { complete: [rng.init(n*d,0.7)], partial: rng.init(n*d,1.2) }
+        let queries = rng.init(48*d,0.6)
+        let old = InkPrior { complete: batch.upload(prior.complete[0])?,partial: batch.upload(prior.partial)?,queries: batch.upload(queries)? }
+        let blocks: Vec<Vec<f32>> = []
+        let bindings: Vec<Binding> = []
+        let answers: Vec<Vec<f32>> = []
+        let views: Vec<Binding> = []
+        let messages: Vec<Binding> = []
+        let grad = InkGrad { x: zeros(n*d),complete: [zeros(n*d)],partial: zeros(n*d) }
+        let db: Vec<Vec<f32>> = []
+        let previous: Vec<Binding> = []
+        let input = batch.upload(x)?
+        for key in branches {
+            let block = rng.init(n*d,0.4)
+            let query = rng.init(d,0.9)
+            bindings.push(batch.upload(block)?)
+            blocks.push(move block)
+            let q = batch.upload(query)?
+            let mix = encode_mix(mut batch,bindings,input,q,d)?
+            views.push(encode_controller(mut batch,w,layer,key,mix,old,d)?)
+            answers.push(controller(w,layer,key,mix_states(blocks,x,query,d),prior,queries,d)?)
+            let upstream = rng.init(n*d,0.07)
+            let dy = batch.upload(upstream)?
+            let trace = controller_pass(mut batch,w,layer,key,mix,old,d)?
+            let state_dx = controller_dx(mut batch,w,layer,key,mix,trace,old,d,dy,mut messages)?
+            let reference = controller_grad(w,layer,key,mix_states(blocks,x,query,d),prior,queries,d,upstream,mut grad)?
+            db.push(zeros(n*d))
+            let dp = mix_grad(blocks,x,query,d,reference,mut db)
+            let delta = encode_mix_dx(mut batch,bindings,input,q,d,state_dx,mut previous)?
+            answers.push(move dp)
+            views.push(delta)
+            batch.retire(mix)
+        }
+        batch.finish()?
+        assert load_stats(m)[0] == 1
+        assert previous.len() == 4 && messages.len() == 2
+        for i in 0..4u64 { assert max_difference(db[i],read_result(batch,previous[i])?) < 0.000005 }
+        assert max_difference(grad.complete[0],read_result(batch,messages[0])?) < 0.000005
+        assert max_difference(grad.partial,read_result(batch,messages[1])?) < 0.000005
+        for i in 0..8u64 {
+            let error = max_difference(answers[i],read_result(batch,views[i])?)
+            if error >= 0.000005 { fail bad("Message controller ${branches[i/2]} error $error") }
+        }
+    }
+}
+
+test "one command replays Inkling attention and differentiates all QKV inputs, convolution taps and adapter factors" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "inkling"
+        s.hd = 128
+        let n: u64 = 29
+        let rng = Generator { state: 1786 }
+        let m = open_metal()?
+        defer close_metal(m)
+        for layer in [2u64,5u64] {
+            s.layers = layer+1
+            let w = ink_attention_fixture(s,layer,mut rng)?
+            defer w.close()
+            let targets = "q,k,v,o,self_attn.gate_proj"
+            w.tuning = build_tuning(s,Config { rank: 6,alpha: 5.0,num_layers: 1,dropout: 0.125,target_modules: targets })?
+            assert w.tuning.params.len() == 5
+            for j in 0..w.tuning.params.len() { w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05) }
+            w.tuning.training = true
+            w.tuning.seed = 6116
+            let x: Vec<Vec<f32>> = [rng.init(n*s.hidden,1.3),rng.init(n*s.hidden,0.7),rng.init(n*s.hidden,0.7)]
+            let dy = rng.init(n*s.hidden,0.1)
+            let trace = InkTrace { record: true }
+            let state = LayerState {}
+            let _ = ink_attention_forward(w,s,layer,x[0],x[1],x[2],0,mut state,mut trace)?
+            let ref = updates(w.tuning,887)
+            let grad = ink_attention_grad(w,s,layer,x,trace,dy,mut ref)?
+            clear_stats(.Metal(m))
+            let batch = begin_metal(m)?
+            defer batch.close()
+            let q = batch.upload(x[0])?
+            let k = batch.upload(x[1])?
+            let v = batch.upload(x[2])?
+            let upstream = batch.upload(dy)?
+            let t = encode_ink_attention(mut batch,w,s,layer,q,k,v,false)?
+            let factors = FactorBatch {}
+            let actual = encode_ink_attention_dx(mut batch,w,s,layer,[q,k,v],t,upstream,mut factors)?
+            batch.finish()?
+            assert factors.indices.len() == 5
+            let u = updates(w.tuning,887)
+            finish_factors(batch,w,factors,mut u)?
+            for i in 0..3u64 {
+                let err = max_difference(grad[i],read_result(batch,actual[i])?)
+                if err >= 0.00001 { fail bad("Attention dX error $err in branch $i layer $layer") }
+            }
+            for i in 0..5u64 {
+                let a = max_difference(ref.states[i].a.grad,u.states[i].a.grad)
+                let c = max_difference(ref.states[i].b.grad,u.states[i].b.grad)
+                if a >= 0.00001 || c >= 0.00001 { fail bad("Attention dA $a dB $c in factor $i layer $layer") }
+                assert dot(ref.states[i].a.grad,ref.states[i].a.grad) > 0.000001
+                assert dot(ref.states[i].b.grad,ref.states[i].b.grad) > 0.000001
+            }
+            assert load_stats(m)[0] == 1 && load_stats(m)[7] == 0
+        }
+    }
+}
+
+test "repeated loop edges add into disjoint resident planes across serial submissions" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let count: u64 = 43
+        let width: u64 = 2304
+        let bytes = 4*width
+        let offset = (11+count*2-1)*bytes
+        let buffer = tape_buffer(m,offset+48*bytes)? ?? fail bad("Missing Metal checkpoint buffer")
+        let store = InkStorage { buffer,plane: bytes,queries: Binding { buffer,offset,bytes: 48*bytes } }
+        let sums = InkSums { seen: Vec.filled(count,false),spare: ink_plane(store,1) }
+        let expected: Vec<Vec<f32>> = []
+        let rng = Generator { state: 661 }
+        for i in 0..count {
+            sums.adj.push(ink_plane(store,10+count+i))
+            expected.push(zeros(width))
+        }
+        for pass in 0..3u64 {
+            let b = begin_metal(m)?
+            defer b.close()
+            for j in 0..count {
+                let i = (j*17+pass)%count
+                let v = rng.init(width,0.2)
+                let g = b.upload(v)?
+                add_edge(mut b,mut sums,i,g)?
+                residual(mut expected[i],v)
+                if i%6 == 0 {
+                    add_edge(mut b,mut sums,5,g)?
+                    residual(mut expected[5],v)
+                }
+            }
+            b.finish()?
+            for i in 0..count {
+                assert sums.seen[i] && sums.spare.offset != sums.adj[i].offset
+                assert max_difference(read_result(b,sums.adj[i])?,expected[i]) == 0.0
+            }
+        }
+        assert load_stats(m)[0] == 3 && load_stats(m)[7] == 0
+    }
+}

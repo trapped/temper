@@ -1,0 +1,172 @@
+namespace grad
+
+// Replay one checkpoint and consume its trace in the same serial encoder.
+// The caller retains only the decoder input, dX and the LoRA factor gradients.
+priv struct FactorBatch { indices: Vec<u64> = [], grads: Vec<Pullback> = [] }
+
+priv fn muse_grad_fits(w: Weights, s: Shape, n: u64) -> bool {
+    if !muse_eligible(s) || n == 0 || !w.tuning.enabled || w.tuning.params.is_empty() { return false }
+    let r = w.tuning.params[0].rank
+    if r == 0 { return false }
+    let d = s.hidden
+    let q = s.heads*s.hd
+    let k = s.kv*s.hd
+    let h = s.inter
+    // Reserve room for replay, adjoints, projection scratch, dropped
+    // activations and two sets of factor uploads.
+    let per = 20*d+15*q+10*k+8*h+256+24*r
+    if w.tuning.training && w.tuning.params[0].dropout > 0.0 { per += 6*d+q+h }
+    let factors = (8*d+3*q+2*k+3*h)*r
+    let widest = std.num.max(3*q,std.num.max(h,d))
+    n*widest*4 <= ARENA_BYTES && 4*(n*per+3*factors)+1048576 <= activation_budget(w)
+}
+
+priv fn encode_muse_pull(mut b: MetalBatch, w: Weights, key: str, x: Binding, g: Binding,
+                         d: u64, out: u64, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let m = matrix(w,"$key.weight",d)?
+    let base = encode_matrix(mut b,w,m,g,0,out,true)?
+    projection_correction_dx(mut b,w,key,x,g,d,out,base,mut factors)?
+}
+
+priv fn projection_correction_dx(mut b: MetalBatch, w: Weights, key: str, x: Binding, g: Binding,
+                                  d: u64, out: u64, base: Binding, mut factors: FactorBatch)
+    -> Binding needs { Apple } fails { Problem } {
+    if !w.tuning.enabled { return base }
+    let i = w.tuning.index.get(key) ?? return base
+    let l = w.tuning.params[i]
+    if l.input != d || l.output != out { fail bad("Adapter pullback shape mismatch for $key") }
+    let input = x
+    let seed = mask_seed(w.tuning,i,0)
+    let drop = w.tuning.training && l.dropout > 0.0
+    if drop {
+        input = encode_dropout(mut b,l,x,seed)?
+    }
+    let adj = encode_reverse(mut b,l,input,g,i,drop)?
+    let dx = if drop { encode_dropout(mut b,l,adj.dx,seed,.Some(base))? }
+        else { metal_add(mut b,base,adj.dx,l.gain())? }
+    b.retire(base)
+    b.retire(adj.dx)
+    factors.indices.push(i)
+    factors.grads.push(move adj)
+    dx
+}
+
+priv fn encode_centered_dx(mut b: MetalBatch, w: Weights, name: str, x: Binding, dy: Binding,
+                           width: u64, eps: f32, skip: Option<Binding>, destination: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    let n = x.bytes/(4*width)
+    let add = skip ?? x
+    if n*width*4 != x.bytes || x.bytes != dy.bytes || x.bytes != add.bytes { fail bad("Invalid RMS gradient extent") }
+    let scale = metal_vector(mut b,w,name,width)?
+    let dims: [u32;3] = [width.to_u32(),eps.to_bits(),if skip is .Some(_) { 1 } else { 0 }]
+    let stats = dispatch_fields(mut b,b.m.norm_stats,[x,dy,scale],dims,2,n,1,2)?
+    let dx = dispatch_fields(mut b,b.m.centered_dx,[x,dy,scale,stats,add],dims,n*width,1,1,6,false,destination)?
+    b.retire(stats)
+    dx
+}
+
+priv fn paired_grad(mut b: MetalBatch, pipeline: Obj, x: Binding, y: Binding, dy: Binding)
+    -> (Binding,Binding) needs { Apple } fails { Problem } {
+    let n = x.bytes/4
+    if x.bytes != y.bytes || x.bytes != dy.bytes || n*2 > 0xffffffffu64 { fail bad("Invalid gated gradient") }
+    if n*8 > ARENA_BYTES {
+        let first = dispatch_fields(mut b,pipeline,[x,y,dy],[n.to_u32(),0],n,1,1,4,false)?
+        let last = dispatch_fields(mut b,pipeline,[x,y,dy],[n.to_u32(),1],n,1,1,4,false)?
+        return (first,last)
+    }
+    let result = dispatch_fields(mut b,pipeline,[x,y,dy],[n.to_u32(),0],n*2,1,1,4,false)?
+    (Binding { buffer: result.buffer, offset: result.offset, bytes: x.bytes },
+     Binding { buffer: result.buffer, offset: result.offset+x.bytes, bytes: x.bytes })
+}
+
+priv fn add_grad(mut b: MetalBatch, a: Binding, delta: Binding) -> Binding needs { Apple } fails { Problem } {
+    let v = metal_add(mut b,a,delta,1.0)?
+    b.retire(a)
+    b.retire(delta)
+    v
+}
+
+priv fn muse_attention_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, t: MusePass, angles: Binding,
+                          g: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.$layer.self_attn"
+    let d = s.hidden
+    let n = g.bytes/(4*d)
+    let qd = s.heads*128
+    let kd = s.kv*128
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let window = if sliding { s.window } else { 0u64 }
+    let rope: u32 = if sliding { 1 } else { 0 }
+    let scale = s.qscale/s.hd.to_f32().sqrt()
+    let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),n.to_u32(),n.to_u32()]
+    let dc = encode_muse_pull(mut b,w,"$p.o_proj",t.gated,g,qd,d,mut factors)?
+    b.retire(t.gated)
+    let (dy,dg) = paired_grad(mut b,b.m.gate_dx,t.context,t.gate,dc)?
+    b.retire(dc)
+    b.retire(t.gate)
+    let grads = encode_attention_grad(mut b,s,dims,t.q,t.k,t.v,t.context,dy)?
+    b.retire(t.context)
+    b.retire(t.v)
+    let dq = dispatch_fields(mut b,b.m.head_dx,[t.raw_q,t.q,grads.q,angles],[s.heads.to_u32(),s.eps.to_bits(),rope],s.heads,n,128,5)?
+    let dk = dispatch_fields(mut b,b.m.head_dx,[t.raw_k,t.k,grads.k,angles],[s.kv.to_u32(),s.eps.to_bits(),rope],s.kv,n,128,5)?
+    for v in [t.q,t.k,t.raw_q,t.raw_k] { b.retire(v) }
+    let dx = encode_muse_pull(mut b,w,"$p.k_proj",t.input,dk,d,kd,mut factors)?
+    b.retire(dk)
+    let dv = encode_muse_pull(mut b,w,"$p.v_proj",t.input,grads.v,d,kd,mut factors)?
+    dx = add_grad(mut b,dx,dv)?
+    let query = encode_muse_pull(mut b,w,"$p.q_proj",t.input,dq,d,qd,mut factors)?
+    b.retire(dq)
+    dx = add_grad(mut b,dx,query)?
+    let gate = encode_muse_pull(mut b,w,"$p.gate_proj",t.input,dg,d,qd,mut factors)?
+    add_grad(mut b,dx,gate)?
+}
+
+priv fn encode_muse_grad(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
+                         input: Binding, angles: Binding, g: Binding, mut factors: FactorBatch,
+                         destination: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let d = s.hidden
+    let h = s.inter
+    let t = encode_muse(mut b,w,s,layer,input,angles,LayerState {})?
+    b.retire(t.result)
+    let df = encode_centered_dx(mut b,w,"$p.post_feedforward_layernorm.weight",t.mlp,g,d,s.post_eps,.None)?
+    b.retire(t.mlp)
+    let dh = encode_muse_pull(mut b,w,"$p.mlp.down_proj",t.product,df,h,d,mut factors)?
+    b.retire(t.product)
+    b.retire(df)
+    let (left,right) = paired_grad(mut b,b.m.swiglu_dx,t.left,t.right,dh)?
+    b.retire(dh)
+    b.retire(t.left)
+    b.retire(t.right)
+    let dl = encode_muse_pull(mut b,w,"$p.mlp.gate_proj",t.pre,left,d,h,mut factors)?
+    let dr = encode_muse_pull(mut b,w,"$p.mlp.up_proj",t.pre,right,d,h,mut factors)?
+    b.retire(t.pre)
+    let sum = add_grad(mut b,dl,dr)?
+    let mid = encode_centered_dx(mut b,w,"$p.pre_feedforward_layernorm.weight",t.mid,sum,d,s.eps,.Some(g))?
+    b.retire(sum)
+    b.retire(t.mid)
+    let da = encode_centered_dx(mut b,w,"$p.post_attention_layernorm.weight",t.attention,mid,d,s.post_eps,.None)?
+    b.retire(t.attention)
+    let di = muse_attention_dx(mut b,w,s,layer,t,angles,da,mut factors)?
+    b.retire(da)
+    encode_centered_dx(mut b,w,"$p.input_layernorm.weight",input,di,d,s.eps,.Some(mid),destination)?
+}
+
+priv fn finish_factors(b: MetalBatch, w: Weights, factors: FactorBatch, mut u: Updates) needs { Apple } fails { Problem } {
+    for j in 0..factors.indices.len() {
+        let i = factors.indices[j]
+        accumulate_factors(b,w.tuning.params[i],mut u.states[i],factors.grads[j])?
+    }
+}
+
+priv fn metal_muse_grad(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    let input = b.upload(x)?
+    let angles = b.upload(muse_angles(s,0,x.len/s.hidden))?
+    let g = b.upload(dy)?
+    let factors = FactorBatch {}
+    let dx = encode_muse_grad(mut b,w,s,layer,input,angles,g,mut factors)?
+    b.finish()?
+    finish_factors(b,w,factors,mut u)?
+    read_result(b,dx)?
+}

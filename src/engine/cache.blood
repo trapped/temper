@@ -1,0 +1,87 @@
+namespace grad
+
+// One cache per sequence. Loop models have a distinct slot for each visit to
+// a layer, even when they share the same parameters.
+pub struct LayerState {
+    keys: Vec<f32> = [], values: Vec<f32> = [],
+    recurrent: Vec<f32> = [], input_conv: Vec<f32> = [],
+    key_conv: Vec<f32> = [], value_conv: Vec<f32> = [],
+    attn_conv: Vec<f32> = [], mlp_conv: Vec<f32> = [],
+    compressed: Pool = Pool {},
+}
+
+pub struct History {
+    pos: u64 = 0, layers: Vec<LayerState> = [],
+    ids: Vec<u64> = [], lexical: Vec<f32> = [],
+    keep: bool = true,
+    // Optional policy checkpoint at the input of the first trainable layer.
+    // These are pre-residual inputs, independent of all adapter parameters.
+    capture: bool = false, frozen: Vec<f32> = [],
+}
+
+pub fn History.create(s: Shape, keep: bool) -> History {
+    let count = if s.family == "inkling" || s.family == "neutrino" { 48u64 } else { s.layers }
+    let h = History { keep }
+    for _ in 0..count { h.layers.push(LayerState {}) }
+    move h
+}
+
+pub fn History.finish_layer(mut h: History, i: u64) {
+    if !h.keep { h.layers[i] = LayerState {} }
+}
+
+// Give a convolution exactly the preceding taps it needs, independent of
+// the number of tokens in the current chunk.
+pub fn with_prefix(mut buffer: Vec<f32>, x: [f32], count: u64) -> Vec<f32> {
+    let total = buffer.len()+x.len
+    let joined = zeros(total)
+    for i in 0..buffer.len() { joined[i] = buffer[i] }
+    for i in 0..x.len { joined[buffer.len()+i] = x[i] }
+    buffer = joined.slice(sub(total,count),total)
+    move joined
+}
+
+pub fn trim_kv(mut mem: LayerState, window: u64, width: u64) {
+    if window == 0 { return }
+    // Trim in chunks to avoid moving the entire window for every token.
+    let len = mem.keys.len()
+    if len/width >= window+128 {
+        mem.keys = mem.keys.slice(len-(window-1)*width,len)
+        mem.values = mem.values.slice(len-(window-1)*width,len)
+    }
+}
+
+test "causal convolutions retain exactly the requested history" {
+    let b: Vec<f32> = []
+    assert with_prefix(mut b,[1.0,2.0],3) == [1.0,2.0]
+    assert with_prefix(mut b,[3.0,4.0,5.0,6.0],3) == [1.0,2.0,3.0,4.0,5.0,6.0]
+    assert with_prefix(mut b,[7.0],3) == [4.0,5.0,6.0,7.0]
+    assert b == [5.0,6.0,7.0]
+}
+
+
+test "cached decoding across arbitrary chunks matches full-prefix recomputation" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let ids: Vec<u64> = [2,17,31,9,47,105,6,9,17,24]
+        let all = decoder(w,s,ids)?
+        let h = History.create(s,true)
+        for end in [2u64,5u64,6u64,7u64,10u64] {
+            let from = h.pos
+            let part = forward_chunk(w,s,ids.view_of()[from..end],mut h)?
+            assert part == all.slice(from*s.hidden,end*s.hidden)
+            assert h.pos == end
+        }
+    }
+}
+
+test "cached value and key convolutions preserve per-channel history" {
+    let b: Vec<f32> = []
+    let x: Vec<f32> = [2.0,1.0,3.0,4.0,8.0,5.0,6.0,7.0]
+    let taps: Vec<f32> = [2.0,1.0,3.0,4.0,8.0,5.0,6.0,7.0]
+    let full = short_conv(x,taps,2)
+    let _ = cached_conv(x.view_of()[0..6],taps,2,mut b)
+    assert cached_conv(x.view_of()[6..],taps,2,mut b) == full.slice(6,8)
+}

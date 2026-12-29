@@ -1,0 +1,145 @@
+namespace grad
+
+// References into the activation checkpoints, including the two earlier
+// residual states read by each message controller. A physical layer may be
+// visited three times, while its trainable matrices occur only once.
+priv struct InkFrame { layer: u64, input: u64, blocks: Vec<u64>, prior: Vec<u64> }
+
+priv fn physical(slot: u64) -> u64 {
+    if slot < 18 { slot } else if slot >= 42 { slot-24 } else { 6+(slot-6)%12 }
+}
+
+priv fn ink_prefix(w: Weights, s: Shape, ids: [u64], stop: u64, queries: [f32]) -> Prefix needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let emb = if w.pack.is_empty() { embeddings(w,ink_key(w,"embed.weight","embed_tokens.weight",""),ids,d)? } else { fv_embed(w,ids)? }
+    let x = norm(w,ink_key(w,"embed_norm.weight","embed_norm.weight","embed_tokens.embed_norm.weight"),emb,d,s.eps,0.0)?
+    if stop > 0 && w.backend is .Metal(m) && ink_storage(m,w,s,x,queries)? is .Some(store) {
+        return ink_frozen(m,w,s,store,stop)?
+    }
+    let blocks: Vec<Vec<f32>> = []
+    let initial = Prefix {}
+    let prior = PriorPass {}
+    for slot in 0..stop {
+        if slot == 6 { initial = Prefix { x: x.clone(), blocks: blocks.clone() } }
+        if slot == 18 || slot == 30 {
+            prior = PriorPass { complete: [blocks[2].clone()], partial: plain_norm(x,d) }
+            x = initial.x.clone()
+            blocks = initial.blocks.clone()
+        }
+        if slot == 42 { prior = PriorPass {} }
+        let state = LayerState {}
+        x = ink_layer(w,s,physical(slot),x,mut blocks,prior,queries,0,mut state)?
+    }
+    Prefix { x: move x, blocks: move blocks }
+}
+
+priv fn ink_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let queries = ink_queries(w,d)?
+    // If any loop weights train, include the whole loop. Later passes can
+    // receive gradients through frozen layers before the first adapter.
+    let first = w.tuning.first
+    let start = if first >= 18 { first+24 } else { std.num.min(first,6u64) }
+    if prefix.x.is_empty() { prefix = ink_prefix(w,s,ids,start,queries)? }
+    let x = prefix.x.clone()
+    let blocks = prefix.blocks.clone()
+    let prior = PriorPass {}
+    let initial = Prefix {}
+    let current: u64 = 0
+    let initial_id: u64 = 0
+    let dynamic: Vec<u64> = []
+    let initial_ids: Vec<u64> = []
+    let prior_ids: Vec<u64> = []
+    if tape.record { tape.inputs.push(x.clone()) }
+    for slot in start..48 {
+        if slot == 6 {
+            initial = Prefix { x: x.clone(), blocks: blocks.clone() }
+            initial_ids = dynamic.clone()
+            initial_id = current
+        }
+        if slot == 18 || slot == 30 {
+            prior = PriorPass { complete: [blocks[2].clone()], partial: plain_norm(x,d) }
+            if tape.record { prior_ids = [dynamic[dynamic.len()-1],current] }
+            current = initial_id
+            dynamic = initial_ids.clone()
+            x = initial.x.clone()
+            blocks = initial.blocks.clone()
+        }
+        if slot == 42 { prior = PriorPass {}; prior_ids.clear() }
+        let layer = physical(slot)
+        if tape.record {
+            tape.frames.push(InkFrame { layer, input: current, blocks: dynamic.clone(), prior: prior_ids.clone() })
+            if layer%6 == 0 { dynamic.push(current) }
+        }
+        let state = LayerState {}
+        x = ink_layer(w,s,layer,x,mut blocks,prior,queries,0,mut state)?
+        if tape.record {
+            current = tape.inputs.len()
+            tape.inputs.push(x.clone())
+        }
+    }
+    let q = w.vector(ink_key(w,"attn_res.output_query","final_input.query","final_input.query"),d)?
+    let raw = mix_states(blocks,plain_norm(x,d),q,d)
+    let out = norm(w,ink_key(w,"norm.weight","norm.weight","norm.weight"),raw,d,s.eps,0.0)?
+    if tape.record { tape.raw = move raw; tape.final_blocks = move dynamic }
+    move out
+}
+
+priv fn ink_blocks(prefix: Prefix, tape: Checkpoints, ids: Vec<u64>, d: u64) -> Vec<Vec<f32>> {
+    let blocks = prefix.blocks.clone()
+    for i in ids { blocks.push(plain_norm(tape.inputs[i],d)) }
+    move blocks
+}
+
+priv fn return_blocks(prefix: Prefix, tape: Checkpoints, ids: Vec<u64>, grad: Vec<Vec<f32>>, d: u64, mut adj: Vec<Vec<f32>>) {
+    for j in 0..ids.len() {
+        let i = ids[j]
+        let dx = plain_grad(tape.inputs[i],grad[prefix.blocks.len()+j],d)
+        residual(mut adj[i],dx)
+    }
+}
+
+priv fn ink_reverse(w: Weights, s: Shape, prefix: Prefix, tape: Checkpoints, dy: [f32], mut u: Updates)
+    needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let query = w.vector(ink_key(w,"attn_res.output_query","final_input.query","final_input.query"),d)?
+    let queries = ink_queries(w,d)?
+    let dm = norm_adjoint(w,ink_key(w,"norm.weight","norm.weight","norm.weight"),tape.raw,dy,d,s.eps,0.0)?
+    let end = tape.inputs.len()-1
+    let blocks = ink_blocks(prefix,tape,tape.final_blocks,d)
+    let db: Vec<Vec<f32>> = []
+    for _ in blocks { db.push(zeros(dy.len)) }
+    let dp = mix_grad(blocks,plain_norm(tape.inputs[end],d),query,d,dm,mut db)
+    let adj: Vec<Vec<f32>> = []
+    for _ in 0..end { adj.push(zeros(dy.len)) }
+    adj.push(plain_grad(tape.inputs[end],dp,d))
+    return_blocks(prefix,tape,tape.final_blocks,db,d,mut adj)
+    let k = end
+    while k > 0 {
+        k -= 1
+        let frame = tape.frames[k]
+        let gradient = adj.pop() ?? fail bad("Missing message gradient")
+        let prior = PriorPass {}
+        if !frame.prior.is_empty() {
+            prior.complete.push(plain_norm(tape.inputs[frame.prior[0]],d))
+            prior.partial = plain_norm(tape.inputs[frame.prior[1]],d)
+        }
+        let memory = ink_blocks(prefix,tape,frame.blocks,d)
+        let g = ink_layer_grad(w,s,frame.layer,tape.inputs[frame.input],memory,prior,queries,gradient,mut u)?
+        residual(mut adj[frame.input],g.x)
+        return_blocks(prefix,tape,frame.blocks,g.blocks,d,mut adj)
+        if !frame.prior.is_empty() {
+            let a = frame.prior[0]
+            let b = frame.prior[1]
+            residual(mut adj[a],plain_grad(tape.inputs[a],g.complete[0],d))
+            residual(mut adj[b],plain_grad(tape.inputs[b],g.partial,d))
+        }
+    }
+}
+
+test "logical loop visits resolve to the same physical decoder weights" {
+    assert physical(5) == 5 && physical(6) == 6 && physical(17) == 17
+    assert physical(18) == 6 && physical(29) == 17 && physical(30) == 6
+    assert physical(41) == 17 && physical(42) == 18 && physical(47) == 23
+}

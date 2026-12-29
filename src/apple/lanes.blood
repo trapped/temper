@@ -1,0 +1,1760 @@
+namespace grad
+
+// Pure Blood kernels. The last three parameters of each reduce_* function
+// index an output row, input sample, and lane of its SIMD group. Every
+// function in this file can also be called directly on the CPU.
+pub fn reduce_dot(x: [f32], w: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let width: u32 = dims[0]
+    let i: u32 = lane
+    let acc: f32 = 0.0
+    while i < width {
+        acc = mul_add(x[sample*width+i], w[row*width+i], acc)
+        i += 32
+    }
+    return acc
+}
+
+pub fn gpu_scalar_at(data: [u8], format: u32, i: u32, start: u32) -> f32 {
+    let off: u32 = i*2+start
+    if format == 1 {
+        off = i*4+start
+    }
+    let low: u32 = as_uint(data[off]) | (as_uint(data[off+1]) << 8)
+    if format == 2 {
+        return float_bits(low << 16)
+    }
+    if format == 3 {
+        return half_bits(low)
+    }
+    return float_bits(low | (as_uint(data[off+2]) << 16) | (as_uint(data[off+3]) << 24))
+}
+
+pub fn gpu_scalar(data: [u8], format: u32, i: u32) -> f32 {
+    gpu_scalar_at(data,format,i,0)
+}
+
+pub fn gpu_fp8(code: u32) -> f32 {
+    let sign: f32 = 1.0
+    if code >= 128 {
+        sign = -1.0
+    }
+    let mag: u32 = code & 127
+    if mag < 8 {
+        return sign*as_float(mag)/512.0
+    }
+    return sign*float_bits((mag+960) << 20)
+}
+
+pub fn gpu_fp4(code: u32) -> f32 {
+    let sign: f32 = 1.0
+    if code >= 8 {
+        sign = -1.0
+    }
+    let mag: u32 = code & 7
+    if mag <= 4 {
+        return sign*as_float(mag)*0.5
+    }
+    if mag == 5 {
+        return sign*3.0
+    }
+    if mag == 6 {
+        return sign*4.0
+    }
+    return sign*6.0
+}
+
+pub fn gpu_value(data: [u8], scales: [u8], offsets: [u8], dims: [u32], i: u32) -> f32 {
+    let kind: u32 = dims[2]&255
+    let start = (dims[2]>>8)&3
+    if kind <= 3 {
+        return gpu_scalar_at(data,kind,i,start)
+    }
+    let group: u32 = i/dims[3]
+    if kind == 18 || kind == 14 {
+        let scale = as_uint(scales[group+((dims[2]>>10)&3)])
+        if kind == 18 { return gpu_fp8(as_uint(data[start+i])) * float_bits(scale << 23) }
+        let nibble = (as_uint(data[start+i/2]) >> ((i & 1)*4)) & 15
+        return gpu_fp4(nibble) * (gpu_fp8(scale) * float_bits(dims[5]))
+    }
+    let code: u32 = 0
+    if kind == 8 {
+        code = as_uint(data[start+i])
+    } else {
+        code = (as_uint(data[start+i/2]) >> ((i & 1)*4)) & 15
+    }
+    return mul_add(as_float(code),gpu_scalar_at(scales,dims[4],group,(dims[2]>>10)&3),
+                   gpu_scalar_at(offsets,dims[4],group,(dims[2]>>12)&3))
+}
+
+pub fn reduce_packed(x: [f32], data: [u8], dims: [u32], scales: [u8], offsets: [u8], row: u32, sample: u32, lane: u32) -> f32 {
+    let width: u32 = dims[0]
+    let i: u32 = lane
+    let acc: f32 = 0.0
+    while i < width {
+        let v: f32 = gpu_value(data,scales,offsets,dims,row*width+i)
+        acc = mul_add(x[sample*width+i], v, acc)
+        i += 32
+    }
+    return acc
+}
+
+// Transposed matrix product for the input adjoint. The checkpoint remains
+// packed. dims[0] is the original output count and dims[1] the input width.
+pub fn reduce_pullback(dy: [f32], data: [u8], dims: [u32], scales: [u8], offsets: [u8], row: u32, sample: u32, lane: u32) -> f32 {
+    let count = dims[0]
+    let width = dims[1]
+    let i = lane
+    let acc: f32 = 0.0
+    while i < count {
+        let v = gpu_value(data,scales,offsets,dims,i*width+row)
+        acc = mul_add(dy[sample*count+i],v,acc)
+        i += 32
+    }
+    return acc
+}
+
+// FV51MAC1 normal-float planes. A group stores the same block of columns
+// for 32 adjacent rows, with a separate high plane for the odd bit rates.
+pub fn nf_code(data: [u8], group: u32, bits: u32, r: u32, col: u32) -> u32 {
+    if bits == 3 {
+        let start = group*1536
+        let l = start + col/64*512 + r*16 + col%64/4
+        let h = start + 1024 + r*16 + col/8
+        let low = (as_uint(data[l]) >> (col%4*2)) & 3
+        return low | (((as_uint(data[h]) >> (col%8)) & 1) << 2)
+    }
+    let stride: u32 = 2048
+    if bits == 5 {
+        stride = 1280
+    }
+    let start = group*stride
+    let l = start + col/32*512 + r*16 + col%32/2
+    let low = (as_uint(data[l]) >> (col%2*4)) & 15
+    if bits == 4 {
+        return low
+    }
+    let h = start + 1024 + r*8 + col/8
+    return low | (((as_uint(data[h]) >> (col%8)) & 1) << 4)
+}
+
+pub fn reduce_nf(x: [f32], data: [u8], dims: [u32], scales: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+    let width: u32 = dims[0]
+    let bits: u32 = dims[2]
+    let size: u32 = dims[3]
+    let i: u32 = lane
+    let acc: f32 = 0.0
+    while i < width {
+        let group = (row/32)*(width/size) + i/size
+        let factor = gpu_scalar(scales,3,group*32 + row%32)
+        let code = nf_code(data,group,bits,row%32,i%size)
+        acc = mul_add(x[sample*width+i],lut[code]*factor,acc)
+        i += 32
+    }
+    return acc
+}
+
+// A 16-label group consists of exactly rate 16-bit words. Its first
+// 64 bits and the optional 32-bit extensions are stored as little-endian
+// pairs of words. Odd rates end in one extra 16-bit plane.
+priv fn trellis_word(data: [u8], base: u32, rate: u32, r: u32, i: u32) -> u32 {
+    let at = base
+    if rate == 8 {
+        at += 16*r+2*(i^1)
+    } else {
+        if i < 4 { at += 8*r+2*(i^1) }
+        else {
+            if rate == 5 { at += 256+2*r }
+            else {
+                if i < 6 { at += 256+4*r+2*((i-4)^1) }
+                else { at += 384+2*r }
+            }
+        }
+    }
+    as_uint(data[at]) | (as_uint(data[at+1]) << 8)
+}
+
+// The decoder state is the 16-bit window ending at the current label.
+// Address the two adjacent words directly. Tail biting wraps the first
+// group's predecessor to group eight of this same 576-coefficient tile.
+priv fn trellis_code(data: [u8], base: u32, rate: u32, r: u32, label: u32) -> u32 {
+    let group = label/16
+    let end = (label%16+1)*rate
+    let i = (end-1)/16
+    let at = base+group*64*rate
+    let low = trellis_word(data,at,rate,r,i)
+    let prev = at
+    let index = i
+    if i == 0 {
+        index = rate
+        if group == 0 { prev = base+8*64*rate }
+        else { prev = at-64*rate }
+    }
+    let high = trellis_word(data,prev,rate,r,index-1)
+    (((high << 16) | low) >> ((16-end%16)%16)) & 65535
+}
+
+pub fn reduce_trellis(x: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let rate = dims[2]
+    let scale = gpu_scalar(alpha,3,row)/32.0
+    let i = lane*4
+    let acc: f32 = 0.0
+    while i < width {
+        let tile = row/32*(width/576) + i/576
+        let base = tile*576*rate
+        let code = trellis_code(data,base,rate,row%32,i%576/4)*4
+        let start = sample*width + i
+        acc = mul_add(x[start],lut[code]*scale,acc)
+        acc = mul_add(x[start+1],lut[code+1]*scale,acc)
+        acc = mul_add(x[start+2],lut[code+2]*scale,acc)
+        acc = mul_add(x[start+3],lut[code+3]*scale,acc)
+        i += 128
+    }
+    return acc
+}
+
+pub fn reduce_nf_dx(dy: [f32], data: [u8], dims: [u32], scales: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+    let count = dims[0]
+    let width = dims[1]
+    let bits = dims[2]
+    let size = dims[3]
+    let i = lane
+    let acc: f32 = 0.0
+    while i < count {
+        let group = (i/32)*(width/size) + row/size
+        let factor = gpu_scalar(scales,3,group*32 + i%32)
+        let code = nf_code(data,group,bits,i%32,row%size)
+        acc = mul_add(dy[sample*count+i],lut[code]*factor,acc)
+        i += 32
+    }
+    return acc
+}
+
+pub fn reduce_trellis_dx(dy: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+    let count = dims[0]
+    let width = dims[1]
+    let rate = dims[2]
+    let i = lane
+    let acc: f32 = 0.0
+    while i < count {
+        let scale = gpu_scalar(alpha,3,i)/32.0
+        let tile = i/32*(width/576) + row/576
+        let base = tile*576*rate
+        let code = trellis_code(data,base,rate,i%32,row%576/4)*4 + row%4
+        acc = mul_add(dy[sample*count+i],lut[code]*scale,acc)
+        i += 32
+    }
+    return acc
+}
+
+// Each four-coefficient group belongs to one normal-float scale or
+// trellis state. A contraction tile decodes it once for all input tokens.
+pub fn nf_quad(data: [u8], scales: [u8], lut: [f32], row: u32, at: u32, d: u32, bits: u32, size: u32) -> [f32;4] {
+    let group = (row/32)*(d/size) + at/size
+    let r = row%32
+    let factor = gpu_scalar(scales,3,group*32+r)
+    let j = at%size
+    return [lut[nf_code(data,group,bits,r,j)]*factor, lut[nf_code(data,group,bits,r,j+1)]*factor,
+            lut[nf_code(data,group,bits,r,j+2)]*factor, lut[nf_code(data,group,bits,r,j+3)]*factor]
+}
+
+pub fn trellis_quad(data: [u8], alpha: [u8], lut: [f32], row: u32, at: u32, d: u32, rate: u32) -> [f32;4] {
+    let base = (row/32*(d/576) + at/576)*576*rate
+    let code = trellis_code(data,base,rate,row%32,at%576/4)*4
+    let scale = gpu_scalar(alpha,3,row)/32.0
+    return [lut[code]*scale,lut[code+1]*scale,lut[code+2]*scale,lut[code+3]*scale]
+}
+
+pub fn matmul_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    nf_quad(data,scales,lut,row,k,dims[0],dims[2],dims[3])
+}
+
+pub fn matmul_transposed_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    nf_quad(data,scales,lut,k,row,dims[1],dims[2],dims[3])
+}
+
+pub fn matmul_wide_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    nf_quad(data,scales,lut,row,k,dims[0],dims[2],dims[3])
+}
+
+pub fn matmul_transposed_wide_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    nf_quad(data,scales,lut,k,row,dims[1],dims[2],dims[3])
+}
+
+pub fn matmul_trellis(data: [u8], dims: [u32], alpha: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    trellis_quad(data,alpha,lut,row,k,dims[0],dims[2])
+}
+
+pub fn matmul_transposed_trellis(data: [u8], dims: [u32], alpha: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    trellis_quad(data,alpha,lut,k,row,dims[1],dims[2])
+}
+
+pub fn matmul_wide_trellis(data: [u8], dims: [u32], alpha: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    trellis_quad(data,alpha,lut,row,k,dims[0],dims[2])
+}
+
+pub fn matmul_transposed_wide_trellis(data: [u8], dims: [u32], alpha: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
+    trellis_quad(data,alpha,lut,k,row,dims[1],dims[2])
+}
+
+// High-throughput paths use 32 x 32 threadgroup tiles. The compiler
+// generates the SIMD contraction, while Blood defines each weight decoder.
+pub fn matmul_dense(w: [f32], dims: [u32], k: u32, row: u32) -> f32 {
+    w[row*dims[0]+k]
+}
+
+pub fn matmul_transposed_dense(w: [f32], dims: [u32], k: u32, row: u32) -> f32 {
+    w[k*dims[1]+row]
+}
+
+pub fn matmul_packed(data: [u8], dims: [u32], scales: [u8], offsets: [u8], k: u32, row: u32) -> f32 {
+    gpu_value(data,scales,offsets,dims,row*dims[0]+k)
+}
+
+pub fn matmul_transposed_packed(data: [u8], dims: [u32], scales: [u8], offsets: [u8], k: u32, row: u32) -> f32 {
+    gpu_value(data,scales,offsets,dims,k*dims[1]+row)
+}
+
+// MLX affine Q4 with FP16 or BF16 metadata. The host checks complete
+// pairs of scales and groups of 32, 64 or 128 columns. Load a whole packed
+// word at a time and use shifts in place of variable integer division.
+// The Metal buffer starts at a word-aligned offset. Reconstruct a
+// shifted little-endian word only for unpadded checkpoint shards.
+pub fn gpu_word(words: [u32], index: u32, skip: u32) -> u32 {
+    let lo = words[index]
+    if skip == 0 { return lo }
+    let shift = skip*8
+    return (lo>>shift) | (words[index+1]<<(32-shift))
+}
+
+pub fn gpu_pair(words: [u32], group: u32, kind: u32, skip: u32) -> f32 {
+    let v = (gpu_word(words,group>>1,skip) >> ((group&1)*16)) & 65535
+    if kind == 2 { return float_bits(v<<16) }
+    return half_bits(v)
+}
+
+pub fn gpu_affine_quad(data: [u32], dims: [u32], scales: [u32], offsets: [u32], i: u32, layout: u32) -> [f32;4] {
+    let shift: u32 = 7
+    if dims[3] == 64 { shift = 6 }
+    if dims[3] == 32 { shift = 5 }
+    let g = i>>shift
+    let q = gpu_word(data,i>>3,(layout>>8)&3)>>((i&7)*4)
+    let gain = gpu_pair(scales,g,dims[4],(layout>>10)&3)
+    let bias = gpu_pair(offsets,g,dims[4],(layout>>12)&3)
+    return [mul_add(as_float(q&15),gain,bias), mul_add(as_float((q>>4)&15),gain,bias),
+            mul_add(as_float((q>>8)&15),gain,bias), mul_add(as_float((q>>12)&15),gain,bias)]
+}
+
+// One lane reads one little-endian word. The eight weights never cross
+// an affine group, so reuse the scale and offset instead of looking them
+// up for each nibble. Host dispatch verifies the packing and group width.
+pub fn gpu_packed_dot(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32], row: u32, sample: u32, lane: u32, layout: u32) -> f32 {
+    let width: u32 = dims[0]
+    let shift: u32 = 7
+    if dims[3] == 64 { shift = 6 }
+    if dims[3] == 32 { shift = 5 }
+    let i: u32 = lane*8
+    let acc: f32 = 0.0
+    while i < width {
+        let start = row*width+i
+        let group = start>>shift
+        let gain = gpu_pair(scales,group,dims[4],(layout>>10)&3)
+        let bias = gpu_pair(offsets,group,dims[4],(layout>>12)&3)
+        let word = gpu_word(data,start>>3,(layout>>8)&3)
+        let index = sample*width+i
+        let j: u32 = 0
+        while j < 8 {
+            let weight = mul_add(as_float(word&15),gain,bias)
+            acc = mul_add(x[index+j],weight,acc)
+            word = word>>4
+            j += 1
+        }
+        i += 256
+    }
+    return acc
+}
+
+pub fn reduce_affine(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    gpu_packed_dot(x,data,dims,scales,offsets,row,sample,lane,0)
+}
+
+pub fn reduce_affine_shifted(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    gpu_packed_dot(x,data,dims,scales,offsets,row,sample,lane,dims[2])
+}
+
+// Four continuations reuse each weight and its affine parameters. The
+// compiler emits one SIMD sum for the four independent dot products.
+pub fn gpu_four_dots(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32], row: u32, sample: u32, lane: u32, layout: u32) -> [f32;4] {
+    let width: u32 = dims[0]
+    let shift: u32 = 7
+    if dims[3] == 64 { shift = 6 }
+    if dims[3] == 32 { shift = 5 }
+    let i: u32 = lane*8
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let c: f32 = 0.0
+    let d: f32 = 0.0
+    while i < width {
+        let start = row*width+i
+        let group = start>>shift
+        let gain = gpu_pair(scales,group,dims[4],(layout>>10)&3)
+        let bias = gpu_pair(offsets,group,dims[4],(layout>>12)&3)
+        let word = gpu_word(data,start>>3,(layout>>8)&3)
+        let index = sample*4*width+i
+        let j: u32 = 0
+        while j < 8 {
+            let weight = mul_add(as_float(word&15),gain,bias)
+            a = mul_add(x[index+j],weight,a)
+            b = mul_add(x[index+width+j],weight,b)
+            c = mul_add(x[index+2*width+j],weight,c)
+            d = mul_add(x[index+3*width+j],weight,d)
+            word = word>>4
+            j += 1
+        }
+        i += 256
+    }
+    return [a,b,c,d]
+}
+
+pub fn reduce_affine_four(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    gpu_four_dots(x,data,dims,scales,offsets,row,sample,lane,0)
+}
+
+pub fn reduce_affine_four_shifted(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    gpu_four_dots(x,data,dims,scales,offsets,row,sample,lane,dims[2])
+}
+
+// Small decoding batches reuse each activation across four adjacent
+// weight rows. Each dot product visits its original eight nibbles per
+// lane in order. These kernels require full words and four whole rows.
+pub fn gpu_adjacent_dots(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32],
+                             row: u32, sample: u32, lane: u32, layout: u32) -> [f32;4] {
+    let width: u32 = dims[0]
+    let shift: u32 = 7
+    if dims[3] == 64 { shift = 6 }
+    if dims[3] == 32 { shift = 5 }
+    let i: u32 = lane*8
+    let sum0: f32 = 0.0
+    let sum1: f32 = 0.0
+    let sum2: f32 = 0.0
+    let sum3: f32 = 0.0
+    while i < width {
+        let at = row*4*width+i
+        let index = sample*width+i
+        let g0 = at>>shift
+        let gain0 = gpu_pair(scales,g0,dims[4],(layout>>10)&3)
+        let bias0 = gpu_pair(offsets,g0,dims[4],(layout>>12)&3)
+        let w0 = gpu_word(data,at>>3,(layout>>8)&3)
+        let g1 = (at+width)>>shift
+        let gain1 = gpu_pair(scales,g1,dims[4],(layout>>10)&3)
+        let bias1 = gpu_pair(offsets,g1,dims[4],(layout>>12)&3)
+        let w1 = gpu_word(data,(at+width)>>3,(layout>>8)&3)
+        let g2 = (at+2*width)>>shift
+        let gain2 = gpu_pair(scales,g2,dims[4],(layout>>10)&3)
+        let bias2 = gpu_pair(offsets,g2,dims[4],(layout>>12)&3)
+        let w2 = gpu_word(data,(at+2*width)>>3,(layout>>8)&3)
+        let g3 = (at+3*width)>>shift
+        let gain3 = gpu_pair(scales,g3,dims[4],(layout>>10)&3)
+        let bias3 = gpu_pair(offsets,g3,dims[4],(layout>>12)&3)
+        let w3 = gpu_word(data,(at+3*width)>>3,(layout>>8)&3)
+        let j: u32 = 0
+        while j < 8 {
+            let x0 = x[index+j]
+            let y0 = mul_add(as_float(w0&15),gain0,bias0)
+            sum0 = mul_add(x0,y0,sum0)
+            w0 = w0>>4
+            let y1 = mul_add(as_float(w1&15),gain1,bias1)
+            sum1 = mul_add(x0,y1,sum1)
+            w1 = w1>>4
+            let y2 = mul_add(as_float(w2&15),gain2,bias2)
+            sum2 = mul_add(x0,y2,sum2)
+            w2 = w2>>4
+            let y3 = mul_add(as_float(w3&15),gain3,bias3)
+            sum3 = mul_add(x0,y3,sum3)
+            w3 = w3>>4
+            j += 1
+        }
+        i += 256
+    }
+    return [sum0,sum1,sum2,sum3]
+}
+
+pub fn reduce_4x1_affine(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32],
+                             row: u32, sample: u32, lane: u32) -> [f32;4] {
+    gpu_adjacent_dots(x,data,dims,scales,offsets,row,sample,lane,0)
+}
+
+pub fn reduce_4x1_affine_shifted(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32],
+                             row: u32, sample: u32, lane: u32) -> [f32;4] {
+    gpu_adjacent_dots(x,data,dims,scales,offsets,row,sample,lane,dims[2])
+}
+
+// Four answers also reuse the decoded weights. Each group of four
+// accumulators belongs to one column and holds the four answer values.
+pub fn gpu_block_dots(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32],
+                             row: u32, sample: u32, lane: u32, layout: u32) -> [f32;16] {
+    let width: u32 = dims[0]
+    let shift: u32 = 7
+    if dims[3] == 64 { shift = 6 }
+    if dims[3] == 32 { shift = 5 }
+    let i: u32 = lane*8
+    let s00: f32 = 0.0
+    let s01: f32 = 0.0
+    let s02: f32 = 0.0
+    let s03: f32 = 0.0
+    let s10: f32 = 0.0
+    let s11: f32 = 0.0
+    let s12: f32 = 0.0
+    let s13: f32 = 0.0
+    let s20: f32 = 0.0
+    let s21: f32 = 0.0
+    let s22: f32 = 0.0
+    let s23: f32 = 0.0
+    let s30: f32 = 0.0
+    let s31: f32 = 0.0
+    let s32: f32 = 0.0
+    let s33: f32 = 0.0
+    while i < width {
+        let at = row*4*width+i
+        let index = sample*4*width+i
+        let g0 = at>>shift
+        let gain0 = gpu_pair(scales,g0,dims[4],(layout>>10)&3)
+        let bias0 = gpu_pair(offsets,g0,dims[4],(layout>>12)&3)
+        let w0 = gpu_word(data,at>>3,(layout>>8)&3)
+        let g1 = (at+width)>>shift
+        let gain1 = gpu_pair(scales,g1,dims[4],(layout>>10)&3)
+        let bias1 = gpu_pair(offsets,g1,dims[4],(layout>>12)&3)
+        let w1 = gpu_word(data,(at+width)>>3,(layout>>8)&3)
+        let g2 = (at+2*width)>>shift
+        let gain2 = gpu_pair(scales,g2,dims[4],(layout>>10)&3)
+        let bias2 = gpu_pair(offsets,g2,dims[4],(layout>>12)&3)
+        let w2 = gpu_word(data,(at+2*width)>>3,(layout>>8)&3)
+        let g3 = (at+3*width)>>shift
+        let gain3 = gpu_pair(scales,g3,dims[4],(layout>>10)&3)
+        let bias3 = gpu_pair(offsets,g3,dims[4],(layout>>12)&3)
+        let w3 = gpu_word(data,(at+3*width)>>3,(layout>>8)&3)
+        let j: u32 = 0
+        while j < 8 {
+            let x0 = x[index+j]
+            let x1 = x[index+width+j]
+            let x2 = x[index+2*width+j]
+            let x3 = x[index+3*width+j]
+            let y0 = mul_add(as_float(w0&15),gain0,bias0)
+            s00 = mul_add(x0,y0,s00)
+            s01 = mul_add(x1,y0,s01)
+            s02 = mul_add(x2,y0,s02)
+            s03 = mul_add(x3,y0,s03)
+            w0 = w0>>4
+            let y1 = mul_add(as_float(w1&15),gain1,bias1)
+            s10 = mul_add(x0,y1,s10)
+            s11 = mul_add(x1,y1,s11)
+            s12 = mul_add(x2,y1,s12)
+            s13 = mul_add(x3,y1,s13)
+            w1 = w1>>4
+            let y2 = mul_add(as_float(w2&15),gain2,bias2)
+            s20 = mul_add(x0,y2,s20)
+            s21 = mul_add(x1,y2,s21)
+            s22 = mul_add(x2,y2,s22)
+            s23 = mul_add(x3,y2,s23)
+            w2 = w2>>4
+            let y3 = mul_add(as_float(w3&15),gain3,bias3)
+            s30 = mul_add(x0,y3,s30)
+            s31 = mul_add(x1,y3,s31)
+            s32 = mul_add(x2,y3,s32)
+            s33 = mul_add(x3,y3,s33)
+            w3 = w3>>4
+            j += 1
+        }
+        i += 256
+    }
+    return [s00,s01,s02,s03,s10,s11,s12,s13,s20,s21,s22,s23,s30,s31,s32,s33]
+}
+
+pub fn reduce_4x4_affine(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32],
+                             row: u32, sample: u32, lane: u32) -> [f32;16] {
+    gpu_block_dots(x,data,dims,scales,offsets,row,sample,lane,0)
+}
+
+pub fn reduce_4x4_affine_shifted(x: [f32], data: [u32], dims: [u32], scales: [u32], offsets: [u32],
+                             row: u32, sample: u32, lane: u32) -> [f32;16] {
+    gpu_block_dots(x,data,dims,scales,offsets,row,sample,lane,dims[2])
+}
+
+pub fn matmul_affine(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,row*dims[0]+k,0)
+}
+
+pub fn matmul_affine_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,row*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_affine(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,k*dims[1]+row,0)
+}
+
+pub fn matmul_transposed_affine_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,k*dims[1]+row,dims[2])
+}
+
+// The same coefficient decoder drives the larger contraction grid.
+pub fn matmul_wide_affine(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,row*dims[0]+k,0)
+}
+
+pub fn matmul_wide_affine_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,row*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_wide_affine(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,k*dims[1]+row,0)
+}
+
+pub fn matmul_transposed_wide_affine_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,k*dims[1]+row,dims[2])
+}
+
+// Decode the full 32-bit word once, sharing both affine parameters
+// across eight weights. Each scale group contains a whole number of words.
+pub fn gpu_affine_eight(data: [u32], dims: [u32], scales: [u32], offsets: [u32], i: u32, layout: u32) -> [f32;8] {
+    let shift: u32 = 7
+    if dims[3] == 64 { shift = 6 }
+    if dims[3] == 32 { shift = 5 }
+    let g = i>>shift
+    let q = gpu_word(data,i>>3,(layout>>8)&3)
+    let gain = gpu_pair(scales,g,dims[4],(layout>>10)&3)
+    let bias = gpu_pair(offsets,g,dims[4],(layout>>12)&3)
+    return [mul_add(as_float(q&15),gain,bias), mul_add(as_float((q>>4)&15),gain,bias),
+            mul_add(as_float((q>>8)&15),gain,bias), mul_add(as_float((q>>12)&15),gain,bias),
+            mul_add(as_float((q>>16)&15),gain,bias), mul_add(as_float((q>>20)&15),gain,bias),
+            mul_add(as_float((q>>24)&15),gain,bias), mul_add(as_float(q>>28),gain,bias)]
+}
+
+pub fn matmul_wide_q4(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,row*dims[0]+k,0)
+}
+
+pub fn matmul_wide_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,row*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_wide_q4(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,0)
+}
+
+pub fn matmul_transposed_wide_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,dims[2])
+}
+
+pub fn matmul_128x64_q4(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,row*dims[0]+k,0)
+}
+
+pub fn matmul_128x64_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,row*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_128x64_q4(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,0)
+}
+
+pub fn matmul_transposed_128x64_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,dims[2])
+}
+
+// matmul_outer_ takes two row-major activation batches, implicitly
+// transposing the left operand to accumulate per-parameter gradients.
+pub fn matmul_outer_dense(w: [f32], dims: [u32], k: u32, row: u32) -> f32 {
+    w[k*dims[1]+row]
+}
+
+pub fn map_scaled_copy(delta: [f32], gain: [f32], index: u32) -> f32 {
+    mul_add(delta[index],gain[0],0.0)
+}
+
+pub fn map_scaled_sum(x: [f32], delta: [f32], gain: [f32], index: u32) -> f32 {
+    mul_add(delta[index],gain[0],x[index])
+}
+
+// Online softmax, one SIMD group per 128 output channels. A complete
+// score matrix is never materialized, including during reverse mode.
+// dims = heads, kv heads, head width, window (0 = full), scale, keys, queries.
+// A zero query count selects parallel single-token decoding. The two
+// extra fields then name the shared prompt length and branch count.
+pub fn attention_start(visible: u32, window: u32) -> u32 {
+    if window > 0 && visible > window { return visible-window }
+    return 0
+}
+
+pub fn simd_context(q: [f32], k: [f32], v: [f32], dims: [u32],
+                    row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let heads = dims[0]
+    let kv = dims[1]
+    let h = dims[2]
+    let scale = float_bits(dims[4])
+    let head = row*128/h
+    let key = head/(heads/kv)
+    let query = (sample*heads+head)*h
+    let channel = row*128%h+lane*4
+    let visible = dims[5]
+    let prefix = visible
+    let stride: u32 = 0
+    if dims[6] == 0 {
+        prefix = dims[7]
+        stride = dims[8]
+    } else {
+        visible = visible-dims[6]+sample+1
+    }
+    let start = attention_start(visible,dims[3])
+    let peak = -3.4e38
+    let mass = 0.0
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    let d = 0.0
+    for j in start..visible {
+        let physical = j
+        if j >= prefix { physical = prefix+(j-prefix)*stride+sample }
+        let base = (physical*kv+key)*h
+        let logit = simd_dot(q,k,query,base,h,lane)*scale
+        let next = std.num.max(peak,logit)
+        let old = (peak-next).exp()
+        let p = (logit-next).exp()
+        let at = base+channel
+        a = mul_add(p,v[at],a*old)
+        b = mul_add(p,v[at+1],b*old)
+        c = mul_add(p,v[at+2],c*old)
+        d = mul_add(p,v[at+3],d*old)
+        peak = next
+        mass = mass*old+p
+    }
+    let inv = 1.0/mass
+    return [a*inv,b*inv,c*inv,d*inv]
+}
+
+// Backward uses just two scalar statistics for each query head. All
+// lanes cooperate on the dots, then one lane contributes the scalar.
+pub fn reduce_attention_stats(q: [f32], k: [f32], ctx: [f32], dy: [f32], dims: [u32],
+                             row: u32, sample: u32, lane: u32) -> f32 {
+    let h = dims[2]
+    let heads = dims[0]
+    let kv = dims[1]
+    let head = row%heads
+    let query = (sample*heads+head)*h
+    let value = 0.0
+    if row < heads {
+        let peak = -3.4e38
+        let sum = 0.0
+        let key = head/(heads/kv)
+        let start = attention_start(sample+1,dims[3])
+        for j in start..sample+1 {
+            let at = (j*kv+key)*h
+            let logit = simd_dot(q,k,query,at,h,lane)*float_bits(dims[4])
+            let next = std.num.max(peak,logit)
+            sum = sum*(peak-next).exp()+(logit-next).exp()
+            peak = next
+        }
+        value = peak+sum.ln()
+    } else {
+        value = simd_dot(ctx,dy,query,query,h,lane)
+    }
+    if lane == 0 { return value }
+    return 0.0
+}
+
+// Layout = [Q,K,V] x tokens x query heads x head width. For dK and dV
+// enumerate the queries that can see the current key. This transpose of
+// the causal mask avoids device atomics and nondeterministic sums.
+pub fn simd_attention_grad(q: [f32], k: [f32], v: [f32], dy: [f32], stats: [f32], dims: [u32],
+                           row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let heads = dims[0]
+    let kv = dims[1]
+    let h = dims[2]
+    let scale = float_bits(dims[4])
+    let n = dims[6]
+    let head = row*128/h
+    let key = head/(heads/kv)
+    let channel = row*128%h+lane*4
+    let mode = sample/n
+    let pos = sample%n
+    let start = attention_start(pos+1,dims[3])
+    let end = pos+1
+    if mode != 0 {
+        start = pos
+        end = n
+        if dims[3] != 0 {
+            end = std.num.min(n,pos+dims[3])
+        }
+    }
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    let d = 0.0
+    for j in start..end {
+        let qi = pos
+        let ki = j
+        if mode != 0 {
+            qi = j
+            ki = pos
+        }
+        let query = (qi*heads+head)*h
+        let at = (ki*kv+key)*h
+        let logit = simd_dot(q,k,query,at,h,lane)*scale
+        let term = qi*heads*2+head
+        let p = (logit-stats[term]).exp()
+        let x = query+channel
+        let y = at+channel
+        if mode == 2 {
+            a = mul_add(p,dy[x],a)
+            b = mul_add(p,dy[x+1],b)
+            c = mul_add(p,dy[x+2],c)
+            d = mul_add(p,dy[x+3],d)
+        } else {
+            let ds = scale*p*(simd_dot(dy,v,query,at,h,lane)-stats[term+heads])
+            if mode == 0 {
+                a = mul_add(ds,k[y],a)
+                b = mul_add(ds,k[y+1],b)
+                c = mul_add(ds,k[y+2],c)
+                d = mul_add(ds,k[y+3],d)
+            } else {
+                a = mul_add(ds,q[x],a)
+                b = mul_add(ds,q[x+1],b)
+                c = mul_add(ds,q[x+2],c)
+                d = mul_add(ds,q[x+3],d)
+            }
+        }
+    }
+    return [a,b,c,d]
+}
+
+pub fn map_collect_kv(partial: [f32], dims: [u32], index: u32) -> f32 {
+    let heads = dims[0]
+    let kv = dims[1]
+    let h = dims[2]
+    let grouped = heads/kv
+    let base = dims[6]*heads*h+(index/h)*grouped*h+index%h
+    let total = 0.0
+    for j in 0..grouped { total += partial[base+j*h] }
+    return total
+}
+
+pub fn map_swiglu(gate: [f32], up: [f32], index: u32) -> f32 {
+    let v = gate[index]
+    return v*(1.0/(1.0+(-v).exp()))*up[index]
+}
+
+// Random access to the same SplitMix64 stream used by Generator.uniform.
+// The host advances the starting seed for each tile. A replay, dX and
+// the original forward therefore use identical masks without host traffic.
+@overflow(wrap)
+priv fn gpu_uniform(lo: u32, hi: u32, index: u32) -> f32 {
+    let seed = lo.to_u64() | (hi.to_u64() << 32u64)
+    let z = seed + (index.to_u64()+1u64)*0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z = z ^ (z >> 31u64)
+    return (z >> 40u64).to_u32().to_f32() / 16777216.0
+}
+
+priv fn gpu_dropout(x: [f32], dims: [u32], index: u32) -> f32 {
+    if gpu_uniform(dims[0],dims[1],index) < float_bits(dims[2]) { return 0.0 }
+    return x[index]*float_bits(dims[3])
+}
+
+pub fn map_dropout(x: [f32], dims: [u32], index: u32) -> f32 {
+    gpu_dropout(x,dims,index)
+}
+
+// Match the unfused dropout multiply followed by the scaled residual FMA.
+pub fn map_dropout_sum(base: [f32], delta: [f32], dims: [u32], index: u32) -> f32 {
+    mul_add(gpu_dropout(delta,dims,index),float_bits(dims[4]),base[index])
+}
+
+// Keep a Muse residual block in a single command encoder. The reductions
+// run once per token, independent of the number of hidden channels.
+pub fn reduce_squares(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let base = (sample+row)*width
+    let j = lane
+    let sum = 0.0
+    while j < width {
+        let v = x[base+j]
+        sum = mul_add(v,v,sum)
+        j += 32
+    }
+    return sum
+}
+
+pub fn map_centered(x: [f32], scale: [f32], squares: [f32], residual: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let eps = float_bits(dims[1])
+    let inv = 1.0/(squares[index/d]/as_float(d)+eps).sqrt()
+    let v = x[index]*(inv*(1.0+scale[index%d]))
+    if dims[2] == 1 { return residual[index]+v }
+    return v
+}
+
+// The angle table uses the same absolute positions and half-split
+// frequencies as the inverse rotation in the analytical backward pass.
+pub fn gpu_rotate(x: [f32], angles: [f32], base: u32, channel: u32, at: u32, inv: f32, rotate: u32) -> f32 {
+    let value = x[base+channel]*inv
+    if rotate == 0 { return value }
+    let j = channel%64
+    let cosine = angles[at+j]
+    let sine = angles[at+64+j]
+    if channel < 64 { return value*cosine-x[base+channel+64]*inv*sine }
+    return value*cosine+x[base+j]*inv*sine
+}
+
+pub fn simd_head_norm(x: [f32], angles: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let base = (sample*dims[0]+row)*128
+    let sum = simd_dot(x,x,base,base,128,lane)
+    let inv = 1.0/(sum/128.0+float_bits(dims[1])).sqrt()
+    let at = sample*128
+    let c = lane*4
+    return [gpu_rotate(x,angles,base,c,at,inv,dims[2]),gpu_rotate(x,angles,base,c+1,at,inv,dims[2]),
+            gpu_rotate(x,angles,base,c+2,at,inv,dims[2]),gpu_rotate(x,angles,base,c+3,at,inv,dims[2])]
+}
+
+pub fn map_gate(context: [f32], gate: [f32], index: u32) -> f32 {
+    return context[index]*(1.0/(1.0+(-gate[index]).exp()))
+}
+
+pub fn map_append(prefix: [f32], tail: [f32], dims: [u32], index: u32) -> f32 {
+    if index < dims[0] { return prefix[index] }
+    return tail[index-dims[0]]
+}
+
+// The adjoint of the unit-offset RMS norm needs two reductions per token.
+// Accumulate the weighted dot and the input energy in neighboring groups.
+pub fn reduce_centered_stats(x: [f32], dy: [f32], scale: [f32], dims: [u32],
+                             row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let base = sample*width
+    let j = lane
+    let sum = 0.0
+    while j < width {
+        let v = x[base+j]
+        if row == 0 { sum = mul_add(v,v,sum) }
+        else { sum = mul_add(v,dy[base+j]*(1.0+scale[j]),sum) }
+        j += 32
+    }
+    return sum
+}
+
+pub fn map_centered_dx(x: [f32], dy: [f32], scale: [f32], stats: [f32], skip: [f32],
+                       dims: [u32], index: u32) -> f32 {
+    let width = dims[0]
+    let base = (index/width)*2
+    let inv = 1.0/(stats[base]/as_float(width)+float_bits(dims[1])).sqrt()
+    let proj = stats[base+1]*inv*inv/as_float(width)
+    let grad = dy[index]*(1.0+scale[index%width])
+    let dx = (grad-proj*x[index])*inv
+    if dims[2] == 1 { return dx+skip[index] }
+    return dx
+}
+
+pub fn gpu_head_channel(x: [f32], dy: [f32], angles: [f32], base: u32, c: u32, at: u32,
+                        inv: f32, proj: f32, rotate: u32) -> f32 {
+    let v = dy[base+c]
+    if rotate != 0 {
+        let j = c%64
+        let cosine = angles[at+j]
+        let sine = angles[at+64+j]
+        if c < 64 { v = v*cosine+dy[base+c+64]*sine }
+        else { v = v*cosine-dy[base+j]*sine }
+    }
+    return (v-x[base+c]*proj)*inv
+}
+
+// y is the rotated, normalized head. Orthogonality lets us compute the
+// projection coefficient from dot(y,dy) before undoing the rotation.
+pub fn simd_head_dx(x: [f32], y: [f32], dy: [f32], angles: [f32], dims: [u32],
+                    row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let base = (sample*dims[0]+row)*128
+    let sum = simd_dot(x,x,base,base,128,lane)
+    let inv = 1.0/(sum/128.0+float_bits(dims[1])).sqrt()
+    let proj = simd_dot(y,dy,base,base,128,lane)*inv/128.0
+    let at = sample*128
+    let c = lane*4
+    return [gpu_head_channel(x,dy,angles,base,c,at,inv,proj,dims[2]),
+            gpu_head_channel(x,dy,angles,base,c+1,at,inv,proj,dims[2]),
+            gpu_head_channel(x,dy,angles,base,c+2,at,inv,proj,dims[2]),
+            gpu_head_channel(x,dy,angles,base,c+3,at,inv,proj,dims[2])]
+}
+
+// Store both input gradients in adjacent planes. Each projection can
+// consume its own plane directly from the same buffer.
+priv fn map_swiglu_dx(gate: [f32], up: [f32], dy: [f32], dims: [u32], index: u32) -> f32 {
+    let i = index
+    if index >= dims[0] { i -= dims[0] }
+    let g = gate[i]
+    let p = 1.0/(1.0+(-g).exp())
+    if index >= dims[0] || dims[1] == 1 { return dy[i]*g*p }
+    return dy[i]*up[i]*p*(1.0+g*(1.0-p))
+}
+
+priv fn map_gate_dx(context: [f32], gate: [f32], dy: [f32], dims: [u32], index: u32) -> f32 {
+    let i = index
+    if index >= dims[0] { i -= dims[0] }
+    let p = 1.0/(1.0+(-gate[i]).exp())
+    if index >= dims[0] || dims[1] == 1 { return dy[i]*context[i]*p*(1.0-p) }
+    return dy[i]*p
+}
+
+// For sampling, look up mass bounds at the adjacent raw f32 bit
+// boundaries. The host supplied the same capped logit transform and
+// temperature as the full categorical sampler. Negative keys are reversed.
+pub fn reduce_sample_bounds(raw: [u32], table: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let width = dims[0]
+    let start = row*dims[1]
+    let base = sample*width+start
+    let count = std.num.min(dims[1],width-start)
+    let low: f32 = 0.0
+    let high: f32 = 0.0
+    let invalid: f32 = 0.0
+    let n: f32 = 0.0
+    let i = lane
+    while i < count {
+        let bits = raw[base+i]
+        let magnitude = bits&0x7fffffffu32
+        if magnitude >= 0x7f800000u32 { invalid += 1.0 }
+        let bin: u32 = 0
+        if magnitude >= dims[2] {
+            bin = 1+std.num.min((magnitude-dims[2])>>11,dims[3]-3)
+        }
+        if bits>>31 == 0 {
+            low += table[bin]
+            high += table[bin+1]
+        } else {
+            low += table[dims[3]+bin+1]
+            high += table[dims[3]+bin]
+        }
+        n += 1.0
+        i += 32
+    }
+    return [low,high,invalid,n]
+}
+
+// Vocabulary tiles keep the maximum term separate from the tail. This
+// retains very small losses, even when adding the tail to 1 would round
+// away in a float. Each output stores four planes per sample, laid out
+// as [raw maximum, index of first maximum, target logit, tail mass].
+priv fn gpu_cap(value: f32, dims: [u32]) -> f32 {
+    let v = value*float_bits(dims[2])
+    let cap = float_bits(dims[3])
+    if cap > 0.0 { return cap*(v/cap).tanh() }
+    v
+}
+
+pub fn reduce_vocab_tiles(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let width = dims[0]
+    let start = row*dims[1]
+    let base = sample*width+start
+    let count = std.num.min(dims[1],width-start)
+    let top = simd_argmax(x,base,count,lane)
+    let raw = x[base+top]
+    let temp = float_bits(dims[4])
+    let hi = gpu_cap(raw,dims)/temp
+    let mass = 0.0
+    let i = lane
+    while i < count {
+        if i != top { mass += (gpu_cap(x[base+i],dims)/temp-hi).exp() }
+        i += 32
+    }
+    if lane == 0 { return [raw,as_float(start+top),x[sample*width+dims[5+sample]],mass] }
+    return [0.0,0.0,0.0,mass]
+}
+
+pub fn reduce_vocab_rows(tiles: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let count = (dims[0]+dims[1]-1)/dims[1]
+    let base = sample*4*count+row
+    let top = simd_argmax(tiles,base,count,lane)
+    let raw = tiles[base+top]
+    let temp = float_bits(dims[4])
+    let hi = gpu_cap(raw,dims)/temp
+    let mass = 0.0
+    let i = lane
+    while i < count {
+        let v = tiles[base+3*count+i]
+        if i == top { mass += v }
+        else { mass += (1.0+v)*(gpu_cap(tiles[base+i],dims)/temp-hi).exp() }
+        i += 32
+    }
+    if lane == 0 { return [raw,tiles[base+count+top],tiles[base+2*count+top],mass] }
+    return [0.0,0.0,0.0,mass]
+}
+
+// The last RMS normalization is token-local. Unsupervised positions
+// receive no direct vocabulary gradient but retain attention gradients
+// from later tokens in every decoder layer.
+pub fn map_label_dx(x: [f32], rows: [u32], dims: [u32], index: u32) -> f32 {
+    let width = dims[0]
+    let row = rows[index/width]
+    if row == 0 { return 0.0 }
+    x[(row-1)*width+index%width]
+}
+
+// Each coefficient already includes the upstream loss scale, logit
+// scaling and inverse temperature. The soft cap derivative remains local.
+pub fn map_vocab_dx(x: [f32], rows: [f32], gains: [f32], dims: [u32], index: u32) -> f32 {
+    let sample = index/dims[0]
+    let top = gpu_cap(rows[4*sample],dims)
+    let v = gpu_cap(x[index],dims)
+    let temp = float_bits(dims[4])
+    let tail = rows[4*sample+3]
+    let p = (v/temp-top/temp).exp()/(1.0+tail)
+    if index%dims[0] == dims[5+sample] {
+        // Preserve the winning label's gradient even if 1+tail rounds to one.
+        if as_float(index%dims[0]) == rows[4*sample+1] { p = -tail/(1.0+tail) }
+        else { p = p-1.0 }
+    }
+    let grad = p*gains[sample]
+    let cap = float_bits(dims[3])
+    if cap > 0.0 {
+        let u = v/cap
+        grad *= 1.0-u*u
+    }
+    grad
+}
+
+// FV51 rotations. An outer butterfly doubles the independent block
+// length, covering the 256- and 1024-element cases after a SIMD transform.
+pub fn simd_walsh(x: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    simd_hadamard(x,row*128,lane)
+}
+
+pub fn map_butterfly(x: [f32], dims: [u32], index: u32) -> f32 {
+    let mask = dims[0]
+    let other = x[index^mask]
+    if (index&mask) != 0 { return other-x[index] }
+    x[index]+other
+}
+
+pub fn map_sign(x: [f32], sign: [f32], dims: [u32], index: u32) -> f32 {
+    (x[index]*float_bits(dims[1]))*sign[index%dims[0]]
+}
+
+pub fn map_orthogonal(x: [f32], q: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let groups = dims[1]
+    let block = dims[2]
+    let scale = float_bits(dims[3])
+    let row = index%d/block
+    let at = index/d*d + index%block
+    let result = 0.0
+    for j in 0..groups {
+        let which = row*groups+j
+        if dims[4] != 0 { which = j*groups+row }
+        result = mul_add(x[at+j*block]*scale,q[which],result)
+    }
+    result
+}
+
+// The route table stores [token, local row, expert, mixture weight bits].
+// Expert-major order makes each projected bank a contiguous view. The
+// reverse table restores token order without cross-thread atomics.
+pub fn map_route_gather(x: [f32], routes: [u32], dims: [u32], index: u32) -> f32 {
+    let width = dims[0]
+    let base = index/width*4
+    let value = x[routes[base]*width+index%width]
+    if dims[1] == 0 { return value }
+    value*float_bits(routes[base+3])
+}
+
+// The dense shared expert in Qwen4 is gated by a single sigmoid per
+// token. Its derivative reduces the entire hidden vector before applying
+// the scalar sigmoid derivative.
+pub fn map_shared_gate(x: [f32], gate: [f32], dims: [u32], index: u32) -> f32 {
+    x[index]*(1.0/(1.0+(-gate[index/dims[0]]).exp()))
+}
+
+pub fn reduce_shared_gate_dx(x: [f32], dy: [f32], gate: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let value = simd_dot(x,dy,row*d,row*d,d,lane)
+    if lane != 0 { return 0.0 }
+    let z = 1.0/(1.0+(-gate[row]).exp())
+    return z*(1.0-z)*value
+}
+
+pub fn map_route_sum(x: [f32], routes: [u32], order: [u32], initial: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let start = index/d*dims[1]
+    let value = 0.0
+    if dims[3] != 0 { value = initial[index] }
+    for j in 0..dims[1] {
+        let i = order[start+j]
+        let gain = 1.0
+        if dims[2] == 1 { gain = float_bits(routes[i*4+3]) }
+        value = mul_add(x[i*d+index%d],gain,value)
+    }
+    value
+}
+
+pub fn reduce_route_score(y: [f32], dy: [f32], routes: [u32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let v = simd_dot(y,dy,row*d,routes[4*row]*d,d,lane)
+    if lane == 0 { return v }
+    0.0
+}
+
+pub fn map_route_dropout(x: [f32], routes: [u32], seeds: [u32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let base = index/d*4
+    let sample = routes[base+1]
+    let at = routes[base+2]*2
+    if gpu_uniform(seeds[at],seeds[at+1],sample*d+index%d) < float_bits(dims[1]) { return 0.0 }
+    x[index]*float_bits(dims[2])
+}
+
+pub fn map_gate_up(base: [f32], gate: [f32], up: [f32], routes: [u32], dims: [u32], index: u32) -> f32 {
+    let h = dims[0]
+    let row = index/(2*h)
+    if dims[3+(index/h)%2] != 0 { row = routes[4*row] }
+    let i = row*h+index%h
+    if (index/h)%2 == 0 { return mul_add(gate[i],float_bits(dims[1]),base[index]) }
+    mul_add(up[i],float_bits(dims[2]),base[index])
+}
+
+pub fn map_pair_column(x: [f32], dims: [u32], index: u32) -> f32 {
+    let h = dims[0]
+    x[(index/h*2+dims[1])*h+index%h]
+}
+
+// Inkling's native gate/up tensor alternates channels. Its MLX
+// conversion keeps two independent weight matrices. In the rest of the
+// decoder one row always holds a contiguous gate followed by a contiguous up.
+pub fn map_ink_pairs(x: [f32], y: [f32], dims: [u32], index: u32) -> f32 {
+    let h = dims[0]
+    let base = index/(2*h)
+    let side = (index/h)%2
+    if dims[1] == 0 { return x[base*2*h+2*(index%h)+side] }
+    if dims[1] == 1 { return x[(base*2+index%2)*h+(index/2)%h] }
+    let at = base*h+index%h
+    if side == 0 { return x[at] }
+    y[at]
+}
+
+// Four consecutive weights share a scale group for both formats. Each
+// expert in an NVFP4 bank may have a different outer multiplier.
+priv fn mixed_quad(data: [u8], scales: [u8], outer: [f32], group: u32, format: u32, at: u32) -> [f32;4] {
+    let start = (format>>8)&3
+    let field = (format>>10)&3
+    if (format&255) == 18 {
+        let factor = float_bits(as_uint(scales[field+(at>>5)])<<23)
+        let index = start+at
+        return [gpu_fp8(as_uint(data[index]))*factor,gpu_fp8(as_uint(data[index+1]))*factor,
+                gpu_fp8(as_uint(data[index+2]))*factor,gpu_fp8(as_uint(data[index+3]))*factor]
+    }
+    let scale = gpu_fp8(as_uint(scales[field+(at>>4)]))*outer[group]
+    let lo = as_uint(data[start+(at>>1)])
+    let hi = as_uint(data[start+(at>>1)+1])
+    [gpu_fp4(lo&15)*scale,gpu_fp4(lo>>4)*scale,gpu_fp4(hi&15)*scale,gpu_fp4(hi>>4)*scale]
+}
+
+// The per-expert range table stays on the GPU. Group offsets are in
+// logical elements, including when a split bank starts in another shard.
+pub fn matmul_grouped_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                              group: u32, k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_grouped_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                         group: u32, k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
+}
+
+pub fn matmul_grouped_compact_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                      group: u32, k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_grouped_compact_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                                 group: u32, k: u32, row: u32) -> [f32;4] {
+    gpu_affine_quad(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
+}
+
+pub fn matmul_grouped_mixed(data: [u8], dims: [u32], groups: [u32], scales: [u8], outer: [f32],
+                             group: u32, k: u32, row: u32) -> [f32;4] {
+    mixed_quad(data,scales,outer,group,dims[2],(group*dims[1]+row)*dims[0]+k)
+}
+
+pub fn matmul_transposed_grouped_mixed(data: [u8], dims: [u32], groups: [u32], scales: [u8], outer: [f32],
+                                        group: u32, k: u32, row: u32) -> [f32;4] {
+    mixed_quad(data,scales,outer,group,dims[2],(group*dims[0]+k)*dims[1]+row)
+}
+
+pub fn matmul_grouped_compact_mixed(data: [u8], dims: [u32], groups: [u32], scales: [u8], outer: [f32],
+                                     group: u32, k: u32, row: u32) -> [f32;4] {
+    mixed_quad(data,scales,outer,group,dims[2],(group*dims[1]+row)*dims[0]+k)
+}
+
+pub fn matmul_transposed_grouped_compact_mixed(data: [u8], dims: [u32], groups: [u32], scales: [u8], outer: [f32],
+                                                group: u32, k: u32, row: u32) -> [f32;4] {
+    mixed_quad(data,scales,outer,group,dims[2],(group*dims[0]+k)*dims[1]+row)
+}
+
+pub fn map_expert_product(x: [f32], dims: [u32], index: u32) -> f32 {
+    let h = dims[0]
+    let at = index/h*2*h+index%h
+    let gate = x[at]
+    let up = x[at+h]
+    let p = 1.0/(1.0+(-gate).exp())
+    if dims[1] == 0 { return gate*p*up }
+    (gate/4.0).tanh()*4.0*p*((up/25.0).tanh()*25.0)
+}
+
+pub fn map_expert_product_dx(x: [f32], g: [f32], dims: [u32], index: u32) -> f32 {
+    let h = dims[0]
+    let i = index/(2*h)*h+index%h
+    let at = index/(2*h)*2*h+index%h
+    let gate = x[at]
+    let p = 1.0/(1.0+(-gate).exp())
+    if dims[1] == 0 {
+        if (index/h)%2 == 0 { return g[i]*(p*(1.0+gate*(1.0-p)))*x[at+h] }
+        return g[i]*(gate*p)
+    }
+    let a = (gate/4.0).tanh()
+    let b = (x[at+h]/25.0).tanh()
+    if (index/h)%2 == 0 { return g[i]*25.0*b*p*(1.0-a*a+4.0*a*(1.0-p)) }
+    g[i]*4.0*a*p*(1.0-b*b)
+}
+
+// The Neutrino vocabulary has three rotated codebook projections and
+// 58 unrotated control tokens. Both permutations are validated on load.
+pub fn map_restore_vocab(a: [f32], b: [f32], c: [f32], control: [f32], inv: [u32], index: u32) -> f32 {
+    let t = index/200058
+    let row = inv[index%200058]
+    if row < 32768 { return a[t*32768+row] }
+    if row < 98304 { return b[t*65536+(row-32768)] }
+    if row < 200000 { return c[t*101696+(row-98304)] }
+    control[t*58+(row-200000)]
+}
+
+pub fn map_pick_vocab(dy: [f32], perm: [u32], dims: [u32], index: u32) -> f32 {
+    let n = dims[0]
+    dy[index/n*200058+perm[dims[1]+index%n]]
+}
+
+// RMS normalization and L2 clipping have different epsilon placement.
+// Query and relative scales are applied before clipping. Head scaling by
+// log position is restricted to the global attention layers.
+pub fn reduce_ink_squares(x: [f32], scale: [f32], dims: [u32],
+                          row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let base = sample*width
+    let at = base%dims[1]
+    let j = lane
+    let sum = 0.0
+    while j < width {
+        let v = x[base+j]*scale[at+j]
+        sum = mul_add(v,v,sum)
+        j += 32
+    }
+    sum
+}
+
+pub fn map_ink_norm(x: [f32], scale: [f32], squares: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let channels = dims[1]
+    let sum = squares[index/d]
+    let weight = 1.0
+    if dims[2] == 1 { weight = scale[index%channels] }
+    let limit = float_bits(dims[3])
+    if limit == 0.0 {
+        let inv = 1.0/(sum/as_float(d)+float_bits(dims[4])).sqrt()
+        return x[index]*(inv*weight)
+    }
+    let denom = sum.sqrt()+0.000001
+    let factor = 1.0
+    if denom > limit { factor = limit/denom }
+    let at = index/channels
+    if dims[5] == 1 && at >= 8192 { factor *= 1.0+0.1*(as_float(at+1)/8192.0).ln() }
+    (x[index]*weight)*factor
+}
+
+pub fn map_ink_conv(x: [f32], taps: [f32], dynamic: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let t = index/d
+    let j = index%d
+    let value = x[index]
+    for lag in 0..std.num.min(t+1,4) {
+        let weight = 0.0
+        if dims[1] == 0 { weight = taps[4*j+(3-lag)] }
+        else { weight = taps[lag*d+j]+dynamic[index/dims[1]*4+lag] }
+        value = mul_add(weight,x[index-lag*d],value)
+    }
+    if dims[1] == 0 { return value*float_bits(dims[2]) }
+    value/3.0
+}
+
+// Start the online softmax with the per-head sink. It carries unit mass
+// at its own logit and contributes no value. The learned 16-channel
+// relative bias is defined for the most recent 1024 positions only.
+pub fn simd_ink_context(q: [f32], k: [f32], v: [f32], rel: [f32], profiles: [f32],
+                        sink: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let heads = dims[0]
+    let kv = dims[1]
+    let key = row/(heads/kv)
+    let query = sample*heads+row
+    let scale = float_bits(dims[3])
+    let start = attention_start(sample+1,dims[2])
+    let peak = sink[query]
+    let mass = 1.0
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    let d = 0.0
+    for j in start..sample+1 {
+        let base = (j*kv+key)*128
+        let logit = simd_dot(q,k,query*128,base,128,lane)*scale
+        let dist = sample-j
+        if dist < 1024 { logit += simd_dot(rel,profiles,query*16,dist*16,16,lane) }
+        let next = std.num.max(peak,logit)
+        let old = (peak-next).exp()
+        let p = (logit-next).exp()
+        let at = base+lane*4
+        a = mul_add(p,v[at],a*old)
+        b = mul_add(p,v[at+1],b*old)
+        c = mul_add(p,v[at+2],c*old)
+        d = mul_add(p,v[at+3],d*old)
+        peak = next
+        mass = mass*old+p
+    }
+    let inv = 1.0/mass
+    [a*inv,b*inv,c*inv,d*inv]
+}
+
+pub fn reduce_ink_scores(a: [f32], b: [f32], c: [f32], d: [f32], x: [f32], query: [f32], dims: [u32],
+                         row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let at = sample*width
+    let s = 0.0
+    if row == dims[1] { s = simd_dot(query,x,0,at,width,lane) }
+    if row < dims[1] {
+        if row == 0 { s = simd_dot(query,a,0,at,width,lane) }
+        if row == 1 { s = simd_dot(query,b,0,at,width,lane) }
+        if row == 2 { s = simd_dot(query,c,0,at,width,lane) }
+        if row == 3 { s = simd_dot(query,d,0,at,width,lane) }
+    }
+    if lane == 0 { return s*float_bits(dims[2]) }
+    0.0
+}
+
+pub fn map_ink_mix(a: [f32], b: [f32], c: [f32], d: [f32], x: [f32], scores: [f32], dims: [u32], index: u32) -> f32 {
+    let count = dims[1]
+    let at = index/dims[0]*(count+1)
+    let peak = scores[at]
+    for i in 1..count+1 { peak = std.num.max(peak,scores[at+i]) }
+    let total = 0.0
+    for i in 0..count+1 { total += (scores[at+i]-peak).exp() }
+    let inv = 1.0/total
+    let y = a[index]*((scores[at]-peak).exp()*inv)
+    if count > 1 { y = mul_add(b[index],(scores[at+1]-peak).exp()*inv,y) }
+    if count > 2 { y = mul_add(c[index],(scores[at+2]-peak).exp()*inv,y) }
+    if count > 3 { y = mul_add(d[index],(scores[at+3]-peak).exp()*inv,y) }
+    mul_add(x[index],(scores[at+count]-peak).exp()*inv,y)
+}
+
+pub fn map_ink_join(x: [f32], msg: [f32], xs: [f32], ms: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let t = index/(2*d)
+    let at = t*d+index%d
+    if (index/d)%2 == 0 { return x[at]*(1.0/(xs[t]/as_float(d)+0.000001).sqrt()) }
+    msg[at]*(1.0/(ms[t]/as_float(d)+0.000001).sqrt())
+}
+
+pub fn map_ink_control(x: [f32], msg: [f32], forget: [f32], gain: [f32], index: u32) -> f32 {
+    (1.0-forget[index].tanh())*x[index]+gain[index].tanh()*msg[index]
+}
+
+// All active experts of a layer share the same projection dimensions.
+// Their rate and compressed byte offset come from the per-expert header.
+pub fn expert_quad(data: [u8], alpha: [u8], lut: [f32], meta: [u32],
+                   expert: u32, side: u32, row: u32, at: u32, width: u32) -> [f32;4] {
+    let i = expert*4+side
+    let rate = meta[i]
+    let base = meta[i+2]+(row/32*(width/576)+at/576)*576*rate
+    let code = trellis_code(data,base,rate,row%32,at%576/4)*4
+    let scale = gpu_scalar(alpha,3,expert*2304+row)/32.0
+    [lut[code]*scale,lut[code+1]*scale,lut[code+2]*scale,lut[code+3]*scale]
+}
+
+pub fn matmul_grouped_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+                              group: u32, k: u32, row: u32) -> [f32;4] {
+    expert_quad(data,alpha,lut,meta,group,dims[2],row,k,dims[0])
+}
+
+pub fn matmul_transposed_grouped_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+                                         group: u32, k: u32, row: u32) -> [f32;4] {
+    expert_quad(data,alpha,lut,meta,group,dims[2],k,row,dims[1])
+}
+
+pub fn matmul_grouped_compact_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+                                      group: u32, k: u32, row: u32) -> [f32;4] {
+    expert_quad(data,alpha,lut,meta,group,dims[2],row,k,dims[0])
+}
+
+pub fn matmul_transposed_grouped_compact_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+                                                 group: u32, k: u32, row: u32) -> [f32;4] {
+    expert_quad(data,alpha,lut,meta,group,dims[2],k,row,dims[1])
+}
+
+// RMS and clipped L2 have distinct adjoints. Reduce squared norm and
+// the inner product of the upstream gradient with the scaled input.
+pub fn reduce_ink_norm_terms(x: [f32], dy: [f32], scale: [f32], dims: [u32],
+                             row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let base = sample*d
+    let j = lane
+    let sum = 0.0
+    while j < d {
+        let v = x[base+j]
+        let z = v
+        if dims[2] == 1 { z *= scale[base%dims[1]+j] }
+        if row == 0 {
+            if dims[3] == 0 { sum = mul_add(v,v,sum) }
+            else { sum = mul_add(z,z,sum) }
+        } else { sum = mul_add(z,dy[base+j],sum) }
+        j += 32
+    }
+    sum
+}
+
+pub fn map_ink_norm_dx(x: [f32], dy: [f32], scale: [f32], stats: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let at = (index/d)*2
+    let sum = stats[at]
+    let dot = stats[at+1]
+    let w = 1.0
+    if dims[2] == 1 { w = scale[index%dims[1]] }
+    let limit = float_bits(dims[3])
+    if limit == 0.0 {
+        let inv = 1.0/(sum/as_float(d)+float_bits(dims[4])).sqrt()
+        return (dy[index]*w-x[index]*(dot*inv*inv/as_float(d)))*inv
+    }
+    let length = sum.sqrt()
+    let denom = length+0.000001
+    let factor = 1.0
+    let coeff = 0.0
+    if denom > limit {
+        factor = limit/denom
+        coeff = dot/(length*denom)
+    }
+    let pos = index/dims[1]
+    if dims[5] == 1 && pos >= 8192 { factor *= 1.0+0.1*(as_float(pos+1)/8192.0).ln() }
+    w*factor*(dy[index]-coeff*x[index]*w)
+}
+
+pub fn map_ink_conv_dx(dy: [f32], taps: [f32], dynamic: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let j = index%d
+    let value = dy[index]
+    for lag in 0..std.num.min(4,dims[3]-index/d) {
+        let weight = 0.0
+        let future = index+lag*d
+        if dims[1] == 0 { weight = taps[4*j+(3-lag)] }
+        else { weight = taps[lag*d+j]+dynamic[future/dims[1]*4+lag] }
+        value = mul_add(weight,dy[future],value)
+    }
+    if dims[1] == 0 { return value*float_bits(dims[2]) }
+    value/3.0
+}
+
+pub fn reduce_ink_taps(states: [f32], dy: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    if sample/dims[0] < row { return 0.0 }
+    let g = simd_dot(states,dy,(sample-row*dims[0])*128,sample*128,128,lane)
+    if lane == 0 { return g/3.0 }
+    0.0
+}
+
+// Recompute attention probabilities from one log normalizer and
+// dContext dot Context per head. The sink participates in the partition.
+pub fn reduce_ink_partition(q: [f32], k: [f32], ctx: [f32], dy: [f32], rel: [f32], profiles: [f32],
+                            sink: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let heads = dims[0]
+    let kv = dims[1]
+    let head = row%heads
+    let query = sample*heads+head
+    let value = 0.0
+    if row < heads {
+        let peak = sink[query]
+        let mass = 1.0
+        let key = head/(heads/kv)
+        let start = attention_start(sample+1,dims[3])
+        for j in start..sample+1 {
+            let at = (j*kv+key)*128
+            let logit = simd_dot(q,k,query*128,at,128,lane)*float_bits(dims[4])
+            let dist = sample-j
+            if dist < 1024 { logit += simd_dot(rel,profiles,query*16,dist*16,16,lane) }
+            let next = std.num.max(peak,logit)
+            mass = mass*(peak-next).exp()+(logit-next).exp()
+            peak = next
+        }
+        value = peak+mass.ln()
+    } else { value = simd_dot(ctx,dy,query*128,query*128,128,lane) }
+    if lane == 0 { return value }
+    0.0
+}
+
+pub fn map_ink_sink_dx(sink: [f32], stats: [f32], dims: [u32], index: u32) -> f32 {
+    let at = index/dims[0]*2*dims[0]+index%dims[0]
+    return -(sink[index]-stats[at]).exp()*stats[at+dims[0]]
+}
+
+// Q, K, V and relative-bias gradients occupy four planes. The first
+// 16 channels of the last plane carry the relative vector. K and V are
+// reduced across the query heads sharing a key after this dispatch.
+pub fn simd_ink_grad(q: [f32], k: [f32], v: [f32], dy: [f32], stats: [f32], rel: [f32], profiles: [f32],
+                     dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let heads = dims[0]
+    let kv = dims[1]
+    let scale = float_bits(dims[4])
+    let n = dims[6]
+    let key = row/(heads/kv)
+    let channel = lane*4
+    let mode = sample/n
+    let pos = sample%n
+    let start = attention_start(pos+1,dims[3])
+    let end = pos+1
+    let reverse = mode == 1 || mode == 2
+    if reverse {
+        start = pos
+        end = n
+        if dims[3] != 0 { end = std.num.min(n,pos+dims[3]) }
+    }
+    if mode == 3 { start = attention_start(pos+1,1024) }
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    let d = 0.0
+    for j in start..end {
+        let qi = pos
+        let ki = j
+        if reverse { qi = j; ki = pos }
+        let query = qi*heads+row
+        let at = (ki*kv+key)*128
+        let dist = qi-ki
+        let logit = simd_dot(q,k,query*128,at,128,lane)*scale
+        if dist < 1024 { logit += simd_dot(rel,profiles,query*16,dist*16,16,lane) }
+        let term = qi*heads*2+row
+        let p = (logit-stats[term]).exp()
+        let x = query*128+channel
+        let y = at+channel
+        if mode == 2 {
+            a = mul_add(p,dy[x],a)
+            b = mul_add(p,dy[x+1],b)
+            c = mul_add(p,dy[x+2],c)
+            d = mul_add(p,dy[x+3],d)
+        } else {
+            let ds = p*(simd_dot(dy,v,query*128,at,128,lane)-stats[term+heads])
+            if mode == 0 {
+                a = mul_add(ds*scale,k[y],a)
+                b = mul_add(ds*scale,k[y+1],b)
+                c = mul_add(ds*scale,k[y+2],c)
+                d = mul_add(ds*scale,k[y+3],d)
+            }
+            if mode == 1 {
+                a = mul_add(ds*scale,q[x],a)
+                b = mul_add(ds*scale,q[x+1],b)
+                c = mul_add(ds*scale,q[x+2],c)
+                d = mul_add(ds*scale,q[x+3],d)
+            }
+            if mode == 3 && channel < 16 {
+                let idx = dist*16+channel
+                a = mul_add(ds,profiles[idx],a)
+                b = mul_add(ds,profiles[idx+1],b)
+                c = mul_add(ds,profiles[idx+2],c)
+                d = mul_add(ds,profiles[idx+3],d)
+            }
+        }
+    }
+    [a,b,c,d]
+}
+
+pub fn map_ink_relative_dx(partial: [f32], dims: [u32], index: u32) -> f32 {
+    partial[3*dims[0]+index/16*128+index%16]
+}
+
+// For each completed block and the partial residual, differentiate
+// softmax(query dot block / sqrt(d)) and the weighted sum of values.
+pub fn reduce_mix_terms(a: [f32], b: [f32], c: [f32], d: [f32], x: [f32], query: [f32], dy: [f32],
+                        dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let width = dims[0]
+    let count = dims[1]
+    let id = row%(count+1)
+    let j = lane
+    let sum = 0.0
+    while j < width {
+        let v = x[sample*width+j]
+        if id < count {
+            if id == 0 { v = a[sample*width+j] }
+            if id == 1 { v = b[sample*width+j] }
+            if id == 2 { v = c[sample*width+j] }
+            if id == 3 { v = d[sample*width+j] }
+        }
+        let g = query[j]
+        if row > count { g = dy[sample*width+j] }
+        sum = mul_add(v,g,sum)
+        j += 32
+    }
+    sum
+}
+
+pub fn map_mix_coeff(terms: [f32], dims: [u32], index: u32) -> f32 {
+    let count = dims[1]+1
+    let t = index/(2*count)
+    let base = t*2*count
+    let scale = float_bits(dims[2])
+    let peak = terms[base]
+    for i in 1..count { peak = std.num.max(peak,terms[base+i]) }
+    let mass = 0.0
+    let average = 0.0
+    for i in 0..count {
+        let v = (terms[base+i]*scale-peak*scale).exp()
+        mass += v
+        average = mul_add(v,terms[base+count+i],average)
+    }
+    let p = (terms[base+index%count]*scale-peak*scale).exp()/mass
+    if index-base < count { return p }
+    p*(terms[index]-average/mass)*scale
+}
+
+pub fn map_mix_dx(dy: [f32], query: [f32], coeff: [f32], dims: [u32], index: u32) -> f32 {
+    let width = dims[0]
+    let count = dims[1]+1
+    let i = (index/width)*2*count+dims[2]
+    mul_add(query[index%width],coeff[i+count],dy[index]*coeff[i])
+}
+
+pub fn map_ink_control_dx(x: [f32], msg: [f32], forget: [f32], gain: [f32], dy: [f32], dims: [u32], index: u32) -> f32 {
+    let part = index/dims[0]
+    let i = index%dims[0]
+    let f = forget[i].tanh()
+    let g = gain[i].tanh()
+    if part == 0 { return dy[i]*(1.0-f) }
+    if part == 1 { return dy[i]*g }
+    if part == 2 { return -dy[i]*x[i]*(1.0-f*f) }
+    dy[i]*msg[i]*(1.0-g*g)
+}
+
+// The selected set stays fixed on replay. The logistic derivative acts
+// on the unbiased logits, even if a different bias chose the active set.
+pub fn map_route_dx(scores: [f32], routes: [u32], order: [u32], logits: [f32], dims: [u32], index: u32) -> f32 {
+    let expert = index%dims[0]
+    let start = index/dims[0]*dims[1]
+    let weight = 0.0
+    let selected = 0.0
+    let avg = 0.0
+    for i in 0..dims[1] {
+        let j = order[start+i]
+        let mix = float_bits(routes[4*j+3])
+        if dims[2] == 0 { avg = mul_add(scores[j],mix,avg) }
+        else { avg = mul_add(scores[j],mix/8.0,avg) }
+        if routes[4*j+2] == expert {
+            selected = scores[j]
+            weight = mix
+        }
+    }
+    if dims[2] == 0 { return (selected-avg)*weight }
+    (selected-avg)*weight*(1.0-1.0/(1.0+(-logits[index]).exp()))
+}

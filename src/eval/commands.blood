@@ -1,0 +1,190 @@
+namespace grad
+
+priv fn eval_line(report: Evaluation) -> str {
+    let details = if report.result is .Some(v) {
+        let gate = if report.passed { "passed" } else { "failed" }
+        "${fixed(v.score,5)}   ${digits(v.tokens)} tokens   $gate"
+    } else { "${report.records} rows × ${report.samples} samples" }
+    "${report.id}   ${report.name}   ${report.metric}   $details"
+}
+
+priv fn saved_eval(root: str, id: str) -> Evaluation needs { std.sys.Fs } fails { Problem } {
+    if !id.starts_with("eval_") || !safe_name(id) { fail bad("Expected an evaluation ID") }
+    std.json.decode<Evaluation>(read_text("$root/evals/$id.json")?) ?? fail bad("Invalid evaluation report")
+}
+
+priv fn list_evaluations(root: str, limit: u64) -> Vec<Evaluation> needs { std.sys.Fs } fails { Problem } {
+    let reports: Vec<Evaluation> = []
+    let path = "${root}/evals"
+    if exists(path) {
+        let entries = std.sys.Fs.list(path) ?? fail bad("Cannot list $path")
+        for entry in entries {
+            if !entry.name.starts_with("eval_") || !entry.name.ends_with(".json") { continue }
+            let item = saved_eval(root,entry.name[0..entry.name.len()-5])?
+            if item.result is .Some(v) { let summary = v.clone(); summary.items.clear(); item.result = .Some(move summary) }
+            item.reference = .None
+            reports.push(move item)
+        }
+    }
+    reports.sort_by { x, y => y.created.cmp(x.created) }
+    reports.truncate(std.num.min(reports.len(),limit))
+    move reports
+}
+
+pub fn evals_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Evaluation reports live on the evaluating host") }
+    let cmd = a.word(1,"list")
+    if cmd == "get" {
+        a.accept(3,"")?
+        let report = saved_eval(e.root,a.required(2,"an evaluation ID")?)?
+        if a.has("json") { json_out(report)? }
+        else {
+            say(eval_line(report))?
+            if report.result is .Some(v) {
+                for item in v.items {
+                    say("  ${item.index}   ${clean(item.id)}   ${fixed(item.score,5)}   ${item.elapsed_ms} ms   ${clean(item.answer)}")?
+                }
+            }
+        }
+        return
+    }
+    if cmd != "list" { fail bad("Use evals list or evals get ID") }
+    a.accept(2,"limit")?
+    let reports = list_evaluations(e.root,a.uint("limit",50)?)?
+    if a.has("json") { json_out(reports)? }
+    else { for entry in reports { say(eval_line(entry))? } }
+}
+
+priv fn eval_inputs(e: Endpoint, spec: str, mut dataset: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    if !dataset.is_empty() { return dataset_input(e.root,dataset)? }
+    let r = resolve_run(e.root,spec) ?? fail bad("Pass --dataset FILE for an evaluation")
+    let dir = run_dir(e.root,r.id)?
+    let p = read_plan(dir)?
+    if p.eval_records == 0 { fail bad("No held-out examples in ${r.id}. Pass --dataset FILE.") }
+    dataset = "${r.id}/validation"
+    let raw = read_text("$dir/eval.jsonl")?
+    if digest(raw) != p.eval_sha256 { fail bad("Validation snapshot checksum mismatch") }
+    if !raw.is_empty() { return move raw }
+    let train = read_text("$dir/train.jsonl")?
+    if digest(train) != p.sha256 { fail bad("Dataset snapshot checksum mismatch") }
+    if p.config.recipe == "router" { return train.clone() }
+    let n: u64 = 0
+    for line in train.lines() {
+        if line.trim().is_empty() { continue }
+        n += 1
+        if n > p.records { raw.push("$line\n") }
+    }
+    move raw
+}
+
+pub fn eval_cli(e: Endpoint, a: Args) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Run eval on the model host or export the adapter locally") }
+    a.accept(2,"model dataset model-dir device name metric recipe dimensions min-confidence baseline limit samples plan local wait max-length adapter adapter-path max-tokens temperature top-p top-k seed thinking reasoning-effort current-date mask-prompt no-mask-prompt verifier verifier-args verifier-timeout pass-threshold max-drop output verbose")?
+    let command = a.word(1)
+    let named = command == "plan" || command == "run"
+    if a.has("model") && !named && !command.is_empty() { fail bad("Pass a single evaluation model") }
+    let spec = a.opt("model",if named { "" } else { command })
+    if spec.is_empty() { fail bad("Expected grad eval MODEL_OR_RUN --dataset FILE") }
+    if a.has("adapter") && a.has("adapter-path") { fail bad("Specify the evaluation adapter once") }
+    if a.has("mask-prompt") && a.has("no-mask-prompt") { fail bad("Conflicting prompt mask options") }
+    let dataset = expand_home(a.opt("dataset"))
+    let opts = a.clone()
+    let key = spec.clone()
+    let resolved = key.clone()
+    let routing: Option<Routing> = .None
+    let skip: u64 = 0
+    if (try lookup(key)).is_err() && (checkpoint_path(key)? is .None) {
+        let run = resolve_run(e.root,key)?
+        resolved = run.id.clone()
+        let c = run.config
+        if c.recipe == "router" {
+            routing = .Some(c.router.clone())
+            if dataset.is_empty() && c.eval_split > 0.0 { skip = run.records }
+        }
+        if !opts.has("thinking") { opts.put("thinking",if c.thinking { "on" } else { "off" })? }
+        if !opts.has("current-date") && !c.current_date.is_empty() { opts.put("current-date",c.current_date)? }
+        if !opts.has("reasoning-effort") && !c.reasoning_effort.is_empty() { opts.put("reasoning-effort",c.reasoning_effort)? }
+        if !opts.has("mask-prompt") && !opts.has("no-mask-prompt") && !c.mask_prompt { opts.put("no-mask-prompt","true")? }
+        if !opts.has("recipe") && (c.recipe == "cpt" || c.recipe == "decision" || c.recipe == "embedding") { opts.put("recipe",c.recipe)? }
+    }
+    if routing is .None { routing = router_metadata(e.root,resolved,a.opt("adapter",a.opt("adapter-path")))? }
+    if routing is .Some(_) && !opts.has("recipe") { opts.put("recipe","router")? }
+    let raw = eval_inputs(e,resolved,mut dataset)?
+    let argv = verifier_argv(a)?
+    let metric = a.opt("metric",if opts.opt("recipe") == "router" { "router" } else if opts.opt("recipe") == "embedding" { "retrieval" } else if argv.is_empty() { "loss" } else { "reward" })
+    if metric != "exact" && metric != "loss" && metric != "reward" && metric != "retrieval" && metric != "router" { fail bad("Use --metric loss, exact, retrieval, router or reward") }
+    if a.has("min-confidence") && metric != "router" { fail bad("Use --metric router with --min-confidence") }
+    if a.has("dimensions") && (metric != "retrieval" || a.uint("dimensions")? < 2) { fail bad("--dimensions requires retrieval and a dimension of at least two") }
+    if metric == "reward" { validate_command(argv)? }
+    else if !argv.is_empty() || a.has("verifier-timeout") { fail bad("Use --metric reward with a verifier") }
+    let recipe = opts.opt("recipe",if metric == "retrieval" { "embedding" } else { "sft" })
+    if (metric == "retrieval") != (recipe == "embedding") { fail bad("Use --metric retrieval for embeddings") }
+    if recipe != "sft" && recipe != "router" && recipe != "embedding" && recipe != "cpt" && recipe != "decision" { fail bad("Use a supervised recipe for loss or use --metric exact or reward for generation") }
+    let rows = if metric == "router" || recipe == "router" {
+        if (metric != "loss" && metric != "router") || recipe != "router" { fail bad("Use --metric router or --metric loss for router runs") }
+        let rules = routing ?? fail bad("Router evaluation requires a trained router")
+        route_eval_rows(raw,rules,a.uint("limit")?,skip)?
+    } else { evaluation_rows(raw,metric,recipe,a.uint("limit")?)? }
+    let name = a.opt("name","evaluation")
+    let samples = a.uint("samples",1)?
+    if !safe_name(name) || samples < 1 || samples > 64 || ((metric == "loss" || metric == "retrieval" || metric == "router") && samples != 1) { fail bad("Invalid name or sample count") }
+    let report = Evaluation {
+        id: new_id("eval")?, name: move name, metric: metric.clone(), dataset: move dataset, sha256: digest(raw),
+        created: std.time.format_rfc3339(std.sys.Clock.wall()), model: resolved.clone(), recipe: recipe.clone(),
+        baseline: a.opt("baseline"), records: rows.len(), samples,
+        adapter: a.opt("adapter",a.opt("adapter-path")), seed: a.uint("seed",42)?, mask_prompt: !opts.has("no-mask-prompt"),
+        current_date: opts.opt("current-date",utc_date()), reasoning_effort: opts.opt("reasoning-effort"),
+    }
+    if a.has("max-drop") && (report.baseline.is_empty() || a.real("max-drop",0.0)? < 0.0) { fail bad("Use a baseline and nonnegative --max-drop") }
+    if a.has("plan") || command == "plan" {
+        if a.has("json") { json_out(report)? } else { say(eval_line(report))? }
+        return 0
+    }
+    let dest = expand_home(a.opt("output"))
+    if !dest.is_empty() && exists(dest) { fail bad("Refusing to overwrite $dest") }
+    let tmp = std.r#test.TempDir.with_prefix("grad-eval") ?? fail bad("Cannot create scratch directory")
+    defer tmp.close() ?? ()
+    if a.has("adapter-path") { opts.put("adapter",report.adapter)? }
+    if !report.baseline.is_empty() && report.baseline != "base" {
+        let other = Args {}
+        for key in ["device","current-date","reasoning-effort"] { if opts.has(key) { other.put(key,opts.opt(key))? } }
+        let base = model_session(e.root,report.baseline,other,tmp.path())?
+        defer base.close()
+        base.tok.mask_prompt = report.mask_prompt
+        report.reference = .Some(evaluate_session(base,rows,report,opts,argv)?)
+    }
+    let session = model_session(e.root,resolved,opts,tmp.path())?
+    defer session.close()
+    session.tok.mask_prompt = report.mask_prompt
+    report.sampling = .Some(sampling(opts,session.tok.family)?)
+    if report.baseline == "base" {
+        if session.weights.tuning.params.is_empty() { fail bad("--baseline base requires an adapter or completed run") }
+        session.weights.tuning.enabled = false
+        report.reference = .Some(evaluate_session(session,rows,report,a,argv)?)
+        session.weights.tuning.enabled = true
+    }
+    let result = evaluate_session(session,rows,report,a,argv)?
+    let reference = report.reference.clone()
+    compare_scores(mut report,result,reference,a)?
+    report.result = .Some(move result)
+    let bytes = std.json.encode(report)
+    make_dir("${e.root}/evals")?
+    atom("${e.root}/evals/${report.id}.json",bytes)?
+    if !dest.is_empty() { atom(dest,bytes)? }
+    if a.has("json") { json_out(report)? }
+    else {
+        say(eval_line(report))?
+        if report.improvement is .Some(v) { say("  Improvement over ${clean(report.baseline)}   ${fixed(v,6)}")? }
+        if report.result is .Some(v) {
+            if v.routing is .Some(r) {
+                say("  Quality ${fixed(v.score,4)}   ${clean(r.fallback)} ${fixed(r.fallback_quality,4)}   offload ${fixed(100.0*r.offload_rate,2)}%   misses ${r.quality_misses}")?
+                say("  Trace cost ${fixed(r.cost_usd.to_f32(),6)} USD   saved ${fixed(r.saved_usd.to_f32(),6)} USD   oracle agreement ${fixed(100.0*v.accuracy,2)}%")?
+            }
+            if v.mean_reciprocal_rank is .Some(mrr) { say("  Recall at 1   ${fixed(v.score,4)}   MRR ${fixed(mrr,4)}   ${v.candidates} documents")? }
+            if v.perplexity is .Some(ppl) { say("  Perplexity ${fixed(ppl,4)}   token accuracy ${fixed(100.0*v.accuracy,2)}%")? }
+        }
+    }
+    if report.passed { 0 } else { 2 }
+}

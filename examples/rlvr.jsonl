@@ -1,0 +1,2 @@
+{"id":"product","prompt":"Return only the integer 6 times 7.","ground_truth":"42","verifier_type":"exact_int"}
+{"id":"ratio","prompt":"Return only the decimal value of 1 divided by 4.","ground_truth":"0.25","verifier_type":"numeric_tol","tolerance_or_rule":"abs_err <= 1e-4"}

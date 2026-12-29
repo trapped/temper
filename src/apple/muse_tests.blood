@@ -1,0 +1,469 @@
+namespace grad
+
+priv fn muse_fixture_shape() -> Shape {
+    Shape { family: "muse", hidden: 192, layers: 2, vocab: 259, heads: 4, kv: 2, hd: 128,
+        inter: 256, rotary: 128, kinds: ["sliding_attention","full_attention"], window: 4,
+        theta: 500000.0, eps: 0.00001, qscale: 3.87, logit_scale: 0.196116, softcap: 20.0 }
+}
+
+test "Muse command encoder chains eight projections, centered norms, RoPE, attention and residuals" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let ids: Vec<u64> = [2,17,31,9,47,105,6,9,17,24,5,4,3,7,9,42,16,24,115]
+        let c = Config { rank: 4, num_layers: 2, alpha: 4.0, dropout: 0.1 }
+        w.tuning = build_tuning(s,c)?
+        let rng = Generator { state: 287 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let expected = decoder(w,s,ids)?
+        w.backend = .Metal(dev)
+        let actual = decoder(w,s,ids)?
+        let error = max_difference(actual,expected)
+        if error > 0.0002 { fail bad("Metal full block error $error") }
+        let stats = load_stats(dev)
+        assert stats[0] == 1 && stats[1] >= 40*s.layers && stats[7] == 0
+        let h = History.create(s,true)
+        for end in [5u64,11u64,12u64,19u64] {
+            let from = h.pos
+            let part = forward_chunk(w,s,ids.view_of()[from..end],mut h)?
+            let delta = max_difference(part,expected.view_of()[from*s.hidden..end*s.hidden])
+            if delta > 0.0002 { fail bad("Metal cached decode error $delta") }
+        }
+        let seq = Sequence { ids: ids.clone(), mask: Vec.filled(ids.len(),true) }
+        let a = updates(w.tuning,91)
+        let b = updates(w.tuning,91)
+        w.tuning.training = true
+        w.tuning.seed = 4192
+        let gpu = Prefix {}
+        let cpu = Prefix {}
+        let y = decoder_objective(w,s,seq,mut gpu,mut a,1.0)?
+        w.backend = .Cpu
+        let ref = decoder_objective(w,s,seq,mut cpu,mut b,1.0)?
+        assert (y.loss-ref.loss).abs() < 0.0005
+        for i in 0..a.states.len() {
+            let da = max_difference(a.states[i].a.grad,b.states[i].a.grad)
+            let db = max_difference(a.states[i].b.grad,b.states[i].b.grad)
+            if da > 0.0003 || db > 0.0003 { fail bad("Metal Muse adjoint ${w.tuning.targets[i].name} A=$da B=$db") }
+        }
+    }
+}
+
+test "split Muse replay preserves dropout, causal history and every recorded intermediate" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let dev = open_metal()?
+        defer close_metal(dev)
+        w.backend = .Metal(dev)
+        w.tuning = build_tuning(s,Config { rank: 4, num_layers: 2, alpha: 4.0, dropout: 0.125 })?
+        let rng = Generator { state: 342 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        w.tuning.training = true
+        w.tuning.seed = 949
+        let x = rng.init(s.hidden*147,0.2)
+        for i in 0..2u64 {
+            let state = LayerState {}
+            let full = DenseTrace { record: true }
+            let split = DenseTrace { record: true }
+            let expected = metal_muse(dev,w,s,i,x,0,false,mut state,mut full,147)?
+            let actual = metal_muse(dev,w,s,i,x,0,false,mut state,mut split,32)?
+            assert state.keys.is_empty() && state.values.is_empty()
+            assert max_difference(expected,actual) < 0.00005
+            let a = full.attention.full
+            let b = split.attention.full
+            assert max_difference(a.q,b.q) < 0.00001
+            assert max_difference(a.k,b.k) < 0.00001
+            assert max_difference(a.v,b.v) < 0.00001
+            assert max_difference(a.raw_q,b.raw_q) < 0.00001
+            assert max_difference(a.raw_k,b.raw_k) < 0.00001
+            assert max_difference(a.gate,b.gate) < 0.00001
+            assert max_difference(a.context,b.context) < 0.00001
+            assert max_difference(a.output,b.output) < 0.00001
+            assert max_difference(full.input,split.input) < 0.00001
+            assert max_difference(full.pre_post,split.pre_post) < 0.00001
+            assert max_difference(full.mid,split.mid) < 0.00005
+            assert max_difference(full.v,split.v) < 0.00005
+            assert max_difference(full.gate,split.gate) < 0.00005
+            assert max_difference(full.up,split.up) < 0.00005
+            assert max_difference(full.product,split.product) < 0.00005
+            assert max_difference(full.pre_out,split.pre_out) < 0.00005
+        }
+    }
+}
+
+test "one Metal submission replays a Muse checkpoint and returns only dX and adapter derivatives" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 452 }
+        for spec in ["all","k,o,up"] {
+            let config = Config { rank: 7, num_layers: 2, alpha: 14.0, dropout: 0.125, target_modules: spec.clone() }
+            w.tuning = build_tuning(s,config)?
+            for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+            w.tuning.training = true
+            w.tuning.seed = 719
+            for n in [3u64,35u64,147u64] {
+                let x = rng.init(n*s.hidden,0.5)
+                let dy = rng.init(n*s.hidden,0.05)
+                for layer in 0..2u64 {
+                    let a = updates(w.tuning,258)
+                    let b = updates(w.tuning,258)
+                    w.backend = .Cpu
+                    let ref = dense_backward(w,s,layer,x,dy,mut a)?
+                    w.backend = .Metal(dev)
+                    clear_stats(w.backend)
+                    let got = dense_backward(w,s,layer,x,dy,mut b)?
+                    let stats = load_stats(dev)
+                    assert stats[0] == 1 && stats[1] > 45 && stats[7] == 0
+                    let bytes = 4*x.len()
+                    let err = max_difference(ref,got)
+                    if err > 0.0001 { fail bad("Checkpoint gradient dX error $err") }
+                    for i in 0..a.states.len() {
+                        let name = w.tuning.targets[i].name
+                        if name.starts_with("layers.$layer.") {
+                            bytes += 4*(a.states[i].a.grad.len()+a.states[i].b.grad.len())
+                        }
+                        let da = max_difference(a.states[i].a.grad,b.states[i].a.grad)
+                        let db = max_difference(a.states[i].b.grad,b.states[i].b.grad)
+                        if da > 0.0003 || db > 0.0003 { fail bad("Metal replay $name A=$da B=$db") }
+                    }
+                    assert stats[5] == bytes
+                }
+            }
+        }
+    }
+}
+
+test "working-set sizes bound Metal replay and large gated gradients agree when split into planes" {
+    assert scratch_limit(0) == 4 && scratch_limit(12*1024*1024*1024u64) == 4
+    assert scratch_limit(18*1024*1024*1024u64) == 18 && scratch_limit(96*1024*1024*1024u64) == 24
+    for i in 0..5u32 {
+        let gate: [f32;5] = [1.0,2.0,3.0,4.0,5.0]
+        let up: [f32;5] = [0.2,0.5,-1.0,0.0,1.0]
+        let grad: [f32;5] = [-1.0,0.1,0.3,1.0,1.5]
+        assert map_gate_dx(gate,up,grad,[5,1],i) == map_gate_dx(gate,up,grad,[5,0],i+5)
+        assert map_swiglu_dx(gate,up,grad,[5,1],i) == map_swiglu_dx(gate,up,grad,[5,0],i+5)
+    }
+}
+
+test "parallel Muse tokens share prompt KV on Metal and attend only to their own continuation" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let dev = open_metal()?
+        defer close_metal(dev)
+        w.backend = .Metal(dev)
+        w.tuning = build_tuning(s,Config { rank: 4, num_layers: 2, alpha: 4.0 })?
+        let rng = Generator { state: 287 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let base = History.create(s,true)
+        let prompt: Vec<u64> = []
+        for i in 0..137u64 { prompt.push((i*37+9)%s.vocab) }
+        let _ = decoder_logits(w,s,prompt,mut base)?
+        assert base.layers[0].keys.len() < base.layers[1].keys.len()
+        for width in [1u64,2u64,3u64,4u64] {
+            let storage = group_storage(dev,s,base,6,width)?
+            defer Apple.drop_obj(storage.buffer)
+            let refs: Vec<History> = []
+            for _ in 0..width { refs.push(base.clone()) }
+            for step in 0..6u64 {
+                let ids: Vec<u64> = []
+                for i in 0..width { ids.push(23+i*47+step) }
+                let before = load_stats(dev)
+                let logits = group_logits(dev,w,s,storage,step,ids)?
+                let after = load_stats(dev)
+                assert after[0]-before[0] == 2
+                assert after[5]-before[5] == width*(s.hidden+s.vocab)*4
+                for i in 0..width {
+                    let one = decoder_logits(w,s,[ids[i]],mut refs[i])?
+                    let error = max_difference(logits.view_of()[i*s.vocab..(i+1)*s.vocab],one)
+                    if error > 0.00005 { fail bad("Group ${width}×${step} answer $i had logit error $error") }
+                }
+            }
+            assert (try group_logits(dev,w,s,storage,6,[2])).is_err()
+        }
+    }
+}
+
+test "parallel policy sampling preserves per-answer draws after stop and with a short last batch" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-rollout")?
+        defer tmp.close() ?? ()
+        for width in [259u64,4133u64] { check_policy_width(width,tmp.path())? }
+    }
+}
+
+priv fn check_policy_width(width: u64, dir: str) needs { Apple, std.sys.Fs } fails { Problem } {
+    let s = muse_fixture_shape()
+    s.vocab = width
+    let w = derivative_fixture(s)?
+    defer w.close()
+    let m = open_metal()?
+    defer close_metal(m)
+    w.backend = .Metal(m)
+    let base = History.create(s,true)
+    let _ = decoder_logits(w,s,[9,15,4,36,19],mut base)?
+    let prefetched = Vec.filled<f32>(s.vocab,-100.0)
+    prefetched[257] = 0.0
+    prefetched[41] = 0.0
+    let p = Policy { group_size: 7, rollout_batch_size: 1 }
+    let t = Tokenizer { family: "tiny" }
+    let r = Generator { state: 42 }
+    let unused: Vec<Prefix> = []
+    let expected = policy_responses(w,s,t,p,base,prefetched,dir,8,mut r,mut unused)?
+    assert unused.is_empty()
+    let stopped: u64 = 0
+    for seq in expected { if seq.len() == 1 { assert seq[0] == 257; stopped += 1 } }
+    assert stopped > 0 && stopped < p.group_size
+    for n in 2..5u64 {
+        p.rollout_batch_size = n
+        let rng = Generator { state: 42 }
+        let actual = policy_responses(w,s,t,p,base,prefetched,dir,8,mut rng,mut unused)?
+        assert unused.is_empty()
+        assert expected == actual && rng.state == r.state
+    }
+}
+
+test "one-shot and streaming Muse keep independent positions and reuse one KV allocation for every token" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let s = muse_fixture_shape()
+        let model = lookup("Muse-Glimmer-1.5-30B")?
+        let w = derivative_fixture(s)?
+        let m = open_metal() catch { Problem { message } => { w.close(); fail bad(message.clone()) } }
+        w.backend = .Metal(m)
+        let session = Session { model: move model, base_path: "", shape: s.clone(),
+                                tok: Tokenizer { family: "tiny" }, weights: move w, shards: open_shards() }
+        defer session.close()
+        for limit in [1u64,3u64,10u64] {
+            let storage = DecodeStorage {}
+            defer storage.close()
+            let a = History.create(s,true)
+            let b = History.create(s,true)
+            let prompt: Vec<u64> = [2,3,7,32]
+            let initial = continuation(session,prompt,mut a,mut storage,limit)?
+            assert initial == logits(session,prompt,mut b)? && storage.group is .None
+            let ptr: Option<Obj> = .None
+            for i in 1..limit {
+                let v = continuation(session,[i*11],mut a,mut storage,limit)?
+                let ref = logits(session,[i*11],mut b)?
+                assert max_difference(v,ref) < 0.00005 && a.pos == b.pos && a.layers.is_empty()
+                let .Some(kv) = storage.group else { fail bad("Missing GPU cache") }
+                if ptr is .Some(original) { assert kv.buffer == original }
+                ptr = .Some(kv.buffer)
+            }
+        }
+        assert load_stats(m)[9] == group_memory(s,4,9,1)
+    }
+}
+
+test "policy checkpoint from Metal sampling matches full causal replay and every trainable layer gradient" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-replay")?
+        defer tmp.close() ?? ()
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let c = Config { recipe: "grpo", rank: 4, num_layers: 1, alpha: 4.0 }
+        w.tuning = build_tuning(s,c)?
+        assert w.tuning.first == 1
+        let r = Generator { state: 57 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = r.init(w.tuning.params[i].b.len(),0.05) }
+        let base = History.create(s,true)
+        base.capture = true
+        let ids: Vec<u64> = [9,15,4,36,19,30,17,5,21]
+        let _ = decoder_logits(w,s,ids,mut base)?
+        assert base.frozen.len() == s.hidden*ids.len()
+        let prefetched = Vec.filled<f32>(s.vocab,-100.0)
+        prefetched[257] = 0.0
+        prefetched[41] = 0.0
+        let policy = Policy { group_size: 5, rollout_batch_size: 4 }
+        let t = Tokenizer { family: "tiny" }
+        let rng = Generator { state: 42 }
+        let frozen: Vec<Prefix> = []
+        let answers = policy_responses(w,s,t,policy,base,prefetched,tmp.path(),8,mut rng,mut frozen)?
+        assert answers.len() == 5 && frozen.len() == 5
+        let stopped: u64 = 0
+        let a = updates(w.tuning,91)
+        let b = updates(w.tuning,91)
+        for i in 0..answers.len() {
+            let seq = Sequence { ids: ids.clone(), mask: Vec.filled(ids.len(),false) }
+            add_ids(mut seq,answers[i],true)
+            if answers[i].len() == 1 { stopped += 1 }
+            assert frozen[i].x.len() == (seq.ids.len()-1)*s.hidden
+            let reference = Prefix {}
+            let before = load_stats(m)
+            let direct = decoder_objective(w,s,seq,mut reference,mut a,0.2)?
+            let middle = load_stats(m)
+            let reused = decoder_objective(w,s,seq,mut frozen[i],mut b,0.2)?
+            let after = load_stats(m)
+            assert middle[0]-before[0] == after[0]-middle[0]+1
+            assert max_difference(reference.x,frozen[i].x) < 0.00005
+            assert (direct.loss-reused.loss).abs() < 0.0001
+            assert max_difference(direct.logprobs,reused.logprobs) < 0.00005
+        }
+        assert stopped > 0 && stopped < policy.group_size
+        for i in 0..a.states.len() {
+            assert max_difference(a.states[i].a.grad,b.states[i].a.grad) < 0.00001
+            assert max_difference(a.states[i].b.grad,b.states[i].b.grad) < 0.00001
+        }
+    }
+}
+
+test "resident checkpoints and descending adjoints match host replay with no inter-layer readback" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        s.layers = 6
+        s.kinds = ["full_attention","sliding_attention","full_attention","full_attention","sliding_attention","full_attention"]
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let rng = Generator { state: 342 }
+        w.tuning = build_tuning(s,Config { rank: 4, num_layers: 3, alpha: 4.0, dropout: 0.125 })?
+        let factor_bytes: u64 = 0
+        for i in 0..w.tuning.params.len() {
+            w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05)
+            factor_bytes += 4*(w.tuning.params[i].a.len()+w.tuning.params[i].b.len())
+        }
+        w.tuning.training = true
+        w.tuning.seed = 949
+        let n: u64 = 67
+        let ids: Vec<u64> = []
+        for i in 0..n { ids.push(2+i) }
+        let cached = Prefix {}
+        let direct = Prefix {}
+        let buffer: Option<Obj> = .None
+        for round in 0..2u64 {
+            let a = updates(w.tuning,91)
+            let b = updates(w.tuning,91)
+            let cpu = Checkpoints { record: true }
+            let gpu = Checkpoints { record: true }
+            let dy = rng.init(n*s.hidden,0.1)
+            let ref = dense_suffix(w,s,ids,mut direct,mut cpu)?
+            dense_reverse(w,s,cpu,dy,mut a)?
+            clear_stats(w.backend)
+            let store = reserve_tape(w,s,n,true)? ?? fail bad("Expected a Metal tape")
+            if buffer is .Some(previous) { assert store.buffer == previous }
+            buffer = .Some(store.buffer)
+            let y = resident_forward(store,w,s,ids,mut cached,mut gpu)?
+            assert gpu.inputs.is_empty() && max_difference(ref,y) == 0.0 && max_difference(direct.x,cached.x) == 0.0
+            resident_reverse(store,w,s,gpu,dy,mut b)?
+            let stats = load_stats(m)
+            assert stats[0] == 5-round && stats[7] == 0
+            assert stats[10] >= 5*n*s.hidden*4+factor_bytes
+            assert stats[5] == (2-round)*n*s.hidden*4+factor_bytes
+            for i in 0..a.states.len() {
+                assert max_difference(a.states[i].a.grad,b.states[i].a.grad) == 0.0
+                assert max_difference(a.states[i].b.grad,b.states[i].b.grad) == 0.0
+            }
+            // Refresh factor data after an optimizer change, even when the
+            // allocation and frozen prefix can both be reused.
+            let _ = update_tuning(mut w.tuning,mut b,0.0005,1.0,0.01,1.0)?
+            w.tuning.seed += 1
+        }
+    }
+}
+
+test "the replay profile checks all factor derivatives and fingerprints dX after scratch reuse" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        w.tuning = build_tuning(s,Config { rank: 16, num_layers: 1, alpha: 320.0, dropout: 0.05 })?
+        let rng = Generator { state: 287 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.005) }
+        w.tuning.training = true
+        w.tuning.seed = 719
+        let first = replay_timing(m,w,s,1,39,2)?
+        let second = replay_timing(m,w,s,1,39,1)?
+        assert first.tokens == 39 && first.dispatches == second.dispatches && first.dispatches > 90
+        assert first.gradient_sha256.len() == 64 && first.gradient_sha256 == second.gradient_sha256
+        assert first.scratch_bytes == second.scratch_bytes && first.overflow == 0
+        assert first.gpu_ms > 0.0 && first.upload > 0 && first.readback > 0
+        assert (try replay_timing(m,w,s,1,1,1)).is_err()
+        assert (try replay_timing(m,w,s,1,1537,1)).is_err()
+    }
+}
+
+test "masked Muse labels keep prompt attention but transfer only the selected final states and gradients" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        w.tuning = build_tuning(s,Config { rank: 7,num_layers: 2,alpha: 15.0,dropout: 0.125 })?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        w.tuning.training = true
+        pin_factors(w.backend,s,mut w.tuning)?
+        let n: u64 = 67
+        let ids: Vec<u64> = []
+        for i in 0..n { ids.push(3+i) }
+        let prefix = Prefix { x: dense_embeddings(w,s,ids)? }
+        let store = reserve_tape(w,s,n,true)? ?? fail bad("Expected a Metal tape")
+        let patterns: Vec<Vec<u64>> = [[66],[0,2,4,7,9,10,11,45,46,66],[60,61,62,63,64,65,66]]
+        for rows in patterns {
+            let tape = Checkpoints { record: true }
+            let dy = rng.init(rows.len()*s.hidden,0.07)
+            let padded = zeros(n*s.hidden)
+            for i in 0..rows.len() {
+                for j in 0..s.hidden { padded[rows[i]*s.hidden+j] = dy[i*s.hidden+j] }
+            }
+            w.tuning.seed = rng.next()
+            let a = updates(w.tuning,91)
+            let b = updates(w.tuning,91)
+            clear_stats(w.backend)
+            let all = resident_forward(store,w,s,ids,mut prefix,mut tape)?
+            resident_reverse(store,w,s,tape,padded,mut a)?
+            let before = load_stats(m)
+            clear_stats(w.backend)
+            let selected = resident_forward(store,w,s,ids,mut prefix,mut tape,rows)?
+            assert selected.len() == rows.len()*s.hidden && tape.raw.len() == selected.len()
+            for i in 0..rows.len() {
+                for j in 0..s.hidden { assert selected[i*s.hidden+j] == all[rows[i]*s.hidden+j] }
+            }
+            resident_reverse(store,w,s,tape,dy,mut b,rows)?
+            let after = load_stats(m)
+            let saved = (n-rows.len())*s.hidden*4
+            assert before[0] == after[0] && after[1] == before[1]+1 && after[7] == 0
+            assert before[4]+n*4 == after[4]+saved && before[5] == after[5]+saved
+            for i in 0..a.states.len() {
+                assert a.states[i].a.grad == b.states[i].a.grad && a.states[i].b.grad == b.states[i].b.grad
+                assert dot(b.states[i].b.grad,b.states[i].b.grad) > 0.0
+            }
+        }
+        let b = begin_metal(m)?
+        defer b.close()
+        let top = tape_plane(store,store.planes-1)?
+        let values = zeros(2*s.hidden)
+        assert (try expand_labels(mut b,values,[2,2],s.hidden,top)).is_err()
+        assert (try expand_labels(mut b,values,[1,n],s.hidden,top)).is_err()
+    }
+}

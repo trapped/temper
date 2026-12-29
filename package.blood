@@ -1,0 +1,47 @@
+Package {
+    name: "grad"
+    version: "0.1.0"
+    entry: "grad.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {
+        symbols: [
+            "clonefile", "chmod", "umask", "renamex_np", "mlx_*", "memcpy", "mmap", "munmap", "getpagesize", "newBufferWithBytesNoCopy:length:options:deallocator:", "MTLCreateSystemDefaultDevice",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain", "objc_release",
+            "NSString", "stringWithUTF8String:", "newCommandQueue", "recommendedMaxWorkingSetSize", "newLibraryWithSource:options:error:",
+            "MTLCompileOptions", "setMathMode:", "localizedDescription", "UTF8String",
+            "newFunctionWithName:", "newComputePipelineStateWithFunction:error:",
+            "newBufferWithLength:options:", "newBufferWithBytes:length:options:", "contents", "length",
+            "commandBuffer", "computeCommandEncoder", "setComputePipelineState:", "threadExecutionWidth",
+            "setBuffer:offset:atIndex:", "setBytes:length:atIndex:",
+            "dispatchThreadgroups:threadsPerThreadgroup:", "dispatchThreads:threadsPerThreadgroup:", "endEncoding", "commit", "waitUntilCompleted", "status", "error", "GPUStartTime", "GPUEndTime",
+            "NSURL", "NSMutableArray", "NSNumber", "NSMutableDictionary",
+            "MLModelConfiguration", "MLModel", "MLMultiArray", "MLDictionaryFeatureProvider",
+            "MLComputePlan", "MLNeuralEngineComputeDevice", "NSFileManager", "defaultManager",
+            "removeItemAtURL:error:", "fileURLWithPath:", "new", "alloc",
+            "numberWithUnsignedLongLong:", "addObject:", "count", "objectAtIndex:",
+            "setObject:forKey:", "objectForKey:", "setComputeUnits:", "compileModelAtURL:error:", "modelWithContentsOfURL:configuration:error:",
+            "initWithShape:dataType:error:", "dataPointer", "initWithDictionary:error:", "predictionFromFeatures:error:",
+            "featureValueForName:", "multiArrayValue", "modelStructure", "neuralNetwork",
+            "layers", "computeDeviceUsageForNeuralNetworkLayer:", "preferredComputeDevice", "isKindOfClass:",
+            "loadContentsOfURL:configuration:completionHandler:", "dispatch_semaphore_create", "dispatch_semaphore_signal", "dispatch_semaphore_wait",
+            "dispatch_release", "_Block_copy", "_Block_release", "memmove",
+        ]
+        macos: Link {
+            frameworks: ["Foundation", "Metal", "CoreML"]
+            libs: ["objc", "mlxc"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+    deps: [
+        Dep { name: "html", source: .Blood }
+        Dep { name: "metal", source: .Path { path: "pkg/metal" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

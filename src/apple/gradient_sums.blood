@@ -1,0 +1,90 @@
+namespace grad
+
+// Gradients of the same factor from successive answers are accumulated
+// in their original order with the same fused multiply-add as CPU axpy.
+// Alternate two disjoint planes so a dispatch never aliases an input.
+pub struct GradientSums {
+    active: Vec<Binding> = [], spare: Vec<Binding> = [], used: Vec<bool> = [],
+}
+
+priv fn begin_gradient_sums(w: Weights, s: Shape, mut u: Updates) needs { Apple } fails { Problem } {
+    let .Metal(m) = w.backend else { return }
+    if !muse_eligible(s) || !w.tuning.enabled || w.tuning.params.is_empty() || w.tuning.params[0].rank == 0 { return }
+    if !u.sums.active.is_empty() { fail bad("Unfinished Metal gradient accumulation") }
+    if u.pending > 0 { return }
+    let bytes = factor_size(w.tuning)
+    if bytes == 0 || bytes > m.slab_limit*ARENA_BYTES/4 { return }
+    let pool = Apple.push_pool()
+    defer Apple.pop_pool(pool)
+    let key = ns_string("decoder-gradient-sums")?
+    let buffer = if Apple.cached(m.mapped,key) is .Some(b) && Apple.buffer_length(b) >= 2*bytes { b }
+        else {
+            let b = Apple.buffer(m.device,2*bytes,0) ?? return
+            Apple.assign(m.mapped,b,key)
+            Apple.drop_obj(b)
+            b
+        }
+    let at: u64 = 0
+    for l in w.tuning.params {
+        for size in [4*l.a.len(),4*l.b.len()] {
+            u.sums.active.push(Binding { buffer,offset: at,bytes: size })
+            u.sums.spare.push(Binding { buffer,offset: bytes+at,bytes: size })
+            u.sums.used.push(false)
+            at += size
+        }
+    }
+}
+
+priv fn sum_factor(mut b: MetalBatch, mut sums: GradientSums, slot: u64, x: Binding, gain: f32)
+    needs { Apple } fails { Problem } {
+    if slot >= sums.active.len() || sums.active[slot].bytes != x.bytes {
+        fail bad("Gradient accumulator shape mismatch")
+    }
+    let old = sums.active[slot]
+    let out = sums.spare[slot]
+    if sums.used[slot] {
+        let _ = metal_add(mut b,old,x,gain,.Some(out))?
+    } else {
+        // Ignore the previous update's contents. No zero upload is needed.
+        let _ = dispatch_fields(mut b,b.m.scaled_copy,[x],[gain.to_bits()],x.bytes/4,1,1,2,false,.Some(out))?
+        sums.used[slot] = true
+    }
+    sums.active[slot] = out
+    sums.spare[slot] = old
+}
+
+priv fn sum_factors(mut b: MetalBatch, t: Tuning, factors: FactorBatch, mut sums: GradientSums)
+    needs { Apple } fails { Problem } {
+    for j in 0..factors.indices.len() {
+        let i = factors.indices[j]
+        let gain = t.params[i].gain()
+        let adj = factors.grads[j]
+        sum_factor(mut b,mut sums,2*i,adj.da,gain)?
+        sum_factor(mut b,mut sums,2*i+1,adj.db,gain)?
+    }
+}
+
+// All producing submissions have completed before this call. The host
+// optimizer sees one read per factor, including when some answers had no
+// active loss. A transition to split replay flushes pending sums first.
+priv fn finish_gradient_sums(w: Weights, mut u: Updates) needs { Apple } fails { Problem } {
+    if u.sums.active.is_empty() { return }
+    let .Metal(m) = w.backend else { fail bad("Missing Metal device for accumulated gradients") }
+    let sums = std.mem.replace(mut u.sums,GradientSums {})
+    let stats = load_stats(m)
+    for i in 0..sums.active.len() {
+        if !sums.used[i] { continue }
+        let v = sums.active[i]
+        let count = v.bytes/4
+        if i%2 == 0 {
+            if count != u.states[i/2].a.grad.len() { fail bad("Invalid accumulated A gradient") }
+            copy_floats(Apple.contents(v.buffer)+v.offset,mut u.states[i/2].a.grad.slice_mut(0,count))?
+        } else {
+            if count != u.states[i/2].b.grad.len() { fail bad("Invalid accumulated B gradient") }
+            copy_floats(Apple.contents(v.buffer)+v.offset,mut u.states[i/2].b.grad.slice_mut(0,count))?
+        }
+        stats[5] += v.bytes
+        stats[12] += v.bytes
+    }
+    save_stats(m,stats)
+}

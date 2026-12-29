@@ -1,0 +1,183 @@
+namespace grad
+
+pub const WATCH_KEYS: str = "wait detach progress-jsonl timeout no-tui"
+
+pub fn resume_opts(a: Args) -> Resume fails { Problem } {
+    Resume { iters: a.uint("iters")?, step: a.uint("step")?, epochs: a.uint("epochs")?, max_steps: a.uint("max-steps")?, name: a.opt("name"), device: a.opt("device") }
+}
+
+pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+    if args.has("resume") {
+        args.accept(1,"resume step name epochs iters max-steps device compute local $WATCH_KEYS")?
+        let run = run_resume(e,args.opt("resume"),resume_opts(args)?)?
+        return follow(e,run,args)?
+    }
+    let a = with_training_file(args)?
+    a.accept(2,"$TRAIN_KEYS file local compute plan preflight yaml $WATCH_KEYS")?
+    if a.has("preflight") && !a.has("plan") { a.put("plan","true")? }
+    if a.has("yaml") && (!a.has("plan") || a.has("json")) { fail bad("Use --yaml with --plan, without --json") }
+    if a.has("plan") && a.has("progress-jsonl") { fail bad("Progress requires a training job") }
+    localize_model(mut a)?
+    if reinforcement(a.opt("recipe")) && !e.remote.is_empty() && !a.has("verifier") { a.put("verifier","server")? }
+    let cfg = training_config(a)?
+    cfg.project = select_training_project(e,a)?
+    if reinforcement(cfg.recipe) {
+        if e.remote.is_empty() && cfg.policy.verifier == ["server"] { fail bad("Pass a local checker with --verifier PROGRAM") }
+        if !e.remote.is_empty() && cfg.policy.verifier != ["server"] { fail bad("Remote verifier commands are set by the server operator") }
+    }
+    let raw = dataset_input(e.root,cfg.dataset)?
+    let validation = if a.has("eval-dataset") { dataset_input(e.root,a.opt("eval-dataset"))? } else { "" }
+    let explicit = expand_home(a.opt("model-dir"))
+    let prior = a.opt("adapter-from")
+    let initial = ""
+    if !prior.is_empty() && exists("${expand_home(prior)}/adapter_config.json") {
+        initial = std.sys.Fs.resolve(expand_home(prior)) ?? fail bad("Cannot find adapter $prior")
+        prior = ""
+    }
+    let dest = if a.opt("adapter-path") == "none" { "" } else { expand_home(a.opt("adapter-path")) }
+    while dest.ends_with("/") && dest.len() > 1 { dest = dest[0..dest.len()-1].clone() }
+    if !dest.is_empty() {
+        if cfg.rank == 0 { fail bad("An MLX adapter export requires LoRA") }
+        if !a.has("plan") && exists(dest) { fail bad("Refusing to overwrite $dest. Set --adapter-path to a new directory or none.") }
+    }
+    if !e.remote.is_empty() {
+        if !initial.is_empty() { fail bad("For remote training, pass a run ID to --adapter-from") }
+        if !prior.is_empty() { check_key(prior)? }
+        if !dest.is_empty() { fail bad("Use --adapter-path none and export the remote artifact after training") }
+        if !explicit.is_empty() { fail bad("Register the model on the server with grad models add") }
+        if cfg.dataset.contains("/") { cfg.dataset = std.path.file_name(cfg.dataset) ?? "upload" }
+    }
+    let data = Submission { config: move cfg, raw: move raw, validation: move validation, adapter_from: move prior, preflight: a.has("preflight") }
+    if a.has("plan") {
+        let p = plan(e,data,explicit,initial,dest)?
+        if a.has("yaml") {
+            let config = p.config.clone()
+            config.dataset = a.opt("dataset",a.word(1))
+            say(recipe_yaml(config,explicit,a.opt("eval-dataset"),a.opt("adapter-from")).trim_end())?
+        } else if a.has("json") { json_out(p)? } else { print_plan(p)? }
+        return 0
+    }
+    let run = submit(e,data,explicit,initial,dest)?
+    follow(e,run,a)?
+}
+
+pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+    let cmd = a.word(1,"list")
+    if cmd == "plan" || cmd == "create" {
+        let options = a.clone()
+        options.pos = a.pos.slice(1,a.pos.len())
+        options.pos[0] = "train"
+        if cmd == "plan" {
+            if options.has("resume") { fail bad("Use runs resume RUN to continue a checkpoint") }
+            if !options.has("plan") { options.put("plan","true")? }
+        }
+        return train_cli(e,options)?
+    }
+    if cmd == "list" || cmd == "counts" {
+        filtered_runs(e,a,cmd == "counts")?
+        return 0
+    }
+    let key = a.required(2,"a run ID or name")?
+    match cmd {
+        "wait" | "watch" => {
+            a.accept(3,WATCH_KEYS)?
+            return follow(e,run_get(e,key)?,a)?
+        }
+        "resume" => {
+            a.accept(3,"step name epochs iters max-steps device $WATCH_KEYS")?
+            let run = run_resume(e,key,resume_opts(a)?)?
+            return follow(e,run,a)?
+        }
+        "cancel" => {
+            a.accept(3,"")?
+            let run = run_cancel(e,key)?
+            if a.has("json") { json_out(run)? }
+            else if finished(run) { say(run_line(run))? }
+            else { say("Cancellation requested for ${run.id}")? }
+        }
+        "get" => {
+            a.accept(3,"yaml")?
+            if a.has("yaml") && a.has("json") { fail bad("Choose --json or --yaml") }
+            let run = run_get(e,key)?
+            if a.has("yaml") { say(replay_yaml(e,run)?.trim_end())? }
+            else if a.has("json") { json_out(run)? } else { result_line(run)? }
+        }
+        "view" => { a.accept(3,"width height metrics svg")?; view_run(e,key,a)? }
+        "checkpoints" | "metrics" | "logs" | "events" => {
+            a.accept(3,"")?
+            let s = snapshot(e,key)?
+            if a.has("json") {
+                match cmd {
+                    "checkpoints" => json_out(s.checkpoints)?
+                    "metrics" => json_out(s.metrics)?
+                    "events" | "logs" => json_out(s.events)?
+                    _ => json_out(s)?
+                }
+            } else {
+                match cmd {
+                    "checkpoints" => for cp in s.checkpoints { say("step ${cp.step}   loss ${fixed(cp.loss,4)}   ${cp.sha256}")? }
+                    "metrics" => for m in s.metrics { say(std.json.encode(m))? }
+                    "events" | "logs" => for ev in s.events { say("${duration(ev.elapsed_ms)}   ${clean(ev.message)}")? }
+                    _ => result_line(s.run)?
+                }
+            }
+        }
+        _ => fail bad("Expected runs plan, create, list, get, watch, wait, view, cancel, resume, checkpoints, logs or metrics")
+    }
+    0
+}
+
+pub fn artifact_cli(e: Endpoint, a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } fails { Problem } {
+    let cmd = a.word(1,"list")
+    if cmd == "list" {
+        a.accept(2,"")?
+        let list: Vec<Artifact> = []
+        for r in run_list(e)? {
+            if !r.artifact.is_empty() { list.push(artifact_get(e,r.id)?) }
+        }
+        if a.has("json") { json_out(list)? }
+        else {
+            for item in list { say("${item.id}  ${item.base}  step ${item.step}  ${item.format}  ${item.run_id}")? }
+        }
+        return
+    }
+    a.accept(3,"output format force")?
+    let key = a.required(2,"a run or artifact ID")?
+    let r = run_get(e,key)?
+    if r.artifact.is_empty() { fail bad("This run has no completed adapter") }
+    let info = artifact_get(e,r.id)?
+    if cmd == "get" {
+        if a.has("json") { json_out(info)? } else { say(std.json.encode(info))? }
+        return
+    }
+    if cmd != "download" && cmd != "export" { fail bad("Expected artifacts list, get, download or export") }
+    if !safe_name(r.artifact) || r.artifact != info.id || info.run_id != r.id { fail bad("Invalid artifact identity") }
+    let output = a.opt("output",r.artifact)
+    if output.is_empty() { fail bad("Choose a nonempty output path") }
+    let format = a.opt("format",if output.ends_with(".gz") { "archive" } else { "dir" })
+    if format == "archive" || format == "tar.gz" {
+        if exists(output) && !a.has("force") { fail bad("$output exists. Choose a new path or use --force.") }
+        atom(output,artifact_download(e,r.id,"archive")?)?
+    } else {
+        let peft = format == "peft_dir" || format == "peft-dir"
+        let mlx = format == "mlx" || format == "mlx_dir" || format == "mlx-dir"
+        if !peft && !mlx && format != "dir" { fail bad("Use --format dir, mlx, peft-dir or archive") }
+        if format != "dir" && info.format != "peft" { fail bad("This export requires a LoRA adapter") }
+        let files = artifact_files(info.format)
+        if peft { files = ["manifest.json","peft_config.json","adapter_model.safetensors"] }
+        if mlx { files = ["manifest.json","adapter_config.json","adapters.safetensors"] }
+        for file in files {
+            let dest = if peft && file == "peft_config.json" { "adapter_config.json" } else { file.clone() }
+            if exists("$output/$dest") && !a.has("force") { fail bad("$output/$dest exists. Choose a new path or use --force.") }
+        }
+        make_dir(output)?
+        for file in files {
+            let dest = if peft && file == "peft_config.json" { "adapter_config.json" } else { file.clone() }
+            let bytes = artifact_download(e,r.id,file)?
+            let sha = if file == "adapters.safetensors" { info.mlx_sha256 } else { info.sha256 }
+            if file.ends_with(".safetensors") && digest(bytes) != sha { fail bad("Downloaded adapter checksum mismatch") }
+            atom("$output/$dest",bytes)?
+        }
+    }
+    if a.has("json") { json_out(info)? } else { say("${info.id}  →  ${clean(output)}")? }
+}

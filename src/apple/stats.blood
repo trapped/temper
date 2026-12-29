@@ -1,0 +1,55 @@
+namespace grad
+
+// These host counters belong to a single serial decoder session. They
+// are never bound as a shader input. GPU timestamps come from completed
+// command buffers. A zero interval indicates a device without timestamps.
+priv fn load_stats(m: Metal) -> [u64;14] needs { Apple } {
+    let v: [u64;14] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let _ = Apple.read_stats(mut v,Apple.contents(m.stats),112)
+    v
+}
+
+priv fn save_stats(m: Metal, values: [u64;14]) needs { Apple } {
+    let _ = Apple.write_stats(Apple.contents(m.stats),values,112)
+}
+
+priv fn record_batch(batch: MetalBatch) needs { Apple } {
+    let v = load_stats(batch.m)
+    let delta = Apple.gpu_end(batch.cmd)-Apple.gpu_start(batch.cmd)
+    v[0] += 1
+    v[1] += batch.dispatches
+    if delta > 0.0 && delta.is_finite() { v[2] += (delta*1e9).to_u64() }
+    v[3] = std.num.max(v[3],batch.cursor+batch.overflow_bytes)
+    v[4] += batch.uploads
+    v[11] += batch.factor_uploads
+    v[6] += batch.paged
+    v[7] += batch.extra.len()
+    save_stats(batch.m,v)
+}
+
+priv fn clear_stats(b: Backend) needs { Apple } {
+    if b is .Metal(m) {
+        let persistent = load_stats(m)
+        save_stats(m,[0,0,0,0,0,0,0,0,persistent[8],0,0,0,0,persistent[13]])
+    }
+}
+
+priv fn step_stats(b: Backend, mut metric: Metric) needs { Apple } {
+    if b is .Metal(m) {
+        let v = load_stats(m)
+        metric.metal_submissions = v[0]
+        metric.metal_dispatches = v[1]
+        metric.metal_gpu_ms = v[2].to_f32()/1e6
+        metric.metal_peak_scratch = v[3]
+        metric.metal_upload = v[4]
+        metric.metal_readback = v[5]
+        metric.metal_mapped = v[6]
+        metric.metal_overflow = v[7]
+        metric.metal_cached = v[8]
+        metric.metal_retained = v[13]
+        metric.metal_peak_kv = v[9]
+        metric.metal_peak_checkpoints = v[10]
+        metric.metal_factor_upload = v[11]
+        metric.metal_factor_readback = v[12]
+    }
+}

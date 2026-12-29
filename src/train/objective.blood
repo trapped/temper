@@ -1,0 +1,137 @@
+namespace grad
+
+priv fn head_adjoint(w: Weights, s: Shape, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    if !w.pack.is_empty() { return fv_head_grad(w,dy)? }
+    let name = if w.has("unembed.weight") { "unembed" } else if s.tied { "embed_tokens" } else { "lm_head" }
+    row_adjoint(w,"$name.weight",dy,s.hidden,s.vocab)?
+}
+
+priv fn training_forward(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if ids.len == 0 || ids.len > s.context { fail bad("Invalid training context length") }
+    if s.family == "inkling" || s.family == "neutrino" { return ink_suffix(w,s,ids,mut prefix,mut tape)? }
+    if s.family == "qwen4" { return q4_suffix(w,s,ids,mut prefix,mut tape)? }
+    dense_suffix(w,s,ids,mut prefix,mut tape)?
+}
+
+priv fn training_reverse(w: Weights, s: Shape, ids: [u64], prefix: Prefix, tape: Checkpoints, dy: [f32], mut u: Updates)
+    needs { Apple } fails { Problem } {
+    if s.family == "inkling" || s.family == "neutrino" { return ink_reverse(w,s,prefix,tape,dy,mut u)? }
+    if s.family == "qwen4" { return q4_reverse(w,s,ids,tape,dy,mut u)? }
+    dense_reverse(w,s,tape,dy,mut u)?
+}
+
+// The label at i+1 supervises the hidden state at i. Masking a prompt removes
+// its direct language loss, while attention still propagates gradients into
+// its keys and values. The vocabulary projection stays frozen.
+priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefix, mut u: Updates,
+                         factor: f32, weights: [f32] = [], temperature: f32 = 1.0,
+                         criterion: Option<PolicyLoss> = .None) -> Score needs { Apple } fails { Problem } {
+    let n = seq.ids.len()-1
+    let ids = seq.ids.view_of()[0..n]
+    let labeled: Vec<u64> = []
+    for i in 0..n { if seq.mask[i+1] { labeled.push(i) } }
+    if labeled.is_empty() || (weights.len != 0 && weights.len != labeled.len()) { fail bad("Invalid training mask") }
+    if criterion is .Some(c) {
+        if !seq.classes.is_empty() || weights.len != 0 || (!c.old.is_empty() && c.old.len() != labeled.len()) ||
+           (c.same_reference && (!c.reference.is_empty() || !c.old.is_empty())) ||
+           (c.policy.kl > 0.0 && !c.same_reference && c.reference.len() != labeled.len()) { fail bad("Invalid policy loss dimensions") }
+    }
+    let tape = Checkpoints { record: factor != 0.0 }
+    let resident = reserve_tape(w,s,n,tape.record)?
+    let ink = reserve_ink(w,s,ids,mut prefix,tape.record)?
+    let h = if resident is .Some(store) { resident_forward(store,w,s,ids,mut prefix,mut tape,labeled)? }
+        else if ink is .Some(loop_state) { ink_train_forward(loop_state,w,s,mut tape)? }
+        else { training_forward(w,s,ids,mut prefix,mut tape)? }
+    let compact = resident is .Some(_)
+    let dh: Vec<f32> = if tape.record { zeros(h.len()) } else { [] }
+    let score = Score { tokens: labeled.len() }
+    let head: Option<VocabHead> = if seq.classes.is_empty() { vocab_matrix(w,s)? } else { .None }
+    let active = false
+    let at: u64 = 0
+    while at < labeled.len() {
+        let count = vocab_count(head,s,labeled.len()-at)
+        let x = zeros(count*s.hidden)
+        for t in 0..count {
+            let from = (if compact { at+t } else { labeled[at+t] })*s.hidden
+            for j in 0..s.hidden { x[t*s.hidden+j] = h[from+j] }
+        }
+        if w.backend is .Metal(m) && head is .Some(matrix) {
+            let targets: Vec<u64> = []
+            for t in 0..count { targets.push(seq.ids[labeled[at+t]+1]) }
+            let dx = vocab_objective(m,w,s,matrix,x,targets,weights,at,factor,temperature,criterion,mut score)?
+            if !dx.is_empty() {
+                active = true
+                for t in 0..count {
+                    let to = (if compact { at+t } else { labeled[at+t] })*s.hidden
+                    for j in 0..s.hidden { dh[to+j] = dx[t*s.hidden+j] }
+                }
+            }
+            at += count
+            continue
+        }
+        let y = base_scores(w,s,x)?
+        let propagate = false
+        for t in 0..count {
+            let pos = t*s.vocab
+            let label = seq.ids[labeled[at+t]+1]
+            if label >= s.vocab { fail bad("Training token outside vocabulary") }
+            let scale = if weights.len == 0 { factor } else { factor*weights[at+t] }
+            let loss = if seq.classes.is_empty() {
+                if argmax(y.view_of()[pos..pos+s.vocab]) == label { score.correct += 1 }
+                if criterion is .Some(c) {
+                    let dist = distribution(s,mut y.slice_mut(pos,pos+s.vocab),label,temperature,tape.record)
+                    let term = policy_term(c,at+t,-dist.nll.to_f32())?
+                    scale = factor/score.tokens.to_f32()*term.coefficient
+                    if tape.record { nll_gradient(s,mut y.slice_mut(pos,pos+s.vocab),label,scale,temperature,dist) }
+                    score.terms.push(move term)
+                    dist.nll
+                } else if tape.record {
+                    cross_entropy(s,mut y.slice_mut(pos,pos+s.vocab),label,scale,temperature)
+                } else {
+                    distribution(s,mut y.slice_mut(pos,pos+s.vocab),label,temperature,false).nll
+                }
+            } else {
+                let (value,correct) = route_loss(s,mut y.slice_mut(pos,pos+s.vocab),seq.classes,label,scale,temperature)?
+                if correct { score.correct += 1 }
+                value
+            }
+            if scale != 0.0 { propagate = true }
+            score.total_nll += loss
+            score.logprobs.push(-loss.to_f32())
+        }
+        if tape.record && propagate {
+            active = true
+            let dx = head_adjoint(w,s,y)?
+            for t in 0..count {
+                let to = (if compact { at+t } else { labeled[at+t] })*s.hidden
+                for j in 0..s.hidden { dh[to+j] = dx[t*s.hidden+j] }
+            }
+        }
+        at += count
+    }
+    score.loss = score.total_nll.to_f32()
+    if !score.loss.is_finite() { fail bad("Nonfinite decoder loss") }
+    if active {
+        if resident is .None { finish_gradient_sums(w,mut u)? }
+        if resident is .Some(store) { resident_reverse(store,w,s,tape,dh,mut u,labeled)? }
+        else if ink is .Some(loop_state) { ink_train_reverse(loop_state,w,s,tape,dh,mut u)? }
+        else { training_reverse(w,s,ids,prefix,tape,dh,mut u)? }
+    }
+    move score
+}
+
+priv fn compare_preferences(w: Weights, s: Shape, chosen: Sequence, rejected: Sequence, mut yes: Prefix,
+                           mut no: Prefix, mut u: Updates, factor: f32, beta: f32,
+                           base_margin: f32) -> Score needs { Apple } fails { Problem } {
+    let a = decoder_objective(w,s,chosen,mut yes,mut u,0.0)?
+    let b = decoder_objective(w,s,rejected,mut no,mut u,0.0)?
+    let margin = beta*(b.loss-a.loss-base_margin)
+    let weight = factor*beta*sigmoid(-margin)
+    if weight != 0.0 {
+        let _ = decoder_objective(w,s,chosen,mut yes,mut u,weight)?
+        let _ = decoder_objective(w,s,rejected,mut no,mut u,-weight)?
+    }
+    let loss = if margin < -20.0 { -margin } else { (-margin).exp().log1p() }
+    Score { loss, gain: margin, correct: if margin > 0.0 { 1 } else { 0 }, tokens: a.tokens+b.tokens }
+}

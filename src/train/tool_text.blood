@@ -1,0 +1,230 @@
+namespace grad
+
+// Equivalent to the checkpoint templates' tojson filter. Muse keeps insertion
+// order and spaces after separators. Inkling sorts declarations recursively
+// but sorts only top-level argument keys when serializing an invocation.
+priv struct JsonPart { key: str, text: str }
+
+priv fn template_json(value: std.json.Cursor, compact: bool, sorted: bool, outer: bool = false, depth: u64 = 0)
+    -> str fails { Problem } {
+    if depth > 64 { fail bad("Chat JSON nesting exceeds 64 levels") }
+    let comma = if compact { "," } else { ", " }
+    let colon = if compact { ":" } else { ": " }
+    let c = value
+    match c.kind() ?? fail bad("Malformed chat JSON") {
+        .Str => std.json.encode(c.as_str() ?? fail bad("Invalid JSON string"))
+        .Object => {
+            let entries: Vec<JsonPart> = []
+            while (c.next_field() ?? fail bad("Malformed chat object")) is .Some(field) {
+                let key = field.key_str() ?? fail bad("Invalid object key")
+                let text = template_json(field.value,compact,sorted,false,depth+1)?
+                entries.push(JsonPart { key: move key, text: move text })
+            }
+            if sorted || outer { entries.sort_by { a,b => a.key.cmp(b.key) } }
+            let out = "{"
+            for f in entries {
+                if out.len() > 1 { out.push(comma) }
+                out.push("${std.json.encode(f.key)}$colon${f.text}")
+            }
+            out.push("}")
+            move out
+        }
+        .Array => {
+            let out = "["
+            while (c.next_elem() ?? fail bad("Malformed chat array")) is .Some(v) {
+                if out.len() > 1 { out.push(comma) }
+                out.push(template_json(v,compact,sorted,false,depth+1)?)
+            }
+            out.push("]")
+            move out
+        }
+        _ => json_source(value)?
+    }
+}
+
+priv fn muse_call(call: Invocation) -> str fails { Problem } {
+    let name = muse_attr(call.name)
+    let args = std.json.Cursor.new(call.arguments)
+    let out = "<atem:function_calls>\n<atem:invoke name=\"$name\">\n"
+    while (args.next_field() ?? fail bad("Expected a mapping of function arguments")) is .Some(field) {
+        let key = muse_attr(field.key_str() ?? fail bad("Invalid parameter name"))
+        let v = field.value
+        let text = if (v.kind() ?? .Null) is .Str { v.as_str() ?? fail bad("Invalid parameter") }
+            else { template_json(v,false,false)? }
+        out.push("<atem:parameter name=\"$key\">${muse_escape(text)}</atem:parameter>\n")
+    }
+    out.push("</atem:invoke>\n</atem:function_calls>")
+    move out
+}
+
+priv fn ink_call(call: Invocation) -> str fails { Problem } {
+    let fields = template_json(std.json.Cursor.new(call.arguments),true,false,true)?
+    "{\"name\":${std.json.encode(call.name)},\"args\":$fields}"
+}
+
+priv struct FunctionSpec {
+    name: str, description: str, parameters: str,
+    deferred: bool, eager: bool, kind: str,
+}
+
+priv fn function_spec(v: std.json.Cursor, prefix: str = "") -> FunctionSpec fails { Problem } {
+    let f = (v.get_field("function") ?? .None) ?? v
+    let name = get_text(f,"name")
+    if name.is_empty() { fail bad("Expected a function name") }
+    let params = "{}"
+    if (f.get_field("parameters") ?? .None) is .Some(p) && !((p.kind() ?? .Null) is .Null) {
+        if !((p.kind() ?? .Null) is .Object) { fail bad("Expected a parameter schema object") }
+        params = json_source(p)?
+    }
+    let eager = false
+    if (f.get_field("defer_loading") ?? .None) is .Some(d) { eager = !(d.as_bool() ?? true) }
+    FunctionSpec { name: "$prefix$name", description: get_text(f,"description"), parameters: move params,
+        deferred: f.bool_or("defer_loading",false) ?? false, eager,
+        kind: v.str_or("type","function") ?? "function" }
+}
+
+priv fn ink_declarations(raw: str) -> str fails { Problem } {
+    let tools = std.json.Cursor.new(raw)
+    let out = "["
+    while (tools.next_elem() ?? fail bad("Expected an array of tools")) is .Some(v) {
+        let f = function_spec(v)?
+        if f.kind != "function" { fail bad("Expected function declarations") }
+        if out.len() > 1 { out.push(",") }
+        let params = template_json(std.json.Cursor.new(f.parameters),true,true)?
+        out.push("{\"description\":${std.json.encode(f.description)},\"name\":${std.json.encode(f.name)},\"parameters\":$params,\"type\":\"function\"}")
+    }
+    out.push("]")
+    move out
+}
+
+priv fn function_line(f: FunctionSpec, deferred: bool, short: bool) -> str fails { Problem } {
+    let name = muse_escape(std.json.encode(f.name))
+    let desc = f.description.clone()
+    if deferred {
+        desc = if short { "" } else { "$desc " }
+        desc.push("[deferred: use tool_search to load full schema]")
+    }
+    let out = "\n{\"name\": $name, \"description\": ${muse_escape(std.json.encode(desc))}"
+    if deferred { out.push(", \"defer_loading\": true}"); return move out }
+    let p = std.json.Cursor.new(f.parameters)
+    let params = template_json(p,false,false)?
+    if params == "{}" { params = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}" }
+    else if (p.get_field("additionalProperties") ?? .None) is .None {
+        params = "${params[0..params.len()-1]}, \"additionalProperties\": false}"
+    }
+    out.push(", \"parameters\": ${muse_escape(params)}}")
+    move out
+}
+
+// Literal text in the Muse-Glimmer 1.5 chat format. These examples and the
+// recipient list are sent to the model only when the prompt declares tools.
+priv const MUSE_TOOLS: str = r#"In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:
+"#
+priv const MUSE_EXAMPLES: str = r#"Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+
+to=example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."#
+
+priv struct ToolPrompt {
+    metadata: str = "", lines: str = "", loose: bool = false, grouped: bool = false,
+    names: Vec<str> = [],
+}
+
+priv fn namespace_lines(mut p: ToolPrompt, v: std.json.Cursor, short: bool) fails { Problem } {
+    let name = get_text(v,"name")
+    if name.is_empty() { fail bad("Expected a tool namespace name") }
+    p.grouped = true
+    let ns = "$name.*"
+    if !p.names.contains(ns) { p.names.push(ns) }
+    let defer_all = v.bool_or("defer_loading",false) ?? false
+    let desc = get_text(v,"description")
+    if defer_all {
+        if short { desc = "[deferred: use tool_search to load descriptions and schemas]" }
+        else {
+            if !desc.is_empty() { desc.push(" ") }
+            desc.push("[deferred: use tool_search to discover functions]")
+        }
+    }
+    let meta = "\n{\"name\": ${muse_escape(std.json.encode(name))}, \"description\": ${muse_escape(std.json.encode(desc))}"
+    if defer_all { meta.push(", \"has_deferred_functions\": true") }
+    meta.push("}")
+    p.metadata.push(meta)
+    let members: Vec<FunctionSpec> = []
+    let mixed = false
+    if (v.get_field("tools") ?? .None) is .Some(items) {
+        let c = items
+        while (c.next_elem() ?? fail bad("Expected an array of namespace functions")) is .Some(m) {
+            let f = function_spec(m,"$name.")?
+            if !f.eager { mixed = true }
+            members.push(move f)
+        }
+    }
+    for f in members {
+        let eager = mixed && f.eager
+        if !defer_all || eager || short {
+            p.lines.push(function_line(f,if defer_all { !eager } else { f.deferred },short)?)
+        }
+    }
+}
+
+priv fn tool_examples(grouped: bool) -> str {
+    if !grouped { return MUSE_EXAMPLES }
+    let out = std.text.replace(MUSE_EXAMPLES,"example_function_name_1","example_tool_name_1.example_function_name_1")
+    out = std.text.replace(out,"example_function_name_2","example_tool_name_2.example_function_name_2")
+    std.text.replace(out,"as shown below:\n\n","as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n")
+}
+
+priv fn muse_declarations(context: ChatContext) -> (str,str) fails { Problem } {
+    let tools = std.json.Cursor.new(context.tools)
+    let p = ToolPrompt {}
+    while (tools.next_elem() ?? fail bad("Expected an array of tools")) is .Some(v) {
+        if get_text(v,"type") == "namespace" { namespace_lines(mut p,v,context.short_tools)? }
+        else {
+            let f = function_spec(v)?
+            if !p.loose {
+                p.loose = true
+                p.metadata.push("\n{\"name\": \"\", \"description\": \"\"}")
+                p.names.push("[func_name] (e.g., ${f.name})")
+            }
+            p.lines.push(function_line(f,f.deferred,context.short_tools)?)
+        }
+    }
+    p.names.sort_by { a,b => a.cmp(b) }
+    let names = ""
+    for name in p.names { names.push("\"${muse_header(name)}\", ") }
+    let recipients = std.text.replace(MUSE_RECIPIENTS,"- \"user\":","- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\":")
+    recipients = std.text.replace(recipients,", \"user\".",", ${names}\"user\".")
+    let prompt = "${MUSE_TOOLS}// Tool metadata${p.metadata}\n// Function schemas${p.lines}\n\n${tool_examples(p.grouped)}"
+    (move prompt,move recipients)
+}

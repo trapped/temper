@@ -1,0 +1,173 @@
+namespace grad
+
+// Names always refer to logical decoder projections. A packed checkpoint
+// may give the corresponding physical matrix a completely different name.
+pub struct Target { name: str, input: u64, output: u64 }
+
+pub struct Tuning {
+    first: u64 = 0, index: Map<str,u64> = Map.new(),
+    targets: Vec<Target> = [], params: Vec<Adapter> = [],
+    resident: Vec<Binding> = [],
+    seed: u64 = 0, training: bool = false, enabled: bool = true,
+}
+
+pub struct Updates {
+    // Immutable initial policy for warm-start GRPO. Empty means base.
+    reference: Tuning = Tuning {}, sums: GradientSums = GradientSums {},
+    states: Vec<Optimizer> = [], step: u64 = 0, policy_updates: u64 = 0, pending: u64 = 0, rng: Generator,
+}
+
+priv fn requested(spec: str, suffix: str) -> bool {
+    if spec == "all" { return true }
+    for raw in std.text.split(spec,",") {
+        let v = raw.trim()
+        if suffix == v || suffix.ends_with(".$v") || suffix.ends_with(".${v}_proj") { return true }
+        if suffix.ends_with("linear_attn.in_proj_qkv") && (v == "q" || v == "k" || v == "v" || v == "q_proj" || v == "k_proj" || v == "v_proj") { return true }
+        if suffix.ends_with("linear_attn.out_proj") && (v == "o" || v == "o_proj") { return true }
+    }
+    false
+}
+
+priv fn include_target(mut dest: Vec<Target>, spec: str, layer: u64, key: str, d: u64, rows: u64) {
+    if requested(spec,key) { dest.push(Target { name: "layers.$layer.$key", input: d, output: rows }) }
+}
+
+priv fn include_mlp(mut dest: Vec<Target>, spec: str, layer: u64, prefix: str, d: u64, h: u64) {
+    include_target(mut dest,spec,layer,"$prefix.gate_proj",d,h)
+    include_target(mut dest,spec,layer,"$prefix.up_proj",d,h)
+    include_target(mut dest,spec,layer,"$prefix.down_proj",h,d)
+}
+
+pub fn decoder_targets(s: Shape, c: Config) -> Vec<Target> fails { Problem } {
+    let count = c.num_layers
+    if count == 0 || count > s.layers { fail bad("--num-layers must be between 1 and ${s.layers}") }
+    let spec = c.target_modules
+    let d = s.hidden
+    let dest: Vec<Target> = []
+    let ink = s.family == "inkling" || s.family == "neutrino"
+    for i in s.layers-count..s.layers {
+        if !ink && s.kinds[i] == "linear_attention" {
+            let kv = s.value_heads*s.vd
+            include_target(mut dest,spec,i,"linear_attn.in_proj_qkv",d,2*s.key_heads*s.kd+kv)
+            include_target(mut dest,spec,i,"linear_attn.in_proj_z",d,kv)
+            include_target(mut dest,spec,i,"linear_attn.in_proj_a",d,s.value_heads)
+            include_target(mut dest,spec,i,"linear_attn.in_proj_b",d,s.value_heads)
+            include_target(mut dest,spec,i,"linear_attn.out_proj",kv,d)
+        } else {
+            let qd = s.heads*s.hd
+            include_target(mut dest,spec,i,"self_attn.q_proj",d,if s.family.starts_with("qwen") { 2*qd } else { qd })
+            include_target(mut dest,spec,i,"self_attn.k_proj",d,s.kv*s.hd)
+            include_target(mut dest,spec,i,"self_attn.v_proj",d,s.kv*s.hd)
+            include_target(mut dest,spec,i,"self_attn.o_proj",qd,d)
+            if s.family == "muse" || ink { include_target(mut dest,spec,i,"self_attn.gate_proj",d,qd) }
+        }
+        if s.family == "qwen4" { include_mlp(mut dest,spec,i,"mlp.shared_expert",d,s.shared) }
+        // The same adapter is applied independently to each routed expert.
+        // Its gradients are the sum of those uses, including repeated passes.
+        let p = if s.family == "qwen4" || ink { "mlp.switch_mlp" } else { "mlp" }
+        include_mlp(mut dest,spec,i,p,d,s.inter)
+    }
+    for name in std.text.split(spec,",") {
+        if name.trim().is_empty() { fail bad("Empty LoRA module selector") }
+        let found = false
+        for t in dest { if requested(name.trim(),t.name) { found = true; break } }
+        if !found { fail bad("No target '$name' in the selected decoder layers") }
+    }
+    move dest
+}
+
+pub fn parameter_count(targets: Vec<Target>, rank: u64) -> u64 fails { Problem } {
+    let n: u64 = 0
+    for target in targets {
+        n += if rank == 0 { target.input*target.output } else { rank*(target.input+target.output) }
+        if n > 250000000 { fail bad("Update exceeds 250M parameters. Reduce --rank, --target-modules or --num-layers.") }
+    }
+    n
+}
+
+pub fn build_tuning(s: Shape, c: Config) -> Tuning fails { Problem } {
+    let targets = decoder_targets(s,c)?
+    let _ = parameter_count(targets,c.rank)?
+    let a = Tuning { first: s.layers-c.num_layers }
+    let rng = Generator { state: c.seed }
+    for i in 0..targets.len() {
+        let target = targets[i]
+        a.index.insert(target.name.clone(),i)
+        a.params.push(adapter(target.input,target.output,c.rank,c.alpha,c.dropout,rng.next()))
+    }
+    a.targets = move targets
+    move a
+}
+
+pub fn updates(l: Tuning, seed: u64) -> Updates {
+    let u = Updates { rng: Generator { state: seed } }
+    for mod in l.params { u.states.push(optimizer(mod)) }
+    move u
+}
+
+pub fn update_tuning(mut l: Tuning, mut u: Updates, lr: f32, count: f32, decay: f32, clip: f32) -> f32 fails { Problem } {
+    if !u.sums.active.is_empty() { fail bad("Pending GPU gradients at AdamW step") }
+    let norm2: f64 = 0.0
+    for o in u.states {
+        norm2 += dot(o.a.grad,o.a.grad).to_f64()+dot(o.b.grad,o.b.grad).to_f64()
+    }
+    let norm = norm2.sqrt().to_f32()/count
+    if !norm.is_finite() || count <= 0.0 { fail bad("Nonfinite decoder gradient. Check the records and precision.") }
+    let scale = if norm > clip && clip > 0.0 { clip/(norm*count) } else { 1.0/count }
+    l.resident = []
+    u.step += 1
+    let step = u.step
+    for i in 0..l.params.len() {
+        adamw(mut l.params[i].a,mut u.states[i].a,step,lr,scale,decay)
+        adamw(mut l.params[i].b,mut u.states[i].b,step,lr,scale,decay)
+    }
+    norm
+}
+
+// Dropout is keyed by example, projection and expert. Layer recomputation
+// therefore replays the same mask without storing it in a checkpoint.
+@overflow(wrap)
+priv fn mask_seed(t: Tuning, i: u64, expert: u64) -> u64 {
+    t.seed ^ ((i+1)*0x94d049bb133111eb) ^ (expert*0xbf58476d1ce4e5b9)
+}
+
+priv fn correct_projection(w: Weights, key: str, x: [f32], mut y: Vec<f32>, expert: u64 = 0) needs { Apple } fails { Problem } {
+    if !w.tuning.enabled { return }
+    let i = w.tuning.index.get(key) ?? return
+    let l = w.tuning.params[i]
+    if x.len%l.input != 0 || x.len/l.input*l.output != y.len() { fail bad("Adapter shape mismatch for $key") }
+    if w.tuning.training && l.dropout > 0.0 {
+        let rng = Generator { state: mask_seed(w.tuning,i,expert) }
+        let input = dropped(l,x,mut rng)
+        if w.backend is .Metal(device) { metal_correct(device,l,input,mut y)? }
+        else { let _ = adapter_forward(w.backend,l,input,mut y)? }
+    } else {
+        if w.backend is .Metal(device) { metal_correct(device,l,x,mut y)? }
+        else { let _ = adapter_forward(w.backend,l,x,mut y)? }
+    }
+}
+
+priv fn correct_adjoint(w: Weights, key: str, x: [f32], dy: [f32], mut dx: Vec<f32>,
+                        mut u: Updates, expert: u64 = 0) needs { Apple } fails { Problem } {
+    if !w.tuning.enabled { return }
+    let i = w.tuning.index.get(key) ?? return
+    let l = w.tuning.params[i]
+    let seed = mask_seed(w.tuning,i,expert)
+    let rng = Generator { state: seed }
+    let drop = w.tuning.training && l.dropout > 0.0
+    let input = if drop { dropped(l,x,mut rng) } else { x.to_vec() }
+    let delta = if w.backend is .Metal(device) {
+        metal_reverse(device,l,mut u.states[i],input,dy)?
+    } else {
+        let r = if l.rank == 0 { l.input } else { l.rank }
+        let z = if l.rank == 0 { input.clone() } else { mm(w.backend,input,l.a,l.input)? }
+        adapter_backward(w.backend,l,mut u.states[i],input,z,dy)?
+        let dz = mm(w.backend,dy,transpose(l.b,r),l.output)?
+        if l.rank == 0 { move dz } else { mm(w.backend,dz,transpose(l.a,l.input),r)? }
+    }
+    if drop {
+        rng.state = seed
+        delta = dropped(l,delta,mut rng)
+    }
+    axpy(mut dx.slice_mut(0,x.len),delta,l.gain())
+}

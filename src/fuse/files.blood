@@ -1,0 +1,76 @@
+namespace grad
+
+// On APFS the untouched regions stay shared with the source. Never use a
+// hard link, even when every tensor in a shard is frozen.
+priv fn copy_checkpoint_file(source: str, dest: str) needs { Apple, std.sys.Fs } fails { Problem } {
+    let path = std.sys.Fs.resolve(source) ?? fail bad("Cannot resolve $source")
+    if std.os.macos() {
+        provide { std.mem.Arena } {
+            let from = std.ffi.CStr.from_str(path) ?? fail bad("Malformed checkpoint filename")
+            let to = std.ffi.CStr.from_str(dest) ?? fail bad("Malformed destination filename")
+            if Apple.clone_file(from,to,0) == 0 {
+                if Apple.set_permissions(to,0o600) != 0 { fail bad("Cannot set write permissions on $dest") }
+                return
+            }
+        }
+    }
+    let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default }
+    let _ = std.sys.Fs.copy_file_with(path,dest,opts) ?? fail bad("Cannot copy $path into $dest. Check free space and permissions.")
+}
+
+priv fn publish_directory(stage: str, dest: str) needs { Apple, std.sys.Fs } fails { Problem } {
+    if std.os.macos() {
+        provide { std.mem.Arena } {
+            let from = std.ffi.CStr.from_str(stage) ?? fail bad("Malformed staging path")
+            let to = std.ffi.CStr.from_str(dest) ?? fail bad("Malformed output path")
+            // RENAME_EXCL closes the race with a concurrent writer.
+            if Apple.publish_exclusive(from,to,4) != 0 { fail bad("Cannot publish new directory $dest") }
+        }
+    } else {
+        if exists(dest) { fail bad("Output $dest already exists") }
+        std.sys.Fs.rename(stage,dest) ?? fail bad("Cannot publish new directory $dest")
+    }
+}
+
+priv fn copy_checkpoint(session: Session, stage: str) -> Vec<str> needs { Apple, std.sys.Fs } fails { Problem } {
+    let source = session.base_path
+    let paths: Vec<str> = []
+    if session.model.family == "tiny" && source.is_empty() {
+        let path = "$stage/model.safetensors"
+        atom(path,session.weights.files[0].view_of())?
+        atom("$stage/config.json",r#"{"model_type":"grad_test_qwen3","vocab_size":259,"hidden_size":48,"num_hidden_layers":2}"#)?
+        paths.push(path)
+        return move paths
+    }
+    for file in session.weights.paths {
+        let name = std.path.file_name(file) ?? fail bad("Invalid checkpoint filename")
+        let path = "$stage/$name"
+        copy_checkpoint_file(file,path)?
+        paths.push(path)
+    }
+    for file in ["model.safetensors.index.json","config.json","generation_config.json","tokenizer.json",
+                 "tokenizer_config.json","tokenizer.model","chat_template.jinja","special_tokens_map.json","added_tokens.json",
+                 "vocab.json","merges.txt","preprocessor_config.json","processor_config.json","video_preprocessor_config.json",
+                 "LICENSE","LICENSE.md","LICENSE.txt","LICENSE-APACHE-2.0.txt","NOTICE","USAGE_POLICY.md","README.md",
+                 "tokenizer-compat/tokenizer.json","tokenizer-compat/tokenizer_config.json","tokenizer-compat/chat_template.jinja"] {
+        if exists("$source/$file") {
+            if file.starts_with("tokenizer-compat/") { make_dir("$stage/tokenizer-compat")? }
+            copy_checkpoint_file("$source/$file","$stage/$file")?
+        }
+    }
+    move paths
+}
+
+priv fn write_span(paths: Vec<str>, target: Span, bytes: [u8]) needs { std.sys.Fs } fails { Problem } {
+    if target.size != bytes.len { fail bad("Fused tensor does not fit its original byte range") }
+    if bytes.len == 0 { return }
+    let path = paths.get(target.file) ?? fail bad("Missing output shard")
+    let fd = std.sys.Fs.open(path,.ReadWriteNoFollow) ?? fail bad("Cannot open $path for writing")
+    defer std.sys.Fs.close(move fd) ?? ()
+    let done: u64 = 0
+    while done < bytes.len {
+        let count = std.sys.Fs.write_at(fd,target.start+done,bytes[done..]) ?? fail bad("Cannot write $path. Check free space.")
+        if count == 0 { fail bad("Incomplete write to $path") }
+        done += count
+    }
+}

@@ -1,0 +1,154 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Probe { device: str, ok: bool, max_error: f32, message: str }
+
+pub fn device_probe(name: str, path: str) -> Probe needs { std.sys.Fs, Apple, objc.BlockRuntime } fails { Problem } {
+    let b = open_backend(name,path)?
+    defer close_backend(b)
+    let diff = device_check(b)?
+    let ok = diff.is_finite() && diff < (if name == "ane" { 0.02 } else { 0.0002 })
+    Probe { device: device_name(b), ok, max_error: diff, message: if ok { "matrix product verified" } else { "outside tolerance" } }
+}
+
+pub fn doctor_cli(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Apple, objc.BlockRuntime } fails { Problem } {
+    if a.has("remote") { fail bad("Run doctor on the machine that will train") }
+    let dir = std.r#test.TempDir.with_prefix("grad-doctor") ?? fail bad("Cannot prepare temporary workspace")
+    defer dir.close() ?? ()
+    if a.has("metal-profile") { return profile_cli(a)? }
+    if a.has("gradients") { return gradient_cli(a,dir.path())? }
+    a.accept(1,"device")?
+    let devices: Vec<str> = ["cpu"]
+    if std.os.macos() { devices = ["cpu","metal","mlx","ane"] }
+    if a.has("device") { devices = [resolve_device(a.opt("device"))?] }
+    let probes: Vec<Probe> = []
+    let ok = true
+    for name in devices {
+        let p = device_probe(name,dir.path()) catch { Problem { message } => Probe { device: name.clone(), ok: false, max_error: -1.0, message: move message } }
+        if !p.ok { ok = false }
+        if !a.has("json") {
+            let code = if p.ok { "✓" } else { "×" }
+            let err = if p.max_error >= 0.0 { "   max error ${p.max_error}" } else { "" }
+            say("$code ${p.device}   ${clean(p.message)}$err")?
+        }
+        probes.push(move p)
+    }
+    if a.has("json") { json_out(probes)? }
+    if ok { 0 } else { 1 }
+}
+
+pub fn models_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, Apple } fails { Problem } {
+    let cmd = a.word(1,"list")
+    if cmd == "pull" { pull_model(e,a)?; return }
+    if cmd == "add" {
+        a.accept(4,"model-dir")?
+        if !e.remote.is_empty() { fail bad("Register a checkpoint on the training host") }
+        let m = lookup(a.required(2,"a model name")?)?
+        let path = if a.has("model-dir") { a.opt("model-dir") } else { a.required(3,"a directory")? }
+        register_model(e.root,m,path)?
+        if a.has("json") { json_out(m)? } else { say("Registered ${m.repo} at ${clean(path)}")? }
+        return
+    }
+    if cmd == "get" && e.remote.is_empty() {
+        let key = a.required(2,"a model name or checkpoint path")?
+        if checkpoint_path(key)? is .Some(dir) {
+            a.accept(3,"local offline")?
+            let m = local_model(dir)?
+            let item = Installed { model: m.clone(), available: weights_ready(m,dir), path: dir.clone() }
+            if a.has("json") { json_out(item)? } else { say("${m.repo}   ${m.params}   ${clean(dir)}")? }
+            return
+        }
+    }
+    let items = if e.remote.is_empty() { installed(e.root,true)? } else { api<Vec<Installed>>(e,"models")? }
+    if cmd == "list" {
+        a.accept(2,"local offline")?
+        if a.has("json") { json_out(items)?; return }
+        for item in items {
+            let state = if item.available { "✓" } else { "·" }
+            say("$state  ${item.model.repo}   ${item.model.params}")?
+        }
+    } else if cmd == "get" || cmd == "recommend" {
+        a.accept(3,"local offline")?
+        let id = if cmd == "recommend" { "qwen/qwen3.5-0.8b" } else { lookup(a.required(2,"a model name")?)?.id.clone() }
+        for item in items {
+            if item.model.id == id {
+                if a.has("json") { json_out(item)? }
+                else { say("${item.model.repo}   ${item.model.params}   ${if item.available { "available" } else { "missing" }}   ${clean(item.path)}")? }
+                return
+            }
+        }
+        fail bad("No matching model")
+    } else { fail bad("Expected models list, get, pull, add or recommend") }
+}
+
+pub fn dataset_label(input: str) -> str {
+    let name = std.path.file_name(input) ?? "dataset"
+    if name.ends_with(".jsonl") { return name[0..name.len()-6].clone() }
+    move name
+}
+
+pub fn print_dataset(d: Dataset) needs { std.sys.Stdio } fails { Problem } {
+    say("${clean(d.name)}@${d.version}   ${digits(d.records)} records   ${digits(d.bytes)} bytes   ${d.recipe}")?
+}
+
+pub fn dataset_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Keep datasets local and pass --remote on the training command") }
+    let cmd = a.word(1,"list")
+    let root = e.root
+    if cmd == "import" && (a.word(2) == "hf" || a.word(2) == "huggingface") { import_rows(root,a)?; return }
+    let recipe = a.opt("recipe","sft")
+    match cmd {
+        "list" => {
+            a.accept(2,"search")?
+            let items = datasets(root,a.opt("search"))?
+            if a.has("json") { json_out(items)? }
+            else { for item in items { print_dataset(item)? } }
+        }
+        "get" | "versions" | "download" => {
+            a.accept(3,"output force")?
+            let name = a.required(2,"a dataset")?
+            let item = dataset_info(root,name)?
+            if cmd == "get" {
+                if a.has("json") { json_out(item)? } else { print_dataset(item)? }
+            } else if cmd == "versions" {
+                let versions: Vec<Dataset> = []
+                for i in 1..item.version+1 { versions.push(dataset_info(root,"${item.name}@$i")?) }
+                if a.has("json") { json_out(versions)? }
+                else { for d in versions { print_dataset(d)? } }
+            } else {
+                let file = a.opt("output","${item.name}.jsonl")
+                if exists(file) && !a.has("force") { fail bad("$file exists. Pass --force to replace it.") }
+                atom(file,dataset_bytes(root,name)?)?
+                if a.has("json") { json_out(item)? } else { say(clean(file))? }
+            }
+        }
+        "import" | "push" => {
+            a.accept(4,"name recipe $ROUTER_KEYS")?
+            let push = cmd == "push"
+            let path = a.required(if push || a.word(2) == "file" { 3u64 } else { 2u64 },"a JSONL file")?
+            let name = if push { a.word(2) } else { a.opt("name",dataset_label(path)) }
+            let raw = dataset_input(root,path)?
+            let d = store_dataset(root,name,raw,recipe,routing_options(a)?)?
+            if a.has("json") { json_out(d)? } else { print_dataset(d)? }
+        }
+        "tokenize" => tokenize_cli(root,a)?
+        "validate" | "inspect" | "preview" | "view" => {
+            a.accept(3,"limit recipe model $ROUTER_KEYS")?
+            if a.has("model") { let check = a.clone(); localize_model(mut check)?; let _ = lookup(check.opt("model"))? }
+            let key = a.required(2,"a JSONL file or dataset")?
+            let raw = dataset_input(root,key)?
+            let rows = parse_dataset(raw,recipe,routing_options(a)?)?
+            if cmd == "preview" || cmd == "view" {
+                let n = std.num.min(rows.len(),a.uint("limit",3)?)
+                let preview = rows.slice(0,n)
+                if a.has("json") { json_out(preview)? }
+                else { for row in preview { say(std.json.encode(row))? } }
+            } else {
+                let summary = Dataset { name: key.clone(), version: 0, sha256: digest(raw), records: rows.len(), bytes: raw.len(), recipe: recipe.clone(), created: "" }
+                if a.has("json") { json_out(summary)? }
+                else { say("✓ ${clean(key)}   ${summary.records} valid records   ${summary.bytes} bytes   $recipe")? }
+            }
+        }
+        _ => fail bad("Expected datasets import, push, list, get, versions, download, preview, validate or inspect")
+    }
+}

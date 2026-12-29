@@ -1,0 +1,327 @@
+namespace grad
+
+// Decode one row at a time and reuse it across the sequence. A bank of MoE
+// experts occupies a single tensor, with the expert index folded into row.
+@derive(Copy)
+priv struct Span { file: u64 = 0, start: u64 = 0, size: u64 = 0 }
+
+priv fn span(t: Tensor) -> Span { Span { file: t.file, start: t.start, size: t.size } }
+
+priv fn parts(w: Weights, s: Span) -> [u8] from { w } {
+    w.files[s.file].view_of()[s.start..s.start+s.size]
+}
+
+@derive(Copy)
+priv struct Matrix {
+    data: Span, kind: u64, cols: u64, rows: u64,
+    scales: Span = Span {}, biases: Span = Span {},
+    group: u64 = 0, scale_kind: u64 = 0,
+    global_scale: f32 = 1.0,
+    outer: Span = Span {}, expert_rows: u64 = 0,
+    outer_kind: u64 = 1, invert_outer: bool = false,
+}
+
+priv fn scalar_format(dtype: str) -> u64 {
+    match dtype {
+        "F32" | "<f4" => 1
+        "BF16" => 2
+        "F16" | "<f2" => 3
+        _ => 0
+    }
+}
+
+@inline(always)
+priv fn scalar(data: [u8], kind: u64, i: u64) -> f32 {
+    if kind == 2 { bf16(data, 2*i) } else if kind == 3 { half(data, 2*i) } else { single(data, 4*i) }
+}
+
+pub fn fp8_e4m3(code: u8) -> f32 {
+    let sign: f32 = if code >= 128 { -1.0 } else { 1.0 }
+    let mag = code & 127
+    if mag < 8 { return sign * mag.to_f32() / 512.0 }
+    sign * std.f32.from_bits((mag.to_u32() + 960) << 20)
+}
+
+pub fn fp4(code: u8) -> f32 {
+    let table: [f32; 8] = [0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0]
+    let m = table[code & 7]
+    if (code & 8) == 0 { m } else { -m }
+}
+
+priv fn matrix(w: Weights, name: str, d: u64) -> Matrix fails { Problem } {
+    let t = w.tensor(name)?
+    let dims = t.shape.len()
+    if dims < 2 || d == 0 { fail bad("Expected a matrix for $name") }
+    let cols = t.shape[dims-1]
+    if cols == 0 { fail bad("Empty matrix $name") }
+    let size = elem_size(t.dtype)
+    if size == 0 || t.size == 0 || t.size%size != 0 || t.size/size%cols != 0 { fail bad("Invalid matrix storage for $name") }
+    let rows = t.size / size / cols
+    let kind = scalar_format(t.dtype)
+    let data = span(t)
+    if kind != 0 {
+        if cols != d { fail bad("$name has $cols columns, expected $d") }
+        return Matrix { data, kind, cols: d, rows }
+    }
+    if dims == 3 && (name.ends_with(".w13_weight") || name.ends_with(".w2_weight")) {
+        let st = w.tensor("${name}_scale")?
+        let packed = t.dtype == "U8"
+        let group = if packed { 16u64 } else { 32u64 }
+        if t.shape[0] == 0 || t.shape[1] == 0 || d%group != 0 || cols != (if packed { d/2 } else { d }) ||
+            st.shape != [t.shape[0],t.shape[1],d/group] || st.size != rows*(d/group) {
+            fail bad("Invalid mixed-precision expert shape for $name")
+        }
+        if !packed {
+            if t.dtype != "F8_E4M3" || st.dtype != "U8" { fail bad("Expected MXFP8 in $name") }
+            return Matrix { data, kind: 18, cols: d, rows, scales: span(st), group }
+        }
+        let amax = w.tensor("${name}_amax")?
+        let denom = w.vector("${name}_outer_scale_denominator",1)?[0]
+        if st.dtype != "F8_E4M3" || amax.size != 4*t.shape[0] || amax.dtype != "F32" || denom <= 0.0 {
+            fail bad("Expected per-expert NVFP4 scales in $name")
+        }
+        return Matrix { data, kind: 14, cols: d, rows, scales: span(st), group,
+            outer: span(amax), expert_rows: t.shape[1], global_scale: 1.0/denom }
+    }
+    if rows == 0 || !name.ends_with(".weight") || (t.dtype != "U32" && t.dtype != "U8") {
+        fail bad("Unsupported projection $name (${t.dtype})")
+    }
+    let base = name[0..name.len()-7]
+    let st = w.tensor("$base.scales")?
+    let scales = span(st)
+    let scale_kind = scalar_format(st.dtype)
+    if elem_size(st.dtype) == 0 { fail bad("Invalid scale type for $name") }
+    let count = scales.size / elem_size(st.dtype)
+    if count == 0 || rows*d % count != 0 || t.size*8 % (rows*d) != 0 { fail bad("Inconsistent scale shape for $name") }
+    let group = rows*d/count
+    let bits = t.size*8/(rows*d)
+    if group == 0 || d % group != 0 || (bits != 4 && bits != 8) || (bits == 4 && d%2 != 0) { fail bad("Unsupported quantization of $name") }
+    if w.has("$base.biases") {
+        let bt = w.tensor("$base.biases")?
+        if scale_kind == 0 || bt.size != st.size || bt.dtype != st.dtype { fail bad("Invalid affine offsets for $name") }
+        return Matrix { data, kind: bits, cols: d, rows, scales, biases: span(bt), scale_kind, group }
+    }
+    if st.dtype != "U8" || (bits == 4 && group != 16) || (bits == 8 && group != 32) {
+        fail bad("Unsupported packed scales for $name")
+    }
+    let m = Matrix { data, kind: bits+10, cols: d, rows, scales, group }
+    if bits == 4 {
+        for suffix in ["weight_scale_2","tensor_scale","weight_global_scale","global_scale"] {
+            let key = "$base.$suffix"
+            if !w.has(key) { continue }
+            let scale = w.tensor(key)?
+            let kind = scalar_format(scale.dtype)
+            if kind == 0 { fail bad("Invalid outer scale type in $key") }
+            let n = scale.size/elem_size(scale.dtype)
+            if n == 0 || (n != 1 && (dims != 3 || n != t.shape[0])) {
+                fail bad("Expected a single scale or one per expert in $key")
+            }
+            m.outer = span(scale)
+            m.outer_kind = kind
+            m.expert_rows = rows/n
+            m.invert_outer = suffix == "weight_global_scale" || suffix == "global_scale"
+            for i in 0..n {
+                let v = outer_factor(w,m,i*m.expert_rows)
+                if !v.is_finite() || v <= 0.0 { fail bad("Invalid outer scale in $key at index $i") }
+            }
+            if n == 1 { m.global_scale = outer_factor(w,m,0); m.expert_rows = 0 }
+            break
+        }
+    }
+    m
+}
+
+// NVFP4 scale convention is shared by unpack, GPU kernels, adjoints and
+// re-quantization. A stack of independent experts can have distinct scales.
+priv fn outer_factor(w: Weights, m: Matrix, row: u64) -> f32 {
+    if m.expert_rows == 0 { return m.global_scale }
+    let v = scalar(parts(w,m.outer),m.outer_kind,row/m.expert_rows)
+    if m.invert_outer { m.global_scale/v } else { m.global_scale*v }
+}
+
+priv fn unpack(w: Weights, m: Matrix, row: u64, mut a: [f32]) {
+    let d = m.cols
+    let start = row*d
+    let b = parts(w,m.data)
+    if m.kind == 2 {
+        for j in 0..d { a[j] = bf16(b, (start+j)*2) }
+    } else if m.kind == 3 {
+        for j in 0..d { a[j] = half(b, (start+j)*2) }
+    } else if m.kind == 1 {
+        for j in 0..d { a[j] = single(b, (start+j)*4) }
+    } else {
+        let scales = parts(w,m.scales)
+        let biases = parts(w,m.biases)
+        let factor = outer_factor(w,m,row)
+        for g in 0..d/m.group {
+            let from_col = g*m.group
+            let pos = start+from_col
+            let k = pos/m.group
+            if m.kind == 14 {
+                let s = fp8_e4m3(scales[k]) * factor
+                for j in 0..m.group/2 {
+                    let v = b[pos/2+j]
+                    a[from_col+2*j] = fp4(v & 15)*s
+                    a[from_col+2*j+1] = fp4(v >> 4)*s
+                }
+            } else if m.kind == 18 {
+                let s = std.f32.from_bits(scales[k].to_u32() << 23)
+                for j in 0..m.group { a[from_col+j] = fp8_e4m3(b[pos+j])*s }
+            } else {
+                let s = scalar(scales, m.scale_kind, k)
+                let shift = scalar(biases, m.scale_kind, k)
+                if m.kind == 4 {
+                    for j in 0..m.group/2 {
+                        let v = b[pos/2+j]
+                        a[from_col+2*j] = (v & 15).to_f32()*s + shift
+                        a[from_col+2*j+1] = (v >> 4).to_f32()*s + shift
+                    }
+                } else {
+                    for j in 0..m.group { a[from_col+j] = b[pos+j].to_f32()*s + shift }
+                }
+            }
+        }
+    }
+}
+
+// Preserve the original storage format on the GPU. The scales and offsets
+// for row i have the same row number in their respective side tensors.
+priv fn row_span(s: Span, first: u64, count: u64, rows: u64) -> Span {
+    let stride = s.size/rows
+    Span { file: s.file, start: s.start+first*stride, size: count*stride }
+}
+
+priv fn gpu_project(w: Weights, m: Matrix, x: [f32], first: u64, out: u64,
+                    mut y: Vec<f32>) needs { Apple } fails { Problem } {
+    let n = x.len/m.cols
+    // Keep input and output buffers below the device allocation limit, even
+    // for a large vocabulary. Don't split a row or cross a scale boundary.
+    let stride = (m.data.size+m.scales.size+m.biases.size)/m.rows
+    let chunk = std.num.min(out,std.num.max(1u64,16777216/std.num.max(stride,n*4)))
+    let tmp = zeros(n*chunk)
+    let j: u64 = 0
+    while j < out {
+        let start = first+j
+        let count = std.num.min(chunk,out-j)
+        let factor = outer_factor(w,m,start)
+        if m.expert_rows > 0 { count = std.num.min(count,m.expert_rows-start%m.expert_rows) }
+        let data = row_span(m.data,start,count,m.rows)
+        let scales = row_span(m.scales,start,count,m.rows)
+        let biases = row_span(m.biases,start,count,m.rows)
+        let dims: [u32;6] = [m.cols.to_u32(),count.to_u32(),m.kind.to_u32(),
+                             m.group.to_u32(),m.scale_kind.to_u32(),factor.to_bits()]
+        match w.backend {
+            .Metal(dev) => mapped_product(dev,w,x,data,dims,scales,biases,mut tmp.slice_mut(0,n*count))?
+            .Mlx(stream) => mlx_packed(stream,m,x,parts(w,data),count,parts(w,scales),parts(w,biases),mut tmp.slice_mut(0,n*count))?
+            _ => fail bad("Unsupported packed device")
+        }
+        for t in 0..n {
+            for i in 0..count { y[t*out+j+i] = tmp[t*count+i] }
+        }
+        j += count
+    }
+}
+
+pub fn project_rows(w: Weights, name: str, x: [f32], d: u64, out: u64, first: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let m = matrix(w, name, d)?
+    if first > m.rows || out > m.rows-first || x.len % d != 0 { fail bad("Shape mismatch for $name ($out rows from $first, ${m.rows} available)") }
+    let n = x.len/d
+    let y = zeros(n*out)
+    if n == 0 || out == 0 { return y }
+    if w.backend is .Metal(device) {
+        if metal_extent(m,first,out) {
+            metal_rows(device,w,m,x,first,out,false,mut y)?
+            return y
+        }
+    }
+    if (w.backend is .Metal(_)) || ((w.backend is .Mlx(_)) && mlx_native(m)) {
+        gpu_project(w,m,x,first,out,mut y)?
+        return y
+    }
+    if !(w.backend is .Cpu) {
+        // Stream contiguous tiles instead of expanding a whole quantized
+        // checkpoint. Cap each float staging buffer at approximately 16 MiB.
+        let chunk = std.num.min(out,std.num.max(1u64,4194304/d))
+        let packed = zeros(chunk*d)
+        let result = zeros(chunk*n)
+        let j: u64 = 0
+        while j < out {
+            let count = std.num.min(chunk,out-j)
+            for i in 0..count { unpack(w,m,first+j+i,mut packed.slice_mut(i*d,i*d+d)) }
+            multiply(w.backend,x,packed.view_of()[0..count*d],d,mut result.slice_mut(0,count*n))?
+            for t in 0..n {
+                for i in 0..count { y[t*out+j+i] = result[t*count+i] }
+            }
+            j += count
+        }
+        return y
+    }
+    let row = zeros(d)
+    for j in 0..out {
+        unpack(w,m, first+j, mut row.slice_mut(0,d))
+        for t in 0..n { y[t*out+j] = dot(x[t*d..t*d+d], row) }
+    }
+    move y
+}
+
+priv fn metal_extent(m: Matrix, first: u64, count: u64) -> bool {
+    if m.expert_rows > 0 && count > m.expert_rows-first%m.expert_rows { return false }
+    count*m.cols <= 0xffffffffu64 && (m.data.size/m.rows)*count <= 0x7fffffffu64
+}
+
+priv fn siblings(w: Weights, keys: [str], x: [f32], d: u64, widths: [u64]) -> Vec<Vec<f32>> needs { Apple } fails { Problem } {
+    if keys.len != widths.len { fail bad("Invalid sibling projections") }
+    if w.backend is .Metal(device) { return metal_siblings(device,w,keys,x,d,widths)? }
+    let y: Vec<Vec<f32>> = []
+    for i in 0..keys.len { y.push(project(w,keys[i],x,d,widths[i])?) }
+    move y
+}
+
+priv fn take_projection(mut outputs: Vec<Vec<f32>>) -> Vec<f32> fails { Problem } {
+    outputs.remove(0) ?? fail bad("Missing projection result")
+}
+
+pub fn project(w: Weights, name: str, x: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    if w.backend is .Metal(device) {
+        if w.tuning.enabled && w.tuning.index.contains(name) {
+            let results = metal_siblings(device,w,[name.clone()],x,d,[out])?
+            return take_projection(mut results)?
+        }
+    }
+    let result = project_rows(w, "$name.weight", x, d, out, 0)?
+    correct_projection(w,name,x,mut result)?
+    move result
+}
+
+pub fn embeddings(w: Weights, name: str, tokens: [u64], d: u64) -> Vec<f32> fails { Problem } {
+    let m = matrix(w, name, d)?
+    let x = zeros(tokens.len*d)
+    for t in 0..tokens.len {
+        if tokens[t] >= m.rows { fail bad("Token ${tokens[t]} exceeds $name") }
+        unpack(w,m, tokens[t], mut x.slice_mut(t*d, t*d+d))
+    }
+    move x
+}
+
+test "packed affine projection decodes little-endian nibbles per group" {
+    provide { Apple } {
+        let h = r#"{"p.weight":{"dtype":"U32","shape":[1,1],"data_offsets":[0,4]},"p.scales":{"dtype":"F32","shape":[1,2],"data_offsets":[4,12]},"p.biases":{"dtype":"F32","shape":[1,2],"data_offsets":[12,20]}}"#
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(h.len())
+        b.push_str(h)
+        b.push_u32_le(0x76543210)
+        for v in [1.0f32, 2.0f32, -1.0f32, 0.0f32] { b.push_u32_le(v.to_bits()) }
+        let w = Weights.empty()
+        defer w.close()
+        w.add(std.ReadMap.from_bytes(move b))?
+        let y = project(w,"p",Vec.filled<f32>(8,1.0),8,1)?
+        assert y[0] == 46.0
+        if std.os.macos() {
+            let device = open_metal()?
+            defer close_metal(device)
+            w.backend = .Metal(device)
+            assert project(w,"p",Vec.filled<f32>(8,1.0),8,1)? == y
+        }
+        assert fp8_e4m3(0x38) == 1.0 && fp4(15) == -6.0
+    }
+}

@@ -1,0 +1,16 @@
+namespace grad
+
+test "local dashboard escapes data, plots both series and refreshes running jobs only" {
+    let s = example_snapshot()
+    s.run.config.name = "<script>unsafe()</script>"
+    s.events.push(Event { step: 0, elapsed_ms: 0, message: "</pre><script>1</script>" })
+    let view = web_run(s).into_str()
+    assert view.contains("&lt;script&gt;") && !view.contains("<script>")
+    assert view.contains("content='4'") && view.contains("640 · Best")
+    assert view.contains("<svg viewBox=") && view.contains("</svg>") && view.contains("class='axis'")
+    assert view.contains("<polyline class='train'") && view.contains("<polyline class='val'")
+    s.run.status = "succeeded"
+    s.run.artifact = "art_example"
+    let done = web_run(s).into_str()
+    assert !done.contains("http-equiv='refresh'") && done.contains("art_example.tar.gz")
+}

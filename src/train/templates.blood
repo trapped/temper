@@ -1,0 +1,257 @@
+namespace grad
+
+// Text-only adaptations of checkpoint chat templates. Source and modification notices in NOTICE.md.
+
+priv fn default_thinking(family: str) -> bool {
+    family == "muse" || family == "inkling" || family == "neutrino"
+}
+
+priv fn utc_date() -> str needs { std.sys.Clock } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    now[0..10].clone()
+}
+
+priv fn valid_date(day: str) -> bool {
+    if day.len() != 10 { return false }
+    for i in 0..10u64 {
+        let b = day.byte(i)
+        if i == 4 || i == 7 { if b != '-' { return false } }
+        else if b < '0' || b > '9' { return false }
+    }
+    let month = std.num.parse_u64(day[5..7]) ?? return false
+    let d = std.num.parse_u64(day[8..10]) ?? return false
+    month >= 1 && month <= 12 && d >= 1 && d <= 31
+}
+
+// These strings are part of the text-only Muse-Glimmer 1.5 prompt protocol.
+// Keep spacing, punctuation, and the final recipient list byte-for-byte.
+priv const MUSE_RECIPIENTS: str = r#"Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "user"."#
+
+priv fn muse_escape(s: str) -> str {
+    let v = std.text.replace(s,"<|","< |")
+    v = std.text.replace(v,"<image>","< image>")
+    std.text.replace(v,"<video>","< video>")
+}
+
+priv fn muse_header(s: str) -> str {
+    std.text.replace(std.text.replace(muse_escape(s),"\r"," "),"\n"," ")
+}
+
+priv fn muse_attr(s: str) -> str {
+    let text = std.text.replace(muse_header(s),"&","&amp;")
+    text = std.text.replace(text,"\"","&quot;")
+    text = std.text.replace(text,"'","&#39;")
+    std.text.replace(std.text.replace(text,"<","&lt;"),">","&gt;")
+}
+
+priv fn muse_instructions(text: str) -> str {
+    let v = std.text.replace(muse_escape(text),"Reasoning effort","Reasoning strength")
+    v = std.text.replace(v,"Reasoning Effort","Reasoning Strength")
+    v = std.text.replace(v,"reasoning effort","reasoning strength")
+    std.text.replace(v,"REASONING EFFORT","REASONING STRENGTH")
+}
+
+priv fn muse_strength(_t: Tokenizer, thinking: bool, value: str) -> str fails { Problem } {
+    match value {
+        "" => if thinking { "512" } else { "8" }
+        "low" | "none" => "8"
+        "medium" => "32"
+        "high" => "256"
+        "xhigh" | "max" => "512"
+        _ => fail bad("Muse reasoning effort must be low, medium, high or xhigh")
+    }
+}
+
+priv fn muse_system(t: Tokenizer, instructions: str, thinking: bool, effort: str, context: ChatContext) -> str fails { Problem } {
+    let body = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."
+    if !t.current_date.is_empty() { body.push("\n\nCurrent date: ${t.current_date}.") }
+    if !instructions.is_empty() { body.push("\n\n$instructions") }
+    let recipients = MUSE_RECIPIENTS
+    if !context.tools.is_empty() {
+        let (header,list) = muse_declarations(context)?
+        body.push("\n\n$header")
+        recipients = move list
+    }
+    if !context.schema.is_empty() {
+        let schema = template_json(std.json.Cursor.new(context.schema),false,false)?
+        body.push("\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ${muse_escape(schema)}")
+    }
+    if !lower(instructions).contains("reasoning strength:") {
+        body.push("\n\nReasoning strength: ${muse_strength(t,thinking,effort)?}.")
+    }
+    body.push("\n\n$recipients")
+    move body
+}
+
+priv fn muse_message(mut seq: Sequence, t: Tokenizer, role: str, body: str) fails { Problem } {
+    special(mut seq,t,"<|start|>",false)?
+    content(mut seq,t,role,false)
+    special(mut seq,t,"<|message|>",false)?
+    content(mut seq,t,body,false)
+    special(mut seq,t,"<|eot|>",false)?
+}
+
+priv fn muse_part(mut seq: Sequence, t: Tokenizer, first: u64, recipient: str, text: str, end: bool) fails { Problem } {
+    // The generation prompt contains the first assistant prefix only. The
+    // model must learn any subsequent reasoning, commentary and tool headers.
+    let inside = seq.ids.len() > first
+    special(mut seq,t,"<|start|>",inside)?
+    content(mut seq,t,"assistant",inside)
+    content(mut seq,t," to=${muse_header(recipient)}",true)
+    special(mut seq,t,"<|message|>",true)?
+    content(mut seq,t,text,true)
+    special(mut seq,t,if end { "<|eot|>" } else { "<|eom|>" },true)?
+}
+
+priv fn muse_answer(mut seq: Sequence, t: Tokenizer, m: Turn, body: str, last: bool) fails { Problem } {
+    let first = seq.ids.len()
+    let reasoning = !m.reasoning_content.is_empty()
+    if reasoning { muse_part(mut seq,t,first,"self",muse_escape(m.reasoning_content),false)? }
+    if !m.calls.is_empty() {
+        if !body.is_empty() { muse_part(mut seq,t,first,"commentary",body,false)? }
+        for j in 0..m.calls.len() {
+            let call = m.calls[j]
+            muse_part(mut seq,t,first,call.name,muse_call(call)?,last && j+1 == m.calls.len())?
+        }
+    } else if !body.is_empty() || !reasoning {
+        let target = if m.recipient.is_empty() { "user" } else { m.recipient.clone() }
+        let end = target == "user" || (m.end_turn && target != "commentary" && target != "self")
+        muse_part(mut seq,t,first,target,body,end)?
+    }
+}
+
+priv fn muse_chat(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool, requested: str, context: ChatContext) -> Sequence fails { Problem } {
+    let seq = Sequence {}
+    special(mut seq,t,"<|begin_of_text|>",false)?
+    let has_system = !turns.is_empty() && (turns[0].role == "system" || turns[0].role == "developer")
+    let instructions = if has_system { muse_instructions(turns[0].content) } else { "" }
+    muse_message(mut seq,t,"system",muse_system(t,instructions,thinking,requested,context)?)?
+    let first = if has_system { 1u64 } else { 0u64 }
+    for i in first..turns.len() {
+        let m = turns[i]
+        let body = muse_escape(m.content)
+        if m.role == "assistant" {
+            muse_answer(mut seq,t,m,body,i+1 == turns.len() || turns[i+1].role != "assistant")?
+        } else if m.role == "tool" {
+            let name = tool_response_name(turns,i,t.family)
+            if name.is_empty() { fail bad("Muse tool messages need a name or tool_call_id") }
+            let value = "<tool_output name=\"${muse_attr(name)}\">\n$body\n</tool_output>"
+            muse_message(mut seq,t,"tool ${muse_header(name)}",value)?
+        } else if m.role == "system" || m.role == "developer" || m.role == "user" {
+            if m.role == "user" && !m.timestamp.is_empty() { body = "[${muse_header(m.timestamp)}] $body" }
+            muse_message(mut seq,t,m.role,body)?
+        } else { fail bad("Unknown Muse role ${m.role}") }
+    }
+    if generate {
+        special(mut seq,t,"<|start|>",false)?
+        content(mut seq,t,"assistant",false)
+    }
+    move seq
+}
+
+priv const NEUTRINO_IDENTITY: str = "You are Neutrino-2, a model by Fermion Research."
+
+priv fn ink_effort(t: Tokenizer, thinking: bool, value: str) -> str fails { Problem } {
+    let n2 = t.family == "neutrino"
+    match value {
+        "" => if !thinking { "0" } else if n2 { "0.45" } else { "0.9" }
+        "none" => "0"
+        "minimal" => "0.1"
+        "low" => "0.2"
+        "medium" => if n2 { "0.45" } else { "0.7" }
+        "high" => if n2 { "0.8" } else { "0.9" }
+        "xhigh" | "max" => if n2 { "0.95" } else { "0.99" }
+        _ => fail bad("Unknown Inkling or Neutrino reasoning effort")
+    }
+}
+
+// Match checkpoint-specific added tokens such as <think> in assistant
+// text before ordinary tokenization. User, tool and system inputs remain
+// literal. Role boundaries alone determine the loss mask.
+priv fn assistant_content(mut seq: Sequence, t: Tokenizer, body: str) {
+    let first = 0u64
+    let i = 0u64
+    while i+2 < body.len() {
+        if body.byte(i) != '<' { i += 1; continue }
+        let end = i+1
+        while end < body.len() && body.byte(end) != '>' && body.byte(end) != '<' { end += 1 }
+        if end < body.len() && body.byte(end) == '>' && t.special.lookup(body[i..end+1]) is .Some(id) {
+            if first < i { content(mut seq,t,body[first..i],true) }
+            add_ids(mut seq,[id],true)
+            first = end+1
+            i = first
+        } else { i = end }
+    }
+    if first < body.len() { content(mut seq,t,body[first..],true) }
+}
+
+priv fn ink_part(mut seq: Sequence, t: Tokenizer, role: str, name: str, kind: str, body: str, learn: bool) fails { Problem } {
+    special(mut seq,t,"<|message_${role}|>",learn)?
+    if !name.is_empty() { content(mut seq,t,name,learn) }
+    special(mut seq,t,"<|content_${kind}|>",learn)?
+    if learn { assistant_content(mut seq,t,body) }
+    else { content(mut seq,t,body,false) }
+    special(mut seq,t,"<|end_message|>",learn)?
+}
+
+priv fn ink_chat(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool, requested: str, context: ChatContext) -> Sequence fails { Problem } {
+    let seq = Sequence {}
+    let n2 = t.family == "neutrino"
+    if !context.tools.is_empty() {
+        ink_part(mut seq,t,"system","tool_declare","xml",ink_declarations(context.tools)?,false)?
+    }
+    let has_system = false
+    for m in turns { if m.role == "system" || m.role == "developer" { has_system = true } }
+    if n2 && !has_system { ink_part(mut seq,t,"system","","text",NEUTRINO_IDENTITY,false)? }
+    let identity = n2 && has_system
+    let effort = ink_effort(t,thinking,requested)?
+    let instruction = "Thinking effort level: $effort"
+    let emitted = false
+    for index in 0..turns.len() {
+        let m = turns[index]
+        let label = match m.role { "developer" => "system", "assistant" => "model", _ => m.role.clone() }
+        if !emitted && label != "system" {
+            ink_part(mut seq,t,"system","","text",instruction,false)?
+            emitted = true
+        }
+        let assistant = label == "model"
+        let name = if assistant { m.name.clone() } else if label == "tool" { tool_response_name(turns,index,t.family) } else { "" }
+        if assistant && !m.reasoning_content.is_empty() {
+            ink_part(mut seq,t,label,name,"thinking",m.reasoning_content,true)?
+        }
+        let body = m.content.clone()
+        if identity && label == "system" {
+            identity = false
+            if !m.parts.is_empty() {
+                if !lower(body).contains("neutrino") { ink_part(mut seq,t,label,name,"text",NEUTRINO_IDENTITY,false)? }
+            } else if body.trim().is_empty() { body = NEUTRINO_IDENTITY }
+            else if !lower(body).contains("neutrino") { body = "$NEUTRINO_IDENTITY\n\n$body" }
+        }
+        let from = seq.ids.len()
+        if !m.parts.is_empty() {
+            for part in m.parts { ink_part(mut seq,t,label,name,"text",part,assistant)? }
+        } else if !body.is_empty() || !assistant || (m.reasoning_content.is_empty() && m.calls.is_empty()) {
+            ink_part(mut seq,t,label,name,"text",body,assistant)?
+        }
+        if n2 && assistant && effort == "0" && m.reasoning_content.is_empty() && name.is_empty() && seq.ids.len() > from {
+            seq.mask[from] = false; seq.mask[from+1] = false
+        }
+        for call in m.calls {
+            if !name.is_empty() && name != call.name { fail bad("Assistant name and tool call do not match") }
+            ink_part(mut seq,t,"model",call.name,"invoke_tool_json",ink_call(call)?,true)?
+        }
+        if assistant { special(mut seq,t,"<|content_model_end_sampling|>",true)? }
+    }
+    if !emitted { ink_part(mut seq,t,"system","","text",instruction,false)? }
+    if n2 && generate && effort == "0" && (turns.is_empty() || turns[turns.len()-1].role != "assistant") {
+        special(mut seq,t,"<|message_model|>",false)?
+        special(mut seq,t,"<|content_text|>",false)?
+    }
+    move seq
+}

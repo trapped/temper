@@ -1,0 +1,80 @@
+namespace grad
+
+test "warm-start RLVR snapshots an MLX directory, restores after moves and rejects damaged references" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-warm")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"prompt\":\"Count\",\"completion\":\"one\"}\n"
+        let c = Config { model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", iters: 3,
+                         rank: 4, alpha: 8.0, dropout: 0.1, learning_rate: 0.005, save_every: 1 }
+        let training = plan_run(c,raw,"","")?
+        let a = create_run(root,training,raw,"")?
+        train_worker(root,a.id)?
+        let initial = run_dir(root,a.id)?
+        let exported = "$root/sft-seed"
+        publish_mlx(initial,exported,a.id)?
+        let artifact = read_artifact(initial)?
+        let prompts = "{\"prompt\":\"Count\"}\n"
+        c.recipe = "rlvr"
+        c.dropout = 0.0
+        c.policy = Policy { verifier: ["/usr/bin/awk","-F","\"token_ids\":.","{ print $$2+0 }"],
+                            group_size: 4, rollout_batch_size: 4, max_new_tokens: 3, updates: 2, kl: 0.2 }
+        let p = plan_run(c,prompts,"","")?
+        p.initial_path = exported.clone()
+        let b = create_run(root,p,prompts,"")?
+        let dir = run_dir(root,b.id)?
+        assert b.reference_sha256 == artifact.sha256 && read_plan(dir)?.reference_sha256 == artifact.sha256
+        // Neither the detached worker nor resume should re-read this path.
+        atom("$exported/adapters.safetensors","changed after submission")?
+        train_worker(root,b.id)?
+        let all = get_metrics(dir)?
+        assert all.len() == 3 && all[0].policy_updates == 2 && all[0].grad_norm > 0.0
+        assert all[0].kl_before_update == 0.0 && all[0].kl > 0.0 && all[1].kl_before_update > 0.0
+        assert all[0].rollout_sha256.len() == 4 && all[0].rollout_sha256[0].len() == 64
+        assert read_checkpoint(dir,1)?.reference_sha256 == artifact.sha256
+        let child = resume_run(root,b.id,Resume { step: 1 })?
+        let next = run_dir(root,child.id)?
+        train_worker(root,child.id)?
+        let later = get_metrics(next)?
+        assert later.len() == 2 && later[0].kl_before_update == all[1].kl_before_update
+        for i in 0..2u64 { assert later[i].rollout_sha256 == all[i+1].rollout_sha256 }
+        assert later[1].kl == all[2].kl && later[1].policy_updates == all[2].policy_updates
+        assert read_artifact(next)?.sha256 == read_artifact(dir)?.sha256
+        assert child.reference_sha256 == artifact.sha256
+        let yaml = replay_yaml(Endpoint { root: root.clone() },child)?
+        let snapshot = training_file(yaml)?.opt("adapter-from")
+        assert snapshot.ends_with("/reference")
+        let frozen = initial_tuning(snapshot,tiny_shape(),c)?
+        assert digest(tuning_file(frozen,"tiny",false).view_of()) == artifact.sha256
+
+        // Starting by run ID exercises the same path used by the server.
+        p.initial_path = ""
+        p.adapter_from = a.id.clone()
+        let by_id = create_run(root,p,prompts,"")?
+        assert by_id.reference_sha256 == artifact.sha256
+        let remote = replay_yaml(Endpoint { root: "", remote: "http://localhost" },by_id)?
+        assert training_file(remote)?.opt("adapter-from") == a.id
+        train_worker(root,by_id.id)?
+        assert read_artifact(run_dir(root,by_id.id)?)?.sha256 == read_artifact(dir)?.sha256
+        p.config.policy.kl_ref = "base"
+        let base = create_run(root,p,prompts,"")?
+        assert base.reference_sha256.is_empty()
+        train_worker(root,base.id)?
+        let old = get_metrics(run_dir(root,base.id)?)?
+        assert old[0].kl_before_update > 0.0 && old[0].rollout_sha256 == all[0].rollout_sha256
+        p.config.policy.kl_ref = "initial"
+        p.config.policy.kl = 0.0
+        let off = create_run(root,p,prompts,"")?
+        assert off.reference_sha256.is_empty() && !exists("${run_dir(root,off.id)?}/reference")
+        train_worker(root,off.id)?
+        for metric in get_metrics(run_dir(root,off.id)?)? { assert metric.kl == 0.0 && metric.kl_before_update == 0.0 }
+
+        atom("$dir/reference/adapter_model.safetensors","invalid")?
+        assert (try resume_run(root,b.id,Resume { step: 1 })).is_err()
+        // The child's own snapshot is independent of that damage.
+        let grandchild = resume_run(root,child.id,Resume { step: 2 })?
+        train_worker(root,grandchild.id)?
+        assert read_artifact(run_dir(root,grandchild.id)?)?.sha256 == read_artifact(dir)?.sha256
+    }
+}

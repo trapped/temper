@@ -1,0 +1,56 @@
+namespace grad
+
+// The session has one live adapter and optionally one frozen reference.
+// A serial encoder finishes before AdamW writes any parameters. Its views
+// are invalidated on update or restore, so the next use stages fresh data.
+priv fn factor_size(t: Tuning) -> u64 {
+    let n: u64 = 0
+    if t.enabled { for l in t.params { n += 4*(l.a.len()+l.b.len()) } }
+    n
+}
+
+priv fn stage_factors(t: Tuning, buffer: Obj, start: u64) -> Vec<Binding> needs { Apple } fails { Problem } {
+    let views: Vec<Binding> = []
+    if !t.enabled { return [] }
+    let at = start
+    let size = Apple.buffer_length(buffer)
+    for l in t.params {
+        let a = Binding { buffer,offset: at,bytes: 4*l.a.len() }
+        let b = Binding { buffer,offset: at+a.bytes,bytes: 4*l.b.len() }
+        at = b.offset+b.bytes
+        if at > size { fail bad("Insufficient Metal space for adapter factors") }
+        if a.bytes > 0 { write_plane(a,l.a)? }
+        write_plane(b,l.b)?
+        views.push(a)
+        views.push(b)
+    }
+    move views
+}
+
+priv fn pin_factors(backend: Backend, s: Shape, mut t: Tuning, reference: bool = false) needs { Apple } fails { Problem } {
+    let .Metal(m) = backend else { return }
+    if !muse_eligible(s) || !t.enabled || t.params.is_empty() || t.params[0].rank == 0 { return }
+    let bytes = factor_size(t)
+    // Reserve room for both versions beside the activations. Binding
+    // individual matrices stays available on smaller devices.
+    if bytes == 0 || bytes > m.slab_limit*ARENA_BYTES/4 { return }
+    let pool = Apple.push_pool()
+    defer Apple.pop_pool(pool)
+    let key = ns_string(if reference { "frozen-policy-factors" } else { "live-policy-factors" })?
+    let cached = Apple.cached(m.mapped,key)
+    let buf = if cached is .Some(b) && Apple.buffer_length(b) >= bytes {
+        if !t.resident.is_empty() && t.resident[0].buffer == b { return }
+        b
+    } else {
+        t.resident = []
+        let next = Apple.buffer(m.device,bytes,0) ?? return
+        Apple.assign(m.mapped,next,key)
+        Apple.drop_obj(next)
+        next
+    }
+    t.resident = stage_factors(t,buf,0)?
+    let stats = load_stats(m)
+    stats[4] += bytes
+    stats[11] += bytes
+    save_stats(m,stats)
+}

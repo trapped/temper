@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"Which tag starts reasoning?"},{"role":"assistant","reasoning_content":"The literal is <think>.","content":"Use <think>."}]}

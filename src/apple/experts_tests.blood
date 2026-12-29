@@ -1,0 +1,254 @@
+namespace grad
+
+priv fn expert_fixture(s: Shape, separate: bool) -> Weights fails { Problem } {
+    let f = TensorFile {}
+    let rng = Generator { state: 1986 }
+    let count = s.experts*s.inter*s.hidden
+    let p = "layers.0.mlp"
+    if separate {
+        for name in ["gate_proj","up_proj"] {
+            f.put("$p.switch_mlp.$name.weight",[s.experts,s.inter,s.hidden],rng.init(count,0.12))
+        }
+        f.put("$p.switch_mlp.down_proj.weight",[s.experts,s.hidden,s.inter],rng.init(count,0.12))
+    } else {
+        let q = s.family == "qwen4"
+        let gu = if q { "gate_up_proj" } else { "w13_weight" }
+        let down = if q { "down_proj" } else { "w2_weight" }
+        f.put("$p.experts.$gu",[s.experts,2*s.inter,s.hidden],rng.init(2*count,0.12))
+        f.put("$p.experts.$down",[s.experts,s.hidden,s.inter],rng.init(count,0.12))
+    }
+    let w = Weights.empty()
+    errdefer w.close()
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+test "all routed experts share two submissions with interleaved or stacked weights, dropout and adapter replay" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let device = open_metal()?
+        defer close_metal(device)
+        for family in ["qwen4","inkling"] {
+            let shape = tiny_shape()
+            shape.layers = 1
+            shape.experts = 7
+            shape.top = 2
+            shape.shared = 8
+            shape.family = family.clone()
+            let rng = Generator { state: 5786 }
+            let banks = route(rng.init(37*7,1.0),[],7,2,1.0,false)
+            let x = rng.init(37*shape.hidden,0.6)
+            for separate in [false,true] {
+                let w = expert_fixture(shape,separate)?
+                defer w.close()
+                for rank in [0u64,5u64] {
+                    let c = Config { rank,alpha: 7.5,num_layers: 1,target_modules: "gate,up,down",dropout: 0.3 }
+                    w.tuning = build_tuning(shape,c)?
+                    for j in 0..w.tuning.params.len() {
+                        w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05)
+                    }
+                    w.tuning.training = true
+                    w.tuning.seed = 882
+                    w.backend = .Metal(device)
+                    clear_stats(w.backend)
+                    let cursor: u64 = 0
+                    let calls = routed_group(w,shape,0,x,banks,mut cursor,true)?
+                    let stats = load_stats(device)
+                    assert stats[0] == 2 && stats[7] == 0
+                    assert calls.len() == 7 && cursor == 7
+                    for call in calls {
+                        let tape = ExpertTrace { record: true }
+                        let y = expert_forward(w,shape,0,call.index,call.x,mut tape)?
+                        assert max_difference(y,call.y) < 0.000002
+                        assert max_difference(tape.gate,call.tape.gate) < 0.000002
+                        assert max_difference(tape.up,call.tape.up) < 0.000002
+                        assert max_difference(tape.mid,call.tape.mid) < 0.000002
+                    }
+                    let metal = zeros(x.len())
+                    scatter_experts(w,shape,0,x,banks,mut metal)?
+                    w.backend = .Cpu
+                    let cpu = zeros(x.len())
+                    scatter_experts(w,shape,0,x,banks,mut cpu)?
+                    assert max_difference(cpu,metal) < 0.00001
+                }
+            }
+        }
+    }
+}
+
+test "the Inkling input group keeps distinct recurrent inputs, dropout and output gate" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "inkling"
+        s.layers = 1
+        let d = s.hidden
+        let q = s.hd*s.heads
+        let k = s.hd*s.kv
+        let n: u64 = 29
+        let file = TensorFile {}
+        let rng = Generator { state: 778 }
+        let names: Vec<str> = ["wq_du","wk_dv","wv_dv","wr_du","attn_sink_proj","gate_attn"]
+        let keys: Vec<str> = ["q","k","v","rel","sink","og"]
+        let rows: Vec<u64> = [q,k,k,16*s.heads,s.heads,q]
+        for j in 0..names.len() {
+            random_matrix(mut file,mut rng,"layers.0.attn.${names[j]}",rows[j],d)
+        }
+        random_matrix(mut file,mut rng,"layers.0.attn.wo_ud",d,q)
+        let w = Weights.empty()
+        defer w.close()
+        w.add(std.ReadMap.from_bytes(file.finish()))?
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        w.tuning = build_tuning(s,Config { rank: 6,alpha: 5.0,num_layers: 1,dropout: 0.125 })?
+        for j in 0..w.tuning.params.len() { w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05) }
+        w.tuning.training = true
+        w.tuning.seed = 6116
+        let qin = rng.init(n*d,0.7)
+        let kin = rng.init(n*d,0.7)
+        let vin = rng.init(n*d,0.7)
+        let sink = "layers.0.attn.attn_sink_proj"
+        let inputs = metal_ink_inputs(m,w,s,0,qin,kin,vin,sink)?
+        let y = metal_ink_out(m,w,0,inputs[0],q,d)?
+        assert load_stats(m)[0] == 2
+        for j in 0..keys.len() {
+            let input = if j == 1 { kin.view_of() } else if j == 2 { vin.view_of() } else { qin.view_of() }
+            let ref = if j == 4 { project(w,sink,input,d,rows[j])? } else { ink_proj(w,0,keys[j],input,d,rows[j])? }
+            assert max_difference(ref,inputs[j]) < 0.000002
+        }
+        assert max_difference(y,ink_proj(w,0,"o",inputs[0],q,d)?) < 0.000002
+    }
+}
+
+test "Qwen4 combines the shared sigmoid gate and top-k softmax experts with all factor adjoints on Metal" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen4"
+        s.layers = 1
+        s.top = 3
+        s.experts = 7
+        s.shared = 24
+        s.inter = 16
+        let d = s.hidden
+        let h = s.shared
+        let rng = Generator { state: 19841 }
+        for separate in [false,true] {
+            let w = expert_fixture(s,separate)?
+            defer w.close()
+            let file = TensorFile {}
+            let p = "layers.0.mlp"
+            file.put("$p.gate.weight",[s.experts,d],rng.init(s.experts*d,0.12))
+            file.put("$p.shared_expert_gate.weight",[1,d],rng.init(d,0.12))
+            for name in ["gate_proj","up_proj"] {
+                file.put("$p.shared_expert.$name.weight",[h,d],rng.init(h*d,0.12))
+            }
+            file.put("$p.shared_expert.down_proj.weight",[d,h],rng.init(d*h,0.12))
+            w.add(std.ReadMap.from_bytes(file.finish()))?
+            let m = open_metal()?
+            defer close_metal(m)
+            let c = Config { rank: 5,alpha: 7.5,num_layers: 1,target_modules: "gate,up,down",dropout: 0.3 }
+            w.tuning = build_tuning(s,c)?
+            assert w.tuning.params.len() == 6
+            w.tuning.seed = 932
+            w.tuning.training = true
+            let count: u64 = 0
+            for i in 0..w.tuning.params.len() {
+                let v = w.tuning.params[i]
+                count += v.a.len()+v.b.len()
+                w.tuning.params[i].b = rng.init(v.b.len(),0.05)
+            }
+            for n in [1u64,5u64,8u64,37u64] {
+                // Both the gather-once path and expert-specific dropout.
+                w.tuning.training = n != 1 && n != 8
+                let x = rng.init(n*d,0.6)
+                let dy = rng.init(n*d,0.1)
+                w.backend = .Cpu
+                let ref = updates(w.tuning,887)
+                let expected = qwen4_moe(w,s,0,x)?
+                let dx = experts_adjoint(w,s,0,x,dy,mut ref)?
+                w.backend = .Metal(m)
+                clear_stats(w.backend)
+                assert can_route(w,s,n,true)
+                let actual = qwen4_moe(w,s,0,x)?
+                let u = updates(w.tuning,887)
+                let grad = experts_adjoint(w,s,0,x,dy,mut u)?
+                let stats = load_stats(m)
+                assert stats[0] == 4 && stats[7] == 0
+                assert stats[5] == 4*(n*(2*d+2*s.experts)+count)
+                assert max_difference(expected,actual) < 0.00001
+                assert max_difference(dx,grad) < 0.00001
+                for i in 0..u.states.len() {
+                    if n > 1 {
+                        assert dot(ref.states[i].a.grad,ref.states[i].a.grad) > 0.0
+                        assert dot(ref.states[i].b.grad,ref.states[i].b.grad) > 0.0
+                    }
+                    assert max_difference(ref.states[i].a.grad,u.states[i].a.grad) < 0.00001
+                    assert max_difference(ref.states[i].b.grad,u.states[i].b.grad) < 0.00001
+                }
+            }
+        }
+    }
+}
+
+test "wide Qwen4 banks switch from sparse groups to a joint encoder when a batch can exceed 64 experts" {
+    let w = Weights.empty()
+    defer w.close()
+    let s = tiny_shape()
+    s.family = "qwen4"
+    s.hidden = 2048
+    s.shared = 512
+    s.inter = 512
+    s.experts = 256
+    s.top = 8
+    for reverse in [false,true] {
+        assert !can_route(w,s,1,reverse)
+        assert !can_route(w,s,8,reverse)
+        assert can_route(w,s,9,reverse)
+        assert can_route(w,s,76,reverse)
+        assert !can_route(w,s,4096,reverse)
+    }
+}
+
+test "Qwen4 input mixing and injection share one upload of the normalized streams" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let w = Weights.empty()
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = tiny_shape()
+        s.family = "qwen4"
+        s.hc = 4
+        s.hc_rank = 16
+        let d = s.hidden*s.hc
+        let r = s.hc_rank
+        let file = TensorFile {}
+        let rng = Generator { state: 833 }
+        let p = "layers.0.attn_hyper_connection"
+        file.put("$p.hc_norm.weight",[d],rng.init(d,0.12))
+        file.put("$p.input_mix_weight_down.weight",[r,d],rng.init(r*d,0.12))
+        file.put("$p.input_mix_weight_up.weight",[d,r],rng.init(d*r,0.12))
+        file.put("$p.block_inject_weight.weight",[s.hc,d],rng.init(s.hc*d,0.12))
+        w.add(std.ReadMap.from_bytes(file.finish()))?
+        for n in [1u64,9u64,77u64] {
+            let x = rng.init(n*d,0.75)
+            for inject in [false,true] {
+                w.backend = .Cpu
+                let ref = mix_streams(w,s,p,x,inject)?
+                w.backend = .Metal(m)
+                clear_stats(w.backend)
+                let actual = mix_streams(w,s,p,x,inject)?
+                let stats = load_stats(m)
+                let gates = if inject { s.hc } else { 0u64 }
+                assert stats[0] == 2 && stats[1] == (if inject { 3u64 } else { 2u64 })
+                assert stats[4] == 4*(n*(d+r)+d*(2*r+gates))
+                assert stats[5] == 4*n*(r+gates+d)
+                assert max_difference(ref.hidden,actual.hidden) < 0.000002
+                assert ref.inject.len() == n*gates && actual.inject.len() == n*gates
+                if inject { assert max_difference(ref.inject,actual.inject) < 0.000002 }
+            }
+        }
+    }
+}

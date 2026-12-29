@@ -1,0 +1,8 @@
+{"prompt":"Where are my invoices?","metadata":{"model":"small"},"scores":{"resolved":true},"metrics":{"cost_usd":0.001}}
+{"prompt":"Where are my invoices?","metadata":{"model":"large"},"scores":{"resolved":true},"metrics":{"cost_usd":0.008}}
+{"prompt":"Explain my disputed international return charges.","metadata":{"model":"small"},"scores":{"resolved":false},"metrics":{"cost_usd":0.002}}
+{"prompt":"Explain my disputed international return charges.","metadata":{"model":"large"},"scores":{"resolved":true},"metrics":{"cost_usd":0.01}}
+{"prompt":"How can I change my password?","metadata":{"model":"small"},"scores":{"resolved":0.99},"metrics":{"cost_usd":0.001}}
+{"prompt":"How can I change my password?","metadata":{"model":"large"},"scores":{"resolved":1},"metrics":{"cost_usd":0.008}}
+{"prompt":"Reconcile these two tax documents with invoice A-104.","metadata":{"model":"small"},"scores":{"resolved":0.51},"metrics":{"cost_usd":0.001}}
+{"prompt":"Reconcile these two tax documents with invoice A-104.","metadata":{"model":"large"},"scores":{"resolved":1},"metrics":{"cost_usd":0.008}}

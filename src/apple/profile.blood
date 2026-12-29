@@ -1,0 +1,146 @@
+namespace grad
+
+// Compare identical packed weights and activations in both grid layouts.
+// Timestamps cover GPU execution of the single projection. We read all
+// elements of the warmup results before reporting any timing.
+@derive(std.Json)
+priv struct ProjectionTime {
+    tokens: u64, depth: u64, rows: u64, direction: str,
+    small_ms: f32, wide_ms: f32, speedup: f32, max_error: f32,
+}
+
+@derive(std.Json)
+priv struct MetalProfile {
+    model: str, projection: str, group: u64, scale_format: str,
+    baseline: str, candidate: str, repeats: u64, samples: Vec<ProjectionTime> = [],
+}
+
+priv fn profile_time(mut values: Vec<u64>) -> f32 {
+    values.sort_by { a,b => a.cmp(b) }
+    let mid = values.len()/2
+    (values[mid]+values[(values.len()-1)/2]).to_f32()/2e6
+}
+
+priv struct TimingPair {
+    reference: Vec<f32> = [], error: f32 = 0.0, baseline: Vec<u64> = [], candidate: Vec<u64> = [],
+}
+
+priv fn record_time(mut pair: TimingPair, b: MetalBatch, result: Binding, warmup: bool, candidate: bool)
+    needs { Apple } fails { Problem } {
+    if warmup {
+        if !candidate { pair.reference = read_result(b,result)?; return }
+        let actual = read_result(b,result)?
+        if actual.len() != pair.reference.len() { fail bad("Incorrect output shape") }
+        for j in 0..actual.len() {
+            let diff = (pair.reference[j]-actual[j]).abs()
+            if !diff.is_finite() { fail bad("Nonfinite projection result") }
+            pair.error = std.num.max(pair.error,diff)
+        }
+        if pair.error != 0.0 { fail bad("The candidate changed a coefficient by ${pair.error}") }
+        pair.reference = []
+        return
+    }
+    let elapsed = Apple.gpu_end(b.cmd)-Apple.gpu_start(b.cmd)
+    if elapsed <= 0.0 || !elapsed.is_finite() { fail bad("Missing GPU timestamp") }
+    if candidate { pair.candidate.push((elapsed*1e9).to_u64()) }
+    else { pair.baseline.push((elapsed*1e9).to_u64()) }
+}
+
+priv fn profile_projection(m: Metal, w: Weights, a: Matrix, tokens: u64, backward: bool, repeats: u64, base: str)
+    -> ProjectionTime needs { Apple } fails { Problem } {
+    let d = if backward { a.rows } else { a.cols }
+    let rows = if backward { a.cols } else { a.rows }
+    if std.num.max(d,rows)*tokens*4 > ARENA_BYTES { fail bad("Profile exceeds a scratch slab") }
+    let dims: [u32;6] = [d.to_u32(),rows.to_u32(),4,a.group.to_u32(),a.scale_kind.to_u32(),1.0f32.to_bits()]
+    let rng = Generator { state: 57 }
+    let x = rng.init(tokens*d,0.2)
+    let pair = TimingPair {}
+    for round in 0..repeats+1 {
+        for phase in 0..2u64 {
+            let large = (round+phase)%2 == 1
+            let b = begin_metal(m)?
+            defer b.close()
+            let lhs = b.upload(x)?
+            let data = b.pages(w,a.data)?
+            let scales = b.pages(w,a.scales)?
+            let offsets = b.pages(w,a.biases)?
+            let decode = base == "decode"
+            let pipeline = if decode { if large { m.affine_rows } else { m.affine_mv } }
+                else if !large && base == "quad" { if backward { m.wide_dx } else { m.wide } }
+                else if !large && base == "word" { if backward { m.q4_dx } else { m.q4 } }
+                else { packed_pipeline(m,dims,data,scales,offsets,true,backward,large) }
+            let result = b.encode(pipeline,lhs,data,dims,scales,offsets,!decode)?
+            b.finish()?
+            record_time(mut pair,b,result,round == 0,large)?
+        }
+    }
+    let first = profile_time(mut pair.baseline)
+    let next = profile_time(mut pair.candidate)
+    ProjectionTime { tokens,depth: d,rows,direction: if backward { "backward" } else { "forward" },
+                     small_ms: first,wide_ms: next,speedup: first/next,max_error: pair.error }
+}
+
+priv fn profile_cli(a: Args) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Apple } fails { Problem } {
+    a.accept(1,"metal-profile model model-dir layer projection lengths repeats device baseline")?
+    if a.opt("device","metal") != "metal" { fail bad("Use --device metal with --metal-profile") }
+    let opts = a.clone()
+    localize_model(mut opts)?
+    let model = lookup(opts.opt("model"))?
+    let dir = model_path(endpoint(opts)?.root,model,opts.opt("model-dir"))?
+    let s = read_shape(model,dir)?
+    let layer = a.uint("layer",s.layers-1)?
+    let repeats = a.uint("repeats",3)?
+    if layer >= s.layers || repeats == 0 || repeats > 25 { fail bad("Choose an existing layer and 1–25 repetitions") }
+    let proj = opts.opt("projection","gate")
+    let section = match proj {
+        "q" | "k" | "v" | "o" => "self_attn"
+        "gate" | "up" | "down" | "replay" | "vocab" => "mlp"
+        _ => fail bad("Expected q, k, v, o, gate, up, down, replay or vocab")
+    }
+    let key = "layers.$layer.$section.${proj}_proj.weight"
+    let width = if proj == "down" { s.inter } else if proj == "o" { s.hd*s.heads } else { s.hidden }
+    let w = load_weights(dir)?
+    defer w.close()
+    if proj == "vocab" { return vocabulary_profile(a,mut w,s,model.id,repeats)? }
+    if proj == "replay" { return replay_profile(a,mut w,s,model.id,layer,repeats)? }
+    let base = a.opt("baseline","tile")
+    if base != "tile" && base != "quad" && base != "word" && base != "decode" { fail bad("Use --baseline tile, quad, word or decode") }
+    if base != "tile" && !w.pack.is_empty() { fail bad("The packing comparisons require MLX affine Q4 weights") }
+    if !w.pack.is_empty() { return profile_neutrino(a,w,model.id,layer,proj,repeats)? }
+    let x = matrix(w,key,width)?
+    if x.kind != 4 || !(x.scale_kind == 2 || x.scale_kind == 3) || !(x.group == 32 || x.group == 64 || x.group == 128) ||
+       x.scales.size%4 != 0 || x.biases.size%4 != 0 || !metal_extent(x,0,x.rows) {
+        fail bad("This profile requires a dense MLX affine Q4 projection with BF16 or FP16 scales")
+    }
+    let m = open_metal()?
+    defer close_metal(m)
+    if x.cols%8 != 0 { fail bad("Q4 profiling needs full words") }
+    let decode = base == "decode"
+    if decode && (x.rows%4 != 0 || x.cols%x.group != 0) { fail bad("Decoding needs four whole rows and complete groups") }
+    let baseline = match base {
+        "decode" => "one channel per SIMD group"
+        "quad" => "64×64 × 4 coefficients"
+        "word" => "64×64 × 8 coefficients"
+        _ => "32×32 × 4 coefficients"
+    }
+    let candidate = if decode { "four channels per SIMD group" }
+        else if x.rows >= 128 && x.cols >= 128 { "128×64 × 8 coefficients" } else { "wide × 8 coefficients" }
+    let report = MetalProfile { baseline,candidate,
+                                model: model.id.clone(), projection: key.clone(),group: x.group,
+                                scale_format: if x.scale_kind == 2 { "BF16" } else { "FP16" },repeats }
+    for text in std.text.split(a.opt("lengths",if decode { "1,2,3,4" } else { "512,1024,1536" }),",") {
+        let n = std.num.parse_u64(text.trim()) ?? fail bad("Use --lengths 512,1024,1536")
+        if n == 0 || n > 8192 { fail bad("Use 1–8192 tokens") }
+        if decode && n > 7 { fail bad("Use 1–7 simultaneous answers for --baseline decode") }
+        for backward in [false,true] {
+            if decode && backward { continue }
+            let t = profile_projection(m,w,x,n,backward,repeats,base)?
+            if !a.has("json") {
+                say("$n tokens   ${t.direction}   ${report.baseline} ${fixed(t.small_ms,3)} ms   ${report.candidate} ${fixed(t.wide_ms,3)} ms   ${fixed(t.speedup,2)}×   exact")?
+            }
+            report.samples.push(move t)
+        }
+    }
+    if a.has("json") { json_out(report)? }
+    0
+}

@@ -1,0 +1,204 @@
+namespace grad
+
+// A small low-rank update often vanishes entirely if it is rounded back to
+// a 4-bit grid. Keep frozen weights byte-identical and promote only selected
+// projections. Rebuild offsets and the sharded index without assembling a
+// full-precision copy of the model in memory.
+priv struct Repack {
+    replace: Map<str,u64> = Map.new(), omit: Set<str> = Set.new(),
+    promoted: Set<str> = Set.new(), dirty: Set<u64> = Set.new(),
+    format: u64, dtype: str, removed: u64 = 0, bytes: u64 = 0,
+    replaced_bytes: u64 = 0, expanded_bytes: u64 = 0, mlx_affine: u64 = 0,
+    affine_sources: Vec<AffineSource> = [],
+}
+
+priv struct Region { source: Span, patch: u64 = std.u64.MAX }
+
+priv fn repack_plan(w: Weights, list: Vec<Patch>, dtype: str) -> Repack fails { Problem } {
+    let kind = if dtype == "auto" { "F16" } else { dtype.clone() }
+    let out = Repack { format: scalar_format(kind), dtype: kind.clone() }
+    for i in 0..list.len() {
+        let p = list[i]
+        let m = matrix(w,p.key,p.input)?
+        count_affine(mut out.affine_sources,m)
+        // Inferrax reads a packed stack for routed experts. Keep the native
+        // planes, including per-expert NVFP4 scales, even when the ordinary
+        // attention and dense projections in the same shard become FP16.
+        if m.rows != p.output*p.experts*(if p.combined { 2u64 } else { 1u64 }) { fail bad("Mismatched ${p.key} extents") }
+        if dtype == "source" || (dtype == "auto" && (m.kind <= 3 || p.experts > 1 || !p.key.ends_with(".weight"))) {
+            if mlx_mergeable(m,p,w.tuning) { out.mlx_affine += 1 }
+            continue
+        }
+        if !p.key.ends_with(".weight") { fail bad("${p.key} requires --dtype auto or source") }
+        let name = "${w.prefix}${p.key}"
+        let base = p.key[0..p.key.len()-7]
+        if out.replace.contains(name) { fail bad("Duplicate projection ${p.key}") }
+        out.replace.insert(name.clone(),i)
+        out.replaced_bytes += m.data.size
+        out.expanded_bytes += m.rows*m.cols*elem_size(kind)
+        let _ = out.promoted.insert("${w.prefix}$base")
+        let _ = out.dirty.insert(m.data.file)
+        if m.kind > 3 {
+            for suffix in ["scales","biases","weight_scale_2","tensor_scale","weight_global_scale","global_scale"] {
+                let key = "$base.$suffix"
+                if !w.has(key) { continue }
+                let tensor = w.tensor(key)?
+                let _ = out.dirty.insert(tensor.file)
+                if out.omit.insert("${w.prefix}$key") {
+                    out.removed += 1
+                    out.replaced_bytes += tensor.size
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn append_bytes(fd: std.os.Fd, b: [u8]) needs { std.sys.Fs } fails { Problem } {
+    let start: u64 = 0
+    while start < b.len {
+        let end = std.num.min(start+16777216,b.len)
+        std.sys.Fs.write_all(fd,b[start..end]) ?? fail bad("Cannot write fused shard. Check free disk space.")
+        start = end
+    }
+}
+
+priv fn expand_projection(w: Weights, patch: Patch, fd: std.os.Fd, format: u64) -> u64 needs { std.sys.Fs } fails { Problem } {
+    let d = patch.input
+    let m = matrix(w,patch.key,d)?
+    if m.rows != patch.output*patch.experts*(if patch.combined { 2u64 } else { 1u64 }) { fail bad("Mismatched ${patch.key} extents") }
+    let row = zeros(d)
+    let changed: u64 = 0
+    let first: u64 = 0
+    while first < m.rows {
+        let n = std.num.min(m.rows-first,std.num.max(1u64,1048576/d))
+        let tile = std.bytes.Bytes.with_capacity(n*d*(if format == 1 { 4u64 } else { 2u64 }))
+        for r in first..first+n {
+            unpack(w,m,r,mut row.slice_mut(0,d))
+            if patch_row(patch,r,w.tuning,mut row.slice_mut(0,d)) { changed += d }
+            for v in row {
+                if !represented(v,format).is_finite() { fail bad("Cannot represent fused weight in ${patch.key}") }
+                emit_float(mut tile,v,format)
+            }
+        }
+        append_bytes(fd,tile.view_of())?
+        first += n
+    }
+    changed
+}
+
+priv fn repack_shard(w: Weights, file: u64, path: str, list: Vec<Patch>, mut cfg: Repack) -> u64
+    needs { std.sys.Fs } fails { Problem } {
+    let src = w.files[file].view_of()
+    let h = le64(src,0)+8
+    if !cfg.dirty.contains(file) { cfg.bytes += src.len-h; return 0 }
+    let fields = std.json.Cursor.new(src[8..h])
+    let areas: Vec<Region> = []
+    let header = "{"
+    let pos: u64 = 0
+    while (fields.next_field() ?? fail bad("Invalid tensor table")) is .Some(field) {
+        let name = field.key_str() ?? fail bad("Invalid tensor key")
+        if cfg.omit.contains(name) { continue }
+        if header.len() > 1 { header.push(",") }
+        header.push("${std.json.encode(name)}:")
+        if name == "__metadata__" {
+            header.push(std.text.from_utf8_lossy(field.value.raw() ?? fail bad("Invalid metadata")))
+            continue
+        }
+        let e = field.value.decode<Entry>() ?? fail bad("Malformed tensor $name")
+        if e.data_offsets.len() != 2 || e.data_offsets[0] > e.data_offsets[1] || e.data_offsets[1] > src.len-h {
+            fail bad("Invalid extent of $name")
+        }
+        let size = e.data_offsets[1]-e.data_offsets[0]
+        let area = Region { source: Span { file, start: h+e.data_offsets[0], size } }
+        if (try cfg.replace.get(name)) is .Ok(index) {
+            area.patch = index
+            let patch = list[index]
+            e.dtype = cfg.dtype.clone()
+            let last = e.shape.len()-1
+            e.shape[last] = patch.input
+            size = patch.input*matrix(w,patch.key,patch.input)?.rows*elem_size(e.dtype)
+        }
+        e.data_offsets = [pos,pos+size]
+        pos += size
+        areas.push(move area)
+        header.push(std.json.encode(e))
+    }
+    header.push("}")
+    while header.len()%8 != 0 { header.push(" ") }
+    let start = std.bytes.Bytes.new()
+    start.push_u64_le(header.len())
+    start.push_str(header)
+    let fd = std.sys.Fs.open(path,.ReadWriteNoFollow) ?? fail bad("Cannot open $path")
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.truncate(fd,0) ?? fail bad("Cannot reset output shard $path")
+    append_bytes(fd,start.view_of())?
+    let count: u64 = 0
+    for area in areas {
+        if area.patch == std.u64.MAX { append_bytes(fd,parts(w,area.source))? }
+        else { count += expand_projection(w,list[area.patch],fd,cfg.format)? }
+    }
+    cfg.bytes += pos
+    count
+}
+
+// Preserve unrelated checkpoint fields verbatim, including per-layer
+// quantization overrides, multimodal metadata and generation parameters.
+priv fn rewrite_table(fields: std.json.Cursor, cfg: Repack, section: str) -> str fails { Problem } {
+    let c = fields
+    let text = "{"
+    while (c.next_field() ?? fail bad("Malformed checkpoint metadata")) is .Some(f) {
+        let name = f.key_str() ?? fail bad("Invalid checkpoint field")
+        if section == "weight_map" && cfg.omit.contains(name) { continue }
+        if (section == "quantization" || section == "quantization_config") &&
+           (cfg.promoted.contains(name) || cfg.promoted.contains("language_model.$name")) { continue }
+        if text.len() > 1 { text.push(",") }
+        text.push("${std.json.encode(name)}:")
+        let raw = f.value.raw() ?? fail bad("Malformed field $name")
+        if section == "metadata" && name == "total_size" { text.push("${cfg.bytes}") }
+        else if section.is_empty() && (name == "metadata" || name == "weight_map" || name == "quantization" || name == "quantization_config") &&
+                raw.len > 0 && raw[0] == '{' {
+            text.push(rewrite_table(f.value,cfg,name)?)
+        } else { text.push(std.text.from_utf8_lossy(raw)) }
+    }
+    text.push("}")
+    move text
+}
+
+priv fn merge_shards(w: Weights, stage: str, paths: Vec<str>, list: Vec<Patch>, mut cfg: Repack, mut info: Fusion)
+    needs { Apple, std.sys.Fs } fails { Problem } {
+    if !cfg.dirty.is_empty() {
+        for i in 0..paths.len() { info.parameters += repack_shard(w,i,paths[i],list,mut cfg)? }
+        for file in ["model.safetensors.index.json","config.json"] {
+            let path = "$stage/$file"
+            if !exists(path) { continue }
+            let raw = read_text(path)?
+            atom(path,rewrite_table(std.json.Cursor.new(raw),cfg,"")?)?
+        }
+    }
+    for p in list {
+        if cfg.replace.contains("${w.prefix}${p.key}") { continue }
+        // Locate untouched-format tensors in their new shards if adjacent
+        // projections grew. Read data only from the original maps.
+        let m = matrix(w,p.key,p.input)?
+        if cfg.dirty.contains(m.data.file) || (m.scales.size > 0 && cfg.dirty.contains(m.scales.file)) ||
+           (m.biases.size > 0 && cfg.dirty.contains(m.biases.file)) {
+            let dest = load_weights(stage)?
+            defer dest.close()
+            info.parameters += merge_projection(w,p,paths,matrix(dest,p.key,p.input)?)?
+        } else { info.parameters += merge_projection(w,p,paths,m)? }
+    }
+    let check = load_weights(stage)?
+    defer check.close()
+    if check.tensors.len()+cfg.removed != w.tensors.len() || tensor_payload(check) != info.output_tensor_bytes {
+        fail bad("Fused tensor count or size differs from the fusion plan")
+    }
+    let different = false
+    for p in list {
+        let a = matrix(w,p.key,p.input)?
+        let b = matrix(check,p.key,p.input)?
+        if a.kind != b.kind || parts(w,a.data) != parts(check,b.data) || parts(w,a.scales) != parts(check,b.scales) ||
+           parts(w,a.biases) != parts(check,b.biases) { different = true }
+    }
+    if !different { fail bad("The selected precision rounded away the entire update. Use --dtype f16 or f32.") }
+}

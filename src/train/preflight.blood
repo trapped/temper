@@ -1,0 +1,117 @@
+namespace grad
+
+@derive(std.Json)
+pub struct TokenStats {
+    records: u64 = 0, min_tokens: u64 = 0, max_tokens: u64 = 0, total_tokens: u64 = 0,
+    mean_tokens: f32 = 0.0, supervised: u64 = 0, prefix_checks: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Preflight { train: TokenStats = TokenStats {}, validation: TokenStats = TokenStats {} }
+
+priv fn print_token_stats(label: str, s: TokenStats) needs { std.sys.Stdio } fails { Problem } {
+    say("${label} tokens   ${s.min_tokens}–${s.max_tokens}   mean ${fixed(s.mean_tokens,1)}   ${digits(s.supervised)} labels   ${s.prefix_checks} prompt prefixes verified")?
+}
+
+priv fn check_sequence(t: Tokenizer, c: Config, row: Record, mut stats: TokenStats) fails { Problem } {
+    let n: u64 = 0
+    if c.recipe == "embedding" {
+        let ex = retrieval_example(t,row,c)?
+        n = std.num.max(ex.choice.ids.len(),ex.other.ids.len())
+        let total = ex.choice.ids.len()+ex.other.ids.len()
+        for ids in ex.negatives { n = std.num.max(n,ids.len()); total += ids.len() }
+        stats.total_tokens += total-n
+        stats.supervised += 1
+    } else if c.recipe == "router" {
+        let seq = prepare(t,row,c.max_length,false)?
+        n = seq.ids.len()
+        if seq.classes.len() != c.router.candidates.len() || !seq.mask[n-1] { fail bad("Missing router target") }
+        stats.supervised += 1
+        stats.prefix_checks += 1
+    } else if reinforcement(c.recipe) {
+        n = policy_prompt(t,row,c.thinking,c.max_length)?.ids.len()
+        if n+c.policy.max_new_tokens > c.max_length { fail bad("Prompt and completion budget exceed ${c.max_length} tokens") }
+    } else {
+        let seq = prepare(t,row,std.u64.MAX,c.thinking)?
+        n = seq.ids.len()
+        if !row.messages.is_empty() {
+            let turns = row.messages.slice(0,row.messages.len()-1)
+            let thinking = reason_in_example(row.messages,c.thinking)
+            let prompt = chat_sequence(t,turns,true,thinking,"",row.context)?
+            let count = prompt.ids.len()
+            if count >= n || seq.ids.slice(0,count) != prompt.ids || !seq.mask[count] {
+                fail bad("The generation prompt does not end at the start of the final supervised response")
+            }
+            if c.mask_prompt {
+                for j in 0..count {
+                    if seq.mask[j] != prompt.mask[j] { fail bad("Prompt label mismatch at token $j") }
+                }
+            }
+            stats.prefix_checks += 1
+        }
+        for label in seq.mask { if label { stats.supervised += 1 } }
+        if n > c.max_length { fail bad("Sequence needs $n tokens. Increase --max-length above ${c.max_length} or shorten the example.") }
+    }
+    if stats.records == 0 || stats.min_tokens > n { stats.min_tokens = n }
+    stats.records += 1
+    stats.max_tokens = std.num.max(stats.max_tokens,n)
+    stats.total_tokens += n
+    stats.mean_tokens = stats.total_tokens.to_f32()/stats.records.to_f32()
+}
+
+priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.sys.Fs } fails { Problem } {
+    let c = p.config
+    let s = read_shape(p.model,p.base_path)?
+    let t = training_tokenizer(p,s)?
+    let check = Preflight {}
+    for part in 0..2u64 {
+        let source = if part == 0 { raw } else { validation }
+        if source.is_empty() { continue }
+        let rows = parse_dataset(source,c.recipe,c.router)?
+        for i in 0..rows.len() {
+            let label = if part == 0 && i < p.records { "Train" } else { "Validation" }
+            let stats = if label == "Train" { check.train.clone() } else { check.validation.clone() }
+            let row = rows[i]
+            check_sequence(t,c,row,mut stats) catch { Problem { message } => fail bad("$label row ${i+1} — $message") }
+            if c.recipe == "dpo" {
+                let other = pair_record(row.messages[0].content,row.rejected)
+                let tmp = TokenStats {}
+                check_sequence(t,c,other,mut tmp) catch { Problem { message } => fail bad("$label rejected row ${i+1} — $message") }
+                stats.max_tokens = std.num.max(stats.max_tokens,tmp.max_tokens)
+                stats.supervised += tmp.supervised
+                stats.prefix_checks += 1
+            }
+            if stats.max_tokens > s.context { fail bad("$label row ${i+1} exceeds model context ${s.context}") }
+            if label == "Train" { check.train = move stats } else { check.validation = move stats }
+        }
+    }
+    move check
+}
+
+priv fn training_tokenizer(p: Plan, s: Shape) -> Tokenizer needs { std.sys.Fs } fails { Problem } {
+    let t = tokenizer(p.base_path,s)?
+    t.mask_prompt = p.config.mask_prompt
+    t.reasoning_effort = p.config.reasoning_effort.clone()
+    t.current_date = if p.config.current_date == "none" { "" } else { p.config.current_date.clone() }
+    move t
+}
+
+test "preflight checks generation prefixes and refuses truncation before training" {
+    provide { std.sys.MemFs } {
+        let raw = std.text.repeat("{\"system\":\"rules\",\"prompt\":\"question\",\"completion\":\"answer\"}\n",4)
+        let c = Config { dataset: "example", model: "test/tiny-qwen3", eval_split: 0.25 }
+        let p = plan_run(c,raw,"","")?
+        let r = preflight(p,raw,"")?
+        assert r.train.prefix_checks == 3 && r.validation.prefix_checks == 1
+        assert r.train.supervised == 21 && r.train.min_tokens == r.train.max_tokens
+        p.config.max_length = 8
+        assert !(try preflight(p,raw,"")).is_ok()
+    }
+}
+
+test "system and reasoning fields survive flattened policy and SFT rows" {
+    let r = parse_dataset(r#"{"prompt":"q","system":"s","ground_truth":42}"#,"rlvr")?[0]
+    assert r.messages.len() == 2 && r.messages[0].role == "system" && r.messages[0].content == "s"
+    let s = parse_dataset(r#"{"prompt":"q","system":"s","completion":"a","reasoning_content":"r"}"#,"sft")?[0]
+    assert s.messages.len() == 3 && s.messages[2].reasoning_content == "r"
+}

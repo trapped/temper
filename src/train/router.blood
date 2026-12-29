@@ -1,0 +1,210 @@
+namespace grad
+
+// Train a cost-sensitive router on scored traces without calling any of
+// the candidate services. Labels index a fixed set of vocabulary rows.
+// Only decoder projection adapters are updated.
+@derive(std.Json)
+pub struct Routing {
+    candidates: Vec<str> = [], fallback: str = "", rubric: str = "resolved",
+    max_quality_drop: f32 = 0.02, low: f32 = 0.0, high: f32 = 1.0,
+    pricing: str = "", max_length: u64 = 512,
+}
+
+@derive(std.Json)
+pub struct RouteLabel { names: Vec<str>, quality: Vec<f32>, costs: Vec<f32>, winner: u64 }
+
+priv struct TraceValue { model: str, score: f32, price: f32 }
+
+priv struct TraceGroup {
+    turns: Vec<Turn>, values: Vec<TraceValue> = [],
+}
+
+priv fn routing_options(a: Args) -> Routing fails { Problem } {
+    let c = Routing { rubric: a.opt("rubric","resolved"), fallback: a.opt("fallback"),
+        pricing: a.opt("pricing"), max_quality_drop: a.real("max-quality-drop",0.02)? }
+    if a.opt("recipe","sft") != "router" {
+        for key in std.text.split(ROUTER_KEYS," ") {
+            if a.has(key) { fail bad("--$key requires --recipe router") }
+        }
+        return c
+    }
+    if a.has("candidates") {
+        for v in std.text.split(a.opt("candidates"),",") { c.candidates.push(v.trim().clone()) }
+    }
+    if a.has("score-range") {
+        let v = std.text.split_once(a.opt("score-range"),",") ?? fail bad("Expected --score-range MIN,MAX")
+        c.low = (std.num.parse_f64(v.before.trim()) ?? fail bad("Invalid minimum score")).to_f32()
+        c.high = (std.num.parse_f64(v.after.trim()) ?? fail bad("Invalid maximum score")).to_f32()
+    }
+    move c
+}
+
+priv fn check_routing(c: Routing, resolved: bool) fails { Problem } {
+    if !c.low.is_finite() || !c.high.is_finite() || c.high <= c.low || !(c.high-c.low).is_finite() ||
+        c.rubric.trim().is_empty() || !c.max_quality_drop.is_finite() || c.max_quality_drop < 0.0 || c.max_quality_drop > 1.0 {
+        fail bad("Use a named --rubric, an increasing score range and --max-quality-drop in [0,1]")
+    }
+    if c.candidates.len() > 26 || c.candidates.len() == 1 || (resolved && c.candidates.len() == 0) {
+        fail bad("Expected 2–26 distinct router candidates")
+    }
+    let names: Set<str> = Set.new()
+    for v in c.candidates {
+        if v.trim().is_empty() || v.len() > 256 || v != clean(v) || !names.insert(v.clone()) { fail bad("Invalid or duplicate candidate $v") }
+    }
+    if (resolved || !c.fallback.is_empty()) && !c.candidates.is_empty() && !names.contains(c.fallback) {
+        fail bad("Router fallback must be one of the candidates")
+    }
+    if c.max_length < 2 || c.max_length > 8192 { fail bad("Invalid router prompt budget") }
+    if !c.pricing.is_empty() {
+        let p = std.json.Cursor.new(c.pricing)
+        while (p.next_field() ?? fail bad("Pass a JSON object of per-request prices to --pricing")) is .Some(entry) {
+            let cost = entry.value.as_f64() ?? fail bad("Router prices must be numbers")
+            if !cost.to_f32().is_finite() || cost < 0.0 { fail bad("Invalid router price") }
+            if resolved && !names.contains(entry.key_str() ?? fail bad("Invalid candidate name")) { fail bad("Unknown candidate in --pricing") }
+        }
+    }
+}
+
+priv fn read_trace(line: str, c: Routing) -> (Vec<Turn>,TraceValue) fails { Problem } {
+    let v = std.json.Cursor.new(line)
+    let info = v.field("metadata") ?? v
+    let model = get_text(info,"model")
+    if model.trim().is_empty() { fail bad("A router trace needs metadata.model") }
+    let scores = v.field("scores") ?? fail bad("A router trace needs a scores object")
+    let rating = scores.field(c.rubric) ?? fail bad("Missing scores.${c.rubric}")
+    let quality = if (try rating.as_bool()) is .Ok { value: yes } { if yes { 1.0f32 } else { 0.0f32 } }
+        else {
+            let raw = (rating.as_f64() ?? fail bad("Expected a numeric or boolean score")).to_f32()
+            if !raw.is_finite() || raw < c.low || raw > c.high { fail bad("Score outside the configured --score-range") }
+            (raw-c.low)/(c.high-c.low)
+        }
+    let metrics = v.field("metrics") ?? v
+    let price = decimal(metrics,"cost_usd",-1.0)
+    if !c.pricing.is_empty() { price = decimal(std.json.Cursor.new(c.pricing),model,price) }
+    if !price.is_finite() || price < 0.0 { fail bad("Missing nonnegative metrics.cost_usd or --pricing for $model") }
+    let row = parse_one(line,"rlvr") catch { Problem { .. } => {
+        let r = parse_one(line,"sft")?
+        let _ = r.messages.pop() ?? fail bad("Router traces require a chat or prompt")
+        if r.messages.is_empty() || (r.messages[r.messages.len()-1].role != "user" && r.messages[r.messages.len()-1].role != "tool") {
+            fail bad("A router prompt must end in a user or tool turn")
+        }
+        move r
+    } }
+    (row.messages.clone(),TraceValue { model: move model, score: quality, price })
+}
+
+priv fn route_label(group: TraceGroup, names: Vec<str>, drop: f32) -> RouteLabel fails { Problem } {
+    let quality = zeros(names.len())
+    let costs = zeros(names.len())
+    for i in 0..names.len() {
+        let count: u64 = 0
+        for trace in group.values {
+            if trace.model == names[i] {
+                quality[i] += trace.score
+                costs[i] += trace.price
+                count += 1
+            }
+        }
+        if count == 0 { fail bad("Missing trace for ${names[i]}") }
+        quality[i] /= count.to_f32()
+        costs[i] /= count.to_f32()
+    }
+    let best = argmax(quality)
+    let winner = best
+    for i in 0..names.len() {
+        if quality[i]+drop >= quality[best] &&
+           (costs[i] < costs[winner] || (costs[i] == costs[winner] && quality[i] > quality[winner])) { winner = i }
+    }
+    RouteLabel { names: names.clone(), quality: move quality, costs: move costs, winner }
+}
+
+// Group before splitting so no prompt's candidate responses can leak
+// across a train/validation boundary. Only the prompt is passed to the model.
+priv fn router_rows(raw: str, c: Routing) -> Vec<Record> fails { Problem } {
+    check_routing(c,false)?
+    let names = c.candidates.clone()
+    let groups: Vec<TraceGroup> = []
+    let indices: Map<str,u64> = Map.new()
+    let line_no: u64 = 0
+    for line in raw.lines() {
+        line_no += 1
+        if line.trim().is_empty() { continue }
+        let (turns,value) = read_trace(line,c) catch { Problem { message } => fail bad("Trace $line_no — $message") }
+        if !names.contains(value.model) {
+            if !c.candidates.is_empty() { continue }
+            names.push(value.model.clone())
+            if names.len() > 26 { fail bad("Select at most 26 router candidates") }
+        }
+        let key = std.json.encode(turns)
+        let at = indices.get(key) ?? groups.len()
+        if at == groups.len() {
+            indices.insert(move key,at)
+            groups.push(TraceGroup { turns: move turns })
+        }
+        groups[at].values.push(move value)
+    }
+    if groups.is_empty() || names.len() < 2 { fail bad("Supply scored traces for at least two candidates per prompt") }
+    let selected = c.clone()
+    selected.candidates = names.clone()
+    if selected.fallback.is_empty() { selected.fallback = names[0].clone() }
+    check_routing(selected,true)?
+    let out: Vec<Record> = []
+    for i in 0..groups.len() {
+        let label = route_label(groups[i],names,c.max_quality_drop) catch { Problem { message } => fail bad("Prompt ${i+1} — $message") }
+        out.push(Record { messages: groups[i].turns.clone(), route: .Some(move label) })
+    }
+    move out
+}
+
+priv fn resolve_routing(mut c: Routing, rows: Vec<Record>, count: u64, limit: u64) fails { Problem } {
+    let first = rows[0].route ?? fail bad("Missing router labels")
+    c.candidates = first.names.clone()
+    c.max_length = limit
+    if c.fallback.is_empty() {
+        let scores = zeros(c.candidates.len())
+        for i in 0..count {
+            let item = rows[i].route ?? fail bad("Missing router labels")
+            for j in 0..scores.len() { scores[j] += item.quality[j] }
+        }
+        c.fallback = c.candidates[argmax(scores)].clone()
+    }
+    check_routing(c,true)?
+}
+
+priv fn route_encoding(t: Tokenizer, turns: Vec<Turn>, choices: u64, limit: u64) -> Sequence fails { Problem } {
+    if choices < 2 || choices > 26 || limit < 2 { fail bad("Invalid router dimensions") }
+    let seq = Sequence {}
+    let labels = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..choices {
+        let tokens = encode(t,labels[i..i+1])
+        if tokens.len() != 1 || seq.classes.contains(tokens[0]) { fail bad("Expected distinct single-token route labels") }
+        seq.classes.push(tokens[0])
+    }
+    for turn in turns { content(mut seq,t,"${turn.role}\n${turn.content}\n",false) }
+    if seq.ids.is_empty() { fail bad("Missing router prompt") }
+    if seq.ids.len() >= limit {
+        seq.ids = seq.ids.slice(seq.ids.len()-limit+1,seq.ids.len())
+        seq.mask = Vec.filled(seq.ids.len(),false)
+        seq.truncated = true
+    }
+    move seq
+}
+
+// The class softmax uses frozen vocabulary rows. Scatter its adjoint
+// back into vocabulary order before applying the ordinary head pullback.
+priv fn route_loss(s: Shape, mut y: [f32], ids: [u64], target: u64, scale: f32, temperature: f32)
+    -> (f64,bool) fails { Problem } {
+    let v = zeros(ids.len)
+    let winner = ids.len
+    for i in 0..ids.len {
+        if ids[i] >= y.len { fail bad("Route label outside model vocabulary") }
+        v[i] = y[ids[i]]
+        if ids[i] == target { winner = i }
+    }
+    if winner == ids.len { fail bad("Unknown routing label") }
+    let correct = argmax(v) == winner
+    let loss = cross_entropy(s,mut v.slice_mut(0,ids.len),winner,scale,temperature)
+    for i in 0..y.len { y[i] = 0.0 }
+    for i in 0..ids.len { y[ids[i]] = v[i] }
+    (loss,correct)
+}

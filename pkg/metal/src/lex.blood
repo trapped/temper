@@ -1,0 +1,100 @@
+namespace metal
+
+@derive(Show, std.Json)
+pub struct Error { line: u64, column: u64, message: str }
+
+priv struct Token { word: str, line: u64, column: u64 }
+
+priv struct Parser {
+    stream: Vec<Token> = [], at: u64 = 0, depth: u64 = 0,
+    functions: Map<str,Signature> = Map.new(),
+    vars: Vec<Variable> = [], result: str = "", cooperative: bool = false,
+    kernels: Vec<Kernel> = [], checked: bool,
+}
+
+priv fn letter(b: u8) -> bool { b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn word_byte(b: u8) -> bool { letter(b) || digit(b) }
+
+priv fn tokenize(s: str, checked: bool) -> Parser fails { Error } {
+    if s.len() > 524288 { fail Error { line: 1, column: 1, message: "Source exceeds 512 KiB" } }
+    let p = Parser { checked }
+    let i: u64 = 0
+    let line: u64 = 1
+    let base: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\n' { line += 1; base = i+1 }
+        if c == 32 || c == '\r' || c == '\n' || c == '\t' { i += 1; continue }
+        if c == '/' && i+1 < s.len() && s.byte(i+1) == '/' {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let start = i
+        let column = i-base+1
+        i += 1
+        if letter(c) {
+            while i < s.len() && word_byte(s.byte(i)) { i += 1 }
+        } else if digit(c) {
+            while i < s.len() && (digit(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+            if i+1 < s.len() && s.byte(i) == '.' && digit(s.byte(i+1)) {
+                i += 1
+                while i < s.len() && digit(s.byte(i)) { i += 1 }
+            }
+            if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+                i += 1
+                if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+            }
+            while i < s.len() && word_byte(s.byte(i)) { i += 1 }
+        } else if c < 32 || c > 126 {
+            fail Error { line, column, message: "Expected an ASCII operator or identifier" }
+        } else if i < s.len() && s.byte(i) < 128 {
+            match s[start..i+1] {
+                "->" | "<<" | ">>" | "==" | "!=" | ">=" | "<=" | "&&" | "||" |
+                "+=" | "-=" | "*=" | "/=" | ".." => i += 1
+                _ => {}
+            }
+        }
+        if i-start > 192 { fail Error { line, column, message: "Token exceeds 192 bytes" } }
+        p.stream.push(Token { word: s[start..i].clone(), line, column })
+    }
+    p.stream.push(Token { word: "", line, column: i-base+1 })
+    move p
+}
+
+priv fn peek(p: Parser) -> str { p.stream[p.at].word.clone() }
+priv fn err(p: Parser, why: str) -> Error {
+    let t = p.stream[p.at]
+    Error { line: t.line, column: t.column, message: why.clone() }
+}
+priv fn take(mut p: Parser, token: str) -> bool {
+    if p.stream[p.at].word == token { p.at += 1; return true }
+    false
+}
+priv fn expect(mut p: Parser, word: str) fails { Error } {
+    if !take(mut p,word) { fail err(p,"Expected '$word', saw '${peek(p)}'") }
+}
+priv fn ident(mut p: Parser) -> str fails { Error } {
+    let word = peek(p)
+    if word.is_empty() || !letter(word.byte(0)) { fail err(p,"Expected identifier, saw '$word'") }
+    p.at += 1
+    move word
+}
+
+priv fn scalar(mut p: Parser) -> str fails { Error } {
+    let kind = peek(p)
+    match kind {
+        "f32" | "u32" | "u64" | "u8" | "bool" => { p.at += 1; move kind }
+        _ => fail err(p,"Unsupported scalar '$kind'. Use f32, u32, u64, u8 or bool.")
+    }
+}
+
+// Blood operators, from low to high binding strength.
+priv fn priority(op: str) -> u64 {
+    match op {
+        "||" => 1, "&&" => 2, "==" | "!=" => 4, ">" | "<" | ">=" | "<=" => 5
+        "|" => 6, "^" => 7, "&" => 8, "<<" | ">>" => 9
+        "+" | "-" => 10, "*" | "/" | "%" => 11
+        _ => 0
+    }
+}

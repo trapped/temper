@@ -1,0 +1,131 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Chat {
+    id: str, model: str, title: str = "", messages: Vec<Turn> = [],
+    updated: u64 = 0, date: str = "", adapter: str = "", model_dir: str = "",
+}
+
+priv fn all_chats(root: str, query: str) -> Vec<Chat> needs { std.sys.Fs } fails { Problem } {
+    let dir = "$root/chats"
+    let chats: Vec<Chat> = []
+    if !exists(dir) { return chats }
+    let term = lower(query)
+    for f in std.sys.Fs.list(dir) ?? fail bad("Cannot list saved chats") {
+        if !f.name.starts_with("chat_") || !safe_name(f.name) { continue }
+        let path = "$dir/${f.name}/chat.json"
+        if !exists(path) { continue }
+        let item = std.json.decode<Chat>(read_text(path)?) ?? fail bad("Malformed chat ${f.name}")
+        if item.id != f.name { fail bad("Chat identifier mismatch") }
+        let ok = term.is_empty() || lower(item.model).contains(term) || item.id.contains(term)
+        if !ok { for m in item.messages { if lower(m.content).contains(term) { ok = true; break } } }
+        if ok { chats.push(move item) }
+    }
+    chats.sort_by { a, b => b.updated.cmp(a.updated) }
+    move chats
+}
+
+priv fn save_chat(root: str, mut chat: Chat) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    make_dir("$root/chats")?
+    if !safe_name(chat.id) || !chat.id.starts_with("chat_") { fail bad("Invalid chat ID") }
+    let dir = "$root/chats/${chat.id}"
+    if !exists(dir) { std.sys.Fs.create_dir_mode(dir,0o700) ?? fail bad("Cannot create private chat directory") }
+    let lock = std.sys.Fs.lock_path("$dir/history") ?? fail bad("Cannot lock chat")
+    defer lock.release()
+    let path = "$dir/chat.json"
+    if exists(path) {
+        let saved = std.json.decode<Chat>(read_text(path)?) ?? fail bad("Malformed stored chat")
+        if saved.updated != chat.updated { fail bad("Another session changed this chat. Resume its latest version.") }
+    }
+    chat.updated = std.num.max(chat.updated+1,wall_ms())
+    chat.date = std.time.format_rfc3339(std.sys.Clock.wall())
+    atom(path,std.json.encode(chat))?
+}
+
+priv fn resume_chat(root: str, id: str) -> Chat needs { std.sys.Fs } fails { Problem } {
+    for c in all_chats(root,"")? { if id == "latest" || c.id == id { return c.clone() } }
+    fail bad("No chat $id. Run grad chat --list.")
+}
+
+priv fn conversation(e: Endpoint, a: Args) -> Chat needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let spec = a.opt("model",a.word(1))
+    if a.has("resume") {
+        let c = resume_chat(e.root,a.opt("resume"))?
+        if !spec.is_empty() && c.model != spec { fail bad("This chat uses ${c.model}") }
+        if a.has("system") || a.has("adapter") { fail bad("Resume uses the original system prompt and adapter") }
+        return c
+    }
+    if spec.is_empty() { fail bad("Pass a model or training run, or use grad chat --resume") }
+    let c = Chat { id: new_id("chat")?, model: spec, adapter: a.opt("adapter"), model_dir: a.opt("model-dir") }
+    if a.has("system") { c.messages.push(Turn { role: "system", content: a.opt("system") }) }
+    move c
+}
+
+priv fn prompt_chat() -> str needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("\n  you  ›  ") ?? fail bad("Output closed")
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let n = std.sys.Stdio.read_in(mut buf) ?? fail bad("Cannot read chat input")
+    if n == 0 { return "/exit" }
+    (buf.to_str() ?? fail bad("Expected UTF-8 input")).trim().clone()
+}
+
+@derive(std.Json)
+pub struct ChatResponse { id: str, model: str, completion: Completion }
+
+pub fn chat_cli(e: Endpoint, a: Args) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Use grad serve on the model host for HTTP chat") }
+    if a.has("list") {
+        a.accept(1,"list search limit local")?
+        let items = all_chats(e.root,a.opt("search"))?
+        items.truncate(std.num.min(items.len(),a.uint("limit",50)?))
+        if a.has("json") { json_out(items)?; return }
+        if items.is_empty() { say("No matching conversations")? }
+        for item in items { say("${item.id}  ${item.date}  ${clean(item.model)}  ${clean(item.title)}")? }
+        return
+    }
+    a.accept(2,"model model-dir adapter device max-tokens temperature top-p top-k seed thinking reasoning-effort current-date prompt system local compute stop offline resume ephemeral stream")?
+    let chat = conversation(e,a)?
+    let opts = a.clone()
+    if !chat.adapter.is_empty() && !opts.has("adapter") { opts.put("adapter",chat.adapter)? }
+    if !chat.model_dir.is_empty() && !opts.has("model-dir") { opts.put("model-dir",chat.model_dir)? }
+    let scratch = std.r#test.TempDir.with_prefix("grad-chat") ?? fail bad("Cannot prepare chat cache")
+    defer scratch.close() ?? ()
+    let session = model_session(e.root,chat.model,opts,scratch.path())?
+    defer session.close()
+    let c = sampling(a,session.tok.family)?
+    let tty = std.sys.Stdio.is_tty(0) && !a.has("prompt")
+    if tty && !a.has("json") {
+        say("  grad   ${clean(chat.model)}   ·   ${device_name(session.weights.backend)}   ·   ${if a.has("ephemeral") { "ephemeral" } else { chat.id.clone() }}")?
+        say("  /clear  new conversation     /exit  leave")?
+        for m in chat.messages { if m.role != "system" { say("  ${m.role}  ›  ${clean(m.content)}")? } }
+    }
+    loop {
+        let prompt = if a.has("prompt") { a.opt("prompt") }
+            else if tty { prompt_chat()? } else { dataset_input(e.root,"-")?.trim().clone() }
+        if tty && (prompt == "/exit" || prompt == "/quit") { break }
+        if tty && prompt == "/clear" {
+            if !chat.messages.is_empty() && chat.messages[0].role == "system" { chat.messages.truncate(1) }
+            else { chat.messages.clear() }
+            chat.id = new_id("chat")?
+            chat.title = ""
+            chat.updated = 0
+            say("  New conversation  ${chat.id}")?
+            continue
+        }
+        if prompt.trim().is_empty() {
+            if tty { continue }
+            fail bad("Empty chat prompt")
+        }
+        if chat.title.is_empty() { chat.title = fit(clean(prompt),64) }
+        chat.messages.push(Turn { role: "user", content: move prompt })
+        let ids = chat_sequence(session.tok,chat.messages,true,c.thinking)?.ids.clone()
+        if tty && !a.has("json") { std.sys.Stdio.write_out("  grad ›  ") ?? fail bad("Output closed") }
+        let result = if a.has("json") { generate(session,ids,c,0)? } else { print_generation(session,ids,c)? }
+        chat.messages.push(Turn { role: "assistant", content: result.text.clone(), reasoning_content: result.reasoning_content.clone() })
+        if !a.has("ephemeral") { save_chat(e.root,mut chat)? }
+        if a.has("json") { json_out(ChatResponse { id: chat.id.clone(), model: chat.model.clone(), completion: move result })? }
+        if !tty || a.has("json") { break }
+    }
+}

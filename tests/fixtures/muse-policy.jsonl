@@ -1,0 +1,1 @@
+{"id":"digit-score","prompt":"Return one randomly chosen decimal digit from 1 to 9. Return only that digit, no punctuation. Answer immediately without thinking.","verifier_type":"digit"}

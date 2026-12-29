@@ -1,0 +1,88 @@
+namespace grad
+
+pub struct Bank { tokens: Vec<u64> = [], weights: Vec<f32> = [] }
+
+// Group tokens by expert so that each selected block of a mapped tensor is
+// fetched only once in a layer. Selection bias never enters the mixture.
+pub fn route(logits: [f32], bias: [f32], count: u64, k: u64, gain: f32, use_sigmoid: bool) -> Vec<Bank> {
+    let banks: Vec<Bank> = []
+    for _ in 0..count { banks.push(Bank {}) }
+    let scores = zeros(count)
+    let target = zeros(count)
+    for t in 0..logits.len/count {
+        for j in 0..count {
+            let v = logits[t*count+j]
+            scores[j] = if use_sigmoid { sigmoid(v) } else { v }
+            target[j] = if bias.len > 0 { scores[j]+bias[j] } else { scores[j] }
+        }
+        let ids = top_k(target,k)
+        let selected = zeros(k)
+        for j in 0..k { selected[j] = scores[ids[j]] }
+        if use_sigmoid {
+            let total: f32 = 1e-20
+            for v in selected { total += v }
+            for j in 0..k { selected[j] /= total }
+        } else { let _ = softmax(mut selected.slice_mut(0,k)) }
+        for j in 0..k {
+            let expert = ids[j]
+            banks[expert].tokens.push(t)
+            banks[expert].weights.push(selected[j]*gain)
+        }
+    }
+    move banks
+}
+
+pub fn gather_rows(x: [f32], bank: Bank, d: u64) -> Vec<f32> {
+    let rows = zeros(bank.tokens.len()*d)
+    for i in 0..bank.tokens.len() {
+        let start = bank.tokens[i]*d
+        for j in 0..d { rows[i*d+j] = x[start+j] }
+    }
+    move rows
+}
+
+pub fn scatter_rows(mut y: Vec<f32>, x: [f32], bank: Bank, d: u64) {
+    for i in 0..bank.tokens.len() {
+        let at = bank.tokens[i]*d
+        axpy(mut y.slice_mut(at,at+d),x[i*d..(i+1)*d],bank.weights[i])
+    }
+}
+
+@inline(always)
+pub fn ink_swiglu(gate: f32, up: f32) -> f32 {
+    (gate/4.0).tanh()*4.0*sigmoid(gate)*((up/25.0).tanh()*25.0)
+}
+
+priv fn ink_bias(w: Weights, s: Shape, layer: u64) -> Vec<f32> fails { Problem } {
+    if !w.pack.is_empty() {
+        let all = w.vector("router_bias",s.layers*s.experts)?
+        return all.slice(layer*s.experts,(layer+1)*s.experts)
+    }
+    let p = "layers.$layer.mlp"
+    w.vector(ink_key(w,"$p.gate.bias","$p.e_score_correction_bias",""),s.experts)?
+}
+
+pub fn ink_moe(w: Weights, s: Shape, index: u64, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let p = "layers.$index.mlp"
+    let gate = ink_key(w,"$p.gate.weight","$p.gate_weight","$p.gate.weight")
+    let logits = project_rows(w,gate,x,d,s.experts,0)?
+    let bias = ink_bias(w,s,index)?
+    let banks = route(logits,bias,s.experts,s.top,8.0,true)
+    if w.backend is .Metal(m) && can_route(w,s,x.len/d,false) {
+        return metal_routed(m,w,s,index,x,banks)?
+    }
+    let y = zeros(x.len)
+    scatter_experts(w,s,index,x,banks,mut y)?
+    move y
+}
+
+test "selection bias changes the top experts but preserves their relative scores" {
+    let banks = route([0.0,0.0,1.0], [1.0,2.0,0.0],3,2,8.0,true)
+    assert banks[0].weights[0] == 4.0 && banks[1].weights[0] == 4.0
+    assert banks[2].tokens.is_empty()
+    let x = gather_rows([1.0,2.0],banks[0],2)
+    let y = zeros(2)
+    scatter_rows(mut y,x,banks[0],2)
+    assert y[0] == 4.0 && y[1] == 8.0
+}

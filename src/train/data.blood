@@ -1,0 +1,266 @@
+namespace grad
+
+// Chat formatting adapts the model protocols listed in NOTICE.md.
+
+@derive(std.Json)
+pub struct Turn {
+    role: str, content: str, reasoning_content: str = "",
+    recipient: str = "", name: str = "", tool_call_id: str = "",
+    calls: Vec<Invocation> = [], parts: Vec<str> = [], timestamp: str = "", end_turn: bool = false,
+}
+
+@derive(std.Json)
+pub struct Record {
+    messages: Vec<Turn> = [], context: ChatContext = ChatContext {},
+    text: str = "",
+    rejected: str = "",
+    pair: Option<TextPair> = .None,
+    route: Option<RouteLabel> = .None,
+    weight: f32 = 1.0,
+    source: str = "",
+}
+
+pub fn digest(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)) }
+
+pub fn pair_record(prompt: str, answer: str) -> Record {
+    Record { messages: [Turn { role: "user", content: prompt.clone() }, Turn { role: "assistant", content: answer.clone() }] }
+}
+
+priv fn parse_one(line: str, recipe: str) -> Record fails { Problem } {
+    let c = std.json.Cursor.new(line)
+    let doc = c.next_doc() ?? fail bad("Invalid JSON")
+    let .Some(row) = doc else { fail bad("Empty record") }
+    if !c.at_end() || !((row.kind() ?? .Null) is .Object) { fail bad("Expected one JSON object per line") }
+    let rec = Record {}
+    let system = get_text(row,"system")
+    if recipe == "embedding" {
+        rec.pair = .Some(parse_pair(row)?)
+    } else if recipe == "dpo" {
+        rec = pair_record(get_text(row,"prompt"),get_text(row,"chosen"))
+        rec.rejected = get_text(row,"rejected")
+        if rec.rejected.is_empty() || rec.rejected == rec.messages[1].content { fail bad("DPO needs distinct chosen and rejected answers") }
+    } else if recipe == "decision" {
+        let state = row.field("state") ?? fail bad("Missing state")
+        let answer = row.field("expected_output") ?? fail bad("Missing expected_output")
+        let prompt = std.text.from_utf8_lossy(state.raw() ?? b"")
+        if (row.get_field("questions") ?? .None) is .Some(q) { prompt.push("\n${std.text.from_utf8_lossy(q.raw() ?? b"")}") }
+        rec = pair_record(prompt,std.text.from_utf8_lossy(answer.raw() ?? b""))
+    } else if (row.get_field("messages") ?? .None) is .Some(messages) {
+        rec.messages = message_list(messages)?
+    } else if reinforcement(recipe) {
+        let prompt = get_text(row,"prompt")
+        if prompt.trim().is_empty() { fail bad("Expected a non-empty policy prompt or messages") }
+        if !system.trim().is_empty() { rec.messages.push(Turn { role: "system", content: system.clone() }) }
+        rec.messages.push(Turn { role: "user", content: prompt.clone() })
+    } else if (row.get_field("text") ?? .None) is .Some(_) {
+        rec.text = get_text(row,"text")
+        if rec.text.trim().is_empty() { fail bad("Empty text") }
+    } else {
+        if !system.trim().is_empty() { rec.messages.push(Turn { role: "system", content: system.clone() }) }
+        rec.messages.push(Turn { role: "user", content: get_text(row,"prompt") })
+        let thought = get_text(row,"reasoning_content")
+        if thought.is_empty() { thought = get_text(row,"reasoning") }
+        rec.messages.push(Turn { role: "assistant", content: get_text(row,"completion"), reasoning_content: move thought })
+    }
+    rec.weight = (row.f64_or("weight",1.0) ?? fail bad("Expected numeric weight")).to_f32()
+    if rec.weight <= 0.0 || !rec.weight.is_finite() || rec.weight > 10000.0 { fail bad("Weight must be positive and at most 10000") }
+    if rec.pair is .Some(_) || !rec.text.is_empty() { return rec }
+    rec.context = chat_context(row)?
+    let n = rec.messages.len()
+    if n == 0 || (n < 2 && !reinforcement(recipe)) { fail bad("Supply messages, prompt and completion, or text") }
+    let seen_user = false
+    for m in rec.messages {
+        if m.content.trim().is_empty() && (m.role != "assistant" || (m.reasoning_content.is_empty() && m.calls.is_empty())) { fail bad("Empty ${m.role} content") }
+        match m.role {
+            "user" => seen_user = true
+            "assistant" => if !seen_user { fail bad("Assistant message before the first user") }
+            "system" | "developer" | "tool" => {}
+            _ => fail bad("Unsupported message role")
+        }
+    }
+    if reinforcement(recipe) {
+        if !seen_user || (rec.messages[n-1].role != "user" && rec.messages[n-1].role != "tool") {
+            fail bad("A policy prompt must end before the assistant's reply")
+        }
+        rec.source = line.clone()
+        return rec
+    }
+    if rec.messages[n-1].role != "assistant" { fail bad("The final turn must be an assistant answer") }
+    move rec
+}
+
+pub fn parse_dataset(text: str, recipe: str, router: Routing = Routing {}) -> Vec<Record> fails { Problem } {
+    if recipe == "router" { return router_rows(text,router)? }
+    let records: Vec<Record> = []
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let item = parse_one(trimmed,recipe) catch { Problem { message } => fail bad("Line $line_no — $message") }
+        records.push(move item)
+    }
+    if records.is_empty() { fail bad("No training records in dataset") }
+    move records
+}
+
+pub struct Sequence { classes: Vec<u64> = [], ids: Vec<u64> = [], mask: Vec<bool> = [], truncated: bool = false }
+
+priv fn add_ids(mut seq: Sequence, ids: [u64], learn: bool) {
+    for id in ids { seq.ids.push(id); seq.mask.push(learn) }
+}
+
+priv fn special(mut seq: Sequence, tok: Tokenizer, name: str, learn: bool) fails { Problem } {
+    let id = tok.special.get(name) ?? fail bad("Missing special token $name")
+    seq.ids.push(id)
+    seq.mask.push(learn)
+}
+
+priv fn content(mut seq: Sequence, tok: Tokenizer, text: str, learn: bool) {
+    add_ids(mut seq,encode(tok,text),learn)
+}
+
+pub fn eos(tok: Tokenizer) -> u64 {
+    match tok.family {
+        "tiny" => 257
+        "muse" => tok.special.get("<|eot|>") ?? 200008
+        "inkling" | "neutrino" => tok.special.get("<|content_model_end_sampling|>") ?? 200006
+        _ => tok.special.get("<|im_end|>") ?? 248046
+    }
+}
+
+// Build the mask together with the prompt. User text never goes through
+// special-token recognition, even if it contains a literal control delimiter.
+priv fn start_turn(mut seq: Sequence, t: Tokenizer, role: str, thinking: bool) fails { Problem } {
+    match t.family {
+        "tiny" => content(mut seq,t,"$role> ",false)
+        _ => {
+            special(mut seq,t,"<|im_start|>",false)?
+            content(mut seq,t,"$role\n",false)
+            if role == "assistant" {
+                special(mut seq,t,"<think>",false)?
+                if t.family == "qwen3.5" { content(mut seq,t,if thinking { "\n" } else { "\n\n" },false) }
+                if !thinking {
+                    special(mut seq,t,"</think>",false)?
+                    if t.family == "qwen3.5" { content(mut seq,t,"\n\n",false) }
+                }
+            }
+        }
+    }
+}
+
+priv fn end_turn(mut seq: Sequence, t: Tokenizer, learn: bool) fails { Problem } {
+    match t.family {
+        "tiny" => if learn { add_ids(mut seq,[257],true) } else { content(mut seq,t,"\n",false) }
+        _ => {
+            special(mut seq,t,"<|im_end|>",learn)?
+            content(mut seq,t,"\n",false)
+        }
+    }
+}
+
+pub fn chat_sequence(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool, override: str = "", context: ChatContext = ChatContext {}) -> Sequence fails { Problem } {
+    let effort = if override.is_empty() { t.reasoning_effort.clone() } else { override.clone() }
+    if t.family != "muse" && !context.schema.is_empty() { fail bad("JSON schema instructions are supported on Muse") }
+    if !default_thinking(t.family) {
+        if !context.tools.is_empty() { fail bad("This model has no tool declaration template") }
+        for turn in turns { if !turn.calls.is_empty() { fail bad("This model has no tool call template") } }
+    }
+    let seq = match t.family {
+        "muse" => muse_chat(t,turns,generate,thinking,effort,context)?
+        "inkling" | "neutrino" => ink_chat(t,turns,generate,thinking,effort,context)?
+        _ => standard_chat(t,turns,generate,thinking)?
+    }
+    if !generate && !t.mask_prompt {
+        for i in 1..seq.mask.len() { seq.mask[i] = true }
+    }
+    move seq
+}
+
+priv fn standard_chat(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool) -> Sequence fails { Problem } {
+    let seq = Sequence {}
+    if t.family == "tiny" { add_ids(mut seq,[256],false) }
+    if t.family == "qwen4" {
+        start_turn(mut seq,t,"system",false)?
+        content(mut seq,t,if thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." },false)
+        end_turn(mut seq,t,false)?
+    }
+    for m in turns {
+        let learn = m.role == "assistant"
+        start_turn(mut seq,t,m.role,thinking)?
+        if learn && thinking && t.family.starts_with("qwen") {
+            if !m.reasoning_content.is_empty() { assistant_content(mut seq,t,m.reasoning_content) }
+            if t.family == "qwen3.5" { content(mut seq,t,"\n",true) }
+            special(mut seq,t,"</think>",true)?
+            if t.family == "qwen3.5" { content(mut seq,t,"\n\n",true) }
+        }
+        if learn && t.family.starts_with("qwen") { assistant_content(mut seq,t,m.content) }
+        else { content(mut seq,t,m.content,learn) }
+        end_turn(mut seq,t,learn)?
+    }
+    if generate { start_turn(mut seq,t,"assistant",thinking)? }
+    move seq
+}
+
+// A rollout never learns from existing chat history, even if it includes
+// earlier assistant turns. The policy loss starts at the first sampled ID.
+priv fn policy_prompt(t: Tokenizer, row: Record, thinking: bool, limit: u64) -> Sequence fails { Problem } {
+    let seq = chat_sequence(t,row.messages,true,thinking,"",row.context)?
+    if seq.ids.is_empty() || seq.ids.len() > limit { fail bad("Policy prompt exceeds the context limit of $limit tokens") }
+    seq.mask = Vec.filled(seq.ids.len(),false)
+    move seq
+}
+
+priv fn reason_in_example(turns: Vec<Turn>, thinking: bool) -> bool {
+    if thinking { return true }
+    for m in turns { if !m.reasoning_content.is_empty() { return true } }
+    false
+}
+
+pub fn prepare(t: Tokenizer, record: Record, limit: u64, thinking: bool) -> Sequence fails { Problem } {
+    let seq = Sequence {}
+    if record.route is .Some(label) {
+        seq = route_encoding(t,record.messages,label.names.len(),limit)?
+        let target = seq.classes[label.winner]
+        add_ids(mut seq,[target],true)
+        return move seq
+    }
+    if !record.text.is_empty() {
+        content(mut seq,t,record.text,true)
+        add_ids(mut seq,[eos(t)],true)
+    } else {
+        let reasoning = reason_in_example(record.messages,thinking)
+        seq = chat_sequence(t,record.messages,false,reasoning,"",record.context)?
+    }
+    if seq.ids.len() > limit {
+        // Leave at least one context token before the first learned token.
+        let first: u64 = 1
+        while first < seq.ids.len() && !seq.mask[first] { first += 1 }
+        let start = std.num.min(first-1,seq.ids.len()-limit)
+        seq.ids = seq.ids.slice(start,start+limit)
+        seq.mask = seq.mask.slice(start,start+limit)
+        seq.truncated = true
+    }
+    if seq.ids.len() < 2 { fail bad("Sequence is too short to predict a token") }
+    seq.mask[0] = false
+    if !seq.mask.contains(true) { fail bad("No supervised tokens after truncation") }
+    move seq
+}
+
+test "only answer and EOS are learned, including after prompt truncation" {
+    let t = Tokenizer { family: "tiny" }
+    let data = parse_dataset(r#"{"prompt":"a question","completion":"yes","metadata":{"id":12}}"#,"sft")?
+    let s = prepare(t,data[0],5,false)?
+    let expected: Vec<bool> = [false,true,true,true,true]
+    assert s.mask == expected
+    assert decode(t,s.ids) == " yes"
+    assert s.truncated
+}
+
+test "data validation rejects trailing documents and bad supervision" {
+    for line in [r#"{"text":"x"} {}"#, r#"{"messages":[]}"#,r#"{"prompt":"missing completion"}"#,r#"{"text":"x","weight":-1}"#] {
+        let parsed = try parse_dataset(line,"sft")
+        assert parsed.is_err()
+    }
+    assert parse_dataset(r#"{"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}]}"#,"sft")?.len() == 1
+}

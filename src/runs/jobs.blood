@@ -1,0 +1,243 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Resume {
+    step: u64 = 0, iters: u64 = 0, epochs: u64 = 0, max_steps: u64 = 0,
+    device: str = "", name: str = "",
+}
+
+pub fn resume_run(root: str, id: str, changes: Resume) -> Run needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let source = resolve_run(root,id)?
+    let dir = run_dir(root,source.id)?
+    let original = read_plan(dir)?
+    let c = original.config.clone()
+    c.project = source.config.project.clone()
+    let step = if changes.step == 0 { source.checkpoint } else { changes.step }
+    let partial = changes.step == 0 && exists("$dir/checkpoints/partial.json")
+    if !partial && step == 0 { fail bad("This run has no saved checkpoint") }
+    let cp = if partial { interrupted_checkpoint(dir)? } else { read_checkpoint(dir,step)? }
+    if cp.reference_sha256 != original.reference_sha256 || cp.reference_sha256 != source.reference_sha256 {
+        fail bad("Resume requires the original KL reference")
+    }
+    step = cp.step
+    let raw = read_text("$dir/train.jsonl")?
+    let val = read_text("$dir/eval.jsonl")?
+    if digest(raw) != original.sha256 || digest(val) != original.eval_sha256 { fail bad("Input snapshot checksum mismatch") }
+    if !changes.name.is_empty() { c.name = changes.name.clone() }
+    if changes.epochs != 0 && changes.iters != 0 { fail bad("Choose --iters or --epochs for resume") }
+    if changes.epochs != 0 { c.epochs = changes.epochs; c.iters = 0 }
+    if changes.iters != 0 { c.iters = changes.iters }
+    if !changes.device.is_empty() { c.device = changes.device.clone() }
+    if changes.max_steps > 0 { c.max_steps = changes.max_steps }
+    else if changes.epochs > original.config.epochs || changes.iters > original.config.iters { c.max_steps = 0 }
+    let p = plan_with_clock(c,raw,val,original.base_path,original.microbatches == 0)?
+    if p.microbatches > 0 {
+        // A previous epoch limit can have flushed a shorter final group.
+        // Preserve the actual data cursor when extending such a run.
+        let consumed = sub(cp.microbatch,cp.pending)
+        if c.iters > 0 && p.steps > step {
+            p.microbatches = consumed+(p.steps-step)*c.accumulation
+            p.config.epochs = (p.microbatches+p.per_epoch-1)/p.per_epoch
+        } else if c.iters == 0 {
+            let remaining = sub(c.epochs*p.per_epoch,consumed)
+            p.steps = step+(remaining+c.accumulation-1)/c.accumulation
+            if c.max_steps > 0 { p.steps = std.num.min(p.steps,c.max_steps) }
+            p.microbatches = consumed+std.num.min(remaining,sub(p.steps,step)*c.accumulation)
+        }
+        if p.microbatches <= cp.microbatch || p.steps > 10000000 { fail bad("Check resume iteration or epoch limit") }
+    }
+    p.resume_partial = partial
+    if p.steps <= step { fail bad("Increase --iters, --epochs or --max-steps to train past step $step") }
+    p.resume_from = source.id.clone()
+    p.resume_step = step
+    p.reference_sha256 = original.reference_sha256.clone()
+    p.initial_path = original.initial_path.clone()
+    p.adapter_from = original.adapter_from.clone()
+    p.serial = original.serial
+    p.verifier_argv = original.verifier_argv.clone()
+    create_run(root,p,raw,val)?
+}
+
+priv fn background_task(args: [str], log: str, name: str) -> u32 needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let argv = std.os.argv0_bytes() ?? fail bad("Cannot find grad executable")
+    let exe = argv.to_str() ?? fail bad("Expected UTF-8 executable path")
+    let cmd = std.sys.command(exe)
+    for v in args { std.sys.arg(mut cmd,v) }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout,
+        own_group: false, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(cmd,opts) ?? fail bad("Cannot start $name with $exe")
+    match std.sys.IoChild.detach(move child) {
+        .Ok { value } => value
+        .Err { error: std.sys.IoDetachError { child, .. } } => {
+            child.abort()
+            fail bad("Cannot detach $name")
+        }
+    }
+}
+
+pub fn launch(root: str, run: Run) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let dir = run_dir(root,run.id)?
+    background_task(["__worker",root.clone(),run.id.clone()],"$dir/worker.log","training worker")?
+}
+
+pub fn start_run(root: str, move run: Run) -> Run needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let pid = launch(root,run) catch { Problem { message } => {
+        let dir = run_dir(root,run.id)?
+        run.status = "failed"
+        run.error = message.clone()
+        phase(dir,mut run,"Failed")?
+        fail bad(move message)
+    } }
+    let dir = run_dir(root,run.id)?
+    atom("$dir/pid","$pid")?
+    move run
+}
+
+test "resume reconstructs the exact adapter with shuffled mini-batches, dropout, eval and warmup" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-resume")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"text\":\"first\"}\n{\"text\":\"second\"}\n{\"text\":\"third\"}\n{\"text\":\"last\"}\n"
+        let c = Config {
+            model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", epochs: 4, batch_size: 2,
+            rank: 4, dropout: 0.15, eval_split: 0.25, eval_every: 2, save_every: 3, warmup_steps: 1, schedule: "cosine",
+        }
+        let p = plan_run(c,raw,"","")?
+        let r = create_run(root,p,raw,"")?
+        train_worker(root,r.id)?
+        let initial = run_dir(root,r.id)?
+        assert read_run(initial)?.status == "succeeded"
+        assert get_metrics(initial)?.len() == 8
+        assert get_checkpoints(initial)?.len() >= 3
+        let child = resume_run(root,r.id,Resume { step: 3 })?
+        train_worker(root,child.id)?
+        let dir = run_dir(root,child.id)?
+        assert read_checkpoint(initial,8)?.sha256 == read_checkpoint(dir,8)?.sha256
+        assert read_run(initial)?.best_step == read_run(dir)?.best_step
+        assert read_artifact(initial)?.step == read_run(initial)?.best_step
+        assert read_artifact(initial)?.sha256 == read_artifact(dir)?.sha256
+        assert get_metrics(dir)?.len() == 5
+        assert resolve_run(root,"latest")?.id == child.id
+        assert bundle(dir)?.len() > 0
+    }
+}
+
+test "cancellation is cooperative and a changed snapshot cannot reach the trainer" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-cancel")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"prompt\":\"a\",\"chosen\":\"yes\",\"rejected\":\"no\"}"
+        let c = Config { model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", recipe: "dpo", epochs: 4 }
+        let p = plan_run(c,raw,"","")?
+        let r = create_run(root,p,raw,"")?
+        let _ = cancel(root,r.id)?
+        train_worker(root,r.id)?
+        assert resolve_run(root,r.id)?.status == "cancelled"
+        let again = create_run(root,p,raw,"")?
+        let dir = run_dir(root,again.id)?
+        atom("$dir/train.jsonl","{}")?
+        assert !(try train_worker(root,again.id)).is_ok()
+        assert resolve_run(root,again.id)?.status == "failed"
+        let third = create_run(root,p,raw,"")?
+        train_worker(root,third.id)?
+        let metrics = get_metrics(run_dir(root,third.id)?)?
+        assert metrics[3].loss < metrics[0].loss
+    }
+}
+
+test "a legacy mid-accumulation checkpoint preserves pending gradients, update schedule, best adapter and RNG" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-accumulate")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"text\":\"hello\"}\n{\"text\":\"world!\"}\n{\"text\":\"a\"}\n{\"text\":\"b\"}\n"
+        let c = Config {
+            model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", iters: 8, batch_size: 2,
+            rank: 4, dropout: 0.25, eval_split: 0.25, eval_every: 2, save_every: 2, accumulation: 3,
+            warmup_steps: 1, warmup_init: 0.0001, schedule_steps: 3, min_lr: 0.00001, schedule: "cosine",
+        }
+        // Reconstruct the persisted plan format from before the clock change.
+        let p = plan_with_clock(c,raw,"","",true)?
+        assert p.microbatches == 0
+        p.export_path = "$root/mlx"
+        let r = create_run(root,p,raw,"")?
+        train_worker(root,r.id)?
+        let initial = run_dir(root,r.id)?
+        let metrics = get_metrics(initial)?
+        assert metrics.len() == 8
+        assert metrics[0].lr == 0.0001 && metrics[2].lr == 0.0001 && metrics[3].lr == c.learning_rate
+        assert metrics[1].optimizer_step == 0 && metrics[2].optimizer_step == 1
+        assert metrics[7].optimizer_step == 3 && metrics[7].grad_norm > 0.0
+        assert read_checkpoint(initial,2)?.pending == 2
+        let child = resume_run(root,r.id,Resume { step: 2 })?
+        train_worker(root,child.id)?
+        let dir = run_dir(root,child.id)?
+        assert read_checkpoint(initial,8)?.sha256 == read_checkpoint(dir,8)?.sha256
+        assert read_artifact(initial)?.sha256 == read_artifact(dir)?.sha256
+        let mlx = initial_tuning("$root/mlx",tiny_shape(),c)?
+        assert digest(tuning_file(mlx,"tiny",true).view_of()) == read_artifact(dir)?.mlx_sha256
+        assert !(try publish_mlx(dir,"$root/mlx",child.id)).is_ok()
+    }
+}
+
+test "a cancelled first accumulation resumes its remaining microbatches and a short epoch tail exactly" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-partial")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"text\":\"hello\"}\n{\"text\":\"world!\"}\n{\"text\":\"ab\"}\n"
+        let c = Config {
+            model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", epochs: 2, batch_size: 1,
+            rank: 4, dropout: 0.25, save_every: 1, accumulation: 4, schedule_steps: 8, schedule: "cosine",
+        }
+        let p = plan_run(c,raw,"","")?
+        assert p.microbatches == 6 && p.steps == 2
+        let first = create_run(root,p,raw,"")?
+        train_worker(root,first.id)?
+        let initial = run_dir(root,first.id)?
+        let stats = get_metrics(initial)?
+        assert stats.len() == 2 && stats[0].microbatch == 4 && stats[1].microbatch == 6
+        let r = create_run(root,p,raw,"")?
+        let dir = run_dir(root,r.id)?
+        let s = tiny_shape()
+        let w = base_weights(p)?
+        defer w.close()
+        w.tuning = build_tuning(s,c)?
+        let u = updates(w.tuning,c.seed)
+        let batch = Batch {}
+        let n: u64 = 0
+        let data = examples(training_tokenizer(p,s)?,p,raw,"",mut n)?
+        let remaining: u64 = 0
+        let order = permutation(3,c.seed,0)
+        for pos in 0..2u64 {
+            let divisor = batch_divisor(c,data,order.view_of()[pos..pos+1])?
+            accumulate(mut w,s,c,mut u,mut data[order[pos]],mut batch,mut remaining,true,divisor)?
+            u.pending += 1
+            r.microbatch += 1
+        }
+        save_checkpoint(dir,mut r,w.tuning,u,-1.0,.Some(batch))?
+        cancelled(dir,mut r)?
+        assert get_checkpoints(dir)?.is_empty() && interrupted_checkpoint(dir)?.pending == 2
+        let child = resume_run(root,r.id,Resume {})?
+        train_worker(root,child.id)?
+        let output = run_dir(root,child.id)?
+        let replay = get_metrics(output)?
+        for i in 0..2u64 {
+            assert stats[i].loss == replay[i].loss && stats[i].tokens == replay[i].tokens
+            assert read_checkpoint(initial,i+1)?.sha256 == read_checkpoint(output,i+1)?.sha256
+        }
+        let longer = resume_run(root,child.id,Resume { epochs: 3 })?
+        train_worker(root,longer.id)?
+        let next = get_metrics(run_dir(root,longer.id)?)?
+        assert next.len() == 1 && next[0].microbatch == 9 && next[0].epoch == 3.0 && next[0].optimizer_step == 3
+        let capped = c.clone()
+        capped.iters = 8
+        capped.max_steps = 3
+        let small = plan_run(capped,raw,"","")?
+        assert small.steps == 3 && small.microbatches == 12 && small.config.epochs == 4
+    }
+}

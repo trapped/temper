@@ -1,0 +1,110 @@
+namespace grad
+
+priv fn active_server(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let guard = std.sys.Fs.try_lock_path("$dir/active") ?? fail bad("Cannot inspect server lock")
+    if move guard is .Some(lock) { lock.release(); return false }
+    true
+}
+
+priv fn detached_server(e: Endpoint, a: Args, spec: str, port: u64, dir: str)
+    -> Served needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if active_server(dir)? { fail bad("Port $port already has a model server") }
+    let startup = new_id("start")?
+    let failure = "$dir/$startup.json"
+    let args: Vec<str> = ["serve",spec.clone(),"--port","$port","--home",e.root.clone(),"--startup",startup.clone()]
+    for key in ["model-dir","adapter","device","current-date","reasoning-effort"] {
+        if a.has(key) { args.push("--$key"); args.push(a.opt(key)) }
+    }
+    let pid = background_task(args,"$dir/server.log","model server")?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < 120_000_000_000 {
+        if exists(failure) {
+            let raw = read_text(failure)?
+            std.sys.Fs.remove(failure) ?? ()
+            let error = std.json.decode<Problem>(raw) ?? fail bad("Check $dir/server.log")
+            fail bad(error.message.clone())
+        }
+        if exists("$dir/state.json") {
+            if (try server_state(dir)) is .Ok { value: state } {
+                if state.pid == pid { return state }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(75))
+    }
+    fail bad("Server startup timed out. Check $dir/server.log and grad ps.")
+}
+
+pub fn serve_cli(e: Endpoint, a: Args) needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net,
+    std.sys.Signals, std.sys.Poll, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(2,"port model model-dir adapter device compute local detach startup offline current-date reasoning-effort")?
+    if !e.remote.is_empty() { fail bad("Run the model server on the machine with the weights") }
+    let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }
+    let port = a.uint("port",8000)?
+    if port < 1 || port > 65535 { fail bad("Use a port between 1 and 65535") }
+    let dir = server_dir(e.root,port)
+    make_dir("${e.root}/servers")?
+    if !exists(dir) { std.sys.Fs.create_dir_mode(dir,0o700) ?? fail bad("Cannot prepare serving directory") }
+    if a.has("detach") || a.word(0) == "deploy" {
+        let state = detached_server(e,a,spec,port,dir)?
+        if a.has("json") { json_out(state)? } else { say("${clean(state.model)}  ·  ${state.device}  ·  ${state.url}/v1")? }
+        return
+    }
+    model_worker(e,a,spec,port,dir) catch { Problem { message } => {
+        let id = a.opt("startup")
+        if id.starts_with("start_") && safe_name(id) { atom("$dir/$id.json",std.json.encode(bad(message.clone()))) ?? () }
+        fail bad(move message)
+    } }
+}
+
+priv fn running_models(root: str) -> Vec<Served> needs { std.sys.Fs } fails { Problem } {
+    let list: Vec<Served> = []
+    let folder = "$root/servers"
+    if !exists(folder) { return list }
+    for item in std.sys.Fs.list(folder) ?? fail bad("Cannot list model servers") {
+        let port = std.num.parse_u64(item.name) ?? continue
+        let dir = server_dir(root,port)
+        if !exists("$dir/state.json") || !active_server(dir)? { continue }
+        let state = server_state(dir) ?? continue
+        if state.port == port && safe_name(state.id) && state.id.starts_with("srv_") { list.push(move state) }
+    }
+    list.sort_by { a, b => a.port.cmp(b.port) }
+    move list
+}
+
+pub fn serving_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let cmd = a.word(0)
+    if !e.remote.is_empty() { fail bad("Servers can only be managed on their host") }
+    a.accept(2,"all port local")?
+    let spec = a.word(1)
+    if cmd != "ps" && spec.is_empty() && !a.has("all") && !a.has("port") {
+        fail bad("Choose a model, --port or --all")
+    }
+    let list: Vec<Served> = []
+    let logs: Vec<str> = []
+    for server in running_models(e.root)? {
+        if !spec.is_empty() && spec != server.model && spec != server.id { continue }
+        if a.has("port") && server.port != a.uint("port")? { continue }
+        let dir = server_dir(e.root,server.port)
+        if cmd == "logs" {
+            let text = read_text("$dir/server.log") ?? "Foreground server logs go to its terminal"
+            if !a.has("json") { for line in text.lines() { say(clean(line))? } }
+            logs.push(move text)
+        } else if cmd == "stop" {
+            atom("$dir/${server.id}.stop","stop")?
+            let start = std.sys.Clock.now()
+            while active_server(dir)? && exists("$dir/state.json") {
+                if std.sys.Clock.now()-start > 120_000_000_000 { fail bad("Stop requested, waiting for the current model operation") }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            if !a.has("json") { say("Stopped ${clean(server.model)} on ${server.port}")? }
+        } else if !a.has("json") {
+            say("${clean(server.model)}  ·  ${server.device}  ·  ${server.url}/v1  ·  pid ${server.pid}")?
+        }
+        list.push(server.clone())
+    }
+    if list.is_empty() && cmd != "ps" { fail bad("No matching model server") }
+    if a.has("json") { if cmd == "logs" { json_out(logs)? } else { json_out(list)? } }
+    else if list.is_empty() { say("No models serving. Use grad serve MODEL.")? }
+}

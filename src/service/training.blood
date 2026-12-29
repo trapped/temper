@@ -1,0 +1,160 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Health { service: str = "grad", version: str = VERSION }
+
+priv fn json_request<T: std.Json>(req: http.Request) -> T fails { Problem } {
+    let raw = std.bytes.to_str(req.body_bytes()) ?? fail bad("Expected UTF-8 request")
+    std.json.decode<T>(raw) ?? fail bad("Malformed JSON request")
+}
+
+priv fn shared_run(move r: Run) -> Run {
+    // A worker can also contain local runs. Do not send local verifier
+    // arguments or the client dataset's full path when listing them.
+    if r.config.policy.verifier != ["server"] { r.config.policy.verifier = [] }
+    if r.config.dataset.contains("/") { r.config.dataset = std.path.file_name(r.config.dataset) ?? "upload" }
+    move r
+}
+
+priv fn reply_error(message: str) -> http.Response {
+    let status: u16 = if message.starts_with("No run matching") { 404 } else { 400 }
+    http.Response.json(status,bad(message.clone()))
+}
+
+pub fn training_answer(root: str, req: http.Request, allowed: Vec<str>) -> http.Response
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    if !api_client(req.header("host"),req.header("origin"),req.header("sec-fetch-site")) {
+        return http.Response.json(403,bad("Use a loopback API client"))
+    }
+    if req.method() is .Post && !json_media_type(req.header("content-type")) {
+        return http.Response.json(415,bad("Expected application/json"))
+    }
+    match req.route_id {
+        0 => return http.Response.json(200,Health {})
+        1 => return http.Response.json(200,installed(root,false)?)
+        2 => {
+            let runs: Vec<Run> = []
+            for item in list_runs(root)? { runs.push(shared_run(item.clone())) }
+            return http.Response.json(200,runs)
+        }
+        14 => return http.Response.json(200,workspace_projects(root)?)
+        15 => {
+            let project = json_request<Project>(req)?
+            return http.Response.json(201,project_create(root,project.name)?)
+        }
+        3 | 4 => {
+            let data = json_request<Submission>(req)?
+            authorize_policy(data.config,allowed)?
+            let p = submission_plan(root,data)?
+            if req.route_id == 3 {
+                p.base_path = ""
+                return http.Response.json(200,p)
+            }
+            p.serial = true
+            if reinforcement(p.config.recipe) { p.verifier_argv = allowed.clone() }
+            let r = create_run(root,p,data.raw,data.validation)?
+            return http.Response.json(201,start_run(root,move r)?)
+        }
+        _ => {}
+    }
+    let id = req.param(0) ?? fail bad("Missing run identifier")
+    check_key(id)?
+    let run = resolve_run(root,id)?
+    let dir = run_dir(root,run.id)?
+    match req.route_id {
+        5 => http.Response.json(200,shared_run(run.clone()))
+        16 => {
+            let project = json_request<Project>(req)?
+            http.Response.json(200,project_move(root,run.id,project.name)?)
+        }
+        6 => {
+            let snap = local_snapshot(root,run.id)?
+            snap.run = shared_run(snap.run.clone())
+            http.Response.json(200,snap)
+        }
+        7 => http.Response.json(200,get_metrics(dir)?)
+        8 => http.Response.json(200,get_events(dir)?)
+        9 => http.Response.json(200,get_checkpoints(dir)?)
+        10 => http.Response.json(202,shared_run(cancel(root,run.id)?))
+        11 => {
+            if reinforcement(run.config.recipe) {
+                authorize_policy(run.config,allowed)?
+                if read_plan(dir)?.verifier_argv != allowed { fail bad("The original verifier is unavailable on this server") }
+            }
+            let changes = json_request<Resume>(req)?
+            let next = resume_run(root,run.id,changes)?
+            http.Response.json(201,shared_run(start_run(root,move next)?))
+        }
+        12 => http.Response.json(200,read_artifact(dir)?)
+        13 => {
+            let name = req.param(1) ?? fail bad("Expected an artifact file")
+            let bytes = if name == "archive" { bundle(dir)? } else { artifact_file(dir,name)? }
+            http.Response.bytes(200,move bytes)
+        }
+        _ => http.Response.status(404)
+    }
+}
+
+pub layer TrainingServer(move root: str, move allowed: Vec<str>): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/health",0)?
+        b.add(.Get,"/v1/models",1)?
+        b.add(.Get,"/v1/runs",2)?
+        b.add(.Post,"/v1/runs/plan",3)?
+        b.add(.Post,"/v1/runs",4)?
+        b.add(.Get,"/v1/runs/{id}",5)?
+        b.add(.Get,"/v1/runs/{id}/snapshot",6)?
+        b.add(.Get,"/v1/runs/{id}/metrics",7)?
+        b.add(.Get,"/v1/runs/{id}/events",8)?
+        b.add(.Get,"/v1/runs/{id}/checkpoints",9)?
+        b.add(.Post,"/v1/runs/{id}/cancel",10)?
+        b.add(.Post,"/v1/runs/{id}/resume",11)?
+        b.add(.Get,"/v1/runs/{id}/artifact",12)?
+        b.add(.Get,"/v1/runs/{id}/artifact/{file}",13)?
+        b.add(.Get,"/v1/projects",14)?
+        b.add(.Post,"/v1/projects",15)?
+        b.add(.Post,"/v1/runs/{id}/project",16)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = training_answer(root,req,allowed) catch { Problem { message } => reply_error(message) }
+        answer.with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff")
+            .with_header("Cross-Origin-Resource-Policy","same-origin")
+    }
+}
+
+// Detached workers share no handles with the server and keep running if it
+// shuts down. While it stays up, collect their process status periodically.
+priv fn collect_workers() needs { std.sys.ProcSys } {
+    if std.os.macos() || std.os.linux() {
+        {
+            let status = std.sys.SpawnStatus { value: 0 }
+            while (std.sys.ProcSys.wait(-1,mut status,std.sys.WNOHANG) ?? 0) > 0 {}
+        }
+    }
+}
+
+pub fn listen_server(port: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Poll, std.sys.ProcSys, std.sys.Clock, http.App } fails { Problem } {
+    if port < 1 || port > 65535 { fail bad("Use a port between 1 and 65535") }
+    let listener = http.listen(port.to_u16()) ?? fail bad("Cannot listen on 127.0.0.1:$port")
+    defer std.sys.Net.close(move listener) ?? ()
+    let signals = std.sys.Signals.open([.Int,.Term]) ?? fail bad("Cannot watch shutdown signals")
+    defer signals.close() ?? ()
+    let options = http.ServeOptions {
+        max_conns: 16, tick_ms: .Some(500), config: http.Config { max_body: 67108864, write_ms: 180000 },
+    }
+    std.sys.Stdio.eprintln("grad   http://127.0.0.1:$port   Ctrl-C to stop")
+    http.serve_on_signals(listener,signals,options,{ _ => collect_workers(); .Continue }) ?? fail bad("HTTP server stopped after a transport or route error")
+}
+
+pub fn training_server(e: Endpoint, a: Args) needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Signals, std.sys.Poll, std.sys.ProcSys,
+} fails { Problem } {
+    a.accept(1,"port verifier verifier-args")?
+    let argv = verifier_argv(a)?
+    if !argv.is_empty() { validate_command(argv)? }
+    if !e.remote.is_empty() { fail bad("A training server always runs on this host") }
+    make_dir(e.root)?
+    provide { TrainingServer(e.root.clone(),move argv) } { listen_server(a.uint("port",18787)?)? }
+}

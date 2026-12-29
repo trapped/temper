@@ -1,0 +1,125 @@
+namespace grad
+
+// Samples occupy contiguous rows. Splitting the sum across four accumulators
+// avoids a serial dependency through a long dot product.
+@inline
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let v0 = std.simd.f32x4.splat(0.0)
+    let v1 = v0
+    let v2 = v0
+    let v3 = v0
+    let n = a.len / 16
+    for k in 0..n {
+        let i = k*16
+        v0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i), std.simd.f32x4.load_slice(b, i), v0)
+        v1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i+4), std.simd.f32x4.load_slice(b, i+4), v1)
+        v2 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i+8), std.simd.f32x4.load_slice(b, i+8), v2)
+        v3 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i+12), std.simd.f32x4.load_slice(b, i+12), v3)
+    }
+    let s = std.simd.f32x4.reduce_add((v0+v1)+(v2+v3))
+    for i in n*16..a.len { s += a[i]*b[i] }
+    s
+}
+
+@inline
+pub fn axpy(mut out: [f32], x: [f32], a: f32) {
+    let s = std.simd.f32x4.splat(a)
+    for k in 0..x.len/4 {
+        let i = k*4
+        let r = std.simd.f32x4.fma(s, std.simd.f32x4.load_slice(x, i), std.simd.f32x4.load_slice(out, i))
+        std.simd.f32x4.store_slice(r, mut out, i)
+    }
+    for i in (x.len/4)*4..x.len { out[i] += x[i]*a }
+}
+
+@inline
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+@inline
+pub fn silu(x: f32) -> f32 { x * sigmoid(x) }
+
+pub fn rms(mut x: [f32], scale: [f32], eps: f32, offset: f32) {
+    let inv: f32 = 1.0 / (dot(x, x) / x.len.to_f32() + eps).sqrt()
+    if scale.len == 0 {
+        for i in 0..x.len { x[i] *= inv }
+    } else {
+        for i in 0..x.len { x[i] *= inv * (offset + scale[i]) }
+    }
+}
+
+pub fn norm(w: Weights, name: str, x: [f32], d: u64, eps: f32, bias: f32) -> Vec<f32> fails { Problem } {
+    let scale = w.vector(name, d)?
+    let y = x.to_vec()
+    for i in 0..x.len/d { rms(mut y.slice_mut(i*d, i*d+d), scale, eps, bias) }
+    move y
+}
+
+// In-place stable softmax. The log-normalizer is also the first term of NLL.
+pub fn softmax(mut scores: [f32]) -> f32 {
+    let (peak,tail) = normalize_logits(mut scores)
+    (peak.to_f64()+tail.log1p()).to_f32()
+}
+
+// Keep the leading one separate. For a nearly certain prediction even
+// the double precision sum 1 + tail can round to exactly one.
+priv fn normalize_logits(mut scores: [f32]) -> (f32,f64) {
+    let best = argmax(scores)
+    let peak = scores[best]
+    let tail: f64 = 0.0
+    for i in 0..scores.len {
+        let p = (scores[i] - peak).exp()
+        scores[i] = p
+        if i != best { tail += p.to_f64() }
+    }
+    let inv = (1.0/(1.0+tail)).to_f32()
+    for i in 0..scores.len { scores[i] *= inv }
+    (peak,tail)
+}
+
+pub fn argmax(v: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..v.len { if v[i] > v[best] { best = i } }
+    best
+}
+
+pub fn top_k(v: [f32], k: u64) -> Vec<u64> {
+    let scores = v.to_vec()
+    let ids: Vec<u64> = []
+    for _ in 0..std.num.min(v.len, k) {
+        let id = argmax(scores)
+        ids.push(id)
+        scores[id] = -3.4e38
+    }
+    move ids
+}
+
+pub fn matmul(x: [f32], rows: [f32], d: u64, out: u64) -> Vec<f32> {
+    let n = x.len/d
+    let y = zeros(n*out)
+    for j in 0..out {
+        let row = rows[j*d..j*d+d]
+        for t in 0..n { y[t*out+j] = dot(x[t*d..t*d+d], row) }
+    }
+    move y
+}
+
+pub fn residual(mut x: Vec<f32>, y: [f32]) {
+    let n = x.len()
+    axpy(mut x.slice_mut(0, n), y, 1.0)
+}
+
+pub fn gated(mut g: Vec<f32>, up: [f32]) {
+    for i in 0..g.len() { g[i] = silu(g[i]) * up[i] }
+}
+
+test "SIMD dot handles tails and softmax stays finite for large logits" {
+    let a: Vec<f32> = Vec.filled(19, 3.0)
+    let b: Vec<f32> = Vec.filled(19, 2.0)
+    assert dot(a,b) == 114.0
+    axpy(mut b.slice_mut(0,19), a, -2.0)
+    assert b[0] == -4.0 && b[18] == -4.0
+    let x: Vec<f32> = [1000.0,1000.0,-1000.0]
+    let z = softmax(mut x.slice_mut(0,3))
+    assert x[0] == 0.5 && x[2] == 0.0
+    assert (z - 1000.6931).abs() < 0.0001
+}

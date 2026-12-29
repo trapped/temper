@@ -1,0 +1,260 @@
+namespace grad
+
+pub struct View {
+    tick: u64 = 0, logs: bool = false, help: bool = false,
+    confirm: bool = false, pending: bool = false, offset: u64 = 0,
+    offline: bool = false, notice: str = "", metrics: bool = false,
+}
+
+priv fn clock_label(ms: u64) -> str {
+    let mins = ms/60000
+    let secs = ms/1000%60
+    let m = if mins < 10 { "0$mins" } else { "$mins" }
+    let s = if secs < 10 { "0$secs" } else { "$secs" }
+    "$m:$s"
+}
+
+priv fn timestamp(raw: str) -> str {
+    if raw.len() < 16 { return clean(raw) }
+    let s = clean(raw)
+    if s.len() < 16 || !s.is_ascii() { return fit(s,16) }
+    "${s[0..10]} ${s[11..16]} UTC"
+}
+
+priv fn progress_ink(r: Run) -> Ink {
+    match r.status { "succeeded" => .Good, "failed" => .Bad, "cancelled" => .Warn, _ => .Cyan }
+}
+
+priv fn status_text(r: Run, view: View) -> str {
+    let frames = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
+    if r.status == "failed" { return "× ${clean(r.phase)}" }
+    if r.status == "succeeded" { return "✓ Completed" }
+    if r.status == "cancelled" { return "■ Cancelled" }
+    let phase = if view.pending { "Cancelling" } else { clean(r.phase) }
+    "${frames[view.tick%10]} $phase"
+}
+
+priv fn stats(s: Snapshot) -> str {
+    let r = s.run
+    if s.metrics.is_empty() { return "" }
+    let latest = s.metrics[s.metrics.len()-1]
+    if finished(r) { return "${quantity(latest.tok_s)} tok/s" }
+    let n = std.num.min(s.metrics.len(),20u64)
+    let base_ms: u64 = 0
+    let base_step: u64 = 0
+    if n < s.metrics.len() {
+        let first = s.metrics[s.metrics.len()-n-1]
+        base_ms = first.elapsed_ms
+        base_step = first.step
+    }
+    let per = sub(latest.elapsed_ms,base_ms)/std.num.max(1u64,sub(latest.step,base_step))
+    let eta = duration(per*sub(r.steps,r.step))
+    "${quantity(latest.tok_s)} tok/s  ·  ETA $eta"
+}
+
+priv fn meter(mut g: terminal.Grid, row: u64, pad: u64, label: str, counts: str, len: u64, active: u64, total: u64, suffix: str, ink: Ink) {
+    let columns = g.cols-2*pad
+    let fraction = std.num.min(active,total)*100/std.num.max(total,1u64)
+    let pct = "${right("$fraction",3)}%"
+    let x = put(mut g,pad,row,left(label,6),.Quiet)
+    display(mut g,x,row,counts,.Strong)
+    if columns < len+13 {
+        if 6+width(counts)+6 <= columns { flush_right(mut g,g.cols-pad,row,pct,ink) }
+        return
+    }
+    let tail = if !suffix.is_empty() && len+width(suffix)+17 <= columns { "   $suffix" } else { "" }
+    let size = columns-len-6-width(tail)
+    let filled = size*std.num.min(active,total)/std.num.max(total,1u64)
+    let start = pad+len
+    display(mut g,start,row,std.text.repeat("━",filled),ink)
+    display(mut g,start+filled,row,std.text.repeat("─",size-filled),.Quiet)
+    display(mut g,start+size+2,row,pct,.Strong)
+    display(mut g,start+size+6,row,tail,.Quiet)
+}
+
+priv fn meters(mut g: terminal.Grid, s: Snapshot, row: u64, pad: u64, wide: bool) {
+    let r = s.run
+    let steps = "${digits(r.step)} / ${digits(r.steps)}"
+    let total = std.num.max(1u64,r.per_epoch)*r.config.epochs
+    let consumed = if r.microbatches == 0 { r.step } else { r.microbatch }
+    let epochs = "${fixed(consumed.to_f32()/std.num.max(r.per_epoch,1u64).to_f32(),2)} / ${r.config.epochs}"
+    let n = std.num.max(20u64,8+std.num.max(width(steps),width(epochs)))
+    let suffix = if wide { stats(s) } else { "" }
+    let tok = if wide { "${quantity(r.tokens.to_f32())} tokens" } else { "" }
+    let space = std.num.max(width(suffix),width(tok))
+    meter(mut g,row,pad,"step",steps,n,r.step,r.steps,left(suffix,space),progress_ink(r))
+    meter(mut g,row+1,pad,"epoch",epochs,n,consumed,total,left(tok,space),.Good)
+}
+
+priv fn shortcuts(mut g: terminal.Grid, r: Run, view: View, pad: u64) {
+    let y = g.rows-1
+    let w = sub(g.cols,2*pad)
+    if view.confirm {
+        display(mut g,pad,y,fit("Cancel this run?   y confirm   n keep training",w),.Warn)
+        return
+    }
+    let keys = if view.help { "esc back   ? help" }
+        else if view.logs { "l back   ↑↓ scroll   g top   G end   q detach" }
+        else if view.metrics { "m back  l logs  ? help  q close" }
+        else if finished(r) { "q close  l logs  m metrics  ? help" }
+        else { "q detach  c cancel  l logs  m metrics  ? help" }
+    if w < width(keys) && !view.help && !view.logs { keys = if finished(r) { "q close  ? help" } else { "q leave  c stop  ?" } }
+    display(mut g,pad,y,fit(keys,w),.Quiet)
+    if !view.notice.is_empty() && width(keys)+3 < w {
+        flush_right(mut g,g.cols-pad,y,fit(view.notice,w-width(keys)-3),.Warn)
+    } else if view.offline && w > width(keys)+16 {
+        flush_right(mut g,g.cols-pad,y,"↻ reconnecting",.Warn)
+    } else if !finished(r) && pad == 1 && w > width(keys)+9 {
+        flush_right(mut g,g.cols-pad,y,"● live",.Good)
+    }
+}
+
+priv fn event_rows(mut g: terminal.Grid, s: Snapshot, x: u64, y: u64, cols: u64, count: u64, offset: u64) {
+    let end = s.events.len()-std.num.min(offset,sub(s.events.len(),count))
+    let start = sub(end,count)
+    for i in start..end {
+        let e = s.events[i]
+        let row = y+i-start
+        let date = "${clock_label(e.elapsed_ms)}  "
+        let ink: Ink = if e.message == "Failed" || e.message == s.run.error { .Bad }
+            else if e.message == "Completed" { .Good } else { .Text }
+        if cols > 15 {
+            display(mut g,x,row,date,.Quiet)
+            display(mut g,x+width(date),row,fit(clean(e.message),sub(cols,width(date))),ink)
+        } else { display(mut g,x,row,fit(clean(e.message),cols),ink) }
+    }
+}
+
+priv fn checkpoint_panel(mut g: terminal.Grid, s: Snapshot, y: u64, n: u64, cols: u64) {
+    panel(mut g,1,y,cols,n,"Checkpoints")
+    let use_eval = s.run.eval_records > 0
+    let policy = reinforcement(s.run.config.recipe)
+    let label = if policy { if use_eval { "eval reward" } else { "reward" } } else if use_eval { "eval loss" } else { "train loss" }
+    display(mut g,3,y+1,"    step  $label",.Quiet)
+    let length = s.checkpoints.len()
+    let start = sub(length,n-3)
+    if length == 0 { display(mut g,3,y+2,"    none yet",.Quiet) }
+    for i in start..length {
+        let item = s.checkpoints[i]
+        let row = y+2+i-start
+        let loss = if use_eval { item.eval_loss } else { item.loss }
+        let score = if use_eval { item.eval_reward } else { item.reward }
+        let text = if use_eval && item.eval_loss < 0.0 { "—" } else { fixed(if policy { score } else { loss },4) }
+        display(mut g,3,row,right(digits(item.step),8))
+        display(mut g,13,row,text,if use_eval { .Pink } else { .Cyan })
+        if item.step == s.run.best_step { display(mut g,23,row,"● best",.Good) }
+    }
+}
+
+priv fn header(mut g: terminal.Grid, s: Snapshot, view: View) {
+    let r = s.run
+    let c = r.config
+    let w = g.cols-2
+    let started = "started ${timestamp(r.created)}"
+    let left_area = sub(w,width(started)+2)
+    let name = fit(clean(c.name),std.num.max(10u64,sub(left_area,width(r.id)+2)))
+    let x = put(mut g,1,0,name,.Strong)
+    display(mut g,x+2,0,fit(clean(r.id),sub(left_area,x+1)),.Quiet)
+    flush_right(mut g,g.cols-1,0,started,.Quiet)
+
+    let elapsed = "elapsed ${duration(r.elapsed_ms)}"
+    let end = w-width(elapsed)-2
+    let a = put(mut g,1,1,"recipe ",.Quiet)
+    let b = put(mut g,a,1,fit(clean(c.recipe),10))
+    let d = put(mut g,b,1,"   model ",.Quiet)
+    let model = clean(c.model)
+    let dataset = clean(c.dataset)
+    let rem = sub(end,d+11)
+    let span = std.num.min(width(model),rem-sub(rem/2,sub(rem/2,width(dataset))))
+    let after = put(mut g,d,1,ui.tokens.fit(model,span,.Middle))
+    let base = put(mut g,after,1,"   dataset ",.Quiet)
+    display(mut g,base,1,ui.tokens.fit(dataset,sub(end,base)+1,.Left))
+    flush_right(mut g,g.cols-1,1,elapsed,.Quiet)
+
+    let hardware = "${mode(c)}  ·  ${clean(r.device)}"
+    let st = status_text(r,view)
+    let at = put(mut g,1,3,fit(st,sub(w,width(hardware)+4)),progress_ink(r))
+    if !finished(r) {
+        let since: u64 = 0
+        for e in s.events { if e.message == r.phase { since = e.elapsed_ms } }
+        let elapsed = "  for ${duration(sub(r.elapsed_ms,since))}"
+        if at+width(elapsed)+width(hardware)+2 < w { display(mut g,at,3,elapsed,.Quiet) }
+    } else if !r.error.is_empty() {
+        display(mut g,at+2,3,fit(clean(r.error),sub(w,at+width(hardware)+4)),.Bad)
+    }
+    flush_right(mut g,g.cols-1,3,hardware,.Quiet)
+}
+
+priv fn wide_dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
+    let r = s.run
+    let lower_rows = std.num.min(10u64,5+(g.rows-24)/3)
+    let row = g.rows-lower_rows-1
+    header(mut g,s,view)
+    meters(mut g,s,5,1,true)
+    loss_chart(mut g,s,8,row-1)
+    checkpoint_panel(mut g,s,row,lower_rows,34)
+    panel(mut g,36,row,g.cols-37,lower_rows,"Events")
+    event_rows(mut g,s,39,row+1,g.cols-42,lower_rows-2,0)
+    shortcuts(mut g,r,view,1)
+}
+
+priv fn compact_dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
+    let r = s.run
+    let c = r.config
+    let w = g.cols
+    let h = g.rows
+    let st = status_text(r,view)
+    if h < 6 || w < 22 {
+        display(mut g,0,0,fit(st,w),progress_ink(r))
+        if h >= 2 { display(mut g,0,1,fit("step ${r.step}/${r.steps}",w)) }
+        if h >= 3 { shortcuts(mut g,r,view,0) }
+        return
+    }
+    display(mut g,0,0,fit("${clean(c.name)}  ${clean(r.id)}",w),.Strong)
+    display(mut g,0,1,fit("${clean(c.recipe)}  ·  ${clean(c.model)}  ·  ${clean(c.dataset)}",w),.Quiet)
+    display(mut g,0,2,fit("$st  ${duration(r.elapsed_ms)}  ·  ${mode(c)}  ·  ${clean(r.device)}",w),progress_ink(r))
+    meters(mut g,s,3,0,false)
+    if h > 6 {
+        let details = stats(s)
+        let token = "${quantity(r.tokens.to_f32())} tokens"
+        display(mut g,0,5,fit(if details.is_empty() { "      $token" } else { "      $details  ·  $token" },w),.Quiet)
+    }
+    if h > 7 && !s.metrics.is_empty() {
+        let policy = reinforcement(c.recipe)
+        let score = if policy { "reward  ${fixed(r.reward,4)}" } else { "loss  ${fixed(r.loss,4)}" }
+        let winner = if policy { r.best_reward } else { r.best_loss }
+        let pos = put(mut g,0,6,"$score  ",.Cyan)
+        if r.best_step > 0 && w > 46 { pos = put(mut g,pos,6,"best ${fixed(winner,4)} @ ${r.best_step}  ",.Good) }
+        let losses: Vec<f32> = []
+        for m in s.metrics { losses.push(chart_value(m,false)) }
+        display(mut g,pos,6,spark(losses,sub(w,pos)),.Cyan)
+    }
+    if h > 9 {
+        display(mut g,0,7,std.text.repeat("─",w),.Quiet)
+        event_rows(mut g,s,1,8,w-2,h-9,0)
+    }
+    shortcuts(mut g,r,view,0)
+}
+
+pub fn dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    if g.cols == 0 || g.rows == 0 { return }
+    if view.help || view.logs {
+        display(mut g,1,0,fit(if view.help { "Keyboard shortcuts" } else { "Events  ·  ${clean(s.run.config.name)}" },sub(g.cols,2)),.Strong)
+        if view.help {
+            let lines = [
+                "q    Detach and leave training running", "c    Cancel after confirmation",
+                "m    Show training and device metrics", "l    Show the event log",
+                "↑ ↓  Scroll the log", "g G  Jump to the start or end",
+                "?    Toggle this help", "Esc  Return to the monitor",
+            ]
+            for i in 0..lines.len {
+                if i+3 < g.rows { display(mut g,1,2+i,fit(lines[i],sub(g.cols,2))) }
+            }
+        } else { event_rows(mut g,s,1,2,sub(g.cols,2),sub(g.rows,4),view.offset) }
+        if g.rows > 1 { shortcuts(mut g,s.run,view,0) }
+    } else if view.metrics { metrics_dashboard(mut g,s,view) }
+    else if g.cols >= 80 && g.rows >= 24 { wide_dashboard(mut g,s,view) }
+    else { compact_dashboard(mut g,s,view) }
+}

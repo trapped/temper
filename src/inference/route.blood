@@ -1,0 +1,64 @@
+namespace grad
+
+@derive(std.Json)
+priv struct RouteProbability { model: str, probability: f32 }
+
+@derive(std.Json)
+priv struct RouteChoice {
+    model: str, confidence: f32, prediction: str, fallback: bool, offloaded: bool, tokens: u64,
+    candidates: Vec<RouteProbability> = [],
+}
+
+priv fn select_route(session: Session, router: Routing, messages: Vec<Turn>, minimum: f32)
+    -> RouteChoice needs { Apple } fails { Problem } {
+    if !minimum.is_finite() || minimum < 0.0 || minimum > 1.0 { fail bad("Expected --min-confidence in [0,1]") }
+    if messages.is_empty() || messages[messages.len()-1].content.trim().is_empty() { fail bad("Missing route prompt") }
+    let seq = route_encoding(session.tok,messages,router.candidates.len(),router.max_length)?
+    let h = History.create(session.shape,true)
+    let y = logits(session,seq.ids,mut h)?
+    let values = zeros(seq.classes.len())
+    for i in 0..values.len() {
+        if seq.classes[i] >= y.len() { fail bad("Route label outside model vocabulary") }
+        values[i] = y[seq.classes[i]]
+    }
+    let _ = softmax(mut values.slice_mut(0,values.len()))
+    let best = argmax(values)
+    let prediction = router.candidates[best].clone()
+    let fallback = values[best] < minimum
+    let model = if fallback { router.fallback.clone() } else { prediction.clone() }
+    let offloaded = model != router.fallback
+    let result = RouteChoice { model: move model, confidence: values[best], prediction: move prediction, fallback, offloaded, tokens: seq.ids.len() }
+    for i in 0..values.len() {
+        result.candidates.push(RouteProbability { model: router.candidates[i].clone(), probability: values[i] })
+    }
+    move result
+}
+
+priv fn route_answer(session: Session, served: str, body: str) -> str needs { Apple } fails { Problem } {
+    let v = std.json.Cursor.new(body)
+    let model = get_text(v,"model")
+    if !model.is_empty() && model != served { fail bad("Only $served is loaded") }
+    let row = parse_one(body,"rlvr")?
+    let minimum = (v.f64_or("min_confidence",0.0) ?? fail bad("Expected numeric min_confidence")).to_f32()
+    let c = session.router ?? fail bad("This model has no learned router")
+    std.json.encode(select_route(session,c,row.messages,minimum)?)
+}
+
+priv fn route_cli(e: Endpoint, a: Args) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(3,"model model-dir adapter device prompt system local compute offline min-confidence")?
+    if !e.remote.is_empty() { fail bad("Use the serving host's /v1/route endpoint") }
+    let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a router run")? }
+    let turns: Vec<Turn> = []
+    if a.has("system") { turns.push(Turn { role: "system", content: a.opt("system") }) }
+    turns.push(Turn { role: "user", content: prompt_text(a)? })
+    let tmp = std.r#test.TempDir.with_prefix("grad-route") ?? fail bad("Cannot prepare routing scratch directory")
+    defer tmp.close() ?? ()
+    let session = model_session(e.root,spec,a,tmp.path())?
+    defer session.close()
+    let options = session.router ?? fail bad("Pass a run trained with --recipe router or its exported adapter")
+    let result = select_route(session,options,turns,a.real("min-confidence",0.0)?)?
+    if a.has("json") { json_out(result)? }
+    else { say(clean(result.model))? }
+}

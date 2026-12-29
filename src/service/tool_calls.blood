@@ -1,0 +1,132 @@
+namespace grad
+
+// These are only proposed function calls. Model output never selects a
+// program, opens a file or causes a tool to run in the serving process.
+priv struct CallOutput {
+    specs: Vec<FunctionSpec> = [], calls: Vec<Invocation> = [],
+    target: str = "", body: str = "", visible: str = "",
+}
+
+priv fn declared_calls(raw: str) -> CallOutput fails { Problem } {
+    let output = CallOutput {}
+    if raw.is_empty() { return move output }
+    let tools = std.json.Cursor.new(raw)
+    while (tools.next_elem() ?? fail bad("Expected tools array")) is .Some(v) {
+        if get_text(v,"type") == "namespace" {
+            if (v.get_field("tools") ?? .None) is .Some(items) {
+                let c = items
+                let prefix = "${get_text(v,"name")}."
+                while (c.next_elem() ?? fail bad("Expected tools array")) is .Some(m) {
+                    output.specs.push(function_spec(m,prefix)?)
+                }
+            }
+        } else { output.specs.push(function_spec(v)?) }
+    }
+    move output
+}
+
+priv fn argument_json(schema: str, key: str, text: str) -> str {
+    let kind = ""
+    if (std.json.Cursor.new(schema).get_field("properties") ?? .None) is .Some(props) {
+        if (props.get_field(key) ?? .None) is .Some(p) { kind = get_text(p,"type") }
+    }
+    if kind == "string" { return std.json.encode(text) }
+    let raw = text.trim()
+    let c = std.json.Cursor.new(raw)
+    if (c.next_doc() ?? .None) is .Some(doc) && c.at_end() && !((doc.kind() ?? .Null) is .Str) {
+        return raw.clone()
+    }
+    std.json.encode(text)
+}
+
+priv fn unescape_attr(s: str) -> str {
+    let out = std.text.replace(std.text.replace(s,"&lt;","<"),"&gt;",">")
+    out = std.text.replace(std.text.replace(out,"&quot;","\""),"&#39;","'")
+    std.text.replace(out,"&amp;","&")
+}
+
+priv fn atem_args(f: FunctionSpec, contents: str) -> str fails { Problem } {
+    let left = "<atem:function_calls>"
+    let right = "</atem:function_calls>"
+    let start = "<atem:invoke name=\"${muse_attr(f.name)}\">"
+    let end = "</atem:invoke>"
+    let input = contents.trim()
+    if !input.starts_with(left) || !input.ends_with(right) { fail bad("Missing ATEM block") }
+    let invoke = input[left.len()..input.len()-right.len()].trim()
+    if !invoke.starts_with(start) || !invoke.ends_with(end) { fail bad("Mismatched invocation") }
+    let rest = invoke[start.len()..invoke.len()-end.len()].trim().clone()
+    let open = "<atem:parameter name=\""
+    let used: Vec<str> = []
+    let args = "{"
+    while !rest.is_empty() {
+        if !rest.starts_with(open) { fail bad("Expected parameter") }
+        let kv = std.text.split_once(rest[open.len()..],"\">") ?? fail bad("Unclosed attribute")
+        let name = unescape_attr(kv.before)
+        if name.is_empty() || used.contains(name) { fail bad("Invalid or repeated parameter name") }
+        let value = std.text.split_once(kv.after,"</atem:parameter>") ?? fail bad("Unclosed parameter")
+        if args.len() > 1 { args.push(",") }
+        args.push("${std.json.encode(name)}:${argument_json(f.parameters,name,value.before)}")
+        used.push(move name)
+        rest = value.after.trim().clone()
+    }
+    args.push("}")
+    move args
+}
+
+priv fn call_args(f: FunctionSpec, contents: str) -> str fails { Problem } {
+    if contents.trim().starts_with("<") { return atem_args(f,contents)? }
+    let c = std.json.Cursor.new(contents)
+    let doc = (c.next_doc() ?? fail bad("Malformed tool invocation")) ?? fail bad("No tool invocation")
+    if !c.at_end() || get_text(doc,"name") != f.name { fail bad("Unexpected function name") }
+    let args = doc.field("args") ?? fail bad("Missing invocation args")
+    if !((args.kind() ?? .Null) is .Object) { fail bad("Expected a mapping") }
+    template_json(args,true,false)?
+}
+
+// Accumulate only the current tool message. Emit a typed call after its
+// delimiter. Truncated or malformed payloads stay visible as ordinary text.
+priv fn collect_piece(mut out: CallOutput, request: str, target: str, text: str, ended: bool, partial: bool) -> str {
+    if out.specs.is_empty() { return text.clone() }
+    let visible = ""
+    if !target.is_empty() {
+        out.target = target.clone()
+        out.body.push(text)
+    }
+    if !out.target.is_empty() && (target.is_empty() || ended) {
+        let captured = false
+        if !partial {
+            for f in out.specs {
+                if f.name != out.target { continue }
+                if (try call_args(f,out.body)) is .Ok { value: args } {
+                    let id = "call_$request${out.calls.len()}"
+                    out.calls.push(Invocation { id: move id, name: out.target.clone(), arguments: move args })
+                    captured = true
+                }
+                break
+            }
+        }
+        if !captured { visible.push(out.body) }
+        out.body = ""
+        out.target = ""
+    }
+    if target.is_empty() { visible.push(text) }
+    out.visible.push(visible)
+    move visible
+}
+
+priv fn call_json(call: Invocation, index: u64, stream: bool) -> str {
+    let extra = if stream { "\"index\":$index," } else { "" }
+    let name = std.json.encode(call.name)
+    let args = std.json.encode(call.arguments)
+    "{${extra}\"id\":${std.json.encode(call.id)},\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$args}}"
+}
+
+priv fn call_list(calls: Vec<Invocation>) -> str {
+    let out = "["
+    for i in 0..calls.len() {
+        if i > 0 { out.push(",") }
+        out.push(call_json(calls[i],i,false))
+    }
+    out.push("]")
+    move out
+}

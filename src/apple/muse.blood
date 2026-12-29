@@ -1,0 +1,241 @@
+namespace grad
+
+// Intermediate trace bindings live for the duration of a submission.
+// A separately bound output may persist across submissions.
+priv struct MusePass {
+    input: Binding, raw_q: Binding, raw_k: Binding, q: Binding, k: Binding, v: Binding,
+    gate: Binding, context: Binding, gated: Binding, attention: Binding, mid: Binding,
+    pre: Binding, left: Binding, right: Binding, product: Binding, mlp: Binding, result: Binding,
+}
+
+priv fn muse_eligible(s: Shape) -> bool {
+    s.family == "muse" && s.hd == 128 && s.rotary == 128
+}
+
+// Count each residual, projection, normalized head and dropout activation.
+// Keep alignment and slab rollover space in reserve. Larger activation
+// sets use the split projection path, with the same per-layer checkpoint.
+priv fn muse_working_set(w: Weights, s: Shape, layer: u64, n: u64, prior: u64) -> u64 {
+    let q = s.heads*s.hd
+    let k = s.kv*s.hd
+    let d = s.hidden
+    let h = s.inter
+    let floats = n*(9*d+5*q+3*k+3*h+132)+4*d
+    if prior > 0 { floats += 2*(2*prior+n)*k }
+    if w.tuning.enabled && !w.tuning.params.is_empty() && layer >= w.tuning.first {
+        let rank = w.tuning.params[0].rank
+        if rank == 0 { return 32*ARENA_BYTES }
+        let inputs = 6*d+q+h
+        let outputs = 2*q+2*k+2*d+2*h
+        floats += (inputs+outputs)*rank+n*(8*rank+outputs*2)
+        if w.tuning.training { floats += n*2*inputs }
+    }
+    4*floats+65536
+}
+
+priv fn muse_angles(s: Shape, pos: u64, n: u64, parallel: bool = false) -> Vec<f32> {
+    let a = zeros(n*128)
+    for j in 0..64u64 {
+        let frequency = s.theta.pow(-2.0*j.to_f32()/128.0)
+        for t in 0..n {
+            let angle = (if parallel { pos } else { pos+t }).to_f32()*frequency
+            a[128*t+j] = angle.cos()
+            a[128*t+64+j] = angle.sin()
+        }
+    }
+    move a
+}
+
+priv fn encode_centered(mut b: MetalBatch, w: Weights, name: str, x: Binding, d: u64, eps: f32, add: Option<Binding>,
+                        destination: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let n = x.bytes/(4*d)
+    if n*d*4 != x.bytes || n*d > 0xffffffffu64 { fail bad("Invalid Muse normalization width") }
+    let scales = metal_vector(mut b,w,name,d)?
+    let sums = dispatch_fields(mut b,b.m.squares,[x],[d.to_u32()],1,n,1,2)?
+    let base = add ?? x
+    if base.bytes != x.bytes { fail bad("Invalid Muse residual width") }
+    let dims: [u32;3] = [d.to_u32(),eps.to_bits(),if add is .Some(_) { 1 } else { 0 }]
+    let value = dispatch_fields(mut b,b.m.centered,[x,scales,sums,base],dims,n*d,1,1,5,false,destination)?
+    b.retire(sums)
+    value
+}
+
+priv fn encode_previous(mut b: MetalBatch, history: [f32], tail: Binding) -> Binding needs { Apple } fails { Problem } {
+    if history.len == 0 { return tail }
+    let count = history.len+tail.bytes/4
+    if count > 0xffffffffu64 { fail bad("Metal cache too large") }
+    let x = b.upload(history)?
+    dispatch_fields(mut b,b.m.append_kv,[x,tail],[history.len.to_u32()],count,1,1,3,false)?
+}
+
+priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
+                    x: Binding, angles: Binding, state: LayerState, offset: u64 = 0, group: Option<KVStep> = .None,
+                    destination: Option<Binding> = .None)
+    -> MusePass needs { Apple } fails { Problem } {
+    b.replay = layer >= w.tuning.first
+    if b.factors.is_empty() && w.tuning.enabled && layer >= w.tuning.first && !w.tuning.resident.is_empty() {
+        b.factors = w.tuning.resident.clone()
+    }
+    let d = s.hidden
+    let n = x.bytes/(d*4)
+    let qd = s.heads*s.hd
+    let kd = s.kv*s.hd
+    let prior = state.keys.len()/kd
+    if !muse_eligible(s) || n == 0 || state.keys.len() != state.values.len() || prior*kd != state.keys.len() ||
+       angles.bytes != n*128*4 || (prior+n)*kd > 0xffffffffu64 { fail bad("Invalid Metal Muse layer dimensions") }
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let rope: u32 = if sliding { 1 } else { 0 }
+    let window = if sliding { s.window } else { 0u64 }
+    let p = "layers.$layer"
+    let a = "$p.self_attn"
+    let input = encode_centered(mut b,w,"$p.input_layernorm.weight",x,d,s.eps,.None)?
+    let raw_q = encode_projection(mut b,w,"$a.q_proj",input,d,qd,offset)?
+    let raw_k = encode_projection(mut b,w,"$a.k_proj",input,d,kd,offset)?
+    let v = encode_projection(mut b,w,"$a.v_proj",input,d,kd,offset)?
+    let gate = encode_projection(mut b,w,"$a.gate_proj",input,d,qd,offset)?
+    let q = dispatch_fields(mut b,b.m.head_norm,[raw_q,angles],[s.heads.to_u32(),s.eps.to_bits(),rope],s.heads,n,128,3)?
+    let k = dispatch_fields(mut b,b.m.head_norm,[raw_k,angles],[s.kv.to_u32(),s.eps.to_bits(),rope],s.kv,n,128,3)?
+    let scale = s.qscale/s.hd.to_f32().sqrt()
+    let context = if group is .Some(kv) {
+        group_context(mut b,s,q,k,v,kv,window,n,scale)?
+    } else {
+        let keys = encode_previous(mut b,state.keys,k)?
+        let values = encode_previous(mut b,state.values,v)?
+        let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),(prior+n).to_u32(),n.to_u32()]
+        dispatch_fields(mut b,b.m.attend,[q,keys,values],dims,s.heads,n,128,4)?
+    }
+    let gated = dispatch_fields(mut b,b.m.gate,[context,gate],[],qd*n,1,1,2,false)?
+    let attention = encode_projection(mut b,w,"$a.o_proj",gated,qd,d,offset)?
+    let mid = encode_centered(mut b,w,"$p.post_attention_layernorm.weight",attention,d,s.post_eps,.Some(x))?
+    let pre = encode_centered(mut b,w,"$p.pre_feedforward_layernorm.weight",mid,d,s.eps,.None)?
+    let left = encode_projection(mut b,w,"$p.mlp.gate_proj",pre,d,s.inter,offset)?
+    let right = encode_projection(mut b,w,"$p.mlp.up_proj",pre,d,s.inter,offset)?
+    let product = dispatch_fields(mut b,b.m.swiglu,[left,right],[],n*s.inter,1,1,2,false)?
+    let mlp = encode_projection(mut b,w,"$p.mlp.down_proj",product,s.inter,d,offset)?
+    let result = encode_centered(mut b,w,"$p.post_feedforward_layernorm.weight",mlp,d,s.post_eps,.Some(mid),destination)?
+    MusePass { input,raw_q,raw_k,q,k,v,gate,context,gated,attention,mid,pre,left,right,product,mlp,result }
+}
+
+priv fn trace_slice(b: MetalBatch, from: Binding, mut values: Vec<f32>, n: u64, step: u64, at: u64)
+    needs { Apple } fails { Problem } {
+    let width = from.bytes/(4*step)
+    if at == 0 { values = zeros(n*width) }
+    b.download(from,mut values.slice_mut(at*width,(at+step)*width))?
+}
+
+priv fn read_muse_trace(b: MetalBatch, t: MusePass, mut trace: DenseTrace, n: u64, step: u64, at: u64)
+    needs { Apple } fails { Problem } {
+    trace.attention.full.record = true
+    trace_slice(b,t.input,mut trace.input,n,step,at)?
+    trace_slice(b,t.raw_q,mut trace.attention.full.raw_q,n,step,at)?
+    trace_slice(b,t.raw_k,mut trace.attention.full.raw_k,n,step,at)?
+    trace_slice(b,t.q,mut trace.attention.full.q,n,step,at)?
+    trace_slice(b,t.k,mut trace.attention.full.k,n,step,at)?
+    trace_slice(b,t.v,mut trace.attention.full.v,n,step,at)?
+    trace_slice(b,t.gate,mut trace.attention.full.gate,n,step,at)?
+    trace_slice(b,t.context,mut trace.attention.full.context,n,step,at)?
+    trace_slice(b,t.gated,mut trace.attention.full.output,n,step,at)?
+    trace_slice(b,t.attention,mut trace.pre_post,n,step,at)?
+    trace_slice(b,t.mid,mut trace.mid,n,step,at)?
+    trace_slice(b,t.pre,mut trace.v,n,step,at)?
+    trace_slice(b,t.left,mut trace.gate,n,step,at)?
+    trace_slice(b,t.right,mut trace.up,n,step,at)?
+    trace_slice(b,t.product,mut trace.product,n,step,at)?
+    trace_slice(b,t.mlp,mut trace.pre_out,n,step,at)?
+}
+
+priv fn append_muse(b: MetalBatch, s: Shape, layer: u64, pass: MusePass, mut state: LayerState)
+    needs { Apple } fails { Problem } {
+    state.keys.append_copy(read_result(b,pass.k)?)
+    state.values.append_copy(read_result(b,pass.v)?)
+    let window = if s.kinds[layer] == "sliding_attention" { s.window } else { 0u64 }
+    trim_kv(mut state,window,s.kv*s.hd)
+}
+
+// Use a tile-aligned split for long contexts. Reserve space for the
+// longest possible preceding K/V history before selecting the tile size.
+priv fn muse_tile(w: Weights, s: Shape, layer: u64, n: u64, prior: u64) -> u64 {
+    let budget = activation_budget(w)
+    let widest = std.num.max(s.inter,std.num.max(s.hidden,s.heads*s.hd))
+    let max_rows = ARENA_BYTES/(4*widest)/32*32
+    if n <= max_rows && muse_working_set(w,s,layer,n,prior) <= budget { return n }
+    let base = muse_working_set(w,s,layer,0,prior+n)
+    if base >= budget { return 0 }
+    let stride = muse_working_set(w,s,layer,1,prior+n)-base
+    std.num.min(std.num.min(n,max_rows),((budget-base)/stride)/32*32)
+}
+
+priv fn metal_muse(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool,
+                   mut state: LayerState, mut trace: DenseTrace, tile: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    if trace.record && !state.keys.is_empty() { fail bad("Checkpoint replay requires an empty history") }
+    if tile == 0 { fail bad("Invalid Muse tile size") }
+    let d = s.hidden
+    let n = x.len/d
+    let out = zeros(x.len)
+    let at: u64 = 0
+    while at < n {
+        let step = std.num.min(tile,n-at)
+        let end = at+step
+        let b = begin_metal(m)?
+        defer b.close()
+        let inputs = b.upload(x[at*d..end*d])?
+        let angles = b.upload(muse_angles(s,pos+at,step))?
+        let pass = encode_muse(mut b,w,s,layer,inputs,angles,state,at)?
+        b.finish()?
+        if keep || end < n { append_muse(b,s,layer,pass,mut state)? }
+        if trace.record { read_muse_trace(b,pass,mut trace,n,step,at)? }
+        b.download(pass.result,mut out.slice_mut(at*d,end*d))?
+        at = end
+    }
+    if !keep { state = LayerState {} }
+    move out
+}
+
+// Consecutive layers of prefill or decode share the encoder. Reserve room
+// for the next block before encoding it and never reset a live binding.
+// During training this path may run just the frozen prefix, below the first
+// layer whose input must be checkpointed.
+priv fn muse_chain(m: Metal, w: Weights, s: Shape, move x: Vec<f32>, mut h: History, end: u64)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let n = x.len()/s.hidden
+    let angles = muse_angles(s,h.pos,n)
+    let kd = s.kv*s.hd
+    let layer: u64 = 0
+    while layer < end {
+        let needed = muse_working_set(w,s,layer,n,h.layers[layer].keys.len()/kd)
+        if needed > 3*ARENA_BYTES {
+            let tape = DenseTrace {}
+            x = dense_block(w,s,layer,x,h.pos,h.keep,mut h.layers[layer],mut tape)?
+            if h.capture && layer+1 == w.tuning.first { h.frozen.append_copy(x) }
+            h.finish_layer(layer)
+            layer += 1
+            continue
+        }
+        let b = begin_metal(m)?
+        defer b.close()
+        let current = b.upload(x)?
+        let rotation = b.upload(angles)?
+        let pending: Vec<MusePass> = []
+        let checkpoint: Option<Binding> = .None
+        let first = layer
+        while layer < end {
+            let prior = h.layers[layer].keys.len()/kd
+            if layer > first && (b.cursor+muse_working_set(w,s,layer,n,prior) > 3*ARENA_BYTES ||
+               !b.extra.is_empty() || layer-first == 16) { break }
+            let pass = encode_muse(mut b,w,s,layer,current,rotation,h.layers[layer])?
+            current = pass.result
+            if h.capture && layer+1 == w.tuning.first { checkpoint = .Some(current) }
+            if h.keep { pending.push(move pass) }
+            layer += 1
+        }
+        b.finish()?
+        for j in 0..pending.len() { append_muse(b,s,first+j,pending[j],mut h.layers[first+j])? }
+        if checkpoint is .Some(view) {
+            b.download(view,mut x.slice_mut(0,x.len()))?
+            h.frozen.append_copy(x)
+        }
+        b.download(current,mut x.slice_mut(0,x.len()))?
+    }
+    move x
+}

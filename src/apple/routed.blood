@@ -1,0 +1,217 @@
+namespace grad
+
+// Route once on the CPU. Upload the compact selection table and one
+// activation per token. Gate/up, SwiGLU, down, scatter and their
+// adjoints all use the same expert-major order in one compute encoder.
+priv struct RouteTable {
+    starts: Vec<u64>, tokens: u64, top: u64, table: Binding, order: Binding, bounds: Binding,
+}
+
+priv fn route_table(mut b: MetalBatch, banks: Vec<Bank>, n: u64, top: u64)
+    -> RouteTable needs { Apple } fails { Problem } {
+    if n == 0 || top == 0 || n*top > 0xffffffffu64 { fail bad("Invalid Metal routing dimensions") }
+    let table = std.bytes.Bytes.new()
+    let positions = Vec.filled<u64>(n*top,0)
+    let counts = Vec.filled<u64>(n,0)
+    let starts: Vec<u64> = []
+    let row: u64 = 0
+    for i in 0..banks.len() {
+        let bank = banks[i]
+        if bank.tokens.len() != bank.weights.len() { fail bad("Invalid mixture weights") }
+        starts.push(row)
+        for j in 0..bank.tokens.len() {
+            let t = bank.tokens[j]
+            if t >= n || counts[t] == top { fail bad("Invalid routed expert selection") }
+            positions[t*top+counts[t]] = row
+            counts[t] += 1
+            table.push_u32_le(t.to_u32())
+            table.push_u32_le(j.to_u32())
+            table.push_u32_le(i.to_u32())
+            table.push_u32_le(bank.weights[j].to_bits())
+            row += 1
+        }
+    }
+    starts.push(row)
+    if row != n*top { fail bad("Incomplete routed expert selection") }
+    let order = std.bytes.Bytes.new()
+    for i in positions { order.push_u32_le(i.to_u32()) }
+    let bounds = std.bytes.Bytes.new()
+    for i in starts { bounds.push_u32_le(i.to_u32()) }
+    RouteTable { starts: move starts,tokens: n,top,table: b.raw(table)?,order: b.raw(order)?,bounds: b.raw(bounds)? }
+}
+
+priv fn can_route(w: Weights, s: Shape, n: u64, backward: bool) -> bool {
+    if s.family == "qwen4" {
+        if !w.pack.is_empty() || s.top == 0 || s.inter == 0 || 2*s.inter > s.hidden ||
+            s.shared == 0 || s.shared > s.hidden { return false }
+        // Keep the existing sparse projection order for short decodes.
+        // On wide banks all selected rows fit one sparse Metal group in
+        // this range, so no loop over multiple host groups is needed.
+        if s.experts > EXPERT_BATCH && n*s.top <= EXPERT_BATCH { return false }
+    } else if (w.pack.is_empty() && s.family != "inkling") || s.hidden != 2304 ||
+        s.inter != 1152 || s.experts != 128 || s.top != 8 { return false }
+    if w.tuning.enabled && !w.tuning.params.is_empty() && w.tuning.params[0].rank == 0 { return false }
+    let bytes = n*s.top*s.hidden*4
+    bytes > 0 && bytes <= ARENA_BYTES && bytes*(if backward { 18u64 } else { 9u64 })+16777216 <= activation_budget(w)
+}
+
+priv fn route_gather(mut b: MetalBatch, r: RouteTable, v: Binding, weighted: bool) -> Binding needs { Apple } fails { Problem } {
+    let count = v.bytes/4
+    if count%r.tokens != 0 { fail bad("Invalid routed input") }
+    let dims: [u32;2] = [(count/r.tokens).to_u32(),if weighted { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.gather,[v,r.table],dims,count*r.top,1,1,3,false)?
+}
+
+priv fn route_scatter(mut b: MetalBatch, r: RouteTable, v: Binding, weighted: bool, base: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    let count = v.bytes/(4*r.top)
+    if count%r.tokens != 0 || count*r.top*4 != v.bytes { fail bad("Invalid routed output") }
+    if base is .Some(x) && x.bytes != count*4 { fail bad("Invalid initial expert output") }
+    let dims: [u32;4] = [(count/r.tokens).to_u32(),r.top.to_u32(),if weighted { 1 } else { 0 },if base is .Some(_) { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.scatter,[v,r.table,r.order,base ?? v],dims,count,1,1,5,false)?
+}
+
+priv fn route_mask(mut b: MetalBatch, r: RouteTable, w: Weights, index: u64, x: Binding)
+    -> Binding needs { Apple } fails { Problem } {
+    let l = w.tuning.params[index]
+    if x.bytes != r.tokens*r.top*l.input*4 { fail bad("Invalid routed adapter input") }
+    let keys = std.bytes.Bytes.new()
+    for i in 0..r.starts.len()-1 { keys.push_u64_le(mask_seed(w.tuning,index,i)) }
+    let seeds = b.raw(keys)?
+    let gain: f32 = 1.0/(1.0-l.dropout)
+    let dims: [u32;3] = [l.input.to_u32(),l.dropout.to_bits(),gain.to_bits()]
+    dispatch_fields(mut b,b.m.route_dropout,[x,r.table,seeds],dims,x.bytes/4,1,1,4,false)?
+}
+
+priv fn route_delta(mut b: MetalBatch, r: RouteTable, w: Weights, name: str, x: Binding, width: u64, original: Option<Binding> = .None)
+    -> Option<Correction> needs { Apple } fails { Problem } {
+    if !w.tuning.enabled { return .None }
+    let i = w.tuning.index.get(name) ?? return .None
+    let l = w.tuning.params[i]
+    if x.bytes != r.tokens*r.top*l.input*4 || l.output != width { fail bad("Routed LoRA shape mismatch for $name") }
+    let drop = w.tuning.training && l.dropout > 0.0
+    // Each selected expert sees the same token before the first
+    // projection. Reuse its adapter whenever there is no per-expert
+    // dropout. The down projection always has distinct inputs.
+    if !drop && original is .Some(tokens) {
+        if tokens.bytes*r.top != x.bytes { fail bad("Invalid adapter token count") }
+        let delta = encode_delta(mut b,l,tokens,i)?
+        return .Some(Correction { result: delta,scale: l.gain() })
+    }
+    let input = if drop { route_mask(mut b,r,w,i,x)? } else { x }
+    let result = encode_delta(mut b,l,input,i)?
+    if drop { b.retire(input) }
+    .Some(Correction { result,scale: l.gain() })
+}
+
+priv fn route_views(v: Binding, start: u64, end: u64, d: u64) -> Binding fails { Problem } {
+    if end <= start || end*d*4 > v.bytes { fail bad("Invalid expert range") }
+    Binding { buffer: v.buffer,offset: v.offset+start*d*4,bytes: (end-start)*d*4 }
+}
+
+// A 16-sample tile decodes weights more efficiently for short groups.
+// Only use it when the extra visits to long experts cost at most 1/3.
+priv fn compact_groups(starts: [u64]) -> bool {
+    let compact: u64 = 0
+    let regular: u64 = 0
+    for i in 1..starts.len {
+        let n = starts[i]-starts[i-1]
+        compact += (n+15)/16
+        regular += (n+31)/32
+    }
+    3*compact <= 4*regular
+}
+
+// Route before projection in the forward pass. The transpose uses the same
+// slices and performs its inverse rotation once on the concatenated result.
+priv fn routed_weights(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64, input: Binding,
+                       down: bool, backward: bool) -> Binding needs { Apple } fails { Problem } {
+    if w.pack.is_empty() { return stacked_experts(mut b,r,w,layer,input,down,backward,s.inter,s.hidden,s.family != "qwen4")? }
+    let d = if down { 1152u64 } else { 2304u64 }
+    let rotation = bind_rotation(mut b,w,layer,if down { "dn" } else { "gu" },d)?
+    let x = input
+    if !backward {
+        x = encode_rotation(mut b,rotation,input,false)?
+        if !down {
+            let all = route_gather(mut b,r,x,false)?
+            b.retire(x)
+            x = all
+        }
+    }
+    let depth = if backward { 2304u64 } else { d }
+    let rows = if backward { d } else { 2304u64 }
+    let y = b.scratch(4*rows*r.top*r.tokens)?
+    let bank = expert_bank(w,layer,down)?
+    if r.tokens >= 4 {
+        encode_bank(mut b,r,w,bank,x,y,backward,compact_groups(r.starts))?
+    } else {
+        for i in 0..r.starts.len()-1 {
+            let start = r.starts[i]
+            let end = r.starts[i+1]
+            if start == end { continue }
+            let src = route_views(x,start,end,depth)?
+            let dst = route_views(y,start,end,rows)?
+            let layout = bank_layout(w,bank,i)?
+            let _ = encode_codebook(mut b,w,layout,src,backward,.Some(dst))?
+        }
+    }
+    if !backward { b.retire(x); return y }
+    let grad = encode_rotation(mut b,rotation,y,true)?
+    b.retire(y)
+    grad
+}
+
+priv fn expert_activation(s: Shape) -> [u32;2] {
+    [s.inter.to_u32(),if s.family == "qwen4" { 0 } else { 1 }]
+}
+
+priv struct RoutedTrace { x: Binding, both: Binding, mid: Binding, y: Binding }
+
+priv fn routed_forward(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64, input: Binding)
+    -> RoutedTrace needs { Apple } fails { Problem } {
+    let p = "layers.$layer.mlp.switch_mlp"
+    let x = if w.pack.is_empty() { route_gather(mut b,r,input,false)? } else { input }
+    let both = routed_weights(mut b,r,w,s,layer,x,false,false)?
+    if w.tuning.enabled && (w.tuning.index.contains("$p.gate_proj") || w.tuning.index.contains("$p.up_proj")) {
+        if !w.pack.is_empty() { x = route_gather(mut b,r,input,false)? }
+        let left = route_delta(mut b,r,w,"$p.gate_proj",x,s.inter,.Some(input))?
+        let right = route_delta(mut b,r,w,"$p.up_proj",x,s.inter,.Some(input))?
+        let a = left ?? Correction { result: both,scale: 0.0 }
+        let c = right ?? Correction { result: both,scale: 0.0 }
+        let count = 4*r.tokens*s.inter
+        let dims: [u32;5] = [s.inter.to_u32(),a.scale.to_bits(),c.scale.to_bits(),
+            if a.result.bytes == count { 1 } else { 0 },if c.result.bytes == count { 1 } else { 0 }]
+        let z = dispatch_fields(mut b,b.m.gate_up,[both,a.result,c.result,r.table],dims,both.bytes/4,1,1,5,false)?
+        if left is .Some(_) { b.retire(a.result) }
+        if right is .Some(_) { b.retire(c.result) }
+        b.retire(both)
+        both = z
+    }
+    let mid = dispatch_fields(mut b,b.m.expert_product,[both],expert_activation(s),both.bytes/8,1,1,2,false)?
+    let y = routed_weights(mut b,r,w,s,layer,mid,true,false)?
+    if route_delta(mut b,r,w,"$p.down_proj",mid,s.hidden)? is .Some(c) {
+        let result = metal_add(mut b,y,c.result,c.scale)?
+        b.retire(c.result)
+        b.retire(y)
+        y = result
+    }
+    RoutedTrace { x,both,mid,y }
+}
+
+priv fn metal_routed(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], banks: Vec<Bank>)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    b.replay = layer >= w.tuning.first && w.tuning.enabled && !w.tuning.params.is_empty()
+    let r = route_table(mut b,banks,x.len/s.hidden,s.top)?
+    let input = b.upload(x)?
+    let base: Option<Binding> = .None
+    if s.family == "qwen4" {
+        let v = shared_pass(mut b,w,s,layer,input)?
+        base = .Some(shared_gate(mut b,v.raw,v.gate,s.hidden)?)
+        for temp in [v.raw,v.gate,v.left,v.right,v.mid] { b.retire(temp) }
+    }
+    let t = routed_forward(mut b,r,w,s,layer,input)?
+    let y = route_scatter(mut b,r,t.y,true,base)?
+    b.finish()?
+    read_result(b,y)?
+}

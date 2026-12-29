@@ -1,0 +1,139 @@
+namespace metal
+
+// One lane computes four output channels. A complete SIMD group produces
+// 128 consecutive values. simd_dot can share the dot product across that
+// group. Inputs and offsets must be uniform at the call site.
+priv fn dot_preamble(checked: bool) -> str {
+    let code = "inline float cooperative_dot(device const float *x, device const float *y, uint a, uint b, uint n, uint lane"
+    if checked {
+        code.push(r#", uint nx, uint ny, thread bool &fault, thread uint &fuel) {
+    if (simd_sum(1u) != 32 || !simd_all(a == simd_broadcast_first(a) && b == simd_broadcast_first(b) && n == simd_broadcast_first(n))) {
+        fault = true;
+        return 0.0f;
+    }
+    if (a > nx || b > ny || n > nx-a || n > ny-b || n > fuel) {
+        fault = true;
+        return 0.0f;
+    }
+    fuel -= n;
+"#)
+    } else { code.push(") {\n") }
+    code.push(r#"    float s = 0.0f;
+    if (n == 128 || n == 256) {
+        for (uint j = 0; j < n; j += 128) {
+            uint i = j + lane;
+            float t = x[a+i] * y[b+i];
+            t = fma(x[a+i+32], y[b+i+32], t);
+            t = fma(x[a+i+64], y[b+i+64], t);
+            t = fma(x[a+i+96], y[b+i+96], t);
+            s += t;
+        }
+    } else {
+        for (uint i = lane; i < n; i += 32) s = fma(x[a+i], y[b+i], s);
+    }
+    return simd_sum(s);
+}
+"#)
+    move code
+}
+
+test "cooperative f32 products lower to 32 lanes with four channels each" {
+    let code = r#"fn simd_sample(x: [f32], y: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+        let v = simd_dot(x,y,row,sample,128,lane)
+        return [v, v*2.0, x[lane], y[lane]]
+    }"#
+    let lib = compile(code)?
+    assert lib.kernels[0].output_width == 128 && lib.kernels[0].lanes == 32
+    assert lib.msl().contains("device float4 *result")
+    assert lib.msl().contains("simd_sum(s)")
+    assert lib.msl().contains("n > nx-a")
+    assert (try compile("fn simd_bad(x: [f32], row: u32, sample: u32, lane: u32) -> f32 { 0.0 }")).is_err()
+    assert (try compile("fn simd_bad(x: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] { [1.0,0.0,0.0] }")).is_err()
+    assert (try compile("fn map_bad(x: [f32], index: u32) -> f32 { simd_dot(x,x,0,0,8,index) }")).is_err()
+}
+
+// Return the *relative* index of the first largest element. The two
+// reductions give every lane the same answer, including tied maxima.
+priv fn argmax_preamble(checked: bool) -> str {
+    let code = "inline uint cooperative_argmax(device const float *x, uint a, uint n, uint lane"
+    if checked {
+        code.push(r#", uint nx, thread bool &fault, thread uint &fuel) {
+    if (simd_sum(1u) != 32 || !simd_all(a == simd_broadcast_first(a) && n == simd_broadcast_first(n))) {
+        fault = true;
+        return 0u;
+    }
+    if (n == 0 || a > nx || n > nx-a || n > fuel) {
+        fault = true;
+        return 0u;
+    }
+    fuel -= n;
+"#)
+    } else { code.push(") {\n") }
+    code.push(r#"    float peak = -INFINITY;
+    uint index = 0xffffffffu;
+    for (uint j = lane; j < n; j += 32) {
+        float v = x[a + j];
+        if (v > peak || index == 0xffffffffu) {
+            peak = v;
+            index = j;
+        }
+    }
+    float high = simd_max(peak);
+    uint best = simd_min(peak == high ? index : 0xffffffffu);
+    return best < n ? best : 0u;
+}
+"#)
+    move code
+}
+
+test "cooperative argmax returns relative indices and checks the full reduction interval" {
+    let src = r#"fn reduce_pick(x: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+        let best = simd_argmax(x, row, 17, lane)
+        if lane == 0 { return as_float(best) }
+        0.0
+    }"#
+    let lib = compile(src)?
+    assert lib.msl().contains("uint cooperative_argmax")
+    assert lib.msl().contains("n == 0 || a > nx || n > nx-a")
+    assert lib.msl().contains("simd_min(peak == high")
+    assert (try compile("fn map_bad(x: [f32], index: u32) -> f32 { as_float(simd_argmax(x,0,8,index)) }")).is_err()
+    assert (try compile("fn reduce_bad(x: [u32], row: u32, sample: u32, lane: u32) -> f32 { as_float(simd_argmax(x,0,1,lane)) }")).is_err()
+    assert (try compile("fn reduce_bad(x: [f32], row: u32, sample: u32, lane: u32) -> f32 { as_float(simd_argmax(x,0,1,row)) }")).is_err()
+}
+
+// Seven butterfly stages give an unnormalized Walsh-Hadamard transform
+// of one 128-element block. The first two stay within each float4, then
+// the five remaining stages exchange one vector per SIMD lane.
+priv fn hadamard_preamble(checked: bool) -> str {
+    let code = "inline float4 cooperative_hadamard(device const float *x, uint base, uint lane"
+    if checked {
+        code.push(r#", uint n, thread bool &fault, thread uint &fuel) {
+    if (simd_sum(1u) != 32 || !simd_all(base == simd_broadcast_first(base)) ||
+        base > n || 128u > n-base || fuel < 128u) {
+        fault = true;
+        return float4(0.0f);
+    }
+    fuel -= 128u;
+"#)
+    } else { code.push(") {\n") }
+    code.push(r#"    uint i = base + lane * 4;
+    float a = x[i] + x[i+1], b = x[i] - x[i+1];
+    float c = x[i+2] + x[i+3], d = x[i+2] - x[i+3];
+    float4 h = float4(a+c, b+d, a-c, b-d);
+    for (ushort bit = 1; bit < 32; bit *= 2) {
+        float4 other = simd_shuffle_xor(h, bit);
+        h = (lane & bit) == 0 ? h + other : other - h;
+    }
+    return h;
+}
+"#)
+    move code
+}
+
+test "cooperative Walsh-Hadamard lowering validates the complete butterfly block and lane" {
+    let lib = compile("fn simd_block(x: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] { simd_hadamard(x,row*128,lane) }")?
+    assert lib.kernels[0].output_width == 128
+    assert lib.msl().contains("simd_shuffle_xor(h, bit)") && lib.msl().contains("128u > n-base")
+    assert (try compile("fn simd_bad(x: [u8], row: u32, sample: u32, lane: u32) -> [f32;4] { simd_hadamard(x,row,lane) }")).is_err()
+    assert (try compile("fn simd_bad(x: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] { simd_hadamard(x,0,row) }")).is_err()
+}

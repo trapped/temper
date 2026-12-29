@@ -1,0 +1,241 @@
+namespace grad
+
+test "Muse rollouts pin one adapter per version across groups, replay and frozen reference scoring" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let c = Config { recipe: "grpo", rank: 4, num_layers: 2, alpha: 16.0 }
+        w.tuning = build_tuning(s,c)?
+        let rng = Generator { state: 287 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let bytes = factor_size(w.tuning)
+        let direct = updates(w.tuning,91)
+        let u = updates(w.tuning,91)
+        u.reference = w.tuning.clone()
+        let seq = Sequence { ids: [2,3,7,9,13,35,5,8],mask: [false,false,false,false,false,true,true,true] }
+        let a = Prefix {}
+        let b = Prefix {}
+        let expected = decoder_objective(w,s,seq,mut a,mut direct,1.0)?
+        let h = History.create(s,true)
+        let prompt = decoder_logits(w,s,[2,3,7,9,13],mut h)?
+        let unbound = group_storage(m,s,h,4,4)?
+        defer Apple.drop_obj(unbound.buffer)
+        let baseline = group_logits(m,w,s,unbound,0,[21,5,18,3])?
+        let second = group_logits(m,w,s,unbound,1,[1,7,24,16])?
+        let old = load_stats(m)
+        assert old[11] == 4*bytes && old[12] == bytes
+        clear_stats(w.backend)
+        pin_factors(w.backend,s,mut w.tuning)?
+        pin_factors(w.backend,s,mut w.tuning)?
+        assert w.tuning.resident.len() == 2*w.tuning.params.len()
+        let live = w.tuning.resident[0].buffer
+        let replay = History.create(s,true)
+        assert prompt == decoder_logits(w,s,[2,3,7,9,13],mut replay)?
+        let pinned = group_storage(m,s,replay,4,4)?
+        defer Apple.drop_obj(pinned.buffer)
+        assert baseline == group_logits(m,w,s,pinned,0,[21,5,18,3])?
+        assert second == group_logits(m,w,s,pinned,1,[1,7,24,16])?
+        let actual = decoder_objective(w,s,seq,mut b,mut u,1.0)?
+        assert actual.logprobs == expected.logprobs
+        for i in 0..u.states.len() {
+            assert u.states[i].a.grad == direct.states[i].a.grad
+            assert u.states[i].b.grad == direct.states[i].b.grad
+        }
+        let bound = load_stats(m)
+        assert bound[11] == bytes && bound[12] == bytes
+        assert old[4]-bound[4] == 3*bytes && old[5] == bound[5]
+        let _ = update_tuning(mut w.tuning,mut u,0.001,1.0,0.0,1.0)?
+        assert w.tuning.resident.is_empty()
+        pin_factors(w.backend,s,mut w.tuning)?
+        assert w.tuning.resident[0].buffer == live
+        let newer = decoder_objective(w,s,seq,mut b,mut u,0.0)?
+        assert newer.logprobs != actual.logprobs
+        let r = Rollout { seq: seq.clone(), reward: 0.0, weight: 1.0 }
+        for _ in 0..2u64 {
+            assert reference_logprobs(mut w,s,c.policy,mut u,mut r)? == expected.logprobs
+            assert decoder_objective(w,s,seq,mut b,mut u,0.0)?.logprobs == newer.logprobs
+        }
+        assert u.reference.resident[0].buffer != live
+        assert load_stats(m)[11] == 3*bytes
+        w.tuning.resident = []
+        assert decoder_objective(w,s,seq,mut b,mut u,0.0)?.logprobs == newer.logprobs
+        assert load_stats(m)[11] == 4*bytes
+    }
+}
+
+test "the Metal accumulator reads one gradient per factor in answer order and resets between updates" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let c = Config { recipe: "grpo", rank: 4, num_layers: 2, alpha: 13.7 }
+        w.tuning = build_tuning(s,c)?
+        let rng = Generator { state: 287 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let bytes = factor_size(w.tuning)
+        let direct = updates(w.tuning,91)
+        let u = updates(w.tuning,91)
+        for round in 0..3u64 {
+            pin_factors(w.backend,s,mut w.tuning)?
+            let count = if round == 2 { 1u64 } else { 4-round }
+            let work: Vec<Sequence> = []
+            for i in 0..count {
+                let seq = Sequence {}
+                for j in 0..10+i { seq.ids.push(3+j+i+round); seq.mask.push(j >= 4) }
+                work.push(move seq)
+            }
+            clear_stats(w.backend)
+            for i in 0..count {
+                let prefix = Prefix {}
+                let _ = decoder_objective(w,s,work[i],mut prefix,mut direct,if i%2 == 0 { 0.26 } else { -0.31 })?
+            }
+            let before = load_stats(m)
+            assert before[12] == count*bytes
+            clear_stats(w.backend)
+            begin_gradient_sums(w,s,mut u)?
+            assert u.sums.active.len() == 2*w.tuning.params.len()
+            for i in 0..count {
+                let prefix = Prefix {}
+                let _ = decoder_objective(w,s,work[i],mut prefix,mut u,if i%2 == 0 { 0.26 } else { -0.31 })?
+                assert load_stats(m)[12] == 0
+            }
+            assert (try update_tuning(mut w.tuning,mut u,0.001,1.0,0.0,1.0)).is_err()
+            finish_gradient_sums(w,mut u)?
+            let after = load_stats(m)
+            assert u.sums.active.is_empty() && after[12] == bytes && after[7] == 0
+            assert before[5]-after[5] == (count-1)*bytes
+            assert before[0]-after[0] == count*(s.layers-w.tuning.first-1)
+            for i in 0..u.states.len() {
+                assert u.states[i].a.grad == direct.states[i].a.grad
+                assert u.states[i].b.grad == direct.states[i].b.grad
+            }
+            let reference = w.tuning.clone()
+            let a = update_tuning(mut reference,mut direct,0.001,count.to_f32(),0.01,1.0)?
+            let b = update_tuning(mut w.tuning,mut u,0.001,count.to_f32(),0.01,1.0)?
+            assert a == b && digest(tuning_state(reference,direct).view_of()) == digest(tuning_state(w.tuning,u).view_of())
+        }
+        begin_gradient_sums(w,s,mut u)?
+        let prior = load_stats(m)
+        finish_gradient_sums(w,mut u)?
+        assert load_stats(m)[12] == prior[12]
+    }
+}
+
+test "partial Metal microbatches flush before checkpoint and preserve the resumed AdamW update" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let c = Config { rank: 4, num_layers: 2, alpha: 9.0, dropout: 0.125, accumulation: 4 }
+        w.tuning = build_tuning(s,c)?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        w.tuning.training = true
+        let full = updates(w.tuning,c.seed)
+        let interrupted = updates(w.tuning,c.seed)
+        let seq = Sequence { ids: [1,3,7,9,15,34,8],mask: [false,false,true,true,true,true,true] }
+        let prefix = Prefix {}
+        pin_factors(w.backend,s,mut w.tuning)?
+        begin_gradient_sums(w,s,mut full)?
+        for _ in 0..4u64 {
+            w.tuning.seed = full.rng.next()
+            let _ = decoder_objective(w,s,seq,mut prefix,mut full,0.2)?
+        }
+        finish_gradient_sums(w,mut full)?
+        begin_gradient_sums(w,s,mut interrupted)?
+        for _ in 0..2u64 {
+            w.tuning.seed = interrupted.rng.next()
+            let _ = decoder_objective(w,s,seq,mut prefix,mut interrupted,0.2)?
+            interrupted.pending += 1
+        }
+        finish_gradient_sums(w,mut interrupted)?
+        let saved = Weights.empty()
+        defer saved.close()
+        saved.add(std.ReadMap.from_bytes(tuning_state(w.tuning,interrupted)))?
+        let cp = Checkpoint { step: 0, pending: 2, tokens: 10, rng: interrupted.rng.state, loss: 0.1, eval_loss: -1.0,
+                              sha256: "", size: 0, elapsed_ms: 0 }
+        let resumed = updates(w.tuning,c.seed)
+        restore_tuning(mut w.tuning,saved)?
+        assert w.tuning.resident.is_empty()
+        restore_updates(mut resumed,w.tuning,saved,cp)?
+        pin_factors(w.backend,s,mut w.tuning)?
+        begin_gradient_sums(w,s,mut resumed)?
+        assert resumed.sums.active.is_empty() && resumed.pending == 2
+        for _ in resumed.pending..4u64 {
+            w.tuning.seed = resumed.rng.next()
+            let _ = decoder_objective(w,s,seq,mut prefix,mut resumed,0.2)?
+        }
+        resumed.pending = 0
+        let ref = w.tuning.clone()
+        let x = update_tuning(mut ref,mut full,0.001,4.0,0.01,1.0)?
+        let y = update_tuning(mut w.tuning,mut resumed,0.001,4.0,0.01,1.0)?
+        assert x == y && full.rng.state == resumed.rng.state
+        assert digest(tuning_state(ref,full).view_of()) == digest(tuning_state(w.tuning,resumed).view_of())
+    }
+}
+
+test "one command replays six Muse layers with dropout and disjoint gradient sums" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        s.layers = 7
+        s.kinds = ["sliding_attention","full_attention","sliding_attention","full_attention",
+                   "sliding_attention","sliding_attention","full_attention"]
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        w.tuning = build_tuning(s,Config { rank: 7, num_layers: 6, alpha: 9.0, dropout: 0.125 })?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        w.tuning.training = true
+        pin_factors(w.backend,s,mut w.tuning)?
+        let expected = updates(w.tuning,91)
+        let accumulated = updates(w.tuning,91)
+        begin_gradient_sums(w,s,mut accumulated)?
+        let prefix = Prefix {}
+        let tape = Checkpoints { record: true }
+        for n in [67u64,13u64,127u64] {
+            let ids: Vec<u64> = []
+            for i in 0..n { ids.push(3+i) }
+            w.tuning.seed = rng.next()
+            let dy = rng.init(n*s.hidden,0.07)
+            prefix = Prefix {}
+            let store = reserve_tape(w,s,n,true)? ?? fail bad("Expected a Metal tape")
+            let _ = resident_forward(store,w,s,ids,mut prefix,mut tape)?
+            clear_stats(w.backend)
+            resident_reverse(store,w,s,tape,dy,mut expected)?
+            let direct = load_stats(m)
+            assert direct[0] == 6 && direct[12] == factor_size(w.tuning)
+            // Backward reuses checkpoint planes for dX. Rebuild the same
+            // activations from the immutable prefix and dropout seed.
+            let _ = resident_forward(store,w,s,ids,mut prefix,mut tape)?
+            clear_stats(w.backend)
+            resident_reverse(store,w,s,tape,dy,mut accumulated)?
+            let grouped = load_stats(m)
+            assert grouped[0] == 1 && grouped[7] == 0 && grouped[5] == 0 && grouped[4] == direct[4]
+            assert grouped[1] == direct[1]+2*w.tuning.params.len()
+            assert grouped[3] < direct[3]+grouped[4]+1048576
+        }
+        finish_gradient_sums(w,mut accumulated)?
+        assert load_stats(m)[12] == factor_size(w.tuning)
+        for i in 0..expected.states.len() {
+            assert accumulated.states[i].a.grad == expected.states[i].a.grad
+            assert accumulated.states[i].b.grad == expected.states[i].b.grad
+        }
+    }
+}

@@ -1,0 +1,92 @@
+namespace grad
+
+// Safetensors uses a little-endian 64-bit header length followed by padded
+// JSON. Offsets in the header are relative to the first payload byte.
+pub struct TensorFile { header: str = "{", body: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn TensorFile.put(mut file: TensorFile, name: str, dims: Vec<u64>, data: [f32]) {
+    if file.header.len() > 1 { file.header.push(",") }
+    let start = file.body.len()
+    let last = start + 4*data.len
+    let shape = std.json.encode(dims)
+    file.header.push("${std.json.encode(name)}:{\"dtype\":\"F32\",\"shape\":$shape,\"data_offsets\":[$start,$last]}")
+    for v in data { file.body.push_u32_le(v.to_bits()) }
+}
+
+pub fn TensorFile.finish(move file: TensorFile) -> std.bytes.Bytes {
+    file.header.push("}")
+    while file.header.len()%8 != 0 { file.header.push(" ") }
+    let out = std.bytes.Bytes.with_capacity(8 + file.header.len() + file.body.len())
+    out.push_u64_le(file.header.len())
+    out.push_str(file.header)
+    out.push_bytes(file.body.view_of())
+    move out
+}
+
+// Run-local generator. Model initialization is deliberately independent of
+// the optimizer seed so an exported adapter always names the same base.
+pub struct Generator { state: u64 }
+
+@overflow(wrap)
+pub fn Generator.next(mut r: Generator) -> u64 {
+    r.state += 0x9e3779b97f4a7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+pub fn Generator.uniform(mut r: Generator) -> f32 { (r.next() >> 40).to_f32() / 16777216.0 }
+
+pub fn Generator.init(mut r: Generator, n: u64, limit: f32) -> Vec<f32> {
+    let a = zeros(n)
+    for i in 0..n { a[i] = (2.0*r.uniform()-1.0)*limit }
+    move a
+}
+
+priv fn random_matrix(mut f: TensorFile, mut r: Generator, name: str, rows: u64, cols: u64) {
+    let a = r.init(rows*cols,1.0/cols.to_f32().sqrt())
+    f.put("$name.weight",[rows,cols],a)
+}
+
+pub fn tiny_weights() -> Weights fails { Problem } {
+    let f = TensorFile {}
+    let r = Generator { state: 75 }
+    let s = tiny_shape()
+    let d = s.hidden
+    let ones: Vec<f32> = Vec.filled(d,1.0)
+    random_matrix(mut f,mut r,"embed_tokens",s.vocab,d)
+    for l in 0..s.layers {
+        let p = "layers.$l"
+        f.put("$p.input_layernorm.weight",[d],ones)
+        f.put("$p.post_attention_layernorm.weight",[d],ones)
+        f.put("$p.self_attn.q_norm.weight",[s.hd],ones.view_of()[0..s.hd])
+        f.put("$p.self_attn.k_norm.weight",[s.hd],ones.view_of()[0..s.hd])
+        random_matrix(mut f,mut r,"$p.self_attn.q_proj",s.heads*s.hd,d)
+        random_matrix(mut f,mut r,"$p.self_attn.k_proj",s.kv*s.hd,d)
+        random_matrix(mut f,mut r,"$p.self_attn.v_proj",s.kv*s.hd,d)
+        random_matrix(mut f,mut r,"$p.self_attn.o_proj",d,s.heads*s.hd)
+        random_matrix(mut f,mut r,"$p.mlp.gate_proj",s.inter,d)
+        random_matrix(mut f,mut r,"$p.mlp.up_proj",s.inter,d)
+        random_matrix(mut f,mut r,"$p.mlp.down_proj",d,s.inter)
+    }
+    f.put("norm.weight",[d],ones)
+    random_matrix(mut f,mut r,"lm_head",s.vocab,d)
+    let w = Weights.empty()
+    errdefer w.close()
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+test "tiny transformer is causal and depends on preceding tokens" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let first = decoder(w,s,[1,2,3])?
+        let second = decoder(w,s,[1,2,4])?
+        let third = decoder(w,s,[1,6,3])?
+        assert first.slice(0,96) == second.slice(0,96)
+        assert first.slice(96,144) != third.slice(96,144)
+    }
+}

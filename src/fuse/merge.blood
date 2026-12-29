@@ -1,0 +1,112 @@
+namespace grad
+
+// Two logical LoRA targets may share a physical projection. In a combined
+// MoE matrix the gate/up rows are either interleaved or stacked per expert.
+priv struct Patch {
+    key: str, a: u64, b: u64 = std.u64.MAX,
+    input: u64, output: u64, experts: u64 = 1,
+    combined: bool = false, interleaved: bool = false,
+}
+
+priv fn patches(w: Weights, s: Shape) -> Vec<Patch> fails { Problem } {
+    let list: Vec<Patch> = []
+    let tuning = w.tuning
+    for i in 0..tuning.targets.len() {
+        let t = tuning.targets[i]
+        let layer = std.num.parse_u64(std.text.split(t.name,".")[1]) ?? fail bad("Invalid layer in ${t.name}")
+        let p = Patch { key: "${t.name}.weight", a: i, input: t.input, output: t.output }
+        if t.name.contains(".mlp.switch_mlp.") {
+            let e = layout(w,s,layer)
+            p.experts = s.experts
+            if !e.separate {
+                if t.name.ends_with(".down_proj") { p.key = e.down.clone() }
+                else {
+                    p.a = tuning.index.get("${e.prefix}.gate_proj") ?? std.u64.MAX
+                    p.b = tuning.index.get("${e.prefix}.up_proj") ?? std.u64.MAX
+                    if p.a != std.u64.MAX && p.a != i { continue }
+                    p.combined = true
+                    p.interleaved = e.interleaved
+                    p.key = e.gu.clone()
+                }
+            }
+        } else if s.family == "inkling" && t.name.contains(".self_attn.") {
+            for key in ["q","k","v","o","og"] {
+                if ink_target_name(layer,key) == t.name { p.key = "${ink_projection_name(w,layer,key)?}.weight"; break }
+            }
+        }
+        list.push(move p)
+    }
+    move list
+}
+
+priv fn add_delta(l: Adapter, row: u64, mut out: [f32]) {
+    let d = l.input
+    if l.rank == 0 { axpy(mut out,l.b.view_of()[row*d..row*d+d],1.0); return }
+    for k in 0..l.rank {
+        axpy(mut out,l.a.view_of()[k*d..k*d+d],l.b[row*l.rank+k]*l.gain())
+    }
+}
+
+priv fn patch_row(p: Patch, row: u64, l: Tuning, mut out: [f32]) -> bool {
+    let idx = p.a
+    let j = row%p.output
+    if p.combined {
+        if p.interleaved { j = (row/2)%p.output }
+        let up = if p.interleaved { row%2 == 1 } else { (row/p.output)%2 == 1 }
+        if up { idx = p.b }
+    }
+    if idx == std.u64.MAX { return false }
+    add_delta(l.params[idx],j,mut out)
+    true
+}
+
+priv fn merge_projection(w: Weights, p: Patch, paths: Vec<str>, dest: Matrix) -> u64 needs { Apple, std.sys.Fs } fails { Problem } {
+    let m = matrix(w,p.key,p.input)?
+    let rows = p.output*p.experts*(if p.combined { 2u64 } else { 1u64 })
+    if rows != m.rows { fail bad("Cannot merge ${p.key} with ${m.rows} rows, expected $rows") }
+    if mlx_mergeable(m,p,w.tuning) { return merge_affine(w,p,m,paths,dest)? }
+    let row = zeros(p.input)
+    let start: u64 = 0
+    let changed: u64 = 0
+    while start < rows {
+        let tile = FusedTile {}
+        let n = std.num.min(rows-start,std.num.max(1u64,1048576/p.input))
+        for r in start..start+n {
+            unpack(w,m,r,mut row.slice_mut(0,p.input))
+            if patch_row(p,r,w.tuning,mut row.slice_mut(0,p.input)) {
+                encode_row(w,m,r,row,mut tile)?
+                changed += p.input
+            } else {
+                // Preserve untouched rows exactly for a gate-only or up-only adapter.
+                tile.data.push_bytes(parts(w,row_span(m.data,r,1,rows)))
+                tile.scales.push_bytes(parts(w,row_span(m.scales,r,1,rows)))
+                tile.biases.push_bytes(parts(w,row_span(m.biases,r,1,rows)))
+            }
+        }
+        write_span(paths,row_span(dest.data,start,n,rows),tile.data.view_of())?
+        write_span(paths,row_span(dest.scales,start,n,rows),tile.scales.view_of())?
+        write_span(paths,row_span(dest.biases,start,n,rows),tile.biases.view_of())?
+        start += n
+    }
+    changed
+}
+
+test "fusion maps both expert layouts and applies exactly alpha over rank" {
+    let l = Tuning {}
+    for i in 0..2u64 {
+        let a = adapter(2,2,2,6.0,0.0,0)
+        a.a = [1.0,2.0,3.0,4.0]
+        a.b = [1.0,0.0,0.0,1.0]
+        if i == 1 { a.b = [-1.0,0.0,0.0,-1.0] }
+        l.params.push(move a)
+    }
+    for flag in [true,false] {
+        let p = Patch { key: "gu", a: 0, b: 1, input: 2, output: 2, experts: 2, combined: true, interleaved: flag }
+        let expected: Vec<f32> = if flag { [3.0,-3.0,9.0,-9.0] } else { [3.0,9.0,-3.0,-9.0] }
+        for r in 0..8u64 {
+            let row = zeros(2)
+            assert patch_row(p,r,l,mut row.slice_mut(0,2))
+            assert row[0] == expected[r%4]
+        }
+    }
+}

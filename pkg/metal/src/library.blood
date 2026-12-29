@@ -1,0 +1,185 @@
+namespace metal
+
+/// Host-visible buffer layout. Slot numbers are Metal buffer indices.
+@derive(std.Json)
+pub struct Binding { name: str, element: str, slot: u64 }
+
+@derive(std.Json)
+pub struct Kernel {
+    name: str, symbol: str, kind: str, inputs: Vec<Binding> = [],
+    output: u64, lanes: u64 = 1, checked: bool, output_width: u64 = 1,
+    coefficient_width: u64 = 1, tile: u64 = 1, tile_samples: u64 = 1, grouped: bool = false,
+}
+
+pub struct Library { priv source: str, kernels: Vec<Kernel> }
+pub fn Library.msl(lib: Library) -> str { lib.source.clone() }
+
+pub struct Options {
+    // For checked kernels, bind 31 uint32 element counts at buffer 30,
+    // indexed by input buffer slot. Any failed read produces a NaN.
+    checked: bool = true,
+}
+
+priv struct Variable { name: str, kind: str, slice: bool = false, fixed: bool = false }
+priv struct Signature { name: str, params: Vec<Variable>, kind: str }
+
+priv fn channels(kind: str) -> u64 {
+    match kind { "quad" => 4, "oct" => 8, "block16" => 16, _ => 1 }
+}
+
+priv fn msl_type(kind: str) -> str {
+    match kind { "block16" => "b_float16", "oct" => "b_float8", "quad" => "float4", "u32" => "uint", "u64" => "ulong", "u8" => "uchar", "f32" => "float", "f16" => "half", _ => "bool" }
+}
+
+priv fn arg_text(v: Variable) -> str {
+    if v.slice { "device const ${msl_type(v.kind)} *v_${v.name}" } else { "${msl_type(v.kind)} v_${v.name}" }
+}
+
+priv fn emit_entry(mut p: Parser, sig: Signature) -> str fails { Error } {
+    let name = sig.name
+    let n = sig.params.len()
+    let tails: Vec<str> = []
+    let dispatch = ""
+    if name.starts_with("matmul_") { return emit_matmul(mut p,sig)? }
+    if name.starts_with("simd_") {
+        tails = ["row","sample","lane"]
+        dispatch = "simd"
+    } else if name.starts_with("reduce_") {
+        tails = ["row","sample","lane"]
+        dispatch = "reduce"
+    } else if name.starts_with("map_") {
+        tails = ["index"]
+        dispatch = "map"
+    } else if name.starts_with("grid_") {
+        tails = ["col","row"]
+        dispatch = "grid"
+    } else { return "" }
+    let block = name.starts_with("reduce_4x4_")
+    let adjacent = name.starts_with("reduce_4x1_")
+    let multi = dispatch == "reduce" && (sig.kind == "quad" || block || adjacent)
+    let quad = dispatch == "simd" || multi
+    let result = if block { "block16" } else if quad { "quad" } else { "f32" }
+    if sig.kind != result || n <= tails.len() {
+        let expected = if block { "[f32;16]" } else if quad { "[f32;4]" } else { "f32" }
+        fail err(p,"$name must take slices and return $expected")
+    }
+    let count = n-tails.len()
+    if count > 29 { fail err(p,"$name has more than 29 input buffers") }
+    for i in 0..tails.len() {
+        let v = sig.params[count+i]
+        if v.slice || v.kind != "u32" || v.name != tails[i] {
+            fail err(p,"$name expects ${tails[i]}: u32 as parameter ${count+i+1}")
+        }
+    }
+    let reduce = dispatch == "reduce"
+    let slot = if reduce && count >= 2 { 2u64 } else { count }
+    let symbol = "blood_$name"
+    let kernel = Kernel {
+        name: name.clone(), symbol: symbol.clone(), kind: dispatch.clone(), output: slot,
+        lanes: if reduce || quad { 32 } else { 1 }, checked: p.checked,
+        output_width: if multi { channels(result) } else if quad { 128 } else { 1 },
+        tile: if block || adjacent { 4 } else { 1 }, tile_samples: if multi && !adjacent { 4 } else { 1 },
+    }
+    let out = "kernel void $symbol(\n"
+    let call = "b_$name("
+    for i in 0..count {
+        let v = sig.params[i]
+        if !v.slice { fail err(p,"$name parameter ${v.name} must be a slice") }
+        let binding = if i < slot { i } else { i+1 }
+        kernel.inputs.push(Binding { name: v.name.clone(), element: v.kind.clone(), slot: binding })
+        out.push("    ${arg_text(v)} [[buffer($binding)]],\n")
+        call.push("v_${v.name}, ")
+        if p.checked { call.push("limits[$binding], ") }
+    }
+    let output_kind = if multi { "float" } else { msl_type(result) }
+    out.push("    device $output_kind *result [[buffer($slot)]],\n")
+    if p.checked { out.push("    constant uint *limits [[buffer(30)]],\n") }
+    let index = "pos"
+    if reduce || quad {
+        out.push("    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],\n")
+        out.push("    uint lane [[thread_index_in_simdgroup]]) {\n")
+        index = "pos.y * size.x + pos.x"
+        call.push("pos.x, pos.y, lane")
+    } else if dispatch == "grid" {
+        out.push("    uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {\n")
+        index = "pos.y * size.x + pos.x"
+        call.push("pos.x, pos.y")
+    } else {
+        out.push("    uint pos [[thread_position_in_grid]]) {\n")
+        call.push("pos")
+    }
+    if p.checked {
+        out.push("    bool fault = false;\n    uint fuel = 1048576u;\n")
+        call.push(", fault, fuel")
+    }
+    out.push("    ${msl_type(result)} value = $call);\n")
+    if p.checked {
+        let lhs = if block { "value.c0 = value.c1 = value.c2 = value.c3" } else { "value" }
+        out.push("    if (fault) $lhs = as_type<float>(0x7fc00000u);\n")
+    }
+    if block {
+        // Each cN holds four sample accumulators for column N. Reduce
+        // down the SIMD lanes and store as four contiguous sample rows.
+        for j in 0..4u64 { out.push("    float4 s$j = simd_sum(value.c$j);\n") }
+        out.push("    if (lane == 0) {\n        uint at = pos.y * 16u * size.x + 4u * pos.x;\n")
+        for i in 0..4u64 {
+            for j in 0..4u64 { out.push("        result[at + ${4*i}u * size.x + ${j}u] = s${j}[$i];\n") }
+        }
+        out.push("    }\n")
+    } else if adjacent {
+        out.push("    float4 sum = simd_sum(value);\n    if (lane == 0) {\n")
+        out.push("        uint at = (pos.y * size.x + pos.x) * 4u;\n")
+        for i in 0..4u64 { out.push("        result[at + ${i}u] = sum[$i];\n") }
+        out.push("    }\n")
+    } else if multi {
+        // Four independent reductions share the lane's load. Store each
+        // scalar row-contiguously to feed the next projection directly.
+        out.push("    float4 sum = simd_sum(value);\n    if (lane == 0) {\n")
+        out.push("        uint at = pos.y * 4u * size.x + pos.x;\n")
+        for i in 0..4u64 { out.push("        result[at + ${i}u * size.x] = sum[$i];\n") }
+        out.push("    }\n")
+    } else if quad {
+        out.push("    result[($index) * 32u + lane] = value;\n")
+    } else if reduce {
+        out.push("    float sum = simd_sum(value);\n    if (lane == 0) result[$index] = sum;\n")
+    } else { out.push("    result[$index] = value;\n") }
+    out.push("}\n")
+    p.kernels.push(move kernel)
+    move out
+}
+
+priv fn preamble(checked: bool) -> str {
+    let out = "#include <metal_stdlib>\nusing namespace metal;\n"
+    out.push("struct b_float8 { float4 lo, hi; };\nstruct b_float16 { float4 c0, c1, c2, c3; };\n")
+    out.push("inline float b_half(uint bits) { return float(as_type<half>(ushort(bits))); }\n")
+    out.push(dot_preamble(checked))
+    out.push(hadamard_preamble(checked))
+    out.push(argmax_preamble(checked))
+    if checked {
+        out.push("template<typename T> inline T checked_read(device const T *p, uint n, uint i, thread bool &fault) {\n")
+        out.push("    if (i < n) return p[i];\n    fault = true;\n    return T(0);\n}\n")
+        out.push("inline uint divisor(uint v, thread bool &fault) { if (v == 0) { fault = true; return 1; } return v; }\n")
+        out.push("inline ulong divisor(ulong v, thread bool &fault) { if (v == 0) { fault = true; return 1; } return v; }\n")
+        out.push("inline ulong shift_amount(ulong v, thread bool &fault) { if (v > 63) { fault = true; return 0; } return v; }\n")
+        out.push("inline uint shift_amount(uint v, thread bool &fault) { if (v > 31) { fault = true; return 0; } return v; }\n")
+    }
+    move out
+}
+
+/// Compile pure numerical Blood functions, with bounds checks enabled.
+pub fn compile(source: str) -> Library fails { Error } {
+    compile_with(source,Options {})?
+}
+
+pub fn compile_with(source: str, options: Options) -> Library fails { Error } {
+    let p = tokenize(source,options.checked)?
+    if take(mut p,"namespace") {
+        let _ = ident(mut p)?
+        while take(mut p,".") { let _ = ident(mut p)? }
+        let _ = take(mut p,";")
+    }
+    let out = preamble(options.checked)
+    while !peek(p).is_empty() { out.push(function(mut p)?) }
+    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, reduce_, simd_ or matmul_ entry point") }
+    Library { source: move out, kernels: move p.kernels }
+}

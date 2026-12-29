@@ -1,0 +1,171 @@
+namespace grad
+
+// Reverse one Gated DeltaNet step. M = decay*S and S' = M + beta*k*(v-k'M).
+// The caller passes the adjoint of S' and receives the adjoint of S in place.
+priv fn delta_adjoint(prev: [f32], next: [f32], q: [f32], k: [f32], v: [f32], beta: f32, decay: f32,
+                     dy: [f32], mut state: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) -> (f32,f32) {
+    let d = v.len
+    let scale: f32 = 1.0/q.len.to_f32().sqrt()
+    let err = v.to_vec()
+    let derr = zeros(d)
+    for i in 0..k.len {
+        let at = i*d
+        axpy(mut err.slice_mut(0,d),prev[at..at+d],-decay*k[i])
+        dq[i] += scale*dot(dy,next[at..at+d])
+        axpy(mut state[at..at+d],dy,scale*q[i])
+        axpy(mut derr.slice_mut(0,d),state[at..at+d],k[i])
+    }
+    let dbeta = dot(derr,err)
+    for i in 0..d { derr[i] *= beta; dv[i] += derr[i] }
+    for i in 0..k.len {
+        let at = i*d
+        dk[i] += beta*dot(state[at..at+d],err)-decay*dot(prev[at..at+d],derr)
+        axpy(mut state[at..at+d],derr,-k[i])
+    }
+    let ddecay = dot(prev,state)
+    for j in 0..state.len { state[j] *= decay }
+    (dbeta,ddecay)
+}
+
+priv struct RecurrenceGrad { mixed: Vec<f32>, a: Vec<f32>, b: Vec<f32> }
+
+priv fn replay_delta(s: Shape, trace: DeltaTrace, h: u64, t: u64, decay: f32, beta: f32, mut state: Vec<f32>) {
+    let kk = s.key_heads*s.kd
+    let m = 2*kk+s.value_heads*s.vd
+    let qi = t*m+(h/(s.value_heads/s.key_heads))*s.kd
+    let vi = t*m+2*kk+h*s.vd
+    let unused = zeros(s.vd)
+    let x = trace.mixed.view_of()
+    delta_step(mut state.slice_mut(0,s.kd*s.vd),x[qi..qi+s.kd],x[qi+kk..qi+kk+s.kd],
+        x[vi..vi+s.vd],beta,decay,mut unused.slice_mut(0,s.vd))
+}
+
+// Checkpoint recurrent states in 64-token blocks, separately for each value
+// head. This avoids a sequence × heads × key_dim × value_dim allocation.
+priv fn recurrence_grad(s: Shape, trace: DeltaTrace, dy: [f32], log_a: [f32], offset: [f32]) -> RecurrenceGrad {
+    let vh = s.value_heads
+    let kd = s.kd
+    let vd = s.vd
+    let n = dy.len/(vh*vd)
+    let kk = s.key_heads*kd
+    let m = 2*kk+vh*vd
+    let x = trace.mixed.view_of()
+    let g = RecurrenceGrad { mixed: zeros(n*m), a: zeros(n*vh), b: zeros(n*vh) }
+    let block: u64 = 64
+    for h in 0..vh {
+        let key = h/(vh/s.key_heads)
+        let decay = zeros(n)
+        let beta = zeros(n)
+        let a = -log_a[h].exp()
+        let anchors: Vec<Vec<f32>> = []
+        let state = zeros(kd*vd)
+        for t in 0..n {
+            let rate = trace.a[t*vh+h]+offset[h]
+            let sp = if rate > 20.0 { rate } else { rate.exp().log1p() }
+            decay[t] = (a*sp).exp()
+            beta[t] = sigmoid(trace.b[t*vh+h])
+            if t%block == 0 { anchors.push(state.clone()) }
+            if (t/block+1)*block < n { replay_delta(s,trace,h,t,decay[t],beta[t],mut state) }
+        }
+        let adj = zeros(kd*vd)
+        let end = n
+        while end > 0 {
+            let begin = (end-1)/block*block
+            state = anchors[begin/block].clone()
+            let tape: Vec<Vec<f32>> = [state.clone()]
+            for t in begin..end {
+                replay_delta(s,trace,h,t,decay[t],beta[t],mut state)
+                tape.push(state.clone())
+            }
+            let t = end
+            while t > begin {
+                t -= 1
+                let qi = t*m+key*kd
+                let ki = qi+kk
+                let vi = t*m+2*kk+h*vd
+                let oi = (t*vh+h)*vd
+                let dq = zeros(kd)
+                let dk = zeros(kd)
+                let dv = zeros(vd)
+                let (db,dd) = delta_adjoint(tape[t-begin],tape[t-begin+1],x[qi..qi+kd],x[ki..ki+kd],x[vi..vi+vd],
+                    beta[t],decay[t],dy[oi..oi+vd],mut adj.slice_mut(0,kd*vd),mut dq.slice_mut(0,kd),mut dk.slice_mut(0,kd),mut dv.slice_mut(0,vd))
+                axpy(mut g.mixed.slice_mut(qi,qi+kd),dq,1.0)
+                axpy(mut g.mixed.slice_mut(ki,ki+kd),dk,1.0)
+                axpy(mut g.mixed.slice_mut(vi,vi+vd),dv,1.0)
+                let rate = trace.a[t*vh+h]+offset[h]
+                g.a[t*vh+h] = dd*decay[t]*a*(if rate > 20.0 { 1.0 } else { sigmoid(rate) })
+                g.b[t*vh+h] = db*beta[t]*(1.0-beta[t])
+            }
+            end = begin
+        }
+    }
+    move g
+}
+
+priv fn conv_gradient(w: Weights, s: Shape, p: str, trace: DeltaTrace, move grad: Vec<f32>) -> Vec<f32> fails { Problem } {
+    let kd = s.kd
+    let m = 2*s.key_heads*kd+s.value_heads*s.vd
+    let n = grad.len()/m
+    let kernel = w.vector("$p.conv1d.weight",m*s.kernel)?
+    let transposed = w.tensor("$p.conv1d.weight")?.shape[0] == s.kernel
+    let raw = zeros(n*m)
+    for t in 0..n {
+        for h in 0..2*s.key_heads {
+            let at = t*m+h*kd
+            let sum: f32 = 0.000001
+            for j in at..at+kd {
+                let v = silu(trace.conv[j])
+                sum += v*v
+            }
+            let inv: f32 = 1.0/sum.sqrt()
+            let unit_x = trace.mixed.view_of()[at..at+kd]
+            let c = dot(grad.view_of()[at..at+kd],unit_x)
+            for i in 0..kd { grad[at+i] = (grad[at+i]-c*unit_x[i])*inv }
+        }
+        for j in 0..m {
+            let delta = grad[t*m+j]*silu_prime(trace.conv[t*m+j])
+            for lag in 0..std.num.min(t+1,s.kernel) {
+                let tap = s.kernel-1-lag
+                let wi = if transposed { tap*m+j } else { j*s.kernel+tap }
+                raw[(t-lag)*m+j] += kernel[wi]*delta
+            }
+        }
+    }
+    move raw
+}
+
+priv fn delta_backward(w: Weights, s: Shape, layer: u64, x: [f32], t: DeltaTrace, dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.linear_attn"
+    let vh = s.value_heads
+    let vd = s.vd
+    let vv = vh*vd
+    let m = 2*s.key_heads*s.kd+vv
+    let d = s.hidden
+    let g = project_adjoint(w,"$p.out_proj",t.out,dy,vv,d,mut u)?
+    let wnorm = w.vector("$p.norm.weight",vd)?
+    let y = t.unscaled.clone()
+    let dz = zeros(y.len())
+    for i in 0..y.len()/vd {
+        rms(mut y.slice_mut(i*vd,i*vd+vd),wnorm,s.eps,0.0)
+        for j in i*vd..i*vd+vd {
+            let z = t.z[j]
+            let gate = sigmoid(z)
+            if s.family == "qwen4" {
+                dz[j] = g[j]*y[j]*gate*(1.0-gate)
+                g[j] *= gate
+            } else {
+                dz[j] = g[j]*y[j]*silu_prime(z)
+                g[j] *= silu(z)
+            }
+        }
+    }
+    let dc = norm_gradient(t.unscaled,g,vd,wnorm,s.eps,0.0)
+    let back = recurrence_grad(s,t,dc,w.vector("$p.A_log",vh)?,w.vector("$p.dt_bias",vh)?)
+    let raw = conv_gradient(w,s,p,t,move back.mixed)?
+    let dx = project_adjoint(w,"$p.in_proj_qkv",x,raw,d,m,mut u)?
+    residual(mut dx,project_adjoint(w,"$p.in_proj_a",x,back.a,d,vh,mut u)?)
+    residual(mut dx,project_adjoint(w,"$p.in_proj_b",x,back.b,d,vh,mut u)?)
+    residual(mut dx,project_adjoint(w,"$p.in_proj_z",x,dz,d,vv,mut u)?)
+    move dx
+}

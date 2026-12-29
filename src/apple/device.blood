@@ -1,0 +1,173 @@
+namespace grad
+
+@derive(Copy)
+pub enum Backend { Cpu, Metal(Metal), Mlx(u64), Ane(Ane) }
+
+pub fn device_name(b: Backend) -> str {
+    match b { .Cpu => "cpu", .Metal(_) => "metal", .Mlx(_) => "mlx", .Ane(_) => "ane" }
+}
+
+pub fn resolve_device(name: str) -> str fails { Problem } {
+    if name == "cpu" { return "cpu" }
+    if name == "auto" { return if std.os.macos() { "metal" } else { "cpu" } }
+    if name != "ane" && name != "mlx" && name != "metal" && name != "mps" { fail bad("Expected --device auto, cpu, metal, mlx or ane") }
+    if !std.os.macos() { fail bad("$name requires Apple hardware on macOS") }
+    if name == "mps" { "metal" } else { name.clone() }
+}
+
+pub fn open_backend(name: str, scratch: str) -> Backend needs { Apple, objc.BlockRuntime, std.sys.Fs } fails { Problem } {
+    let requested = resolve_device(name)?
+    if std.os.macos() {
+        if requested == "metal" { return .Metal(open_metal()?) }
+        if requested == "mlx" { return .Mlx(open_mlx()?) }
+        if requested == "ane" {
+            let a = open_ane("$scratch/grad-projection.mlmodel",16,512,512)?
+            if !a.ane {
+                Apple.drop_obj(a.model)
+                fail bad("Core ML did not select the Neural Engine for the projection. Choose --device metal or cpu.")
+            }
+            return .Ane(a)
+        }
+    }
+    .Cpu
+}
+
+pub fn close_backend(b: Backend) needs { Apple } {
+    if std.os.macos() {
+        match b {
+            .Metal(m) => close_metal(m)
+            .Mlx(s) => close_mlx(s)
+            .Ane(a) => Apple.drop_obj(a.model)
+            .Cpu => {}
+        }
+    }
+}
+
+// Bounded, zero-padded static tiles. Accumulate contracted partial products
+// in f32, even when Core ML lowers the operation to half-precision.
+priv fn ane_mm(a: Ane, x: [f32], weights: [f32], d: u64, mut out: [f32]) needs { Apple } fails { Problem } {
+    let n = x.len/d
+    let rows = weights.len/d
+    let y = zeros(a.n*a.rows)
+    let inputs = zeros(a.n*a.d)
+    let kernel = zeros(a.rows*a.d)
+    for i in 0..out.len { out[i] = 0.0 }
+    let col: u64 = 0
+    while col < d {
+        let width = std.num.min(d-col,a.d)
+        let r: u64 = 0
+        while r < rows {
+            let count = std.num.min(rows-r,a.rows)
+            for i in 0..count {
+                for j in 0..width { kernel[i*a.d+j] = weights[(r+i)*d+col+j] }
+                for j in width..a.d { kernel[i*a.d+j] = 0.0 }
+            }
+            let t: u64 = 0
+            while t < n {
+                let batch = std.num.min(n-t,a.n)
+                for i in 0..batch {
+                    for j in 0..width { inputs[i*a.d+j] = x[(t+i)*d+col+j] }
+                    for j in width..a.d { inputs[i*a.d+j] = 0.0 }
+                }
+                ane_tile(a,inputs,kernel,mut y.slice_mut(0,a.n*a.rows))?
+                for i in 0..batch {
+                    for j in 0..count { out[(t+i)*rows+r+j] += y[i*a.rows+j] }
+                }
+                t += batch
+            }
+            r += count
+        }
+        col += width
+    }
+}
+
+pub fn multiply(b: Backend, x: [f32], weights: [f32], d: u64, mut y: [f32]) needs { Apple } fails { Problem } {
+    if d == 0 || x.len == 0 || weights.len == 0 || x.len%d != 0 || weights.len%d != 0 || y.len != (x.len/d)*(weights.len/d) {
+        fail bad("Invalid matrix multiplication dimensions")
+    }
+    if std.os.macos() {
+        match b {
+            .Metal(m) => { metal_mm(m,x,weights,d,mut y)?; return }
+            .Mlx(s) => { mlx_mm(s,x,weights,d,mut y)?; return }
+            .Ane(a) => { ane_mm(a,x,weights,d,mut y)?; return }
+            .Cpu => {}
+        }
+    }
+    let rows = weights.len/d
+    for j in 0..rows {
+        for t in 0..x.len/d { y[t*rows+j] = dot(x[t*d..t*d+d],weights[j*d..j*d+d]) }
+    }
+}
+
+// Exercise the small-row dense and affine paths used while sampling.
+// Build the expected weights independently from the packed nibbles.
+priv fn metal_projection_check(m: Metal) -> f32 needs { Apple } fails { Problem } {
+    let x = zeros(64)
+    let w = zeros(128)
+    let data = std.bytes.Bytes.new()
+    let scales = std.bytes.Bytes.new()
+    let offsets = std.bytes.Bytes.new()
+    let dims: [u32;6] = [64,2,4,32,2,0]
+    for i in 0..64u64 {
+        x[i] = (i.to_f32()-31.0)/128.0
+        let lo = (i*3+1)%16
+        let hi = (i*5+2)%16
+        data.push_byte((lo+16*hi).to_u8())
+        w[2*i] = lo.to_f32()*0.25-1.0
+        w[2*i+1] = hi.to_f32()*0.25-1.0
+    }
+    for _ in 0..4u64 {
+        scales.push_u16_le(0x3e80)
+        offsets.push_u16_le(0xbf80)
+    }
+    let dense = zeros(2)
+    let packed = zeros(2)
+    metal_mm(m,x,w,64,mut dense.slice_mut(0,2))?
+    metal_packed(m,x,data,dims,scales,offsets,mut packed.slice_mut(0,2))?
+    let worst: f32 = 0.0
+    for j in 0..2u32 {
+        let d: f32 = 0.0
+        let p: f32 = 0.0
+        for lane in 0..32u32 {
+            d += reduce_dot(x,w,dims,j,0,lane)
+            p += reduce_packed(x,data,dims,scales,offsets,j,0,lane)
+        }
+        let expected = dot(x,w.view_of()[j*64..(j+1)*64])
+        for v in [d,p,dense[j],packed[j]] {
+            let error = (v-expected).abs()
+            if !error.is_finite() || error > 0.0001 { fail bad("Metal single-token projection check failed") }
+            worst = std.num.max(worst,error)
+        }
+    }
+    worst
+}
+
+pub fn device_check(b: Backend) -> f32 needs { Apple } fails { Problem } {
+    let rng = Generator { state: 342 }
+    let x = rng.init(17*535,0.2)
+    let w = rng.init(520*535,0.25)
+    let expected = matmul(x,w,535,520)
+    let y = zeros(17*520)
+    multiply(b,x,w,535,mut y.slice_mut(0,17*520))?
+    let worst = if b is .Metal(m) { metal_projection_check(m)? } else { 0.0f32 }
+    for i in 0..y.len() {
+        if !y[i].is_finite() { fail bad("Nonfinite accelerator result") }
+        worst = std.num.max(worst,(y[i]-expected[i]).abs())
+    }
+    if worst > 0.02 { fail bad("${device_name(b)} failed the numerical check (maximum error $worst)") }
+    worst
+}
+
+test "all available Apple matrix backends handle multi-tile tails" {
+    if !std.os.macos() { return }
+    provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("grad-backends")?
+        defer dir.close() ?? ()
+        for name in ["metal","mlx","ane"] {
+            let b = open_backend(name,dir.path())?
+            defer close_backend(b)
+            assert device_name(b) == name
+            assert device_check(b)? < 0.02
+        }
+    }
+}

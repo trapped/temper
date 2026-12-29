@@ -1,0 +1,141 @@
+# metal
+
+Compile numerical Blood functions directly to Metal Shading Language. The compiler is a Blood library without host capabilities or FFI. Its output includes the generated source and a buffer layout for every entry point. The Grad executable links Metal on macOS and builds compute pipelines with `MTLDevice` at runtime.
+
+```sh
+grad metal compile examples/metal/kernels.blood -o .build/demo.metal
+grad metal check examples/metal/kernels.blood --json
+grad metal run examples/metal/kernels.blood --kernel map_axpy --size 3 \
+  --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}'
+# [6,9,12]
+
+grad metal run examples/metal/kernels.blood --kernel reduce_product --size 2x1 \
+  --input '{"x":[2,3,4],"w":[1,0,1,0,2,0],"dims":[3]}'
+# [6,6]
+
+grad metal run examples/metal/kernels.blood --kernel matmul_dense --size 2x2 \
+  --input '{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3,2]}'
+# [4,2,10,5]
+```
+
+To use the compiler separately, add `Dep { name: "metal", source: .Path { path: "pkg/metal" } }` to a Blood package. Call `metal.compile(source)?`, get the generated code with `library.msl()` and inspect `library.kernels`. A `metal.Error` carries the source line, column and diagnostic.
+
+## Entry points
+
+Write scalar helpers first. All entry points take one or more immutable input slices followed by the exact index parameters below. They return `f32` unless the table specifies a vector. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
+
+| Prefix | Last parameters, all `u32` | Dispatch and result |
+| --- | --- | --- |
+| `map_` | `index` | One thread per element |
+| `grid_` | `col, row` | One thread per element of a row-major matrix |
+| `reduce_` | `row, sample, lane` | One 32-thread SIMD group per output. Lane contributions are summed into `result[sample * width + row]` |
+| `reduce_4x1_` | `row, sample, lane` | Return `[f32;4]` to reduce four adjacent columns of one sample. |
+| `reduce_4x4_` | `row, sample, lane` | Return `[f32;16]` to reduce a four-column by four-sample block. |
+| `simd_` | `row, sample, lane` | Each lane returns `[f32;4]`. A group writes 128 contiguous `f32` values in lane order. |
+| `matmul_` | `k, row` | Decode a right-hand coefficient. The compiler multiplies by `lhs[sample * depth + k]` and sums over k. |
+
+```blood
+namespace kernels
+
+pub fn square(x: f32) -> f32 { x*x }
+
+pub fn map_distance(a: [f32], b: [f32], index: u32) -> f32 {
+    square(a[index]-b[index])
+}
+```
+
+Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats and dispatch the exact grid size. Checked kernels report an out-of-range read, excessive shift, zero integer divisor or exhausted loop budget as NaN. `grad metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
+
+## Grouped matrix products
+
+Use `matmul_grouped_` or `matmul_transposed_grouped_` with a third slice `groups: [u32]` and trailing coordinates `group: u32, k: u32, row: u32`. The `groups` slice contains cumulative sample offsets, starting at zero and ending at the row count of `lhs`. Equal consecutive offsets describe an empty group. Every sample uses the weights chosen by the decoder for its own group. In this example the first sample reads the first input channel and the next two read the second.
+
+```sh
+grad metal run examples/metal/kernels.blood --kernel matmul_grouped_dense --size 1x3 \
+  --input '{"lhs":[1,2,3,4,5,6],"w":[1,0,0,1],"dims":[2,1],"groups":[0,1,3]}'
+# [1,4,6]
+```
+
+For `Kernel.grouped`, validate the nondecreasing offsets on the host. Dispatch one group on the grid's Y axis for each interval, including empty ones. The X axis uses the ordinary output tile count. Each threadgroup normally loops over its interval in tiles of 32 samples and checks the partial tile at the end. The interactive runner validates offsets for 1 to 65,535 groups.
+
+For many small groups, `matmul_grouped_compact_` and `matmul_transposed_grouped_compact_` use 16 samples, 32 output channels and a contraction depth of 64. The decoder returns `[f32;4]` and the launch grid stays the same. `examples/metal/kernels.blood` shows both layouts. The Neutrino decoder counts how often the two layouts would have to read each expert's weights and chooses the compact tile when it needs at most one third more reads.
+
+## Four simultaneous reductions
+
+A `reduce_` kernel returning `[f32;4]` issues a vector SIMD sum. Component `c` lands at `result[(4 * sample + c) * width + row]`. This lets four independent rows share one read of the same matrix coefficients. Grad uses it for four independent policy continuations when the output width is uneven.
+
+A group can also reuse activations across adjacent outputs. In `reduce_4x1_`, component `c` contributes to column `4 * row + c` of sample `sample`. In `reduce_4x4_`, component `4 * c + s` contributes to column `4 * row + c` of sample `4 * sample + s`. The output is stored sample by sample with adjacent columns contiguous. The metadata gives the number of columns in `tile`, the number of samples in `tile_samples` and their product in `output_width`. Pass the number of groups to `--size`. For example, `reduce_4x4_dot` in [the example kernels](../../examples/metal/kernels.blood) takes eight rows with 32 coefficients in each input to produce an 8×8 output at `--size 2x2`.
+
+```sh
+grad metal run examples/metal/kernels.blood --kernel reduce_four --size 2x1 \
+  --input '{"x":[1,2,3,4,5,6,7,8],"w":[2,1,1,3],"dims":[2]}'
+# [4,7,10,15,16,23,22,31]
+```
+
+## Walsh-Hadamard transform
+
+`simd_hadamard(x, offset, lane)` reads one 128-element block of `f32` and returns four elements of the unnormalized transform per lane. All 32 lanes must enter with the same offset. A second transform followed by scaling by 1/128 recovers the input. [The FV51 rotation](../../src/apple/rotation.blood) combines blocks with additional butterflies before mixing groups.
+
+## Cooperative argmax
+
+In a `simd_` or `reduce_` kernel, `simd_argmax(x, offset, count, lane)` returns a `u32` index relative to the start of the selected slice. All 32 lanes receive the first index with the maximum value. They must call the intrinsic with the same range. Checked kernels reject empty ranges, divergent offsets, out-of-bounds intervals and work beyond the loop budget. Grad uses this operation twice to reduce large vocabulary projections.
+
+```sh
+grad metal run examples/metal/kernels.blood --kernel reduce_argmax --size 2x1 \
+  --input '{"x":[1,2,2,8,2,3],"dims":[3,2]}'
+# [1,0]
+```
+
+## Cooperative dot products
+
+In a `simd_` or `reduce_` kernel, `simd_dot(x, y, a, b, count, lane)` computes the dot product of two `f32` slices starting at offsets `a` and `b`. All 32 lanes must reach the same call with the same offsets and length. Every lane receives the full sum. See [the CPU implementation](../../src/apple/intrinsics.blood) for the corresponding Blood definition. The checked compiler guards the range and the work budget.
+
+For example, this kernel scales each consecutive group of 128 features by a common dot product.
+
+```blood
+pub fn simd_weighted(x: [f32], y: [f32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let a = row*128
+    let weight = simd_dot(x,y,a,sample*128,128,lane)
+    let i = a+lane*4
+    return [weight*x[i],weight*x[i+1],weight*x[i+2],weight*x[i+3]]
+}
+```
+
+Grad's causal attention uses this dispatch shape for the online softmax and all three activation gradients. The backward pass reconstructs the causal window for each key, which lets it accumulate gradients without atomics or a quadratic attention buffer.
+
+## Tiled products
+
+Use `dims: [u32]` as the second slice in a matrix decoder. Its first two values are the input depth and projected width. The compiler adds an `lhs` input at slot 0. Bind the weight slice at 1, the result at 2, the dimensions at 3 and any remaining inputs in order. Bind `[width, samples, depth]` as three unsigned 32-bit integers at slot 29. Dispatch `ceil(width / Kernel.tile) × ceil(samples / Kernel.tile_samples)` groups of 128 threads. The default tile side is 32. The wrapper pads partial tiles and accumulates in FP32 with SIMD-group matrix operations.
+
+The prefix `matmul_transposed_` visits consecutive output rows together for a transposed right-hand operand. `matmul_outer_` additionally reads the left operand in transposed order for per-parameter gradients. The scalar Blood function still defines the right-hand coefficient in both layouts.
+
+A `matmul_` decoder can also return `[f32;4]`. The compiler asks for four consecutive coefficients at a time along `k` for standard products or `row` for transposed and outer products. The corresponding dimension must be a multiple of four. It records `coefficient_width: 4` in the binding metadata and still produces one scalar per output element. The Q4 kernels share a single scale and bias across the four decoded nibbles.
+
+```sh
+grad metal run examples/metal/kernels.blood --kernel matmul_quad --size 2x2 \
+  --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[4,2]}'
+```
+
+Use `matmul_wide_` or `matmul_transposed_wide_` with a four- or eight-coefficient decoder to select 64×64 tiles. The compiler shares decoded weights and activations across four SIMD groups, reuses each matrix fragment in four products and emits a bounds-checked store for partial output tiles. The host can inspect `tile: 64` and `tile_samples: 64` in the kernel metadata.
+
+`matmul_128x64_` and `matmul_transposed_128x64_` accept an eight-coefficient decoder. Four SIMD groups share a 16-element contraction slice. Each group accumulates 32 columns across 64 samples. Dispatch with `tile: 128` and `tile_samples: 64` in either direction. The [example kernels](../../examples/metal/kernels.blood) exercise both layouts.
+
+Returning `[f32;8]` sets `coefficient_width: 8` and expands each call into two consecutive groups of four coefficients. That axis must be a multiple of eight. For affine Q4 this shares one packed word, scale and offset across all eight outputs. The input values and accumulators stay in FP32.
+
+```sh
+grad metal run examples/metal/kernels.blood --kernel matmul_wide_eight --size 1x1 \
+  --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[8,1]}'
+# [22]
+```
+
+```sh
+grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2 \
+  --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[4,2]}'
+```
+
+## Language and limits
+
+- Supported scalar operations include `u32` and `u64` arithmetic and bitwise operators, `f32` math, booleans, comparisons, explicit conversions, `std.num.min` and `std.num.max`. Byte slices can be read as `u8`. Use `0.0` for float literals and `0` for unsigned indices. Unsigned arithmetic wraps on the GPU. Use `@overflow(wrap)` on CPU functions that rely on wraparound. Array indices stay `u32`. The trainer uses 64-bit counters for deterministic dropout during checkpoint replay. Floating point contraction and reduction order can change low bits.
+- Use `let`, assignments, `if`/`else`, `while`, `for i in lo..hi`, explicit returns and final expressions. The compiler checks types, name resolution and return paths. It accepts pure functions declared earlier in the file. Heap objects, services, generics, recursion, arbitrary imports, mutable buffers and general Blood programs are outside this subset.
+- The [trainer kernels](../../src/apple/lanes.blood) use target-specific scalar conversions defined for CPU use in [intrinsics.blood](../../src/apple/intrinsics.blood). `make kernels` regenerates their embedded MSL. `make check-kernels` detects a stale bundle. Bundle generation uses `metal.compile_with` with checks disabled for trusted kernels whose inputs are sized by the host. Normal compilation, checking and execution always enable the guards.
+- This package is a source compiler. Apple's Metal runtime finishes compilation on the target device. The standalone Xcode Metal toolchain is optional. Only run trusted local code. Kernel execution is absent from both HTTP servers.

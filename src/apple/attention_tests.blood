@@ -1,0 +1,31 @@
+namespace grad
+
+test "cooperative Metal attention matches CPU for GQA, causal prefixes, window edges and all three adjoints" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 65715 }
+        for width in [128u64,256u64] {
+            let s = tiny_shape()
+            s.heads = 6; s.kv = 2; s.hd = width; s.qscale = 1.75
+            for window in [0u64,7u64,1u64] {
+                let t = AttentionTrace {
+                    q: rng.init(35*6*width,1.0), k: rng.init(35*2*width,1.0), v: rng.init(35*2*width,1.0),
+                }
+                let dy = rng.init(t.q.len(),0.15)
+                let expected = attend(s,t.q,t.k,t.v,window)
+                t.context = metal_attention(m,s,t.q,t.k,t.v,window)?
+                assert max_difference(expected,t.context) < 0.00001
+                let tail = t.q.view_of()[28*6*width..]
+                let prefix = metal_attention(m,s,tail,t.k,t.v,window)?
+                assert max_difference(expected.view_of()[28*6*width..],prefix) < 0.00001
+                let ref = attention_adjoint(s,t,dy,window,BiasTerms {})
+                let adj = metal_attention_grad(m,s,t,dy,window)?
+                assert max_difference(ref.q,adj.q) < 0.00001
+                assert max_difference(ref.k,adj.k) < 0.00001
+                assert max_difference(ref.v,adj.v) < 0.00001
+            }
+        }
+    }
+}

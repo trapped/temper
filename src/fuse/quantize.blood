@@ -1,0 +1,185 @@
+namespace grad
+
+// BF16 round-to-nearest-even, including values exactly halfway between two
+// representable numbers. Fusion never writes Inf or NaN to a checkpoint.
+priv fn bfloat_word(v: f32) -> u16 {
+    let n = v.to_bits()
+    let hi = n>>16
+    let lo = n&65535
+    (hi+if lo > 32768 || (lo == 32768 && hi&1 == 1) { 1u32 } else { 0u32 }).to_u16()
+}
+
+@inline
+priv fn represented(v: f32, format: u64) -> f32 {
+    if format == 2 { std.f32.from_bits(bfloat_word(v).to_u32()<<16) }
+    else if format == 3 { v.to_f16().to_f32() }
+    else { v }
+}
+
+@inline
+priv fn emit_float(mut data: std.bytes.Bytes, v: f32, format: u64) {
+    if format == 2 { data.push_u16_le(bfloat_word(v)) }
+    else if format == 3 { data.push_u16_le(v.to_f16().to_bits()) }
+    else { data.push_u32_le(v.to_bits()) }
+}
+
+@derive(Copy)
+priv struct AffineGrid { scale: f32, offset: f32 }
+
+@inline
+priv fn code(v: f32, grid: AffineGrid, limit: u64) -> u64 {
+    if grid.scale == 0.0 { return 0 }
+    let raw = (v-grid.offset)/grid.scale
+    if raw < 0.5 { return 0 }
+    if raw >= limit.to_f32()-0.5 { return limit }
+    (raw+0.5).to_u64()
+}
+
+// Start from the old grid so that small LoRA updates don't needlessly
+// perturb quantization. Refit the two affine parameters to the chosen codes.
+priv fn refit(values: [f32], grid: AffineGrid, limit: u64, format: u64) -> AffineGrid {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let xx: f32 = 0.0
+    let xy: f32 = 0.0
+    for v in values {
+        let q = code(v,grid,limit).to_f32()
+        sx += q; sy += v; xx += q*q; xy += q*v
+    }
+    let n = values.len.to_f32()
+    let det = n*xx-sx*sx
+    if det <= 0.0 { return grid }
+    let scale = represented((n*xy-sx*sy)/det,format)
+    let offset = represented((sy-scale*sx)/n,format)
+    if !scale.is_finite() || !offset.is_finite() || scale == 0.0 { return grid }
+    AffineGrid { scale, offset }
+}
+
+priv fn quant_error(values: [f32], grid: AffineGrid, limit: u64) -> f32 {
+    let err: f32 = 0.0
+    for v in values {
+        let diff = code(v,grid,limit).to_f32()*grid.scale+grid.offset-v
+        err += diff*diff
+    }
+    err
+}
+
+priv fn best_grid(values: [f32], old: AffineGrid, limit: u64, format: u64) -> AffineGrid {
+    let lo = values[0]
+    let hi = values[0]
+    for v in values { lo = std.num.min(lo,v); hi = std.num.max(hi,v) }
+    let start = if old.scale < 0.0 { hi } else { lo }
+    let end = if old.scale < 0.0 { lo } else { hi }
+    let init = AffineGrid { scale: represented((end-start)/limit.to_f32(),format), offset: represented(start,format) }
+    let grid = refit(values,old,limit,format)
+    let best = quant_error(values,grid,limit)
+    let previous = quant_error(values,old,limit)
+    if previous <= best { best = previous; grid = old }
+    if init.scale != 0.0 {
+        let adjusted = refit(values,init,limit,format)
+        if quant_error(values,adjusted,limit) < best { grid = adjusted }
+    }
+    grid
+}
+
+priv struct FusedTile {
+    data: std.bytes.Bytes = std.bytes.Bytes.new(), scales: std.bytes.Bytes = std.bytes.Bytes.new(),
+    biases: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn encode_affine(mut out: FusedTile, group: [f32], old: AffineGrid, kind: u64, format: u64) {
+    let limit = if kind == 4 { 15u64 } else { 255u64 }
+    let grid = best_grid(group,old,limit,format)
+    emit_float(mut out.scales,grid.scale,format)
+    emit_float(mut out.biases,grid.offset,format)
+    if kind == 8 {
+        for v in group { out.data.push_byte(code(v,grid,limit).to_u8()) }
+    } else {
+        for j in 0..group.len/2 {
+            let lo = code(group[2*j],grid,limit)
+            let hi = code(group[2*j+1],grid,limit)
+            out.data.push_byte((lo|(hi<<4)).to_u8())
+        }
+    }
+}
+
+@inline
+priv fn e4m3_code(value: f32) -> u8 {
+    let x = value.abs()
+    let sign = if value < 0.0 { 128u32 } else { 0u32 }
+    if x >= 448.0 { return (sign|126).to_u8() }
+    if x < 0.015625 { return (sign|(x*512.0).round().to_u32()).to_u8() }
+    let word = x.to_bits()
+    let bits = (word>>20)-960
+    let tail = word&0xfffff
+    let adjust = if tail > 0x80000 || (tail == 0x80000 && bits&1 == 1) { 1u32 } else { 0u32 }
+    (sign|(bits+adjust)).to_u8()
+}
+
+@inline
+priv fn e2m1_code(value: f32) -> u8 {
+    let x = value.abs()
+    let v: u8 = if x <= 0.25 { 0 } else if x < 0.75 { 1 } else if x <= 1.25 { 2 }
+        else if x < 1.75 { 3 } else if x <= 2.5 { 4 } else if x < 3.5 { 5 } else if x <= 5.0 { 6 } else { 7 }
+    if value < 0.0 { v|8 } else { v }
+}
+
+priv fn encode_micro(mut out: FusedTile, group: [f32], current: u8, kind: u64, multiplier: f32) {
+    let peak: f32 = 0.0
+    for v in group { peak = std.num.max(peak,v.abs()) }
+    if kind == 14 {
+        let scale = current
+        if peak > 0.0 && multiplier > 0.0 && fp8_e4m3(current)*6.0*multiplier < peak {
+            scale = e4m3_code(peak/(6.0*multiplier))
+        }
+        let step = fp8_e4m3(scale)*multiplier
+        let inv: f32 = if step == 0.0 { 0.0 } else { 1.0/step }
+        out.scales.push_byte(scale)
+        for i in 0..group.len/2 {
+            let a = e2m1_code(group[2*i]*inv)
+            let b = e2m1_code(group[2*i+1]*inv)
+            out.data.push_byte(a|(b<<4))
+        }
+    } else {
+        let scale = current
+        while scale < 254 && std.f32.from_bits(scale.to_u32()<<23)*448.0 < peak { scale += 1 }
+        let step = std.f32.from_bits(scale.to_u32()<<23)
+        out.scales.push_byte(scale)
+        for v in group { out.data.push_byte(e4m3_code(if step == 0.0 { 0.0 } else { v/step })) }
+    }
+}
+
+priv fn encode_row(w: Weights, m: Matrix, row: u64, values: [f32], mut tile: FusedTile) fails { Problem } {
+    for v in values {
+        if !v.is_finite() || (m.kind == 3 && v.abs() > 65504.0) { fail bad("Unrepresentable fused weight at row $row") }
+    }
+    if m.kind <= 3 {
+        for v in values { emit_float(mut tile.data,v,m.kind) }
+        return
+    }
+    let scales = parts(w,m.scales)
+    let biases = parts(w,m.biases)
+    let factor = outer_factor(w,m,row)
+    for g in 0..m.cols/m.group {
+        let k = row*(m.cols/m.group)+g
+        let group = values[g*m.group..(g+1)*m.group]
+        if m.kind == 4 || m.kind == 8 {
+            let old = AffineGrid { scale: scalar(scales,m.scale_kind,k), offset: scalar(biases,m.scale_kind,k) }
+            encode_affine(mut tile,group,old,m.kind,m.scale_kind)
+        } else { encode_micro(mut tile,group,scales[k],m.kind,factor) }
+    }
+}
+
+test "all finite E4M3 and FP4 codes survive a fusion round trip" {
+    for i in 0..256u64 {
+        if (i&127) == 127 || i == 128 { continue }
+        assert e4m3_code(fp8_e4m3(i.to_u8())) == i.to_u8()
+    }
+    for i in 0..16u64 {
+        if i != 8 { assert e2m1_code(fp4(i.to_u8())) == i.to_u8() }
+    }
+    let values: Vec<f32> = [0.02,0.12,0.22,0.32,0.42,0.52,0.62,0.72]
+    let old = AffineGrid { scale: 0.1, offset: 0.0 }
+    let updated = best_grid(values,old,15,2)
+    assert quant_error(values,updated,15) < 0.00001
+}

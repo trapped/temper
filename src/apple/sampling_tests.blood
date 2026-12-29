@@ -1,0 +1,225 @@
+namespace grad
+
+test "bounded sampling checks full-vocabulary draws, ties, the last partial tile and nonfinite scores" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        s.vocab = 200256
+        let n = s.vocab
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 918 }
+        let raw = rng.init(4*n,7.0)
+        raw[255] = 100.0
+        raw[256] = 100.0
+        raw[2*n-1] = 2000.0
+        raw[2*n] = 1000.0
+        raw[2*n+91567] = 1000.0
+        for i in 3*n..4*n { raw[i] = 0.0 }
+        let stride = 4*((n+255)/256)
+        for temp in [0.5f32,0.92f32,1.15f32] {
+            let b = begin_metal(m)?
+            defer b.close()
+            let source = b.upload(raw)?
+            let v = encode_sample_bounds(mut b,source,s,4,temp)?
+            b.finish()?
+            let start = load_stats(m)
+            let bands = read_result(b,v)?
+            // Concentrated rows need only interval metadata and one tile.
+            for i in 0..3u64 {
+                let pick = bounded_draw(b,s,float_slice(source,n*i,n)?,bands.slice(i*stride,(i+1)*stride),temp,0.2)?
+                assert pick is .Some(_)
+            }
+            let stats = load_stats(m)
+            assert stats[5]-start[5] <= 4*(4*stride+3*VOCAB_TILE)
+            assert (stats[5]-start[5])*50 < raw.len()*4
+            assert bands.len() == 4*stride
+            let fast: u64 = 0
+            let fallback: u64 = 0
+            for i in 0..4u64 {
+                let row = float_slice(source,n*i,n)?
+                let bounds = bands.slice(i*stride,(i+1)*stride)
+                for draw in [0.0f32,0.001f32,0.2f32,0.49f32,0.5f32,0.51f32,0.86f32,0.99999f32] {
+                    let pick = bounded_draw(b,s,row,bounds,temp,draw)?
+                    let full = read_result(b,row)?
+                    let ref = full_policy_draw(mut full.slice_mut(0,n),s,temp,draw)?
+                    if pick is .Some(id) {
+                        assert id == ref
+                        fast += 1
+                    } else { fallback += 1 }
+                    if draw == 0.0 || (i == 3 && draw == 0.5) { assert pick is .None }
+                    if i == 1 && draw == 0.86 { assert pick == .Some(n-1) }
+                }
+            }
+            assert fast >= 10 && fallback >= 4
+        }
+        let bad_batch = begin_metal(m)?
+        defer bad_batch.close()
+        raw[n-1] = std.f32.from_bits(0x7fc00000)
+        let source = bad_batch.upload(raw.slice(0,n))?
+        let v = encode_sample_bounds(mut bad_batch,source,s,1,1.0)?
+        bad_batch.finish()?
+        let bands = read_result(bad_batch,v)?
+        assert (try bounded_draw(bad_batch,s,source,bands,1.0,0.05)).is_err()
+        assert (try float_slice(source,n,1)).is_err()
+    }
+}
+
+test "bounded sampling matches the full head for every group width, inactive lanes and fallback temperatures" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        s.vocab = 4099
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let rng = Generator { state: 581 }
+        let x = rng.init(s.hidden*4,2.0)
+        let done: [bool;4] = [false,false,true,false]
+        for n in 1..5u64 {
+            let input = x.slice(0,n*s.hidden)
+            for temp in [1.01f32,0.17f32,1.5f32] {
+                s.softcap = if temp == 1.5 { 0.0 } else { 20.0 }
+                let logits = base_scores(w,s,input)?
+                for _ in 0..8u64 {
+                    let draws = zeros(n)
+                    for i in 0..n { draws[i] = rng.uniform() }
+                    let pick = sample_projected(m,w,s,input,temp,draws,done[0..n])?
+                    let ref = logits.clone()
+                    for i in 0..n {
+                        if done[i] { assert pick[i] == 0; continue }
+                        assert pick[i] == full_policy_draw(mut ref.slice_mut(i*s.vocab,(i+1)*s.vocab),s,temp,draws[i])?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "resident group prefill keeps KV on Metal across sliding windows and preserves every rollout checkpoint" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-group-cache")?
+        defer tmp.close() ?? ()
+        let s = muse_fixture_shape()
+        s.layers = 6
+        s.kinds = ["full_attention","sliding_attention","full_attention","full_attention","sliding_attention","full_attention"]
+        s.vocab = 4099
+        let fixture = derivative_fixture(s)?
+        defer fixture.close()
+        atom("${tmp.path()}/model.safetensors",fixture.files[0].view_of())?
+        let w = load_weights(tmp.path())?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let r = Generator { state: 47 }
+        w.tuning = build_tuning(s,Config { recipe: "grpo", rank: 4, num_layers: 3, alpha: 4.0 })?
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = r.init(w.tuning.params[i].b.len(),0.05) }
+        pin_factors(w.backend,s,mut w.tuning)?
+        let n: u64 = 137
+        let ids: Vec<u64> = []
+        for i in 0..n { ids.push(2+i) }
+        let p = Policy { group_size: 4, rollout_batch_size: 4 }
+        let t = Tokenizer { family: "tiny" }
+        for capture in [false,true] {
+            let a = History.create(s,true)
+            let b = History.create(s,true)
+            a.capture = capture
+            b.capture = capture
+            let expected = decoder_logits(w,s,ids,mut a)?
+            let old = Generator { state: 815 }
+            let rng = old.clone()
+            let old_saved: Vec<Prefix> = []
+            let saved: Vec<Prefix> = []
+            let ref = policy_responses(w,s,t,p,a,expected,tmp.path(),8,mut old,mut old_saved)?
+            let owner = DecodeStorage {}
+            defer owner.close()
+            let before = load_stats(m)
+            let actual = prefill_policy(w,s,ids,p,8,mut b,mut owner)?
+            let after = load_stats(m)
+            assert owner.group is .Some(_) && b.layers.is_empty() && b.pos == n
+            assert b.frozen == a.frozen && actual == expected
+            assert after[4]-before[4] == 4*(n*(s.hidden+128)+s.hidden)
+            assert after[5]-before[5] == 4*(b.frozen.len()+s.hidden+s.vocab)
+            assert after[0]-before[0] == (if capture { 3u64 } else { 2u64 })
+            let got = policy_responses(w,s,t,p,b,actual,tmp.path(),8,mut rng,mut saved,owner.group)?
+            assert got == ref && rng.state == old.state && saved.len() == old_saved.len()
+            for j in 0..saved.len() { assert saved[j].x == old_saved[j].x }
+        }
+        let split = History.create(s,true)
+        let local = DecodeStorage {}
+        defer local.close()
+        p.rollout_batch_size = 3
+        let _ = prefill_policy(w,s,ids,p,8,mut split,mut local)?
+        assert local.group is .None && split.layers.len() == s.layers && split.pos == n
+    }
+}
+
+test "chunked Muse prompts retain exact logits, frozen boundaries and continuations on either side of 512" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-muse-chunks")?
+        defer tmp.close() ?? ()
+        let s = muse_fixture_shape()
+        s.vocab = 4099
+        s.window = 39
+        let fixture = derivative_fixture(s)?
+        defer fixture.close()
+        atom("${tmp.path()}/model.safetensors",fixture.files[0].view_of())?
+        let model = lookup("Muse-Glimmer-1.5-30B")?
+        let p = Policy { group_size: 4, rollout_batch_size: 4 }
+        for adapted in [false,true] {
+            let session = Session { model: model.clone(),base_path: "",shape: s.clone(),tok: Tokenizer { family: "tiny" },
+                                    weights: load_weights(tmp.path())?,shards: open_shards() }
+            defer session.close()
+            let m = open_metal()?
+            session.weights.backend = .Metal(m)
+            if adapted {
+                let r = Generator { state: 47 }
+                let t = build_tuning(s,Config { recipe: "grpo", rank: 4, num_layers: 1, alpha: 4.0 })?
+                for i in 0..t.params.len() { t.params[i].b = r.init(t.params[i].b.len(),0.05) }
+                pin_factors(session.weights.backend,s,mut t)?
+                session.weights.tuning = move t
+            }
+            for n in [512u64,513u64,1024u64,1059u64] {
+                let ids: Vec<u64> = []
+                for i in 0..n { ids.push(2+i) }
+                let a = History.create(s,true)
+                let b = History.create(s,true)
+                a.capture = adapted
+                b.capture = adapted
+                let expected = decoder_logits(session.weights,s,ids,mut a)?
+                let owner = DecodeStorage {}
+                defer owner.close()
+                let before = load_stats(m)
+                let actual = if adapted { prefill_policy(session.weights,s,ids,p,6,mut b,mut owner)? }
+                    else { continuation(session,ids,mut b,mut owner,7)? }
+                let after = load_stats(m)
+                assert a.frozen == b.frozen && b.layers.is_empty() && b.pos == n
+                assert actual == expected
+                let chunks = (n+511)/512
+                assert after[0]-before[0] == 1+chunks*(if adapted { 2u64 } else { 1u64 })
+                assert after[4]-before[4] == 4*(n*(s.hidden+128)+s.hidden)
+                assert after[5]-before[5] == 4*(b.frozen.len()+s.hidden+s.vocab)
+                if adapted {
+                    let old = Generator { state: 815 }
+                    let rng = old.clone()
+                    let ref: Vec<Prefix> = []
+                    let saved: Vec<Prefix> = []
+                    let wanted = policy_responses(session.weights,s,session.tok,p,a,expected,tmp.path(),6,mut old,mut ref)?
+                    let got = policy_responses(session.weights,s,session.tok,p,b,actual,tmp.path(),6,mut rng,mut saved,owner.group)?
+                    assert got == wanted && rng.state == old.state && saved.len() == 4
+                    for j in 0..4u64 { assert saved[j].x == ref[j].x }
+                } else {
+                    for id in [44u64,103u64,22u64] {
+                        let next = continuation(session,[id],mut b,mut owner,7)?
+                        assert next == decoder_logits(session.weights,s,[id],mut a)?
+                    }
+                }
+            }
+        }
+    }
+}

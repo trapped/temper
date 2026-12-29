@@ -1,0 +1,97 @@
+namespace grad
+
+// Q, the relative-position vector and the output gate read the same input.
+// K and V can have distinct recurrent states. Compute all five, plus the
+// per-head sink, before synchronizing with short convolution and attention.
+priv fn encode_ink(mut b: MetalBatch, w: Weights, layer: u64, key: str, x: Binding, rotated: Binding,
+                   d: u64, out: u64, offset: u64) -> Binding needs { Apple } fails { Problem } {
+    let name = ink_target_name(layer,key)
+    let y = if w.pack.is_empty() {
+        let path = ink_projection_name(w,layer,key)?
+        encode_matrix(mut b,w,matrix(w,"$path.weight",d)?,x,0,out,false)?
+    } else {
+        let tag = "${layer_tag(layer)}.attn.$key"
+        let bits = if w.tensor("$tag.pay")?.size*8 == out*d*5 { 5u64 } else { 4u64 }
+        let base = encode_codebook(mut b,w,nf_layout(w,"$tag.",bits,d,out)?,rotated,false)?
+        if w.has("$tag.eora_A") {
+            let z = encode_matrix(mut b,w,matrix(w,"$tag.eora_B",d)?,x,0,32,false)?
+            let correction = encode_matrix(mut b,w,matrix(w,"$tag.eora_A",32)?,z,0,out,false)?
+            let result = metal_add(mut b,base,correction,1.0)?
+            b.retire(z); b.retire(correction); b.retire(base)
+            result
+        } else { base }
+    }
+    let factor = bind_factor(mut b,w,name,d,out)?
+    if encode_correction(mut b,w,factor,x,0,offset)? is .Some(delta) {
+        let result = metal_add(mut b,y,delta.result,delta.scale)?
+        b.retire(y)
+        b.retire(delta.result)
+        y = result
+    }
+    y
+}
+
+priv fn rotated_ink(mut b: MetalBatch, w: Weights, layer: u64, raw: Binding, d: u64, kind: str)
+    -> Binding needs { Apple } fails { Problem } {
+    if w.pack.is_empty() { return raw }
+    let r = bind_rotation(mut b,w,layer,kind,d)?
+    encode_rotation(mut b,r,raw,false)?
+}
+
+priv fn metal_ink_inputs(m: Metal, w: Weights, s: Shape, layer: u64, qin: [f32], kin: [f32], vin: [f32], sink: str)
+    -> Vec<Vec<f32>> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    if qin.len%d != 0 || qin.len != kin.len || qin.len != vin.len { fail bad("Invalid Inkling attention inputs") }
+    let n = qin.len/d
+    let qd = s.heads*s.hd
+    let kv = s.kv*s.hd
+    let widths: [u64;6] = [qd,kv,kv,s.heads*16,s.heads,qd]
+    let outputs: Vec<Vec<f32>> = []
+    for width in widths { outputs.push(zeros(n*width)) }
+    let stride = projection_rows(8*d+8*qd+6*kv,0)
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n,at+stride)
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let q = batch.upload(qin[at*d..end*d])?
+        let k = batch.upload(kin[at*d..end*d])?
+        let v = batch.upload(vin[at*d..end*d])?
+        let qr = rotated_ink(mut batch,w,layer,q,d,"attn_in")?
+        let kr = rotated_ink(mut batch,w,layer,k,d,"attn_in")?
+        let vr = rotated_ink(mut batch,w,layer,v,d,"attn_in")?
+        let views: Vec<Binding> = []
+        views.push(encode_ink(mut batch,w,layer,"q",q,qr,d,qd,at)?)
+        views.push(encode_ink(mut batch,w,layer,"k",k,kr,d,kv,at)?)
+        views.push(encode_ink(mut batch,w,layer,"v",v,vr,d,kv,at)?)
+        views.push(encode_ink(mut batch,w,layer,"rel",q,qr,d,s.heads*16,at)?)
+        views.push(encode_projection(mut batch,w,sink,q,d,s.heads,at)?)
+        views.push(encode_ink(mut batch,w,layer,"og",q,qr,d,qd,at)?)
+        batch.finish()?
+        for j in 0..6u64 {
+            batch.download(views[j],mut outputs[j].slice_mut(at*widths[j],end*widths[j]))?
+        }
+        at = end
+    }
+    move outputs
+}
+
+priv fn metal_ink_out(m: Metal, w: Weights, layer: u64, x: [f32], d: u64, rows: u64) -> Vec<f32>
+    needs { Apple } fails { Problem } {
+    let n = x.len/d
+    let y = zeros(n*rows)
+    let stride = projection_rows(4*d+5*rows,0)
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n,at+stride)
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let a = batch.upload(x[at*d..end*d])?
+        let rotated = rotated_ink(mut batch,w,layer,a,d,"o_in")?
+        let result = encode_ink(mut batch,w,layer,"o",a,rotated,d,rows,at)?
+        batch.finish()?
+        batch.download(result,mut y.slice_mut(at*rows,end*rows))?
+        at = end
+    }
+    move y
+}

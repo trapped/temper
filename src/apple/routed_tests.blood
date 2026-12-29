@@ -1,0 +1,148 @@
+namespace grad
+
+test "all FV51 Walsh-Hadamard widths and their adjoints match the original CPU rotation" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 57 }
+        for d in [1152u64,2304u64,3072u64] {
+            let groups = if d == 3072 { 3u64 } else { 9u64 }
+            let x = rng.init(13*d,0.2)
+            let sign = rng.init(d,1.0)
+            for i in 0..d { sign[i] = if sign[i] < 0.0 { -1.0 } else { 1.0 } }
+            let q = rng.init(groups*groups,0.5)
+            let b = begin_metal(m)?
+            defer b.close()
+            let r = Rotation { sign: b.upload(sign)?,mix: b.upload(q)?,width: d,groups }
+            let input = b.upload(x)?
+            let y = encode_rotation(mut b,r,input,false)?
+            let g = encode_rotation(mut b,r,input,true)?
+            b.finish()?
+            assert max_difference(read_result(b,y)?,rotation(x,sign,q,groups,false)) < 0.000002
+            assert max_difference(read_result(b,g)?,rotation(x,sign,q,groups,true)) < 0.000002
+        }
+    }
+}
+
+priv fn routed_blob(mut w: Weights, key: str, move data: std.bytes.Bytes) {
+    let count = data.len()
+    let file = w.files.len()
+    w.files.push(std.ReadMap.from_bytes(move data))
+    w.tensors.insert(key.clone(),Tensor { file,start: 0,size: count,dtype: "U8",shape: [count] })
+}
+
+// Full-width FV51 banks with synthetic payloads and shared offsets. Exercise
+// non-consecutive expert indices, uneven route lengths and all five rates.
+priv fn routed_fixture(s: Shape, mut rng: Generator) -> Weights fails { Problem } {
+    let w = Weights.empty()
+    errdefer w.close()
+    let file = TensorFile {}
+    let bias = Vec.filled<f32>(s.experts,-10.0)
+    for i in 0..10u64 { bias[i*13] = 0.0 }
+    file.put("side.layers.0.mlp.gate.weight",[s.experts,s.hidden],rng.init(s.experts*s.hidden,0.06))
+    file.put("router_bias",[s.experts],bias)
+    for kind in ["gu","dn"] {
+        let d = if kind == "gu" { s.hidden } else { s.inter }
+        let sign = rng.init(d,1.0)
+        for i in 0..d { sign[i] = if sign[i] < 0.0 { -1.0 } else { 1.0 } }
+        file.put("L00.sg.$kind",[d],sign)
+        file.put("L00.Q.$kind",[9,9],rng.init(81,0.5))
+        let pay = std.bytes.Bytes.new()
+        for _ in 0..s.hidden*d/32+128 { pay.push_u64_le(rng.next()) }
+        let scale = std.bytes.Bytes.new()
+        for _ in 0..s.experts*s.hidden { scale.push_u16_le((0.003f32+0.006*rng.uniform()).to_f16().to_bits()) }
+        routed_blob(mut w,"L00.moe.${kind}_pay",move pay)
+        routed_blob(mut w,"L00.moe.${kind}_al",move scale)
+    }
+    let meta = std.bytes.Bytes.new()
+    for i in 0..s.experts {
+        meta.push_u32_le((4+i%5).to_u32())
+        meta.push_u32_le((8-i%5).to_u32())
+        meta.push_u32_le((i*4).to_u32())
+        meta.push_u32_le((i*8).to_u32())
+    }
+    routed_blob(mut w,"L00.moe.meta",move meta)
+    w.add(std.ReadMap.from_bytes(file.finish()))?
+    w.pack = "FV51MAC1"
+    w.exp_codes = rng.init(65536*4,100.0)
+    move w
+}
+
+test "packed routed forward, router gradient and all expert factors agree with independent expert replay" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "neutrino"
+        s.layers = 1
+        s.hidden = 2304
+        s.inter = 1152
+        s.top = 8
+        s.experts = 128
+        let n: u64 = 5
+        let rng = Generator { state: 661 }
+        let w = routed_fixture(s,mut rng)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let c = Config { rank: 5,alpha: 7.5,num_layers: 1,target_modules: "mlp.switch_mlp.gate_proj,up,down",dropout: 0.3 }
+        w.tuning = build_tuning(s,c)?
+        assert w.tuning.params.len() == 3
+        let params: u64 = 0
+        for i in 0..w.tuning.params.len() {
+            params += w.tuning.params[i].a.len()+w.tuning.params[i].b.len()
+            w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05)
+        }
+        w.tuning.seed = 932
+        w.tuning.training = true
+        let x = rng.init(n*s.hidden,0.6)
+        let dy = rng.init(n*s.hidden,0.05)
+        let ref = updates(w.tuning,887)
+        let expected = ink_moe(w,s,0,x)?
+        let dx = experts_adjoint(w,s,0,x,dy,mut ref)?
+        w.backend = .Metal(m)
+        assert can_route(w,s,n,true)
+        assert !can_route(w,s,16384,true)
+        clear_stats(w.backend)
+        let actual = ink_moe(w,s,0,x)?
+        let u = updates(w.tuning,887)
+        let grad = experts_adjoint(w,s,0,x,dy,mut u)?
+        let stats = load_stats(m)
+        assert stats[0] == 5 && stats[7] == 0
+        assert stats[5] == 4*(n*(3*s.hidden+2*s.experts+s.top)+params)
+        assert max_difference(expected,actual) < 0.00001
+        assert max_difference(dx,grad) < 0.00001
+        let key = "side.layers.0.mlp.gate.weight"
+        let logits = project_rows(w,key,x,s.hidden,s.experts,0)?
+        let banks = route(logits,w.vector("router_bias",s.experts)?,s.experts,s.top,8.0,true)
+        clear_stats(w.backend)
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let input = batch.upload(x)?
+        let up = batch.upload(dy)?
+        let scores = batch.upload(logits)?
+        let factors = FactorBatch {}
+        let joint = encode_experts_dx(mut batch,w,s,0,input,up,scores,banks,mut factors)?
+        batch.finish()?
+        let direct = updates(w.tuning,887)
+        finish_factors(batch,w,factors,mut direct)?
+        assert max_difference(dx,read_result(batch,joint)?) < 0.00001
+        assert load_stats(m)[0] == 1 && load_stats(m)[5] == 4*(n*s.hidden+params)
+        for i in 0..u.states.len() {
+            assert max_difference(direct.states[i].a.grad,u.states[i].a.grad) == 0.0
+            assert max_difference(direct.states[i].b.grad,u.states[i].b.grad) == 0.0
+            assert dot(ref.states[i].a.grad,ref.states[i].a.grad) > 0.000001
+            assert dot(ref.states[i].b.grad,ref.states[i].b.grad) > 0.000001
+            assert max_difference(ref.states[i].a.grad,u.states[i].a.grad) < 0.00001
+            assert max_difference(ref.states[i].b.grad,u.states[i].b.grad) < 0.00001
+        }
+    }
+}
+
+test "compact group selection accounts for empty and highly skewed expert routes" {
+    assert compact_groups([0,5,5,21,21,30])
+    assert compact_groups([0,16,16,32,49])
+    assert !compact_groups([0,16,16,33,51])
+    assert !compact_groups([0,0,72,144,216])
+    assert compact_groups([0,1,3,7,15,32])
+}

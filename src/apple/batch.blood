@@ -1,0 +1,446 @@
+namespace grad
+
+// One queue and one shared arena belong to a decoder session. A session is
+// used serially. The arena cursor resets only after the previous submission
+// has completed, so producers and consumers can share a slice without a copy.
+priv const ARENA_BYTES: u64 = 134217728
+priv const STAGING_LIMIT: u64 = 805306368
+priv const PROT_READ: i32 = 1
+priv const MAP_PRIVATE: i32 = 2
+
+// Scale the activation budget with the GPU working set. Retain the small
+// four-slab footprint on entry-level Macs. The largest configuration uses
+// at most 3 GiB and reserves memory only when touched by a long example.
+priv fn scratch_limit(recommended: u64) -> u64 {
+    if recommended < 16*1024*1024*1024u64 { return 4 }
+    std.num.min(24u64,recommended/(8*ARENA_BYTES))
+}
+
+priv fn activation_budget(w: Weights) -> u64 {
+    let count = if w.backend is .Metal(m) { m.slab_limit } else { 4u64 }
+    (count-std.num.max(1u64,count/8))*ARENA_BYTES
+}
+
+@derive(Copy)
+pub struct Binding { buffer: Obj, offset: u64 = 0, bytes: u64 }
+
+priv fn float_slice(raw: Binding, first: u64, count: u64) -> Binding fails { Problem } {
+    if first > raw.bytes/4 || count > raw.bytes/4-first { fail bad("Invalid Metal float slice") }
+    Binding { buffer: raw.buffer, offset: raw.offset+4*first, bytes: 4*count }
+}
+
+// Addresses here are aligned, read-only MAP_PRIVATE ranges, each owned by
+// this command buffer. No address escapes the descriptor or Metal session.
+priv struct Window { address: u64, size: u64 }
+
+pub linear struct MetalBatch {
+    m: Metal, pool: u64, cmd: Obj, encoder: Obj,
+    // Optional resident A/B bindings, ordered by the decoder's target index.
+    factors: Vec<Binding> = [],
+    loans: Option<Obj> = .None, windows: Vec<Window> = [], replay: bool = false,
+    cursor: u64 = 0, extra: Vec<Obj> = [], spare: Vec<Binding> = [], closed: bool = false,
+    // Only serial layer replay with an external destination can release
+    // all temporary GPU outputs before committing the command buffer.
+    recycle_layers: bool = false, scratch_outputs: Vec<Binding> = [],
+    dispatches: u64 = 0, uploads: u64 = 0, factor_uploads: u64 = 0, overflow_bytes: u64 = 0, paged: u64 = 0,
+}
+
+priv fn begin_metal(m: Metal) -> MetalBatch needs { Apple } fails { Problem } {
+    let pool = Apple.push_pool()
+    errdefer Apple.pop_pool(pool)
+    let cmd = Apple.command(m.queue) ?? fail bad("Metal command buffer unavailable")
+    let encoder = Apple.encoder(cmd) ?? fail bad("Metal encoder unavailable")
+    MetalBatch { m, pool, cmd, encoder }
+}
+
+pub fn MetalBatch.finish(mut batch: MetalBatch) needs { Apple } fails { Problem } {
+    if batch.closed || batch.dispatches == 0 { fail bad("Empty or closed Metal submission") }
+    Apple.end_encoding(batch.encoder)
+    batch.closed = true
+    Apple.commit(batch.cmd)
+    Apple.wait_for(batch.cmd)
+    if Apple.status(batch.cmd) != 4 {
+        let detail = if Apple.command_error(batch.cmd) is .Some(err) {
+            Apple.utf8(Apple.message(err)).to_str() ?? "Unspecified error"
+        } else { "Unspecified error" }
+        fail bad("Metal command failed after ${batch.dispatches} dispatches — $detail")
+    }
+    record_batch(batch)
+}
+
+pub fn MetalBatch.close(move batch: MetalBatch) needs { Apple } {
+    if !batch.closed { Apple.end_encoding(batch.encoder) }
+    if batch.loans is .Some(dict) { Apple.drop_obj(dict) }
+    release_buffers(batch.extra)
+    Apple.pop_pool(batch.pool)
+    // Release every Metal reference before unmapping its backing range.
+    let MetalBatch { windows, .. } = move batch
+    for w in windows { let _ = Apple.unmap(w.address,w.size) }
+}
+
+pub fn MetalBatch.reserve(mut batch: MetalBatch, bytes: u64) -> Binding needs { Apple } fails { Problem } {
+    if bytes == 0 { fail bad("Empty Metal buffer") }
+    let off = (batch.cursor+255)/256*256
+    // Grow on demand in nonoverlapping 128 MiB slabs. These buffers are
+    // retained across steps and released together with the model session.
+    if bytes <= ARENA_BYTES {
+        if off%ARENA_BYTES+bytes > ARENA_BYTES { off += ARENA_BYTES-off%ARENA_BYTES }
+        let slab = off/ARENA_BYTES
+        if slab < batch.m.slab_limit {
+            batch.cursor = off+bytes
+            if slab == 0 { return Binding { buffer: batch.m.arena, offset: off, bytes } }
+            let key = ns_string("slab-$slab")?
+            if Apple.cached(batch.m.mapped,key) is .Some(b) {
+                return Binding { buffer: b, offset: off%ARENA_BYTES, bytes }
+            }
+            let b = Apple.buffer(batch.m.device,ARENA_BYTES,0) ?? fail bad("Cannot extend Metal scratch space")
+            Apple.assign(batch.m.mapped,b,key)
+            Apple.drop_obj(b)
+            return Binding { buffer: b, offset: off%ARENA_BYTES, bytes }
+        }
+    }
+    // A very long sequence can exceed the reusable working set. Limit the
+    // lifetime of large overflow buffers to the current command buffer.
+    let b = Apple.buffer(batch.m.device,bytes,0) ?? fail bad("Cannot reserve $bytes bytes for a Metal batch")
+    batch.overflow_bytes += bytes
+    batch.extra.push(b)
+    Binding { buffer: b, bytes }
+}
+
+// A serial compute encoder orders GPU writes after earlier dispatches that
+// read a retired binding. CPU uploads happen before commit and must always
+// reserve a fresh region, even when a spare of the right size is available.
+// Only retire a full scratch output, after encoding its last consumer.
+pub fn MetalBatch.scratch(mut b: MetalBatch, bytes: u64) -> Binding needs { Apple } fails { Problem } {
+    let i = b.spare.len()
+    while i > 0 {
+        i -= 1
+        if b.spare[i].bytes == bytes { return b.spare.remove(i) ?? fail bad("Invalid Metal scratch index") }
+    }
+    let output = b.reserve(bytes)?
+    if b.recycle_layers { b.scratch_outputs.push(output) }
+    output
+}
+
+// Call only after every adjoint and parameter gradient has been written
+// outside the arena. Use the original allocation ranges, including the
+// parents of sliced attention and gate results. Host uploads are never
+// included and stay immutable until the GPU has completed the whole group.
+pub fn MetalBatch.end_replay_layer(mut b: MetalBatch) {
+    b.spare = b.scratch_outputs.clone()
+}
+
+pub fn MetalBatch.retire(mut b: MetalBatch, view: Binding) {
+    b.spare.push(view)
+}
+
+pub fn MetalBatch.factor(mut batch: MetalBatch, slot: u64, x: [f32]) -> Binding needs { Apple } fails { Problem } {
+    if batch.factors.is_empty() {
+        batch.factor_uploads += x.len*4
+        return batch.upload(x)?
+    }
+    if slot >= batch.factors.len() || batch.factors[slot].bytes != x.len*4 { fail bad("Invalid resident adapter binding") }
+    batch.factors[slot]
+}
+
+pub fn MetalBatch.upload(mut batch: MetalBatch, x: [f32]) -> Binding needs { Apple } fails { Problem } {
+    let view = batch.reserve(x.len*4)?
+    batch.uploads += view.bytes
+    let _ = Apple.fill(Apple.contents(view.buffer)+view.offset,x,view.bytes)
+    view
+}
+
+pub fn MetalBatch.raw(mut batch: MetalBatch, data: [u8]) -> Binding needs { Apple } fails { Problem } {
+    let view = batch.reserve(data.len)?
+    batch.uploads += view.bytes
+    let _ = Apple.fill_bytes(Apple.contents(view.buffer)+view.offset,data,view.bytes)
+    view
+}
+
+// Normalization vectors, convolution taps and mixing weights are immutable
+// for the life of a mapped model. Keep their decoded views in the same
+// session as the checkpoint pages. In-memory test tensors can change.
+priv fn metal_vector(mut b: MetalBatch, w: Weights, name: str, count: u64, flip: bool = false)
+    -> Binding needs { Apple } fails { Problem } {
+    let key = ns_string("vector/$name/$count/$flip")?
+    let bytes = count*4
+    if w.mapped && Apple.cached(b.m.mapped,key) is .Some(view) { return Binding { buffer: view,bytes } }
+    let data = w.vector(name,count)?
+    if flip { data = transpose(data,1024) }
+    if !w.mapped { return b.upload(data)? }
+    let buf = Apple.buffer(b.m.device,bytes,0) ?? return b.upload(data)?
+    defer Apple.drop_obj(buf)
+    let _ = Apple.fill(Apple.contents(buf),data,bytes)
+    Apple.assign(b.m.mapped,buf,key)
+    let stats = load_stats(b.m)
+    stats[8] += bytes
+    save_stats(b.m,stats)
+    b.uploads += bytes
+    Binding { buffer: buf,bytes }
+}
+
+// A Metal view of a no-copy range can keep pages resident. For a model
+// larger than the recommended GPU working set keep these views for just
+// one submission. Let the OS reclaim cold mapped ranges between layers.
+priv fn page_cache(mut b: MetalBatch) -> Obj needs { Apple } {
+    if b.loans is .Some(dict) { return dict }
+    let dict = Apple.new_object(Apple.dictionaries())
+    b.loans = .Some(dict)
+    dict
+}
+
+// Never loan pages belonging to mutable buffers or beyond the mapping.
+pub fn MetalBatch.pages(mut batch: MetalBatch, w: Weights, s: Span) -> Binding needs { Apple } fails { Problem } {
+    let m = batch.m
+    if w.mapped && s.size >= m.page && s.start%4 == 0 {
+        let start = s.start/m.page*m.page
+        let end = (s.start+s.size+m.page-1)/m.page*m.page
+        let all = w.files[s.file].view_of()
+        if end <= all.len {
+            let key = ns_string("${w.paths[s.file]}/$start-$end")?
+            if Apple.cached(m.mapped,key) is .Some(b) {
+                return Binding { buffer: b, offset: s.start-start, bytes: s.size }
+            }
+            // Replaying the adapted layers and vocabulary repeatedly opens
+            // the same pages. Give those ranges a bounded share of the GPU
+            // working set and stream the other layers through short views.
+            let large = w.mapped_bytes > m.working_set && w.descriptors.len() == w.files.len()
+            let retain = large && batch.replay && load_stats(m)[13]+(end-start) <= m.working_set/4
+            let windowed = large && !retain
+            let cache = if windowed { page_cache(mut batch) } else { m.mapped }
+            if windowed && Apple.cached(cache,key) is .Some(b) {
+                return Binding { buffer: b, offset: s.start-start, bytes: s.size }
+            }
+            let loan: Option<Obj> = .None
+            if windowed {
+                let fd = w.descriptors[s.file]
+                let size = end-start
+                let address = Apple.map_file(0,size,PROT_READ,MAP_PRIVATE,fd,start)
+                if address == 0xffffffffffffffffu64 { fail bad("Cannot map checkpoint range") }
+                loan = Apple.page_window(m.device,address,size,0,0)
+                batch.windows.push(Window { address,size })
+            } else { loan = Apple.pages(m.device,all[start..end],end-start,0,0) }
+            if loan is .Some(b) {
+                batch.paged += end-start
+                if retain {
+                    let stats = load_stats(m)
+                    stats[13] += end-start
+                    save_stats(m,stats)
+                }
+                Apple.assign(cache,b,key)
+                Apple.drop_obj(b)
+                return Binding { buffer: b, offset: s.start-start, bytes: s.size }
+            }
+        }
+    }
+    // Some MLX writers emit an unpadded JSON header. A tensor starting
+    // three bytes past word alignment cannot be bound as a uint32 array.
+    // Stage immutable page-sized ranges once when direct mapping failed.
+    // Charge rounded allocation sizes and cap retained copies per session.
+    if w.mapped && s.size >= m.page {
+        let key = ns_string("staged/${w.paths[s.file]}/${s.start}+${s.size}")?
+        if Apple.cached(m.mapped,key) is .Some(b) { return Binding { buffer: b, bytes: s.size } }
+        let count = load_stats(m)
+        let cost = ((s.size+m.page-1)/m.page)*m.page
+        if count[8]+cost <= STAGING_LIMIT {
+            if Apple.buffer(m.device,s.size,0) is .Some(b) {
+                let _ = Apple.fill_bytes(Apple.contents(b),parts(w,s),s.size)
+                Apple.assign(m.mapped,b,key)
+                Apple.drop_obj(b)
+                batch.uploads += s.size
+                count[8] += cost
+                save_stats(m,count)
+                return Binding { buffer: b, bytes: s.size }
+            }
+        }
+    }
+    batch.raw(parts(w,s))?
+}
+
+pub fn MetalBatch.download(batch: MetalBatch, binding: Binding, mut out: [f32]) needs { Apple } fails { Problem } {
+    if !batch.closed || out.len*4 != binding.bytes { fail bad("Metal readback shape or synchronization mismatch") }
+    copy_floats(Apple.contents(binding.buffer)+binding.offset,mut out)?
+    let counts = load_stats(batch.m)
+    counts[5] += binding.bytes
+    save_stats(batch.m,counts)
+}
+
+// Preserve the aligned path's straight-line loads. Pick the offset-aware
+// entry point only when at least one plane needs reassembly. Other
+// formats already use byte readers.
+priv fn offset_kernel(m: Metal, kernel: Obj) -> Obj {
+    if kernel == m.affine_mv { return m.shifted.affine_mv }
+    if kernel == m.affine_four { return m.shifted.affine_four }
+    if kernel == m.affine_rows { return m.shifted.affine_rows }
+    if kernel == m.affine_block { return m.shifted.affine_block }
+    if kernel == m.affine { return m.shifted.affine }
+    if kernel == m.affine_dx { return m.shifted.affine_dx }
+    if kernel == m.wide { return m.shifted.wide }
+    if kernel == m.wide_dx { return m.shifted.wide_dx }
+    if kernel == m.q4 { return m.shifted.q4 }
+    if kernel == m.q4_dx { return m.shifted.q4_dx }
+    if kernel == m.q4_rect { return m.shifted.q4_rect }
+    if kernel == m.q4_rect_dx { return m.shifted.q4_rect_dx }
+    kernel
+}
+
+pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Binding, dims: [u32],
+                          scales: Binding, offsets: Binding, tile: bool, dest: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    let d = dims[0].to_u64()
+    let rows = dims[1].to_u64()
+    if batch.closed || d == 0 || rows == 0 || x.bytes%(4*d) != 0 { fail bad("Invalid Metal product") }
+    let n = x.bytes/(4*d)
+    if x.bytes/4 > 0xffffffffu64 || n*rows > 0xffffffffu64 || rows*d > 0xffffffffu64 {
+        fail bad("Output shape exceeds Metal kernel limits")
+    }
+    let output = if dest is .Some(target) { target } else { batch.scratch(4*n*rows)? }
+    if output.bytes != 4*n*rows { fail bad("Invalid Metal product destination") }
+    let enc = batch.encoder
+    let adjacent = pipeline == batch.m.affine_rows
+    if adjacent && (rows%4 != 0 || tile) { fail bad("Invalid adjacent output dimensions") }
+    let four = n == 4 && !tile && (pipeline == batch.m.affine_mv || adjacent)
+    let pipe = if !four { pipeline } else if adjacent { batch.m.affine_block } else { batch.m.affine_four }
+    let shifted = dims.len == 6 && (dims[2]&255) == 4 && dims[2] > 255
+    Apple.bind(enc,if shifted { offset_kernel(batch.m,pipe) } else { pipe })
+    Apple.bind_buffer(enc,x.buffer,x.offset,0)
+    Apple.bind_buffer(enc,w.buffer,w.offset,1)
+    Apple.bind_buffer(enc,output.buffer,output.offset,2)
+    Apple.bind_bytes(enc,dims,dims.len*4,3)
+    if dims.len > 2 {
+        Apple.bind_buffer(enc,scales.buffer,scales.offset,4)
+        Apple.bind_buffer(enc,offsets.buffer,offsets.offset,5)
+    }
+    if tile {
+        let extent: [u32;3] = [rows.to_u32(),n.to_u32(),d.to_u32()]
+        Apple.bind_bytes(enc,extent,12,29)
+        let rect = pipeline == batch.m.q4_rect || pipeline == batch.m.q4_rect_dx
+        let side = if rect || pipeline == batch.m.wide || pipeline == batch.m.wide_dx ||
+            pipeline == batch.m.q4 || pipeline == batch.m.q4_dx ||
+            pipeline == batch.m.nf_wide || pipeline == batch.m.nf_wide_dx ||
+            pipeline == batch.m.trellis_wide || pipeline == batch.m.trellis_wide_dx { 64u64 } else { 32u64 }
+        let columns = if rect { 128u64 } else { side }
+        Apple.dispatch(enc,Grid { x: (rows+columns-1)/columns, y: (n+side-1)/side, z: 1 },Grid { x: 128, y: 1, z: 1 })
+    } else {
+        Apple.dispatch(enc,Grid { x: if adjacent { rows/4 } else { rows }, y: if four { 1 } else { n }, z: 1 },Grid { x: 32, y: 1, z: 1 })
+    }
+    batch.dispatches += 1
+    output
+}
+
+pub fn MetalBatch.dense(mut batch: MetalBatch, x: Binding, w: Binding, d: u64, transposed: bool = false)
+    -> Binding needs { Apple } fails { Problem } {
+    if d == 0 || w.bytes%(4*d) != 0 { fail bad("Invalid dense Metal projection") }
+    let rows = w.bytes/(4*d)
+    let tiled = transposed || (x.bytes >= 8*d*4 && rows >= 8)
+    let pipeline = if transposed { batch.m.transpose_tile } else if tiled { batch.m.dense_tile } else { batch.m.pipeline }
+    let dims: [u32;2] = [d.to_u32(),rows.to_u32()]
+    batch.encode(pipeline,x,w,dims,w,w,tiled)?
+}
+
+// A shard can put every tensor off word alignment. Loan the preceding
+// aligned word and carry the low two address bits per plane in dims[2].
+// Wide Q4 kernels also read the next word. Keep the existing staging
+// path if padding would leave the mapping or change a partial word.
+priv fn plane_range(w: Weights, s: Span, page: u64, words: bool = false) -> (Span,u32) {
+    let skip = s.start%4
+    if skip == 0 || !w.mapped || s.size < page || s.size > 0xffffffffu64-4 { return (s,0) }
+    // Realigning the same Q4 words in every decode is slower than
+    // retaining one aligned copy when the whole file fits the cache.
+    if words && w.mapped_bytes <= STAGING_LIMIT { return (s,0) }
+    if words && (s.size%4 != 0 || s.start+s.size+4-skip > w.files[s.file].view_of().len) { return (s,0) }
+    let size = s.size+(if words { 4u64 } else { skip })
+    (Span { file: s.file, start: s.start-skip, size },skip.to_u32())
+}
+
+priv fn packed_planes(mut b: MetalBatch, w: Weights, data: Span, scales: Span, biases: Span, kind: u32)
+    -> (Binding,Binding,Binding,u32) needs { Apple } fails { Problem } {
+    let (a,wa) = plane_range(w,data,b.m.page,kind == 4)
+    let (s,sa) = plane_range(w,scales,b.m.page,kind == 4)
+    let (z,za) = plane_range(w,biases,b.m.page,kind == 4)
+    let weight = b.pages(w,a)?
+    let gain = if s.size == 0 { weight } else { b.pages(w,s)? }
+    let offset = if z.size == 0 { weight } else { b.pages(w,z)? }
+    (weight,gain,offset,kind|(wa<<8)|(sa<<10)|(za<<12))
+}
+
+priv fn packed_pipeline(m: Metal, dims: [u32], data: Binding, s: Binding, bias: Binding, tiled: bool, backward: bool, wide: bool = false) -> Obj {
+    if dims.len >= 5 && (dims[2]&255) == 4 && (dims[3] == 32 || dims[3] == 64 || dims[3] == 128) &&
+       (dims[4] == 2 || dims[4] == 3) && data.bytes%4 == 0 && s.bytes%4 == 0 && bias.bytes%4 == 0 {
+        let axis = if backward { dims[1] } else { dims[0] }
+        if tiled && axis%8 == 0 && wide && dims[1] >= 128 { return if backward { m.q4_rect_dx } else { m.q4_rect } }
+        if tiled && axis%8 == 0 && wide { return if backward { m.q4_dx } else { m.q4 } }
+        if tiled && axis%4 == 0 && wide { return if backward { m.wide_dx } else { m.wide } }
+        if tiled && axis%4 == 0 { return if backward { m.affine_dx } else { m.affine } }
+        if !tiled && !backward && dims[0]%dims[3] == 0 {
+            return if dims[1]%4 == 0 { m.affine_rows } else { m.affine_mv }
+        }
+    }
+    if !tiled { return if backward { m.pullback } else { m.packed } }
+    if backward { m.dx_tile } else { m.packed_tile }
+}
+
+pub fn MetalBatch.project(mut batch: MetalBatch, w: Weights, x: Binding, data: Span, dims: [u32],
+                           scales: Span, biases: Span, backward: bool, dest: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    if dims.len != 6 || dims[0] == 0 || dims[2] > 255 { fail bad("Invalid packed Metal layout") }
+    let (b,s,shifts,format) = packed_planes(mut batch,w,data,scales,biases,dims[2])?
+    let fields: [u32;6] = [dims[0],dims[1],format,dims[3],dims[4],dims[5]]
+    let tile = x.bytes >= 4*dims[0].to_u64()*(if backward { 2u64 } else { 8u64 })
+    // A partial 64-row tile already replaces two 32-row tiles. With
+    // very few output groups (e.g. short K/V projections) that grid
+    // cannot occupy the GPU, so keep the smaller contraction there.
+    let samples = x.bytes/(4*dims[0].to_u64())
+    let wide = dims[1] >= 64 && dims[0] >= 32 && x.offset%16 == 0 &&
+               samples > 32 && samples*dims[1].to_u64() >= 5*128*64
+    let pipe = packed_pipeline(batch.m,dims,b,s,shifts,tile,backward,wide)
+    batch.encode(pipe,x,b,fields,s,shifts,tile,dest)?
+}
+
+pub fn metal_mm(m: Metal, x: [f32], weights: [f32], d: u64, mut out: [f32]) needs { Apple } fails { Problem } {
+    let batch = begin_metal(m)?
+    defer batch.close()
+    let a = batch.upload(x)?
+    let b = batch.upload(weights)?
+    let result = batch.dense(a,b,d)?
+    batch.finish()?
+    batch.download(result,mut out)?
+}
+
+priv fn mapped_product(m: Metal, w: Weights, x: [f32], data: Span, dims: [u32], scales: Span, biases: Span,
+                       mut y: [f32], backward: bool = false) needs { Apple } fails { Problem } {
+    let batch = begin_metal(m)?
+    defer batch.close()
+    let a = batch.upload(x)?
+    let result = batch.project(w,a,data,dims,scales,biases,backward)?
+    batch.finish()?
+    batch.download(result,mut y)?
+}
+
+pub fn metal_packed(m: Metal, x: [f32], data: [u8], dims: [u32], scales: [u8], biases: [u8],
+                    mut out: [f32]) needs { Apple } fails { Problem } {
+    let batch = begin_metal(m)?
+    defer batch.close()
+    let a = batch.upload(x)?
+    let b = batch.raw(data)?
+    let s = if scales.len == 0 { b } else { batch.raw(scales)? }
+    let shifts = if biases.len == 0 { b } else { batch.raw(biases)? }
+    let tile = x.len >= 8*dims[0].to_u64()
+    let result = batch.encode(packed_pipeline(m,dims,b,s,shifts,tile,false),a,b,dims,s,shifts,tile)?
+    batch.finish()?
+    batch.download(result,mut out)?
+}
+
+priv fn metal_codes(m: Metal, pipeline: Obj, x: [f32], data: [u8], dims: [u32],
+                   scales: [u8], lut: [f32], tiled: bool = false) -> Vec<f32> needs { Apple } fails { Problem } {
+    let batch = begin_metal(m)?
+    defer batch.close()
+    let a = batch.upload(x)?
+    let b = batch.raw(data)?
+    let s = batch.raw(scales)?
+    let table = batch.upload(lut)?
+    let result = batch.encode(pipeline,a,b,dims,s,table,tiled)?
+    batch.finish()?
+    let n = result.bytes/4
+    let y = zeros(n)
+    batch.download(result,mut y.slice_mut(0,n))?
+    move y
+}

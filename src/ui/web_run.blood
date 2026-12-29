@@ -1,0 +1,116 @@
+namespace grad
+
+priv fn web_series(ms: [Metric], reward: bool, validation: bool, low: f32, high: f32) -> html.Html {
+    let curve = ""
+    // Limit document size on multi-million step runs. Validation points
+    // are sparse and independent of the training-curve stride.
+    let stride = (ms.len+999)/1000
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..ms.len {
+        let m = ms[i]
+        if validation && m.eval_tokens == 0 && m.eval_loss < 0.0 { continue }
+        if !validation && i%stride != 0 && i+1 != ms.len { continue }
+        let v = if validation { if reward { m.eval_reward } else { m.eval_loss } } else if reward { m.reward } else { m.loss }
+        x = 6.0+988.0*m.step.to_f32()/std.num.max(1u64,ms[ms.len-1].step).to_f32()
+        y = if high == low { 92.0 } else { 176.0-168.0*(v-low)/(high-low) }
+        curve.push("${fixed(x,2)},${fixed(y,2)} ")
+    }
+    if curve.is_empty() { return html"" }
+    let kind = if validation { "val" } else { "train" }
+    let color = if validation { "var(--accent)" } else { "var(--mint)" }
+    html"<polyline class='$kind' points='$curve'/><circle cx='$x' cy='$y' r='3.5' fill='$color'/>"
+}
+
+priv fn web_chart(ms: [Metric], reward: bool) -> html.Html {
+    if ms.len == 0 { return html"<p>Waiting for the first step.</p>" }
+    let label = if reward { "Reward" } else { "Loss" }
+    let lo = if reward { ms[0].reward } else { ms[0].loss }
+    let hi = lo
+    let has_eval = false
+    for m in ms {
+        let v = if reward { m.reward } else { m.loss }
+        lo = std.num.min(lo,v)
+        hi = std.num.max(hi,v)
+        if m.eval_tokens != 0 || m.eval_loss >= 0.0 {
+            let val = if reward { m.eval_reward } else { m.eval_loss }
+            lo = std.num.min(lo,val)
+            hi = std.num.max(hi,val)
+            has_eval = true
+        }
+    }
+    let b = html.Buffer.new()
+    b.html(html"<div class='chart'><div class='row'><strong>$label</strong><small class='mint'>Training</small>")
+    if has_eval { b.raw_trusted("<small class='val'>Validation</small>") }
+    b.html(html"<small class='end'>${fixed(lo,4)} – ${fixed(hi,4)}</small></div>")
+    // An interpolator cannot leave an SVG foreign-content context open.
+    // Use fixed markup for the wrapper and escaped numeric data inside it.
+    b.raw_trusted("<svg viewBox='0 0 1000 184' role='img' aria-label='Training and validation over time' preserveAspectRatio='none'><path class='axis' d='M6 8H994 M6 50H994 M6 92H994 M6 134H994 M6 176H994'/>")
+    b.html(web_series(ms,reward,false,lo,hi))
+    if has_eval { b.html(web_series(ms,reward,true,lo,hi)) }
+    b.raw_trusted("</svg>")
+    b.html(html"<div class='row'><small>Step 0</small><small class='end'>${digits(ms[ms.len-1].step)}</small></div></div>")
+    b.finish()
+}
+
+priv fn web_run(s: Snapshot) -> html.Html {
+    let b = html.Buffer.new()
+    let r = s.run
+    let c = r.config
+    let reward = reinforcement(c.recipe)
+    b.html(html"<div class='row'><h1>${c.name}</h1>${web_badge(r)}</div><p>${c.model} · ${c.recipe} · ${mode(c)} · ${r.device}</p>")
+    b.html(html"<p><code>${r.id}</code> · ${timestamp(r.created)} · ${duration(r.elapsed_ms)}</p>")
+    if !r.error.is_empty() { b.html(html"<p class='failed'>${r.error}</p>") }
+    b.raw_trusted("<dl class='summary'>")
+    b.html(web_kpi("Steps","${digits(r.step)}/${digits(r.steps)}"))
+    b.html(web_kpi("Tokens",digits(r.tokens)))
+    if r.step > 0 {
+        if reward { b.html(web_kpi("Reward",fixed(r.reward,4))) }
+        else { b.html(web_kpi("Training loss",fixed(r.loss,4))) }
+    }
+    if r.best_step != 0 {
+        let best = if reward { r.best_reward } else { r.best_loss }
+        b.html(web_kpi("Best eval · ${r.best_step}",fixed(best,4)))
+    }
+    if !s.metrics.is_empty() {
+        let m = s.metrics[s.metrics.len()-1]
+        b.html(web_kpi("Tokens / sec",quantity(m.tok_s)))
+        b.html(web_kpi("Gradient norm",fixed(m.grad_norm,4)))
+    }
+    b.raw_trusted("</dl>")
+    b.html(web_chart(s.metrics,reward))
+    if !r.artifact.is_empty() {
+        b.html(html"<h2>Adapter</h2><p><a class='mint' href='/runs/${r.id}/adapter'>Download ${r.artifact}.tar.gz</a></p>")
+        b.html(html"<p><code>grad fuse ${r.id} -o ./fused</code></p>")
+    }
+    b.raw_trusted("<h2>Recent steps</h2>")
+    let rows = html.Buffer.new()
+    let n = s.metrics.len()
+    for i in 0..std.num.min(n,20u64) {
+        let m = s.metrics[n-1-i]
+        rows.html(html"<tr><td>${m.step}</td><td>${fixed(m.loss,5)}</td><td>${std.text.fmt_f32_sci(m.lr,2)}</td><td>${fixed(m.grad_norm,4)}</td>")
+        rows.html(html"<td>${fixed(m.tok_s,2)}</td><td>${fixed(m.step_ms,1)}</td>")
+        if reward { rows.html(html"<td>${fixed(m.reward,4)}</td><td>${fixed(m.kl,6)}</td><td>${m.policy_updates}</td>") }
+        if r.device == "metal" { rows.html(html"<td>${fixed(m.metal_gpu_ms,1)}</td><td>${m.metal_submissions}</td><td>${fixed(mib(m.metal_peak_scratch),1)}</td>") }
+        rows.raw_trusted("</tr>")
+    }
+    let cols: Vec<str> = ["Step","Loss","LR","Grad norm","Tok/s","Step ms"]
+    if reward { cols.push("Reward"); cols.push("KL"); cols.push("Updates") }
+    if r.device == "metal" { cols.push("GPU ms"); cols.push("Submits"); cols.push("Scratch MiB") }
+    b.html(web_table(cols,rows.finish(),"No metrics yet."))
+    b.raw_trusted("<h2>Checkpoints</h2>")
+    let checkpoints = html.Buffer.new()
+    for i in 0..s.checkpoints.len() {
+        let m = s.checkpoints[s.checkpoints.len()-1-i]
+        let label = if r.best_step == m.step { "${m.step} · Best" } else { "${m.step}" }
+        let value = if m.eval_loss < 0.0 && !reward { "—" } else if reward { fixed(m.eval_reward,4) } else { fixed(m.eval_loss,4) }
+        checkpoints.html(html"<tr><td>$label</td><td>${digits(m.tokens)}</td><td>${fixed(m.loss,4)}</td><td>$value</td><td>${duration(m.elapsed_ms)}</td></tr>")
+    }
+    b.html(web_table(["Step","Tokens","Loss","Evaluation","Elapsed"],checkpoints.finish(),"No saved checkpoint yet."))
+    b.html(html"<details><summary>Training settings</summary><p>Dataset · ${c.dataset}</p><p>${r.records} training rows · ${r.eval_records} validation rows</p>")
+    b.html(html"<p>Learning rate ${c.learning_rate} · ${c.schedule} · batch ${c.batch_size} × ${c.accumulation} · ${c.max_length} tokens</p><p>Targets · ${c.target_modules}</p></details>")
+    b.raw_trusted("<details><summary>Run log</summary><pre>")
+    for m in s.events { b.html(html"${clock_label(m.elapsed_ms)}  ${m.message}\n") }
+    b.raw_trusted("</pre></details>")
+    web_page("Runs",c.name,b.finish(),!finished(r))
+}

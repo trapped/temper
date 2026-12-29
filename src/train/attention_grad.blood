@@ -1,0 +1,127 @@
+namespace grad
+
+priv struct QkvGrad {
+    q: Vec<f32>, k: Vec<f32>, v: Vec<f32>,
+    rel: Vec<f32> = [], sink: Vec<f32> = [],
+}
+
+priv struct BiasTerms {
+    relative: Vec<f32> = [], profiles: Vec<f32> = [], sink: Vec<f32> = [],
+}
+
+// Recompute one causal softmax row at a time. This uses O(sequence length)
+// scratch space even for full attention. For each visible key j,
+// dscore_j = p_j * dot(dcontext, v_j - context).
+priv fn attention_adjoint(s: Shape, t: AttentionTrace, dy: [f32], window: u64, terms: BiasTerms) -> QkvGrad {
+    let h = s.hd
+    let n = dy.len/(s.heads*h)
+    let ink = !terms.sink.is_empty()
+    let scale = (if ink { 1.0f32 } else { s.qscale })/h.to_f32().sqrt()
+    let scores = zeros(n+1)
+    let g = QkvGrad {
+        q: zeros(t.q.len()), k: zeros(t.k.len()), v: zeros(t.v.len()),
+        rel: zeros(terms.relative.len()), sink: zeros(terms.sink.len()),
+    }
+    for i in 0..n {
+        let start = if window == 0 { 0u64 } else { sub(i+1,window) }
+        let sparse = !t.index.is_empty() && i+1 >= 2052
+        let ids: Vec<u64> = if sparse { sparse_indices(t.index.view_of()[640*i..640*i+512],t.groups,i+1,2048) } else { [] }
+        let count = if sparse { ids.len() } else { i+1-start }
+        for a in 0..s.heads {
+            let at = (i*s.heads+a)*h
+            let key = a/(s.heads/s.kv)
+            let slot = i*s.heads+a
+            let q = t.q.view_of()[at..at+h]
+            let delta = dy[at..at+h]
+            for j in 0..count {
+                let k = if sparse { ids[j] } else { start+j }
+                let b = (k*s.kv+key)*h
+                let dist = i-k
+                scores[j] = dot(q,t.k.view_of()[b..b+h])*scale
+                if ink && dist < 1024 {
+                    scores[j] += dot(terms.relative.view_of()[slot*16..slot*16+16],terms.profiles.view_of()[dist*16..dist*16+16])
+                }
+            }
+            if ink { scores[count] = terms.sink[slot] }
+            let _ = softmax(mut scores.slice_mut(0,if ink { count+1 } else { count }))
+            let baseline = dot(delta,t.context.view_of()[at..at+h])
+            if ink { g.sink[slot] = -scores[count]*baseline }
+            for j in 0..count {
+                let k = if sparse { ids[j] } else { start+j }
+                let b = (k*s.kv+key)*h
+                let ds = scores[j]*(dot(delta,t.v.view_of()[b..b+h])-baseline)
+                axpy(mut g.q.slice_mut(at,at+h),t.k.view_of()[b..b+h],scale*ds)
+                axpy(mut g.k.slice_mut(b,b+h),q,scale*ds)
+                axpy(mut g.v.slice_mut(b,b+h),delta,scores[j])
+                let dist = i-k
+                if ink && dist < 1024 {
+                    axpy(mut g.rel.slice_mut(slot*16,slot*16+16),terms.profiles.view_of()[dist*16..dist*16+16],ds)
+                }
+            }
+        }
+    }
+    move g
+}
+
+priv fn undo_rotary(mut x: Vec<f32>, heads: u64, h: u64, width: u64, theta: f32) {
+    for i in 0..x.len()/h {
+        let at = i*h
+        for j in 0..width/2 {
+            let angle = (i/heads).to_f32() * theta.pow(-2.0*j.to_f32()/width.to_f32())
+            let a = x[at+j]
+            let b = x[at+j+width/2]
+            x[at+j] = a*angle.cos()+b*angle.sin()
+            x[at+j+width/2] = b*angle.cos()-a*angle.sin()
+        }
+    }
+}
+
+priv fn split_output_gate(t: AttentionTrace, mut grad: Vec<f32>) -> Vec<f32> {
+    let dg = zeros(grad.len())
+    for i in 0..grad.len() {
+        let p = sigmoid(t.gate[i])
+        dg[i] = grad[i]*t.context[i]*p*(1.0-p)
+        grad[i] *= p
+    }
+    move dg
+}
+
+priv fn full_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], t: AttentionTrace, dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.self_attn"
+    let d = s.hidden
+    let h = s.hd
+    let qd = h*s.heads
+    let kd = h*s.kv
+    let muse = s.family == "muse"
+    let tiny = s.family == "tiny"
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let window = if sliding { s.window } else { 0u64 }
+    let width = if muse && !sliding { 0u64 } else { s.rotary }
+    let bias = decoder_bias(w,s)
+    let dc = project_adjoint(w,"$p.o_proj",t.output,dy,qd,d,mut u)?
+    let dg: Vec<f32> = if tiny { [] } else { split_output_gate(t,mut dc) }
+    let n = dc.len()/qd
+    let g = if w.backend is .Metal(device) && gpu_attention_shape(s,n,n,!t.index.is_empty()) {
+        metal_attention_grad(device,s,t,dc,window)?
+    } else { attention_adjoint(s,t,dc,window,BiasTerms {}) }
+    undo_rotary(mut g.q,s.heads,h,width,s.theta)
+    undo_rotary(mut g.k,s.kv,h,width,s.theta)
+    let qs: Vec<f32> = if muse { [] } else { w.vector("$p.q_norm.weight",h)? }
+    let ks: Vec<f32> = if muse { [] } else { w.vector("$p.k_norm.weight",h)? }
+    let dq = norm_gradient(t.raw_q,g.q,h,qs,s.eps,bias)
+    let dk = norm_gradient(t.raw_k,g.k,h,ks,s.eps,bias)
+    let dx = project_adjoint(w,"$p.k_proj",x,dk,d,kd,mut u)?
+    residual(mut dx,project_adjoint(w,"$p.v_proj",x,g.v,d,kd,mut u)?)
+    if muse || tiny {
+        residual(mut dx,project_adjoint(w,"$p.q_proj",x,dq,d,qd,mut u)?)
+        if muse { residual(mut dx,project_adjoint(w,"$p.gate_proj",x,dg,d,qd,mut u)?) }
+    } else {
+        let both = zeros(2*dq.len())
+        for i in 0..dq.len()/h {
+            for j in 0..h { both[2*i*h+j] = dq[i*h+j]; both[2*i*h+h+j] = dg[i*h+j] }
+        }
+        residual(mut dx,project_adjoint(w,"$p.q_proj",x,both,d,2*qd,mut u)?)
+    }
+    move dx
+}

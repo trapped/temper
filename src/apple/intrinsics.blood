@@ -1,0 +1,28 @@
+namespace grad
+
+// These operations have target-specific spellings in Metal.
+pub fn as_uint(v: u8) -> u32 { v.to_u32() }
+pub fn as_float(v: u32) -> f32 { v.to_f32() }
+pub fn float_bits(v: u32) -> f32 { std.f32.from_bits(v) }
+pub fn half_bits(v: u32) -> f32 { std.f16.from_bits(v.to_u16()).to_f32() }
+pub fn mul_add(a: f32, b: f32, c: f32) -> f32 { a*b+c }
+
+// CPU reference of the cooperative dot intrinsic. Each lane receives the
+// complete sum. The Metal target shares the products across a SIMD group.
+pub fn simd_dot(x: [f32], y: [f32], a: u32, b: u32, width: u32, lane: u32) -> f32 {
+    assert lane < 32
+    dot(x[a..a+width],y[b..b+width])
+}
+
+pub fn simd_argmax(x: [f32], start: u32, count: u32, lane: u32) -> u32 {
+    assert lane < 32 && count > 0
+    argmax(x[start..start+count]).to_u32()
+}
+
+pub fn simd_hadamard(x: [f32], start: u32, lane: u32) -> [f32;4] {
+    assert lane < 32
+    let block = x[start..start+128].to_vec()
+    walsh(mut block.slice_mut(0,128))
+    let i = lane*4
+    [block[i],block[i+1],block[i+2],block[i+3]]
+}

@@ -1,0 +1,88 @@
+namespace grad
+
+@derive(std.Json)
+pub struct RoutingMetrics {
+    fallback: str, fallback_quality: f32, quality_drop: f32, offload_rate: f32,
+    cost_usd: f64, fallback_cost_usd: f64, saved_usd: f64, quality_misses: u64,
+}
+
+priv fn route_eval_rows(raw: str, c: Routing, limit: u64, skip: u64) -> Vec<EvalRow> fails { Problem } {
+    let groups = router_rows(raw,c)?
+    if skip >= groups.len() { fail bad("No prompt groups in the requested validation split") }
+    let out: Vec<EvalRow> = []
+    for i in skip..groups.len() {
+        if limit != 0 && out.len() == limit { break }
+        let row = groups[i]
+        let label = row.route ?? fail bad("Missing route")
+        out.push(EvalRow { index: i+1, id: "prompt-${i+1}", category: label.names[label.winner].clone(),
+                           source: "", record: row.clone() })
+    }
+    move out
+}
+
+priv fn routing_eval(session: Session, rows: Vec<EvalRow>, minimum: f32) -> EvalResult
+    needs { std.sys.Clock, Apple } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let c = session.router ?? fail bad("Router evaluation requires a router run, adapter or fused model")
+    let out = EvalResult { model: session.model.id.clone(), device: device_name(session.weights.backend), candidates: c.candidates.len() }
+    let got: f64 = 0.0
+    let base: f64 = 0.0
+    let cost: f64 = 0.0
+    let original: f64 = 0.0
+    let offloaded: u64 = 0
+    let accepted: u64 = 0
+    let lost: u64 = 0
+    for row in rows {
+        let t = std.sys.Clock.now()
+        let label = row.record.route ?? fail bad("Missing router traces")
+        if label.names != c.candidates { fail bad("Candidate ordering differs from training") }
+        let choice = select_route(session,c,row.record.messages,minimum)?
+        let pick = label.names.len()
+        let fallback = label.names.len()
+        for i in 0..label.names.len() {
+            if label.names[i] == choice.model { pick = i }
+            if label.names[i] == c.fallback { fallback = i }
+        }
+        if pick == label.names.len() || fallback == label.names.len() { fail bad("Unknown candidate selected") }
+        let ok: u64 = if pick == label.winner { 1 } else { 0 }
+        if choice.offloaded { offloaded += 1 }
+        accepted += ok
+        if label.quality[pick]+c.max_quality_drop < label.quality[argmax(label.quality)] { lost += 1 }
+        got += label.quality[pick].to_f64()
+        base += label.quality[fallback].to_f64()
+        cost += label.costs[pick].to_f64()
+        original += label.costs[fallback].to_f64()
+        out.records += 1
+        out.tokens += choice.tokens
+        out.items.push(ItemScore { index: row.index, id: row.id.clone(), category: row.category.clone(),
+            tokens: choice.tokens, elapsed_ms: elapsed(t), score: label.quality[pick], correct: ok, answer: choice.model.clone() })
+    }
+    let n = out.records.to_f64()
+    out.score = (got/n).to_f32()
+    out.accuracy = (accepted.to_f64()/n).to_f32()
+    out.routing = .Some(RoutingMetrics {
+        fallback: c.fallback.clone(), fallback_quality: (base/n).to_f32(), quality_drop: ((base-got)/n).to_f32(),
+        cost_usd: cost, fallback_cost_usd: original, saved_usd: original-cost,
+        offload_rate: (offloaded.to_f64()/n).to_f32(), quality_misses: lost,
+    })
+    out.elapsed_ms = elapsed(start)
+    move out
+}
+
+priv fn router_metadata(root: str, spec: str, adapter: str) -> Option<Routing>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    if !adapter.is_empty() {
+        let d = expand_home(adapter)
+        if exists("$d/manifest.json") {
+            let item = std.json.decode<Artifact>(read_text("$d/manifest.json")?) ?? fail bad("Invalid adapter manifest")
+            return move item.router
+        }
+        if exists(d) { return .None }
+        let run = resolve_run(root,adapter)?
+        if run.config.recipe == "router" { return .Some(run.config.router.clone()) }
+    }
+    if checkpoint_path(spec)? is .Some(path) && exists("$path/grad_router.json") {
+        return .Some(std.json.decode<Routing>(read_text("$path/grad_router.json")?) ?? fail bad("Invalid fused router"))
+    }
+    .None
+}

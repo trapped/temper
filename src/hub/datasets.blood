@@ -1,0 +1,74 @@
+namespace grad
+
+// The Hub's rows endpoint serves JSON even for public Parquet-backed
+// datasets. A page may truncate individual cells. Never train on those.
+priv fn public_repo(name: str) -> str fails { Problem } {
+    let v = std.text.split_once(name,"/") ?? fail bad("Expected a public repository OWNER/NAME")
+    if !safe_name(v.before) || !safe_name(v.after) { fail bad("Invalid public repository name") }
+    v.after.clone()
+}
+
+priv fn append_page(body: str, offset: u64, limit: u64, mut jsonl: str) -> (u64,u64) fails { Problem } {
+    let page = std.json.Cursor.new(body)
+    let total = number(page,"num_rows_total",std.u64.MAX)
+    if total == std.u64.MAX || offset > total { fail bad("Missing dataset size or invalid offset") }
+    let entries = page.field("rows") ?? fail bad("Missing rows in dataset response")
+    let next = offset
+    while (entries.next_elem() ?? fail bad("Expected a rows array")) is .Some(entry) {
+        if next >= total || next-offset >= limit || number(entry,"row_idx",std.u64.MAX) != next { fail bad("Inconsistent rows in dataset page") }
+        let truncated = entry.field("truncated_cells") ?? fail bad("Missing truncation information")
+        if (truncated.next_elem() ?? fail bad("Invalid truncation information")) is .Some(_) {
+            fail bad("Dataset server truncated row $next. Use a complete JSONL file.")
+        }
+        let row = entry.field("row") ?? fail bad("Missing row data")
+        let bytes = row.raw() ?? fail bad("Expected a valid JSON record")
+        let line = std.bytes.to_str(bytes) ?? fail bad("Expected UTF-8 dataset")
+        jsonl.push(std.text.replace(std.text.replace(line,"\n"," "),"\r"," "))
+        jsonl.push("\n")
+        if jsonl.len() > 268435456 { fail bad("Import exceeds 256 MiB. Select a smaller --limit.") }
+        next += 1
+    }
+    if next < total && next == offset { fail bad("Incomplete dataset page") }
+    (next,total)
+}
+
+priv fn import_rows(root: str, a: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { Problem } {
+    a.accept(4,"name recipe split subset file limit offset $ROUTER_KEYS")?
+    let repo = a.required(3,"a public dataset (OWNER/NAME)")?
+    let name = a.opt("name",public_repo(repo)?)
+    let config = a.opt("subset",a.opt("file","default"))
+    let split = a.opt("split","train")
+    if !safe_name(config) || !safe_name(split) || !safe_name(name) { fail bad("Invalid dataset name, subset or split") }
+    let start = a.uint("offset")?
+    let limit = a.uint("limit",1000000)?
+    if limit < 1 || limit > 1000000 || start > 1000000000000 { fail bad("Use a positive --limit up to a million rows") }
+    let id = std.text.replace(repo,"/","%2F")
+    let path = "https://datasets-server.huggingface.co/rows?dataset=$id&config=$config&split=$split"
+    let offset = start
+    let total: u64 = 0
+    let raw = ""
+    loop {
+        let n = std.num.min(start+limit-offset,100u64)
+        let req = http.ClientRequest.get("$path&offset=$offset&length=$n").with_max_response_bytes(33554432)
+        let resp = http.Client.execute(req) catch { err => fail bad("Dataset import failed — $err") }
+        if !resp.is_ok() { fail bad("HTTP ${resp.status} for $repo/$config/$split. Check the public dataset and split.") }
+        let data = std.bytes.to_str(resp.body) ?? fail bad("Expected a UTF-8 dataset page")
+        let (next,count) = append_page(data,offset,n,mut raw)?
+        if offset != start && total != count { fail bad("Dataset size changed during import") }
+        total = count
+        offset = next
+        if offset == count || offset == start+limit { break }
+    }
+    if offset == start { fail bad("No rows at the requested offset") }
+    let item = store_dataset(root,name,raw,a.opt("recipe","sft"),routing_options(a)?)?
+    if a.has("json") { json_out(item)? } else { print_dataset(item)? }
+}
+
+test "dataset imports validate offsets and refuse partial rows or ambiguous repository paths" {
+    let raw = ""
+    let (to,count) = append_page(r#"{"num_rows_total":31,"rows":[{"row_idx":30,"row":{"text":"a\nb"},"truncated_cells":[]}]}"#,30,1,mut raw)?
+    assert to == 31 && count == 31 && parse_dataset(raw,"sft")?[0].text == "a\nb"
+    assert (try append_page(r#"{"num_rows_total":1,"rows":[{"row_idx":0,"row":{},"truncated_cells":["text"]}]}"#,0,1,mut raw)).is_err()
+    assert (try append_page(r#"{"num_rows_total":1,"rows":[{"row_idx":1,"row":{},"truncated_cells":[]}]}"#,0,1,mut raw)).is_err()
+    assert (try public_repo("../a")).is_err() && (try public_repo("a/b/c")).is_err()
+}

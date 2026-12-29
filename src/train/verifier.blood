@@ -1,0 +1,205 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Policy {
+    verifier: Vec<str> = [],
+    timeout: u64 = 30,
+    group_size: u64 = 4,
+    // Existing checkpoints consume draws serially (0). New recipes
+    // reserve a disjoint stream per answer even when evaluated one by one.
+    rollout_batch_size: u64 = 0,
+    max_new_tokens: u64 = 64,
+    temperature: f32 = 1.0,
+    epsilon: f32 = 0.2,
+    kl: f32 = 0.02,
+    kl_ref: str = "initial",
+    updates: u64 = 2,
+}
+
+priv fn reinforcement(recipe: str) -> bool { recipe == "grpo" || recipe == "rlvr" }
+
+priv fn verifier_argv(a: Args) -> Vec<str> fails { Problem } {
+    let v = a.opt("verifier")
+    if v.is_empty() {
+        if a.has("verifier-args") { fail bad("Use --verifier with --verifier-args") }
+        return []
+    }
+    if v.starts_with("[") {
+        if a.has("verifier-args") { fail bad("Supply verifier arguments once") }
+        return std.json.decode<Vec<str>>(v) ?? fail bad("Expected a JSON array with the verifier program and its arguments")
+    }
+    let argv: Vec<str> = [v.clone()]
+    if a.has("verifier-args") {
+        let args = std.json.decode<Vec<str>>(a.opt("verifier-args")) ?? fail bad("Expected a JSON array of verifier arguments")
+        for value in args { argv.push(value.clone()) }
+    }
+    move argv
+}
+
+priv fn validate_command(argv: Vec<str>) fails { Problem } {
+    if argv.is_empty() || argv[0].trim().is_empty() || argv.len() > 128 { fail bad("Pass --verifier PROGRAM and optional --verifier-args JSON") }
+    for value in argv {
+        if value.len() > 8192 || value.contains("\0") { fail bad("Invalid verifier argument") }
+    }
+}
+
+priv fn validate_policy(c: Config) fails { Problem } {
+    let p = c.policy
+    validate_command(p.verifier)?
+    if p.group_size < 2 || p.group_size > 64 { fail bad("--group-size must be between 2 and 64") }
+    if p.rollout_batch_size > 4 { fail bad("Use at most four parallel answers per Metal batch") }
+    if p.max_new_tokens < 1 || p.max_new_tokens >= c.max_length || p.max_new_tokens > 4096 { fail bad("Reserve prompt space by setting --max-new-tokens below --max-length") }
+    if !p.temperature.is_finite() || p.temperature < 0.01 || p.temperature > 10.0 { fail bad("Expected --temperature in [0.01,10]") }
+    if p.kl_ref != "initial" && p.kl_ref != "base" { fail bad("Use --kl-ref initial or base") }
+    if !p.kl.is_finite() || p.kl < 0.0 || p.kl > 100.0 { fail bad("Invalid GRPO reference penalty") }
+    if !p.epsilon.is_finite() || p.epsilon <= 0.0 || p.epsilon >= 1.0 { fail bad("Expected --clip-epsilon in (0,1)") }
+    if p.timeout < 1 || p.timeout > 600 || p.updates < 1 || p.updates > 32 { fail bad("Use a verifier timeout of 1–600 seconds and 1–32 policy updates") }
+    if c.dropout > 0.0 { fail bad("Policy likelihoods require zero LoRA dropout") }
+    if !c.mask_prompt { fail bad("GRPO learns only from generated tokens") }
+}
+
+// An HTTP client may select only the server operator's fixed command.
+// Arguments, shell fragments and paths from uploaded records are never run.
+priv fn authorize_policy(c: Config, allowed: Vec<str>) fails { Problem } {
+    if !reinforcement(c.recipe) {
+        if !c.policy.verifier.is_empty() { fail bad("A supervised submission cannot set a verifier") }
+        return
+    }
+    if allowed.is_empty() { fail bad("This server has no configured verifier") }
+    if c.policy.verifier != ["server"] { fail bad("Remote policy training requires --verifier server") }
+}
+
+priv fn reward_value(text: str) -> f32 fails { Problem } {
+    let raw = text.trim()
+    let cursor = std.json.Cursor.new(raw)
+    let doc = cursor.next_doc() ?? fail bad("Verifier did not return JSON")
+    let .Some(value) = doc else { fail bad("Verifier returned no reward") }
+    if !cursor.at_end() { fail bad("Verifier must emit exactly one result") }
+    let number = if (value.kind() ?? .Null) is .Object { value.field("reward") ?? fail bad("Missing verifier reward") } else { value }
+    let x = number.decode<f32>() ?? fail bad("Verifier reward must be a number")
+    if !x.is_finite() || x.abs() > 1000000.0 { fail bad("Verifier returned a nonfinite or excessive reward") }
+    x
+}
+
+priv fn communicate(mut child: std.sys.IoChild, request: str) -> str needs { std.sys.Process } fails { Problem } {
+    child.write_all(request) ?? fail bad("Verifier input failed or timed out")
+    child.close_stdin()
+    let response = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut response) ?? fail bad("Verifier output failed or timed out")
+        if response.len() > 65536 { fail bad("Verifier response exceeds 64 KiB") }
+        if n == 0 { break }
+    }
+    response.to_str() ?? fail bad("Verifier response is not UTF-8")
+}
+
+priv fn external_reward(argv: Vec<str>, seconds: u64, request: str) -> f32 needs { std.sys.Process } fails { Problem } {
+    validate_command(argv)?
+    if request.len() > 4194304 { fail bad("Verifier request exceeds 4 MiB") }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd,argv[i]) }
+    std.sys.timeout(mut cmd,seconds*1000000000)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd,opts) ?? fail bad("Cannot launch verifier. Check the program and executable permissions.")
+    let raw = communicate(mut child,"$request\n") catch { Problem { message } => {
+        child.abort()
+        fail bad(move message)
+    } }
+    let exit = child.close_exit() ?? fail bad("Verifier failed or exceeded its time budget")
+    if exit != .Code(0) { fail bad("Verifier exited unsuccessfully. Return a numeric reward on stdout and exit zero.") }
+    reward_value(raw)?
+}
+
+// An explicit final box can follow a derivation. Reject an unterminated
+// box and never choose a digit from arbitrary prose or hidden reasoning.
+priv fn final_answer(text: str) -> str {
+    let v = text.trim()
+    let tag = "\\boxed{"
+    let pos = std.text.rfind(v,tag) ?? return v.clone()
+    let start = pos+tag.len()
+    let depth: u64 = 1
+    for i in start..v.len() {
+        if v.byte(i) == '{' { depth += 1 }
+        else if v.byte(i) == '}' {
+            depth -= 1
+            if depth == 0 {
+                let rest = v[i+1..].trim()
+                if rest == "" || rest == "." || rest == "\\]" || rest == "\\)" || rest == "$" {
+                    return v[start..i].trim().clone()
+                }
+                return v.clone()
+            }
+        }
+    }
+    v.clone()
+}
+
+// A small deterministic command for numeric and exact-match tasks. It uses
+// the same stdin contract as a user-supplied Python or compiled verifier.
+priv fn exact_reward(raw: str) -> f32 fails { Problem } {
+    let c = std.json.Cursor.new(raw)
+    let row = c.field("record") ?? c
+    let field = row.field("ground_truth") ?? row.field("expected_output") ?? fail bad("Expected ground_truth or expected_output in the example")
+    let target = field.as_str() ?? std.text.from_utf8_lossy(field.raw() ?? b"")
+    let completion = c.str_or("completion","") ?? fail bad("Expected a completion string")
+    let answer = final_answer(completion)
+    let rule = get_text(row,"tolerance_or_rule")
+    let ok = match get_text(row,"verifier_type") {
+        "exact_int" => {
+            let ref = std.num.parse_i64(target.trim()) ?? fail bad("Invalid integer ground truth")
+            let got = std.num.parse_i64(answer) ?? return 0.0
+            ref == got
+        }
+        "numeric_tol" => {
+            let ref = std.num.parse_f64(target.trim()) ?? fail bad("Invalid numeric ground truth")
+            let epsilon = if rule.is_empty() {
+                let value = row.field("tolerance") ?? fail bad("Expected tolerance or abs_err <= TOLERANCE")
+                value.decode<f64>() ?? fail bad("Expected numeric tolerance")
+            } else {
+                let pair = std.text.split_once(rule,"<=") ?? fail bad("Expected abs_err <= TOLERANCE")
+                if pair.before.trim() != "abs_err" { fail bad("Invalid tolerance rule") }
+                std.num.parse_f64(pair.after.trim()) ?? fail bad("Invalid numeric tolerance")
+            }
+            if !ref.is_finite() || !epsilon.is_finite() || epsilon < 0.0 { fail bad("Invalid tolerance rule") }
+            let got = std.num.parse_f64(answer) ?? return 0.0
+            got.is_finite() && (got-ref).abs() <= epsilon
+        }
+        "exact_choice" => lower(answer) == lower(target.trim())
+        "exact_str" | "" => if rule == "lowercase_exact" { lower(answer) == lower(target.trim()) } else { answer == target.trim() }
+        _ => fail bad("Unknown verifier_type. Supply an external verifier for custom tasks.")
+    }
+    if ok { 1.0 } else { 0.0 }
+}
+
+pub fn verify_cli(a: Args) needs { std.sys.Stdio } fails { Problem } {
+    a.accept(1,"")?
+    let input = std.sys.Stdio.read_all_bytes(4194304) ?? fail bad("Cannot read verifier input")
+    let score = exact_reward(input.to_str() ?? fail bad("Invalid UTF-8 in verifier input"))?
+    say("{\"reward\":${std.json.encode(score)}}")?
+}
+
+test "verifier protocol accepts deterministic scores and rejects malformed output" {
+    assert exact_reward(r#"{"ground_truth":"3.2","verifier_type":"numeric_tol","tolerance":0.001,"completion":"\\boxed{3.2005}"}"#)? == 1.0
+    assert exact_reward(r#"{"ground_truth":"B","verifier_type":"exact_choice","completion":"Answer is \\boxed{b}."}"#)? == 1.0
+    assert exact_reward(r#"{"expected_output":"4","completion":"\\boxed{4} or 5"}"#)? == 0.0
+    assert final_answer("\\boxed{2^{3}}") == "2^{3}"
+    assert reward_value("0.5\n")? == 0.5
+    assert reward_value(r#"{"reward":-2.25,"detail":"ok"}"#)? == -2.25
+    for invalid in ["NaN","1 2","",r#"{"reward":true}"#,"{}","false","1e38"] { assert (try reward_value(invalid)).is_err() }
+    assert exact_reward(r#"{"record":{"ground_truth":"3.2","verifier_type":"numeric_tol","tolerance_or_rule":"abs_err <= 1e-4"},"completion":"3.20001"}"#)? == 1.0
+    assert exact_reward(r#"{"ground_truth":"4","verifier_type":"exact_int","completion":"4 or 5"}"#)? == 0.0
+    assert exact_reward(r#"{"ground_truth":"X","verifier_type":"exact_str","tolerance_or_rule":"lowercase_exact","completion":" x "}"#)? == 1.0
+}
+
+
+test "the verifier subprocess exchanges bounded JSON, checks status and enforces a deadline" {
+    provide { std.sys.Host } {
+        assert external_reward(["/bin/cat"],3,r#"{"reward":0.75}"#)? == 0.75
+        assert (try external_reward(["/bin/cat"],3,"[]")).is_err()
+        assert (try external_reward(["/usr/bin/false"],3,"{}")).is_err()
+        assert (try external_reward(["/bin/cat"],3,std.text.repeat("x",70000))).is_err()
+        let start = std.sys.Clock.now()
+        assert (try external_reward(["/bin/sleep","8"],1,"{}")).is_err()
+        assert std.sys.Clock.now()-start < 5000000000
+    }
+}

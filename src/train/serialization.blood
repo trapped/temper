@@ -1,0 +1,151 @@
+namespace grad
+
+// Internal checkpoints keep A as [rank,in] and B as [out,rank]. MLX-LM
+// stores their transposes and multiplies by scale directly, without /rank.
+priv fn adapter_prefix(family: str) -> str {
+    if family == "muse" || family.starts_with("qwen") { "model.language_model." } else { "model." }
+}
+
+priv fn encode_tuning(mut f: TensorFile, l: Tuning, family: str, mlx: bool) {
+    for i in 0..l.params.len() {
+        let p = l.params[i]
+        let t = l.targets[i]
+        let key = "${adapter_prefix(family)}${t.name}"
+        if p.rank == 0 { f.put("${t.name}.delta",[p.output,p.input],p.b) }
+        else if mlx {
+            f.put("$key.lora_a",[p.input,p.rank],transpose(p.a,p.input))
+            f.put("$key.lora_b",[p.rank,p.output],transpose(p.b,p.rank))
+        } else {
+            f.put("base_model.model.$key.lora_A.weight",[p.rank,p.input],p.a)
+            f.put("base_model.model.$key.lora_B.weight",[p.output,p.rank],p.b)
+        }
+    }
+}
+
+priv fn tuning_file(l: Tuning, family: str, mlx: bool) -> std.bytes.Bytes {
+    let f = TensorFile {}
+    encode_tuning(mut f,l,family,mlx)
+    f.finish()
+}
+
+priv fn tuning_state(l: Tuning, u: Updates) -> std.bytes.Bytes {
+    let f = TensorFile {}
+    encode_tuning(mut f,l,"",false)
+    for i in 0..u.states.len() {
+        let o = u.states[i]
+        let k = "adam.${l.targets[i].name}"
+        if u.pending > 0 {
+            if !o.a.grad.is_empty() { f.put("$k.a.grad",[o.a.grad.len()],o.a.grad) }
+            f.put("$k.b.grad",[o.b.grad.len()],o.b.grad)
+        }
+        if !o.a.m.is_empty() {
+            f.put("$k.a.m",[o.a.m.len()],o.a.m)
+            f.put("$k.a.v",[o.a.v.len()],o.a.v)
+        }
+        f.put("$k.b.m",[o.b.m.len()],o.b.m)
+        f.put("$k.b.v",[o.b.v.len()],o.b.v)
+    }
+    f.finish()
+}
+
+priv fn restore_updates(mut u: Updates, l: Tuning, w: Weights, cp: Checkpoint) fails { Problem } {
+    for i in 0..u.states.len() {
+        let k = "adam.${l.targets[i].name}"
+        let a = u.states[i].a.m.len()
+        let b = u.states[i].b.m.len()
+        if cp.pending > 0 {
+            if a != 0 { u.states[i].a.grad = w.vector("$k.a.grad",a)? }
+            u.states[i].b.grad = w.vector("$k.b.grad",b)?
+        }
+        if a != 0 {
+            u.states[i].a.m = w.vector("$k.a.m",a)?
+            u.states[i].a.v = w.vector("$k.a.v",a)?
+        }
+        u.states[i].b.m = w.vector("$k.b.m",b)?
+        u.states[i].b.v = w.vector("$k.b.v",b)?
+    }
+    u.step = if cp.optimizer_step == std.u64.MAX { cp.step } else { cp.optimizer_step }
+    u.pending = cp.pending
+    u.rng.state = cp.rng
+}
+
+priv fn factor_name(w: Weights, key: str, a: bool) -> str fails { Problem } {
+    let suffix = if a { "lora_A.weight" } else { "lora_B.weight" }
+    for p in ["model.language_model.","model.","language_model.model.",""] {
+        let name = "base_model.model.$p$key.$suffix"
+        if w.has(name) { return name }
+    }
+    fail bad("Missing adapter tensor $key.$suffix")
+}
+
+priv fn read_matrix(w: Weights, name: str, rows: u64, cols: u64) -> Vec<f32> fails { Problem } {
+    if w.tensor(name)?.shape != [rows,cols] { fail bad("Incorrect shape of adapter $name, expected [$rows, $cols]") }
+    let data = w.vector(name,rows*cols)?
+    for x in data { if !x.is_finite() { fail bad("Nonfinite adapter coefficient in $name") } }
+    move data
+}
+
+priv fn restore_tuning(mut l: Tuning, w: Weights) fails { Problem } {
+    l.resident = []
+    for i in 0..l.targets.len() {
+        let t = l.targets[i]
+        let key = t.name
+        let r = l.params[i].rank
+        if r == 0 { l.params[i].b = read_matrix(w,"$key.delta",t.output,t.input)? }
+        else if w.has("$key.lora_a") {
+            l.params[i].a = transpose(read_matrix(w,"$key.lora_a",t.input,r)?,r)
+            l.params[i].b = transpose(read_matrix(w,"$key.lora_b",r,t.output)?,t.output)
+        } else {
+            l.params[i].a = read_matrix(w,factor_name(w,key,true)?,r,t.input)?
+            l.params[i].b = read_matrix(w,factor_name(w,key,false)?,t.output,r)?
+        }
+    }
+}
+
+priv fn read_external_tuning(path: str, shape: Shape) -> Tuning needs { std.sys.Fs } fails { Problem } {
+    let raw = read_text("$path/adapter_config.json")?
+    let c = std.json.Cursor.new(raw)
+    let mlx = exists("$path/adapters.safetensors")
+    let w = Weights.empty()
+    defer w.close()
+    let cfg = Config {}
+    if mlx {
+        let params = c.field("lora_parameters") ?? fail bad("Missing lora_parameters in MLX-LM adapter")
+        cfg.rank = number(params,"rank",0)
+        cfg.alpha = cfg.rank.to_f32()*decimal(params,"scale",0.0)
+        w.load_file("$path/adapters.safetensors")?
+    } else {
+        cfg.rank = number(c,"r",0)
+        cfg.alpha = decimal(c,"lora_alpha",0.0)
+        w.load_file("$path/adapter_model.safetensors")?
+    }
+    if cfg.rank == 0 || cfg.rank > 256 || cfg.alpha <= 0.0 || !cfg.alpha.is_finite() { fail bad("Invalid adapter rank or scaling") }
+    cfg.num_layers = shape.layers
+    let l = Tuning { first: shape.layers }
+    for t in decoder_targets(shape,cfg)? {
+        let key = t.name
+        if !w.has("$key.lora_a") && (try factor_name(w,key,true)).is_err() { continue }
+        let parts = std.text.split(key,".")
+        let layer = std.num.parse_u64(parts[1]) ?? fail bad("Invalid layer in adapter")
+        l.first = std.num.min(l.first,layer)
+        l.index.insert(key.clone(),l.targets.len())
+        l.targets.push(t.clone())
+    }
+    if l.targets.is_empty() || w.tensors.len() != 2*l.targets.len() { fail bad("Unrecognized or incomplete decoder LoRA matrices in $path") }
+    let _ = parameter_count(l.targets,cfg.rank)?
+    for t in l.targets { l.params.push(adapter(t.input,t.output,cfg.rank,cfg.alpha,0.0,0)) }
+    restore_tuning(mut l,w)?
+    move l
+}
+
+priv fn initial_tuning(path: str, s: Shape, c: Config) -> Tuning needs { std.sys.Fs } fails { Problem } {
+    let l = read_external_tuning(path,s)?
+    let wanted = decoder_targets(s,c)?
+    if l.targets.len() != wanted.len() || l.params[0].rank != c.rank || l.params[0].alpha != c.alpha {
+        fail bad("Use matching rank, scale, decoder layers and target modules for --adapter-from")
+    }
+    for i in 0..wanted.len() {
+        if wanted[i].name != l.targets[i].name { fail bad("Unexpected initial adapter module ${l.targets[i].name}") }
+    }
+    move l
+}

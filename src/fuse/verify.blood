@@ -1,0 +1,52 @@
+namespace grad
+
+// MLX-LM may reorder shards, strip the vision tower and rename the decoder
+// prefix. Compare each logical text tensor after the loader normalizes names.
+// The comparison is opt-in because it reads both complete language models.
+priv fn text_tensor(key: str) -> bool {
+    !key.starts_with("vision_tower.") && !key.starts_with("vision_adapter.") &&
+        !key.starts_with("vision_projection.") && !key.starts_with("visual.")
+}
+
+priv struct FusionCheck { name: str, candidate: Tensor, reference: Tensor }
+
+priv fn check_fusion_reference(path: str, reference: str, mut info: Fusion) needs { std.sys.Fs } fails { Problem } {
+    let candidate = load_weights(path)?
+    defer candidate.close()
+    let expected = load_weights(reference)?
+    defer expected.close()
+    for name in expected.tensors.keys() {
+        if text_tensor(name) && !candidate.has(name) { fail bad("Missing reference tensor $name in fusion output") }
+    }
+    // Resolve metadata first, then compare in shard order. Mapped pages
+    // of the new checkpoint can be read sequentially and evicted again.
+    let checks: Vec<FusionCheck> = []
+    for name in candidate.tensors.keys() {
+        if !text_tensor(name) { continue }
+        if !expected.has(name) { fail bad("Fusion reference has no tensor named $name") }
+        let x = candidate.tensor(name)?
+        let y = expected.tensor(name)?
+        if x.dtype != y.dtype || x.shape != y.shape || x.size != y.size {
+            fail bad("Fusion tensor $name has ${x.dtype} ${std.json.encode(x.shape)}, expected ${y.dtype} ${std.json.encode(y.shape)}. No checkpoint was published.")
+        }
+        checks.push(FusionCheck { name: name.clone(), candidate: move x, reference: move y })
+    }
+    checks.sort_by({ a, b =>
+        if a.candidate.file < b.candidate.file { .Less } else if a.candidate.file > b.candidate.file { .Greater }
+        else if a.candidate.start < b.candidate.start { .Less } else if a.candidate.start > b.candidate.start { .Greater }
+        else { .Equal }
+    })
+    if checks.is_empty() { fail bad("No text tensors to verify") }
+    let bytes: u64 = 0
+    for check in checks {
+        let x = candidate.bytes(check.candidate)
+        let y = expected.bytes(check.reference)
+        let offset = std.bytes.common_prefix_len(x,y)
+        if offset != x.len {
+            fail bad("Fusion differs from the reference at ${check.name} byte $offset. No checkpoint was published.")
+        }
+        bytes += x.len
+    }
+    info.verified_tensors = checks.len()
+    info.verified_bytes = bytes
+}

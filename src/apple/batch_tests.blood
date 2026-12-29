@@ -1,0 +1,397 @@
+namespace grad
+
+priv fn max_difference(a: [f32], b: [f32]) -> f32 {
+    if a.len != b.len { return std.f32.MAX }
+    let peak: f32 = 0.0
+    for i in 0..a.len {
+        let diff = (a[i]-b[i]).abs()
+        if !diff.is_finite() { return std.f32.MAX }
+        peak = std.num.max(peak,diff)
+    }
+    peak
+}
+
+test "three dependent Metal products reuse the same arena and complete in one submission" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 918 }
+        let x = rng.init(37*65,0.2)
+        let w = rng.init(43*65,0.2)
+        let expected = matmul(x,w,65,43)
+        let adjoint = matmul(expected,transpose(w,65),43,65)
+        let outer = matmul(transpose(expected,43),transpose(x,65),37,65)
+        for _ in 0..2u64 {
+            clear_stats(.Metal(dev))
+            let b = begin_metal(dev)?
+            defer b.close()
+            let a = b.upload(x)?
+            let m = b.upload(w)?
+            assert a.offset == 0 && m.offset >= a.bytes
+            let y = b.dense(a,m,65)?
+            let dx = b.dense(y,m,43,true)?
+            let dw = outer_product(mut b,y,a,37)?
+            assert b.extra.is_empty() && b.dispatches == 3 && !b.closed
+            let z = zeros(expected.len())
+            assert (try b.download(y,mut z.slice_mut(0,z.len()))).is_err()
+            b.finish()?
+            b.download(y,mut z.slice_mut(0,z.len()))?
+            assert max_difference(expected,z) < 0.00001
+            let g = zeros(adjoint.len())
+            b.download(dx,mut g.slice_mut(0,g.len()))?
+            assert max_difference(adjoint,g) < 0.00001
+            let h = zeros(outer.len())
+            b.download(dw,mut h.slice_mut(0,h.len()))?
+            assert max_difference(outer,h) < 0.00001
+            let counters = load_stats(dev)
+            assert counters[0] == 1 && counters[1] == 3 && counters[7] == 0
+            assert counters[4] == 4*(x.len()+w.len()) && counters[5] == 4*(z.len()+g.len()+h.len())
+        }
+    }
+}
+
+test "batched decoder pullback matches CPU for dense and low rank with partial SIMD tiles" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let rng = Generator { state: 20 }
+        let x = rng.init(37*65,0.125)
+        let dy = rng.init(37*47,0.125)
+        for r in [0u64,5u64,16u64] {
+            let a = adapter(65,47,r,8.0,0.0,42)
+            a.b = rng.init(a.b.len(),0.125)
+            let y = zeros(dy.len())
+            let z = adapter_forward(.Cpu,a,x,mut y)?
+            let o1 = optimizer(a)
+            let o2 = optimizer(a)
+            adapter_backward(.Cpu,a,mut o1,x,z,dy)?
+            let dx = metal_reverse(dev,a,mut o2,x,dy)?
+            let k = if r == 0 { 65u64 } else { r }
+            let dz = matmul(dy,transpose(a.b,k),47,k)
+            let ref = if r == 0 { move dz } else { matmul(dz,transpose(a.a,65),r,65) }
+            assert max_difference(dx,ref) < 0.00001
+            assert max_difference(o1.a.grad,o2.a.grad) < 0.00001
+            assert max_difference(o1.b.grad,o2.b.grad) < 0.00001
+        }
+    }
+}
+
+test "a later command reuses the second arena slab" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let handle: u64 = 0
+        for i in 0..2u64 {
+            let b = begin_metal(dev)?
+            defer b.close()
+            let front = b.reserve(ARENA_BYTES-128)?
+            let next = b.upload([2.0,3.0])?
+            assert front.buffer.raw != next.buffer.raw && next.offset == 0 && b.extra.is_empty()
+            if i == 0 { handle = next.buffer.raw } else { assert next.buffer.raw == handle }
+            let y = b.dense(next,next,2)?
+            b.finish()?
+            assert read_result(b,y)?[0] == 13.0
+        }
+    }
+}
+
+test "fused Metal MLP and combined base plus adapter pullback replay CPU dropout and gradient scaling" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = tiny_shape()
+        let r = Generator { state: 9182 }
+        for rank in [0u64,5u64] {
+            w.tuning = build_tuning(s,Config { dropout: 0.3, rank, alpha: 7.5 })?
+            w.tuning.training = true
+            w.tuning.seed = 91417
+            for i in 0..w.tuning.params.len() {
+                let n = w.tuning.params[i].b.len()
+                w.tuning.params[i].b = r.init(n,0.008)
+            }
+            let ids = Sequence {}
+            for i in 0..36u64 {
+                ids.ids.push(1+r.next()%(s.vocab-1))
+                ids.mask.push(i > 30)
+            }
+            let a = updates(w.tuning,716)
+            let b = updates(w.tuning,716)
+            let prefix = Prefix {}
+            w.backend = .Cpu
+            let expected = decoder_objective(w,s,ids,mut prefix,mut a,0.2)?
+            w.backend = .Metal(m)
+            clear_stats(w.backend)
+            let actual = decoder_objective(w,s,ids,mut prefix,mut b,0.2)?
+            assert (expected.loss-actual.loss).abs() < 0.00001
+            let counters = load_stats(m)
+            // The vocabulary forward and adjoint now share one submission,
+            // with three extra dispatches for tile stats, row stats and dY.
+            assert counters[0] == 27 && counters[1] > 4*28+3
+            assert counters[7] == 0
+            for i in 0..a.states.len() {
+                assert max_difference(a.states[i].a.grad,b.states[i].a.grad) < 0.00001
+                assert max_difference(a.states[i].b.grad,b.states[i].b.grad) < 0.00001
+            }
+        }
+    }
+}
+
+test "partitioned Metal projections reproduce whole-sequence dropout, activation checkpoints and pullbacks" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let s = tiny_shape()
+        let rng = Generator { state: 71426 }
+        w.tuning = build_tuning(s,Config { dropout: 0.3, rank: 6, alpha: 9.0 })?
+        w.tuning.training = true
+        w.tuning.seed = 92177
+        for i in 0..w.tuning.params.len() {
+            let n = w.tuning.params[i].b.len()
+            w.tuning.params[i].b = rng.init(n,0.008)
+        }
+        let x = rng.init(97*s.hidden,0.22)
+        let a = DenseTrace { record: true }
+        let b = DenseTrace { record: true }
+        let whole = metal_mlp(m,w,"layers.1.mlp",x,s.hidden,s.inter,mut a)?
+        let split = metal_mlp(m,w,"layers.1.mlp",x,s.hidden,s.inter,mut b,32)?
+        assert max_difference(whole,split) < 0.00001
+        assert max_difference(a.gate,b.gate) < 0.00001 && max_difference(a.up,b.up) < 0.00001
+        assert max_difference(a.product,b.product) < 0.00001
+        let mat = matrix(w,"layers.1.mlp.down_proj.weight",s.inter)?
+        let idx = w.tuning.index.get("layers.1.mlp.down_proj")?
+        let ua = updates(w.tuning,716)
+        let ub = updates(w.tuning,716)
+        let dx = metal_projection_grad(m,w,mat,idx,s.hidden,a.product,x,mut ua)?
+        let ds = metal_projection_grad(m,w,mat,idx,s.hidden,b.product,x,mut ub,32)?
+        assert max_difference(dx,ds) < 0.00001
+        assert max_difference(ua.states[idx].a.grad,ub.states[idx].a.grad) < 0.00001
+        assert max_difference(ua.states[idx].b.grad,ub.states[idx].b.grad) < 0.00001
+    }
+}
+
+test "unaligned immutable weight spans are staged once across resets of per-step counters" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        w.mapped = true
+        w.paths.push("unaligned.safetensors")
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = Span { start: 3, size: m.page+4 }
+        let address: u64 = 0
+        for i in 0..3u64 {
+            clear_stats(.Metal(m))
+            let b = begin_metal(m)?
+            defer b.close()
+            let tensor = b.pages(w,s)?
+            let ptr = Apple.contents(tensor.buffer)
+            if i == 0 { assert b.uploads == s.size; address = ptr }
+            else { assert ptr == address && b.uploads == 0 }
+            assert load_stats(m)[8] == 2*m.page
+            let bytes: [u64;1] = [0]
+            let _ = Apple.read_stats(mut bytes,ptr,8)
+            assert bytes[0] == le64(parts(w,s),0)
+        }
+    }
+}
+
+test "Metal dropout reproduces every SplitMix64 choice across tiles and wraps the counter" {
+    provide { Apple } {
+        let n: u64 = 8195
+        let l = adapter(16,16,2,2.0,0.271,44)
+        let x = Vec.filled(n,1.0f32)
+        for seed in [42u64,0xdeadbeef00112233u64,std.u64.MAX] {
+            let rng = Generator { state: seed }
+            let expected = dropped(l,x,mut rng)
+            let direct = Generator { state: seed }
+            for i in 0..n {
+                let v = gpu_uniform((seed&0xffffffff).to_u32(),(seed>>32).to_u32(),i.to_u32())
+                assert v == direct.uniform()
+            }
+            if std.os.macos() {
+                let device = open_metal()?
+                defer close_metal(device)
+                let b = begin_metal(device)?
+                defer b.close()
+                let lo = b.upload(x.view_of()[0..79])?
+                let hi = b.upload(x.view_of()[79..n])?
+                let a = encode_dropout(mut b,l,lo,seed)?
+                let z = encode_dropout(mut b,l,hi,offset_seed(seed,79))?
+                b.finish()?
+                assert b.uploads == 4*n
+                assert read_result(b,a)? == expected.slice(0,79)
+                assert read_result(b,z)? == expected.slice(79,n)
+            }
+        }
+    }
+}
+
+test "masked adapter residual fuses the original rounding and releases the dropped input after dA" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let device = open_metal()?
+        defer close_metal(device)
+        let rng = Generator { state: 57 }
+        let count: u64 = 79
+        let l = adapter(192,96,7,9.25,0.271,91)
+        l.b = rng.init(l.b.len(),0.12)
+        let seed: u64 = 0xfe817f3450012541
+        let b = begin_metal(device)?
+        defer b.close()
+        let x = b.upload(rng.init(l.input*count,0.63))?
+        let g = b.upload(rng.init(l.output*count,0.71))?
+        let base = b.upload(rng.init(l.input*count,0.08))?
+        let input = encode_dropout(mut b,l,x,seed)?
+        let adj = encode_reverse(mut b,l,input,g,0,true)?
+        assert adj.dx.buffer == input.buffer && adj.dx.offset == input.offset
+        let before = b.dispatches
+        let combined = encode_dropout(mut b,l,adj.dx,seed,.Some(base))?
+        assert b.dispatches == before+1
+        let raw = encode_dropout(mut b,l,adj.dx,seed)?
+        let ref = metal_add(mut b,base,raw,l.gain())?
+        b.finish()?
+        assert read_result(b,ref)? == read_result(b,combined)?
+    }
+}
+
+test "Metal maps oversized checkpoints per submission and holds the original shard across pathname replacement" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-windows")?
+        defer tmp.close() ?? ()
+        let path = "${tmp.path()}/model.safetensors"
+        let rng = Generator { state: 833 }
+        let x = rng.init(5*128,0.2)
+        let a = rng.init(128*128,0.2)
+        let expected = matmul(x,a,128,128)
+        let f = TensorFile {}
+        f.put("start",[16384],zeros(16384))
+        f.put("proj.weight",[128,128],a)
+        f.put("end",[16384],zeros(16384))
+        let blob = f.finish()
+        atom(path,blob.view_of())?
+        let shards = open_shards()
+        defer shards.close()
+        let w = read_weights(tmp.path(),mut shards,true)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        assert w.mapped_bytes == blob.len() && shards.handles.len() == 1
+        let mat = matrix(w,"proj.weight",128)?
+        assert mat.data.start > m.page
+        // New opens see a different file of identical size. Both the
+        // existing CPU map and all future GPU windows must see the old one.
+        let other = TensorFile {}
+        other.put("start",[16384],zeros(16384))
+        other.put("proj.weight",[128,128],zeros(16384))
+        other.put("end",[16384],zeros(16384))
+        let fresh = other.finish()
+        assert blob.len() == fresh.len()
+        atom(path,fresh.view_of())?
+        for i in 0..5u64 {
+            let streamed = i < 3
+            m.working_set = if streamed { w.mapped_bytes-1 } else { w.mapped_bytes }
+            let b = begin_metal(m)?
+            defer b.close()
+            let input = b.upload(x)?
+            let y = encode_matrix(mut b,w,mat,input,0,128,false)?
+            let z = encode_matrix(mut b,w,mat,input,0,128,false)?
+            assert b.uploads == x.len()*4 && b.dispatches == 2 && b.extra.is_empty()
+            if streamed { assert b.windows.len() == 1 && b.loans is .Some(_) }
+            else { assert b.windows.is_empty() && b.loans is .None }
+            if i == 4 { assert b.paged == 0 }
+            else { assert b.paged >= mat.data.size && b.paged <= mat.data.size+2*m.page }
+            if i == 0 { continue } // Also release an uncommitted command.
+            b.finish()?
+            assert max_difference(expected,read_result(b,y)?) < 0.00001
+            assert read_result(b,y)? == read_result(b,z)?
+        }
+    }
+}
+
+test "the oversized model replay cache survives step resets and stays within a quarter working set" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-replay-pages")?
+        defer tmp.close() ?? ()
+        let f = TensorFile {}
+        let rng = Generator { state: 251 }
+        let x = rng.init(4*128,0.2)
+        let a = rng.init(128*128,0.2)
+        let b = rng.init(128*128,0.2)
+        f.put("a.weight",[128,128],a)
+        f.put("b.weight",[128,128],b)
+        f.put("pad",[131072],zeros(131072))
+        let blob = f.finish()
+        atom("${tmp.path()}/model.safetensors",blob.view_of())?
+        let shards = open_shards()
+        defer shards.close()
+        let w = read_weights(tmp.path(),mut shards,true)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let left = matrix(w,"a.weight",128)?
+        let right = matrix(w,"b.weight",128)?
+        let loan = 65536+m.page
+        m.working_set = 4*loan
+        assert m.working_set < w.mapped_bytes
+        for i in 0..3u64 {
+            clear_stats(.Metal(m))
+            let batch = begin_metal(m)?
+            defer batch.close()
+            batch.replay = true
+            let input = batch.upload(x)?
+            let y = encode_matrix(mut batch,w,left,input,0,128,false)?
+            let z = encode_matrix(mut batch,w,right,input,0,128,false)?
+            assert batch.windows.len() == 1
+            assert batch.paged == (if i == 0 { 2*loan } else { loan })
+            batch.finish()?
+            assert max_difference(read_result(batch,y)?,matmul(x,a,128,128)) < 0.00001
+            assert max_difference(read_result(batch,z)?,matmul(x,b,128,128)) < 0.00001
+            let metric = Metric { step: i+1, epoch: 1.0, tokens: 4, elapsed_ms: 0, tok_s: 0.0,
+                                  loss: 0.0, lr: 0.0, grad_norm: 0.0, accuracy: 0.0 }
+            step_stats(.Metal(m),mut metric)
+            assert metric.metal_retained == loan && metric.metal_overflow == 0
+            assert metric.metal_cached == 0 && metric.metal_upload == 4*x.len()
+        }
+    }
+}
+
+test "layer replay recycles full GPU allocations without reusing host uploads or sliced outputs" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let dev = open_metal()?
+        defer close_metal(dev)
+        let b = begin_metal(dev)?
+        defer b.close()
+        b.recycle_layers = true
+        let first = b.upload([2.0,3.0])?
+        let matrix = b.upload([1.0,2.0,3.0,4.0])?
+        let external = b.reserve(8)?
+        let initial = b.dense(first,matrix,2)?
+        let _ = metal_add(mut b,first,initial,1.0,.Some(external))?
+        b.retire(float_slice(initial,0,1)?)
+        b.end_replay_layer()
+        assert b.spare.len() == 1 && b.spare[0].bytes == 8
+        let second = b.upload([4.0,5.0])?
+        let repeated = b.dense(second,matrix,2)?
+        assert repeated.offset == initial.offset && repeated.buffer == initial.buffer
+        assert repeated.offset != second.offset && repeated.offset != first.offset
+        let summed = metal_add(mut b,external,repeated,1.0)?
+        b.finish()?
+        assert read_result(b,external)? == [10.0,21.0]
+        assert read_result(b,summed)? == [24.0,53.0]
+        assert load_stats(dev)[0] == 1
+    }
+}

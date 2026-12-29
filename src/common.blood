@@ -1,0 +1,64 @@
+namespace grad
+
+@derive(std.Json, Show)
+pub struct Problem { message: str }
+
+pub fn bad(move message: str) -> Problem { Problem { message: move message } }
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) ?? fail bad("Cannot read UTF-8 file $path")
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(path) ?? fail bad("Cannot create directory $path")
+}
+
+pub fn atom(path: str, data: [u8]) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_atomic(path,data) ?? fail bad("Cannot write $path")
+}
+
+pub fn get_text(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") ?? ""
+}
+
+pub fn number(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    c.u64_or(key, fallback) ?? fallback
+}
+
+pub fn decimal(c: std.json.Cursor, key: str, fallback: f32) -> f32 {
+    (c.f64_or(key, fallback.to_f64()) ?? fallback.to_f64()).to_f32()
+}
+
+pub fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn safe_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 160 || s.starts_with(".") || s.starts_with("-") || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+test "names are single, portable path components" {
+    assert safe_name("Qwen3.5-A")
+    assert !safe_name("../weights")
+    assert !safe_name("/http")
+    assert !safe_name(".")
+    assert !safe_name("hello\n")
+}
+
+test "atomic writes replace existing files" {
+    provide { std.sys.MemFs } {
+        make_dir("in")?
+        atom("in/msg", "a")?
+        atom("in/msg", "b")?
+        assert read_text("in/msg")? == "b"
+    }
+}

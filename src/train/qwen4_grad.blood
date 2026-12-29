@@ -1,0 +1,177 @@
+namespace grad
+
+priv fn q4_embeddings(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> fails { Problem } {
+    let d = s.hidden
+    let x = embeddings(w,"embed_tokens.weight",ids,d)?
+    let streams = zeros(x.len()*s.hc)
+    for i in 0..ids.len*s.hc {
+        for j in 0..d { streams[i*d+j] = x[i/s.hc*d+j] }
+    }
+    move streams
+}
+
+priv fn q4_block(w: Weights, s: Shape, layer: u64, mut streams: Vec<f32>, ids: [u64], mut h: History)
+    needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    if layer == 1 {
+        let lex = lexical_residual(w,s,"$p.ple",streams,ids,mut h)?
+        residual(mut streams,lex)
+    }
+    let a = mix_streams(w,s,"$p.attn_hyper_connection",streams,true)?
+    let y = if s.kinds[layer] == "linear_attention" { delta_net(w,s,layer,a.hidden,mut h.layers[layer])? }
+        else { attention(w,s,layer,a.hidden,h.pos,h.keep,mut h.layers[layer])? }
+    h.finish_layer(layer)
+    inject_streams(mut streams,y,a.inject,s.hidden)
+    let m = mix_streams(w,s,"$p.mlp_hyper_connection",streams,true)?
+    let feed = qwen4_moe(w,s,layer,m.hidden)?
+    inject_streams(mut streams,feed,m.inject,s.hidden)
+}
+
+priv fn group_adjoint(w: Weights, s: Shape, key: str, x: [f32], dy: [f32]) -> Vec<f32> fails { Problem } {
+    norm_gradient(x,dy,s.hidden,w.vector("$key.weight",s.hc*s.hidden)?,s.eps,1.0)
+}
+
+priv fn mix_adjoint(w: Weights, s: Shape, p: str, x: [f32], dy: [f32], injection: [f32], di: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let count = s.hc.to_f32()
+    let normed = group_norm(w,s,"$p.hc_norm",x)?
+    let down = project(w,"$p.input_mix_weight_down",normed,size,s.hc_rank)?
+    let act = zeros(down.len())
+    for i in 0..down.len() { act[i] = silu(down[i]/count) }
+    let up = project(w,"$p.input_mix_weight_up",act,s.hc_rank,size)?
+    let dn = zeros(x.len)
+    for t in 0..x.len/size {
+        for h in 0..s.hc {
+            let at = t*size+h*d
+            for j in 0..d {
+                let v = sigmoid(up[at+j])
+                dn[at+j] = v*dy[t*d+j]/count
+                up[at+j] = dn[at+j]*(1.0-v)*normed[at+j]
+            }
+        }
+    }
+    let dd = row_adjoint(w,"$p.input_mix_weight_up.weight",up,s.hc_rank,size)?
+    for i in 0..dd.len() { dd[i] *= silu_prime(down[i]/count)/count }
+    residual(mut dn,row_adjoint(w,"$p.input_mix_weight_down.weight",dd,size,s.hc_rank)?)
+    if di.len != 0 {
+        let g = zeros(di.len)
+        for i in 0..di.len { g[i] = di[i]*injection[i]*(1.0-injection[i]*0.5)/count }
+        residual(mut dn,row_adjoint(w,"$p.block_inject_weight.weight",g,size,s.hc)?)
+    }
+    group_adjoint(w,s,"$p.hc_norm",x,dn)?
+}
+
+priv fn injection_grad(s: Shape, dy: [f32], y: [f32], weights: [f32]) -> (Vec<f32>,Vec<f32>) {
+    let d = s.hidden
+    let g = zeros(y.len)
+    let dw = zeros(weights.len)
+    for i in 0..weights.len {
+        let at = i/s.hc*d
+        axpy(mut g.slice_mut(at,at+d),dy[i*d..i*d+d],weights[i])
+        dw[i] = dot(dy[i*d..i*d+d],y[at..at+d])
+    }
+    (move g,move dw)
+}
+
+// In PLE, the n-gram lookup, projected keys and values are constants. The
+// query and its dilated convolutional residual still depend on the streams.
+priv fn lexical_grad(w: Weights, s: Shape, p: str, x: [f32], ids: [u64], dy: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let history = History.create(s,false)
+    let e = lexical_embedding(w,"$p.ple_embedding",ids,mut history)?
+    let k = group_norm(w,s,"$p.norm_key",project(w,"$p.key_proj",e,d,size)?)?
+    let q = group_norm(w,s,"$p.norm_query",x)?
+    let v = project(w,"$p.value_proj",e,d,d)?
+    let y = zeros(x.len)
+    let gains = zeros(ids.len*s.hc)
+    for h in 0..gains.len() {
+        let at = h*d
+        let z = dot(q.view_of()[at..at+d],k.view_of()[at..at+d])/d.to_f32().sqrt()
+        let root = std.num.max(z.abs(),0.000001f32).sqrt()
+        let gate = sigmoid(if z > 0.0 { root } else if z < 0.0 { -root } else { 0.0 })
+        let pos = h/s.hc*d
+        for j in 0..d { y[at+j] = gate*v[pos+j] }
+        if z.abs() > 0.000001 { gains[h] = gate*(1.0-gate)/(2.0*root*d.to_f32().sqrt()) }
+    }
+    let conv = group_norm(w,s,"$p.norm_conv",y)?
+    let kernel = w.vector("$p.conv1d.weight",size*4)?
+    let dc = zeros(x.len)
+    for t in 0..ids.len {
+        let count = std.num.min(4u64,t/3+1)
+        for j in 0..size {
+            let sum: f32 = 0.0
+            for lag in 0..count { sum += kernel[j*4+3-lag]*conv[(t-lag*3)*size+j] }
+            let g = dy[t*size+j]*silu_prime(sum)
+            for lag in 0..count { dc[(t-lag*3)*size+j] += g*kernel[j*4+3-lag] }
+        }
+    }
+    let grad = group_adjoint(w,s,"$p.norm_conv",y,dc)?
+    residual(mut grad,dy)
+    let dq = zeros(x.len)
+    for h in 0..gains.len() {
+        let pos = h/s.hc*d
+        let at = h*d
+        let g = gains[h]*dot(grad.view_of()[at..at+d],v.view_of()[pos..pos+d])
+        axpy(mut dq.slice_mut(at,at+d),k.view_of()[at..at+d],g)
+    }
+    group_adjoint(w,s,"$p.norm_query",x,dq)?
+}
+
+priv fn q4_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let h = History.create(s,false)
+    let first = w.tuning.first
+    if prefix.x.is_empty() {
+        prefix.x = q4_embeddings(w,s,ids)?
+        for i in 0..first { q4_block(w,s,i,mut prefix.x,ids,mut h)? }
+    }
+    let x = prefix.x.clone()
+    for i in first..s.layers {
+        if tape.record { tape.inputs.push(x.clone()) }
+        q4_block(w,s,i,mut x,ids,mut h)?
+    }
+    let y = mix_streams(w,s,"hyper_connection_mixer",x,false)?
+    if tape.record { tape.raw = move x }
+    y.hidden.clone()
+}
+
+priv fn q4_reverse(w: Weights, s: Shape, ids: [u64], tape: Checkpoints, dy: [f32], mut u: Updates)
+    needs { Apple } fails { Problem } {
+    let dx = mix_adjoint(w,s,"hyper_connection_mixer",tape.raw,dy,[],[])?
+    let layer = s.layers
+    while layer > w.tuning.first {
+        layer -= 1
+        let input = tape.inputs[layer-w.tuning.first]
+        let x = input.clone()
+        let p = "layers.$layer"
+        if layer == 1 {
+            let history = History.create(s,false)
+            let lex = lexical_residual(w,s,"$p.ple",input,ids,mut history)?
+            residual(mut x,lex)
+        }
+        let a = mix_streams(w,s,"$p.attn_hyper_connection",x,true)?
+        let state = LayerState {}
+        let trace = LayerAttention {}
+        let attn = layer_attention(w,s,layer,a.hidden,0,false,mut state,mut trace,true)?
+        let y = x.clone()
+        inject_streams(mut y,attn,a.inject,s.hidden)
+        let m = mix_streams(w,s,"$p.mlp_hyper_connection",y,true)?
+        let feed = qwen4_moe(w,s,layer,m.hidden)?
+        let (df,dw) = injection_grad(s,dx,feed,m.inject)
+        let dm = experts_adjoint(w,s,layer,m.hidden,df,mut u)?
+        residual(mut dx,mix_adjoint(w,s,"$p.mlp_hyper_connection",y,dm,m.inject,dw)?)
+        let (da,dg) = injection_grad(s,dx,attn,a.inject)
+        let dinput = layer_attention_grad(w,s,layer,a.hidden,trace,da,mut u)?
+        if layer > w.tuning.first {
+            residual(mut dx,mix_adjoint(w,s,"$p.attn_hyper_connection",x,dinput,a.inject,dg)?)
+            if layer == 1 {
+                let dl = lexical_grad(w,s,"$p.ple",input,ids,dx)?
+                residual(mut dx,dl)
+            }
+        }
+    }
+}

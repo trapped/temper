@@ -1,0 +1,59 @@
+namespace grad
+
+// Rank the labeled document among every distinct positive and hard
+// negative. Do not retain the full query by document score matrix.
+priv fn retrieval_eval(session: Session, rows: Vec<EvalRow>, dims: u64) -> EvalResult
+    needs { std.sys.Clock, Apple } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let out = EvalResult { model: session.model.id.clone(), device: device_name(session.weights.backend) }
+    let documents: Vec<Vec<f32>> = []
+    let positions: Map<str,u64> = Map.new()
+    for row in rows {
+        let pair = row.record.pair ?? fail bad("Expected retrieval data")
+        for i in 0..pair.negatives.len()+1 {
+            let text = if i == 0 { pair.positive } else { pair.negatives[i-1] }
+            if positions.contains(text) { continue }
+            let ids = embedding_ids(session,text,"document")?
+            out.tokens += ids.len()
+            positions.insert(text.clone(),documents.len())
+            documents.push(embedding(session,ids,dims)?)
+        }
+    }
+    if documents.len() < 2 { fail bad("Retrieval evaluation requires at least two distinct documents") }
+    let weight: f64 = 0.0
+    let hits: f64 = 0.0
+    let rr: f64 = 0.0
+    let correct: u64 = 0
+    for row in rows {
+        let t = std.sys.Clock.now()
+        let pair = row.record.pair ?? fail bad("Missing query")
+        let label = positions.get(pair.positive) ?? fail bad("Missing positive candidate")
+        let ids = embedding_ids(session,pair.query,"query")?
+        let q = embedding(session,ids,dims)?
+        let target = dot(q,documents[label])
+        let rank: u64 = 1
+        for i in 0..documents.len() {
+            if i == label { continue }
+            let score = dot(q,documents[i])
+            if score > target || (score == target && i < label) { rank += 1 }
+        }
+        let hit: u64 = if rank == 1 { 1 } else { 0 }
+        let w = row.record.weight.to_f64()
+        hits += hit.to_f64()*w
+        rr += w/rank.to_f64()
+        weight += w
+        correct += hit
+        out.tokens += ids.len()
+        out.records += 1
+        out.items.push(ItemScore {
+            index: row.index, id: row.id.clone(), category: row.category.clone(), elapsed_ms: elapsed(t),
+            tokens: ids.len(), score: hit.to_f32(), correct: hit, rank,
+        })
+    }
+    out.score = (hits/weight).to_f32()
+    out.accuracy = correct.to_f32()/out.records.to_f32()
+    out.mean_reciprocal_rank = .Some((rr/weight).to_f32())
+    out.candidates = documents.len()
+    out.elapsed_ms = elapsed(start)
+    move out
+}

@@ -1,0 +1,47 @@
+namespace grad
+
+@derive(Copy)
+priv struct Rotation {
+    sign: Binding, mix: Binding, groups: u64, width: u64,
+}
+
+priv fn encode_rotation(mut b: MetalBatch, r: Rotation, x: Binding, inverse: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let count = x.bytes/4
+    let d = r.width
+    if r.groups == 0 || d%r.groups != 0 || d == 0 || count%d != 0 || r.sign.bytes != d*4 ||
+       r.mix.bytes != r.groups*r.groups*4 || count > 0xffffffffu64 { fail bad("Invalid Metal rotation shape") }
+    let block = d/r.groups
+    if block != 128 && block != 256 && block != 1024 { fail bad("Unsupported Walsh-Hadamard block") }
+    let norm: f32 = 1.0/block.to_f32().sqrt()
+    let prefix = [d.to_u32(),r.groups.to_u32(),block.to_u32()]
+    let raw = if inverse {
+        dispatch_fields(mut b,b.m.orthogonal,[x,r.mix],[prefix[0],prefix[1],prefix[2],1.0f32.to_bits(),1],count,1,1,3,false)?
+    } else {
+        dispatch_fields(mut b,b.m.sign,[x,r.sign],[prefix[0],1.0f32.to_bits()],count,1,1,3,false)?
+    }
+    let y = dispatch_fields(mut b,b.m.walsh,[raw],[],count/128,1,128,1)?
+    b.retire(raw)
+    let step: u64 = 128
+    while step < block {
+        let v = dispatch_fields(mut b,b.m.butterfly,[y],[step.to_u32()],count,1,1,2,false)?
+        b.retire(y)
+        y = v
+        step *= 2
+    }
+    let out = if inverse {
+        dispatch_fields(mut b,b.m.sign,[y,r.sign],[prefix[0],norm.to_bits()],count,1,1,3,false)?
+    } else {
+        dispatch_fields(mut b,b.m.orthogonal,[y,r.mix],[prefix[0],prefix[1],prefix[2],norm.to_bits(),0],count,1,1,3,false)?
+    }
+    b.retire(y)
+    out
+}
+
+priv fn bind_rotation(mut b: MetalBatch, w: Weights, layer: u64, kind: str, d: u64) -> Rotation needs { Apple } fails { Problem } {
+    let name = layer_tag(layer)
+    let groups = if kind == "o_in" { 3u64 } else { 9u64 }
+    let sign = metal_vector(mut b,w,"$name.sg.$kind",d)?
+    let mix = metal_vector(mut b,w,"$name.Q.$kind",groups*groups)?
+    Rotation { sign,mix,groups,width: d }
+}

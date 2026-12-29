@@ -1,0 +1,239 @@
+namespace grad
+
+// FV51MAC1. The centroids and packing order are part of the checkpoint
+// format. See docs/Inferrax-LICENSE for the reference implementation.
+priv const NF3: [f32;8] = [
+    -2.15026998,-1.34216322,-0.75451826,-0.24446087,
+     0.24446087,0.75451826,1.34216322,2.15026998,
+]
+priv const NF4: [f32;16] = [
+    -2.72696590,-2.06247278,-1.61132349,-1.24958567,-0.93621256,-0.65164982,-0.38449003,-0.12710575,
+     0.12710575,0.38449003,0.65164982,0.93621256,1.24958567,1.61132349,2.06247278,2.72696590,
+]
+priv const NF5: [f32;32] = [
+    -3.22850091,-2.65483938,-2.27875474,-1.98805623,-1.74571744,-1.53479215,-1.34571562,-1.17299793,
+    -1.01254495,-0.86154733,-0.71790965,-0.57960329,-0.44575225,-0.31546219,-0.18784891,-0.06231905,
+     0.06231905,0.18784891,0.31546219,0.44575225,0.57960329,0.71790965,0.86154733,1.01254495,
+     1.17299793,1.34571562,1.53479215,1.74571744,1.98805623,2.27875474,2.65483938,3.22850091,
+]
+
+priv fn pack_span(w: Weights, key: str, expected: u64) -> Span fails { Problem } {
+    let t = w.tensor(key)?
+    if t.size != expected { fail bad("Invalid FV51MAC1 extent for $key") }
+    span(t)
+}
+
+priv fn walsh(mut x: [f32]) {
+    let half: u64 = 1
+    while half < x.len {
+        let start: u64 = 0
+        while start < x.len {
+            for j in start..start+half {
+                let v = x[j]
+                let u = x[j+half]
+                x[j] = v+u
+                x[j+half] = v-u
+            }
+            start += 2*half
+        }
+        half *= 2
+    }
+}
+
+priv fn hadamard(mut x: [f32]) {
+    walsh(mut x)
+    let scale: f32 = 1.0/x.len.to_f32().sqrt()
+    for i in 0..x.len { x[i] *= scale }
+}
+
+priv fn rotation(x: [f32], sign: [f32], q: [f32], groups: u64, inverse: bool) -> Vec<f32> {
+    let d = sign.len
+    let block = d/groups
+    let y = zeros(x.len)
+    let tmp = zeros(d)
+    for t in 0..x.len/d {
+        for j in 0..d { tmp[j] = x[t*d+j] }
+        if !inverse {
+            for j in 0..d { tmp[j] *= sign[j] }
+            for i in 0..groups { hadamard(mut tmp.slice_mut(i*block,(i+1)*block)) }
+        }
+        for i in 0..groups {
+            let at = t*d+i*block
+            for j in 0..groups {
+                let coef = if inverse { q[j*groups+i] } else { q[i*groups+j] }
+                axpy(mut y.slice_mut(at,at+block),tmp.view_of()[j*block..(j+1)*block],coef)
+            }
+            if inverse {
+                hadamard(mut y.slice_mut(at,at+block))
+                for j in 0..block { y[at+j] *= sign[i*block+j] }
+            }
+        }
+    }
+    move y
+}
+
+priv fn layer_tag(index: u64) -> str { if index < 10 { "L0$index" } else { "L$index" } }
+
+pub fn rotate_pack(w: Weights, index: u64, kind: str, x: [f32], d: u64) -> Vec<f32> fails { Problem } {
+    let name = layer_tag(index)
+    let groups = if kind == "o_in" { 3u64 } else { 9u64 }
+    let sign = w.vector("$name.sg.$kind",d)?
+    let q = w.vector("$name.Q.$kind",groups*groups)?
+    rotation(x,sign,q,groups,false)
+}
+
+// The two codebooks each hold 1024 signed four-vectors. Expand all possible
+// 16-bit decoder states once, so the inner loop only has one table lookup.
+pub fn expand_lut(raw: [u8]) -> Vec<f32> {
+    let codes = zeros(65536*4)
+    for st in 0..65536u64 {
+        let k = st ^ (st >> 8)
+        k = (k*0x88b5) & 65535
+        k ^= k >> 7
+        k = (k*0xdb2d) & 65535
+        k ^= k >> 9
+        let first = (k & 1023)*4
+        let rot = k >> 14
+        for j in 0..4u64 {
+            let c = raw[first+((rot+j)&3)]
+            let value = if c >= 128 { c.to_f32()-256.0 } else { c.to_f32() }
+            codes[4*st+j] = if (k >> (10+j))&1 == 0 { value } else { -value }
+        }
+    }
+    move codes
+}
+
+pub fn fv_embed(w: Weights, ids: [u64]) -> Vec<f32> fails { Problem } {
+    let d = 2304u64
+    let tiers = parts(w,pack_span(w,"embed.tier_of_tok",200058)?)
+    let rows = parts(w,pack_span(w,"embed.row_of_tok",200058*4)?)
+    let sign = w.vector("embed.sg",d)?
+    let q = w.vector("embed.Q",81)?
+    let raw = zeros(ids.len*d)
+    let y = zeros(ids.len*d)
+    for t in 0..ids.len {
+        let id = ids[t]
+        if id >= 200058 { fail bad("Token out of range") }
+        let tier = tiers[id]
+        let row = le32(rows,id*4).to_u64()
+        if tier == 0 || tier == 1 {
+            let n = if tier == 0 { 16384u64 } else { 32768u64 }
+            let bits = if tier == 0 { 4u64 } else { 3u64 }
+            if row >= n { fail bad("Invalid embedding row") }
+            let data = parts(w,pack_span(w,"embed.q${bits}_q",n*d*bits/8)?)
+            let scales = parts(w,pack_span(w,"embed.q${bits}_sc",n*36)?)
+            for i in 0..d {
+                let at = (row*d+i)*bits
+                let pos = at/8
+                let v = data[pos].to_u64()
+                if at%8+bits > 8 { v |= data[pos+1].to_u64() << 8 }
+                v >>= at%8
+                let center = if tier == 0 { NF4[v&15] } else { NF3[v&7] }
+                raw[t*d+i] = center*half(scales,2*(row*18+i/128))
+            }
+        } else if tier == 2 {
+            if row >= 150848 { fail bad("Invalid tail embedding") }
+            let data = parts(w,pack_span(w,"embed.tail_p",150848*4*126)?)
+            let alpha = half(parts(w,pack_span(w,"embed.tail_al",150848*2)?),row*2)/32.0
+            for tile in 0..4u64 {
+                let base = (row*4+tile)*126
+                for j in 0..144u64 {
+                    let bit = ((j+1)*7+1008-16)%1008
+                    let pos = bit/8
+                    let value = (data[base+pos].to_u64() << 16) | (data[base+(pos+1)%126].to_u64() << 8) | data[base+(pos+2)%126].to_u64()
+                    let state = (value >> (8-bit%8))&65535
+                    for k in 0..4u64 { raw[t*d+tile*576+4*j+k] = w.vocab_codes[state*4+k]*alpha }
+                }
+            }
+        } else if tier == 3 {
+            if row >= 58 { fail bad("Invalid control-token row") }
+            let dense = parts(w,pack_span(w,"embed.t0_w",58*d*4)?)
+            for i in 0..d { y[t*d+i] = single(dense,4*(row*d+i)) }
+        } else { fail bad("Invalid token tier") }
+    }
+    residual(mut y,rotation(raw,sign,q,9,true))
+    move y
+}
+
+// The attention and head payloads are transposed in 32-row groups. NF3 and
+// NF5 keep the high bit separately from the packed low two or four bits.
+priv fn nf_row(data: [u8], scales: [u8], bits: u64, row: u64, mut out: [f32]) {
+    let group = if bits == 5 { 64u64 } else { 128u64 }
+    let r = row/32
+    let lane = row%32
+    for g in 0..out.len/group {
+        let index = r*(out.len/group)+g
+        let factor = half(scales,(index*32+lane)*2)
+        let at = g*group
+        if bits == 4 {
+            for slab in 0..4u64 {
+                let base = index*2048+slab*512+lane*16
+                for j in 0..16u64 {
+                    let pair = data[base+j]
+                    out[at+slab*32+2*j] = NF4[pair&15]*factor
+                    out[at+slab*32+2*j+1] = NF4[pair>>4]*factor
+                }
+            }
+        } else if bits == 5 {
+            let base = index*1280
+            let high = le64(data,base+1024+lane*8)
+            for i in 0..64u64 {
+                let lo = data[base+i/32*512+lane*16+i%32/2].to_u64()
+                let code = ((lo >> (i%2*4))&15) | (((high>>i)&1)<<4)
+                out[at+i] = NF5[code]*factor
+            }
+        } else {
+            let base = index*1536
+            for slab in 0..2u64 {
+                let high = le64(data,base+1024+lane*16+slab*8)
+                for i in 0..64u64 {
+                    let lo = data[base+slab*512+lane*16+i/4].to_u64()
+                    let code = ((lo >> (i%4*2))&3) | (((high>>i)&1)<<2)
+                    out[at+slab*64+i] = NF3[code]*factor
+                }
+            }
+        }
+    }
+}
+
+priv fn nf_product(w: Weights, tag: str, sep: str, bits: u64, x: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let layout = nf_layout(w,"$tag$sep",bits,d,out)?
+    if w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,x,false)? }
+    let data = code_data(w,layout)
+    let scales = code_scales(w,layout)
+    let n = x.len/d
+    let y = zeros(n*out)
+    let tile = std.num.min(out,1024u64)
+    let kernel = zeros(tile*d)
+    let z = zeros(tile*n)
+    let at: u64 = 0
+    while at < out {
+        let count = std.num.min(out-at,tile)
+        for i in 0..count { nf_row(data,scales,bits,at+i,mut kernel.slice_mut(i*d,(i+1)*d)) }
+        multiply(w.backend,x,kernel.view_of()[0..count*d],d,mut z.slice_mut(0,count*n))?
+        for t in 0..n { for j in 0..count { y[t*out+at+j] = z[t*count+j] } }
+        at += count
+    }
+    move y
+}
+
+pub fn fv_attention(w: Weights, layer: u64, key: str, x: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let tag = "${layer_tag(layer)}.attn.$key"
+    let typ = if key == "o" { "o_in" } else { "attn_in" }
+    let rot = rotate_pack(w,layer,typ,x,d)?
+    let bits = if w.tensor("$tag.pay")?.size*8 == out*d*5 { 5u64 } else { 4u64 }
+    let y = nf_product(w,tag,".",bits,rot,d,out)?
+    if w.has("$tag.eora_A") {
+        let z = project_rows(w,"$tag.eora_B",x,d,32,0)?
+        residual(mut y,project_rows(w,"$tag.eora_A",z,32,out,0)?)
+    }
+    move y
+}
+
+test "signed orthogonal rotation round trips under the inverse transform" {
+    let x: Vec<f32> = [2.0,1.0,-0.5,-0.25,1.0,0.5,0.0,0.75]
+    let sg: Vec<f32> = [1.0,-1.0,-1.0,-1.0,1.0,-1.0,1.0,-1.0]
+    let q: Vec<f32> = [0.0,1.0,-1.0,0.0]
+    let result = rotation(rotation(x,sg,q,2,false),sg,q,2,true)
+    for i in 0..x.len() { assert (result[i]-x[i]).abs() < 0.00001 }
+}

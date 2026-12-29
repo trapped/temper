@@ -1,0 +1,89 @@
+namespace grad
+
+// All three dispatch shapes use the binding convention in pkg/metal.
+// The extent of a cooperative launch is measured in groups of 128 floats.
+priv fn dispatch_fields(mut batch: MetalBatch, pipe: Obj, inputs: [Binding], dims: [u32],
+                        width: u64, height: u64, channels: u64, slot: u64, groups: bool = true,
+                        destination: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let count = width*height*channels
+    if batch.closed || count == 0 || count > 0xffffffffu64 || slot > inputs.len+1 { fail bad("Invalid Metal field extent") }
+    let y = if destination is .Some(out) { out } else { batch.scratch(count*4)? }
+    if y.bytes != count*4 { fail bad("Invalid Metal field destination") }
+    let e = batch.encoder
+    Apple.bind(e,pipe)
+    Apple.bind_buffer(e,y.buffer,y.offset,slot)
+    for i in 0..inputs.len {
+        let v = inputs[i]
+        Apple.bind_buffer(e,v.buffer,v.offset,if i >= slot { i+1 } else { i })
+    }
+    let at = if inputs.len >= slot { inputs.len+1 } else { inputs.len }
+    if dims.len > 0 { Apple.bind_bytes(e,dims,dims.len*4,at) }
+    if groups { Apple.dispatch(e,Grid { x: width, y: height, z: 1 },Grid { x: 32, y: 1, z: 1 }) }
+    else { Apple.threads(e,Grid { x: width, y: height, z: 1 },Grid { x: 128, y: 1, z: 1 }) }
+    batch.dispatches += 1
+    y
+}
+
+priv fn gpu_attention_shape(s: Shape, n: u64, total: u64, sparse: bool) -> bool {
+    n >= 16 && (s.hd == 128 || s.hd == 256) && (!sparse || total < 2052)
+}
+
+priv fn attention_dims(s: Shape, q: [f32], k: [f32], v: [f32], window: u64) -> [u32;7] fails { Problem } {
+    if (s.hd != 128 && s.hd != 256) || s.kv == 0 || s.heads == 0 || s.heads%s.kv != 0 ||
+       q.len == 0 || q.len%(s.heads*s.hd) != 0 || k.len%(s.kv*s.hd) != 0 || k.len != v.len {
+        fail bad("Invalid grouped attention dimensions")
+    }
+    let n = q.len/(s.heads*s.hd)
+    let total = k.len/(s.kv*s.hd)
+    if total < n || q.len*3 > 0xffffffffu64 || k.len > 0xffffffffu64 || window > 0x7fffffffu64 { fail bad("Invalid Metal attention context") }
+    let scale = s.qscale/s.hd.to_f32().sqrt()
+    [s.heads.to_u32(),s.kv.to_u32(),s.hd.to_u32(),window.to_u32(),scale.to_bits(),total.to_u32(),n.to_u32()]
+}
+
+priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window: u64)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let dims = attention_dims(s,q,k,v,window)?
+    let b = begin_metal(m)?
+    defer b.close()
+    let inputs: [Binding;3] = [b.upload(q)?,b.upload(k)?,b.upload(v)?]
+    let y = dispatch_fields(mut b,m.attend,inputs,dims,s.heads*s.hd/128,dims[6].to_u64(),128,4)?
+    b.finish()?
+    let out = zeros(q.len)
+    b.download(y,mut out.slice_mut(0,out.len()))?
+    move out
+}
+
+priv struct AttentionBuffers { q: Binding, k: Binding, v: Binding }
+
+priv fn encode_attention_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Binding, k: Binding,
+                               v: Binding, ctx: Binding, g: Binding) -> AttentionBuffers needs { Apple } fails { Problem } {
+    let n = dims[6].to_u64()
+    if dims[5] != dims[6] || q.bytes != n*s.heads*s.hd*4 || k.bytes != n*s.kv*s.hd*4 ||
+       v.bytes != k.bytes || ctx.bytes != q.bytes || g.bytes != q.bytes { fail bad("Invalid attention gradient buffers") }
+    let stats = dispatch_fields(mut b,b.m.partition,[q,k,ctx,g],dims,s.heads*2,n,1,2)?
+    let partial = dispatch_fields(mut b,b.m.attn_dx,[q,k,v,g,stats],dims,s.heads*s.hd/128,n*3,128,6)?
+    let kv = dispatch_fields(mut b,b.m.collect,[partial],dims,2*k.bytes/4,1,1,2,false)?
+    b.retire(stats)
+    AttentionBuffers {
+        q: Binding { buffer: partial.buffer, offset: partial.offset, bytes: q.bytes },
+        k: Binding { buffer: kv.buffer, offset: kv.offset, bytes: k.bytes },
+        v: Binding { buffer: kv.buffer, offset: kv.offset+k.bytes, bytes: v.bytes },
+    }
+}
+
+priv fn metal_attention_grad(m: Metal, s: Shape, t: AttentionTrace, dy: [f32], window: u64)
+    -> QkvGrad needs { Apple } fails { Problem } {
+    let dims = attention_dims(s,t.q,t.k,t.v,window)?
+    if dims[5] != dims[6] || t.context.len() != dy.len || t.q.len() != dy.len { fail bad("Bad training attention shape") }
+    let b = begin_metal(m)?
+    defer b.close()
+    let q = b.upload(t.q)?
+    let k = b.upload(t.k)?
+    let v = b.upload(t.v)?
+    let ctx = b.upload(t.context)?
+    let g = b.upload(dy)?
+    let buffers = encode_attention_grad(mut b,s,dims,q,k,v,ctx,g)?
+    b.finish()?
+    QkvGrad { q: read_result(b,buffers.q)?, k: read_result(b,buffers.k)?, v: read_result(b,buffers.v)? }
+}

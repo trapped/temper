@@ -1,0 +1,142 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Model {
+    id: str, repo: str, family: str, params: str,
+}
+
+pub fn catalog() -> Vec<Model> {
+    let list: Vec<Model> = []
+    for size in ["0.8", "2", "4", "9", "27"] {
+        list.push(Model { id: "qwen/qwen3.5-${size}b", repo: "Qwen/Qwen3.5-${size}B", family: "qwen3.5", params: "${size}B" })
+    }
+    list.push(Model { id: "meta-models/muse-glimmer-1.5-30b", repo: "meta-models/Muse-Glimmer-1.5-30B", family: "muse", params: "30B" })
+    list.push(Model { id: "qwen/qwen4-35b-a3b", repo: "Qwen/Qwen4-35B-A3B", family: "qwen4", params: "35B / 3B" })
+    list.push(Model { id: "thinkingmachines/inkling-2-mini", repo: "thinkingmachines/Inkling-2-Mini", family: "inkling", params: "26.4B" })
+    list.push(Model { id: "fermionresearch/neutrino-2", repo: "FermionResearch/Neutrino-2", family: "neutrino", params: "26.4B" })
+    list.push(Model { id: "test/tiny-qwen3", repo: "test/tiny-qwen3", family: "tiny", params: "tiny" })
+    move list
+}
+
+pub fn lookup(name: str) -> Model fails { Problem } {
+    let key = lower(name)
+    for m in catalog() {
+        let short = std.text.split_once(m.id, "/") ?? continue
+        if key == m.id || key == short.after || (key == "qwen3.5" && short.after == "qwen3.5-0.8b") {
+            return m.clone()
+        }
+    }
+    fail bad("Unknown model $name. Run grad models list for supported checkpoints.")
+}
+
+pub fn default_dir(model: Model) -> str needs { std.sys.Env, std.sys.Fs } {
+    if model.family == "tiny" { return "" }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let root = std.sys.Env.var("GRAD_MODELS") ?? "$home/models"
+    let p = std.text.split_once(model.repo, "/") ?? return root
+    let path = "$root/${p.after}"
+    if exists("$path/config.json") { return path }
+    let hf = std.sys.Env.var("HF_HOME") ?? "$home/.cache/huggingface"
+    let hub = std.sys.Env.var("HF_HUB_CACHE") ?? "$hf/hub"
+    let repo = "$hub/models--${p.before}--${p.after}"
+    let rev = read_text("$repo/refs/main") ?? return path
+    let snap = "$repo/snapshots/${rev.trim()}"
+    if safe_name(rev.trim()) && exists("$snap/config.json") { return snap }
+    path
+}
+
+@derive(std.Json)
+pub struct Shape {
+    family: str,
+    hidden: u64,
+    layers: u64,
+    vocab: u64,
+    heads: u64,
+    kv: u64,
+    hd: u64,
+    inter: u64,
+    eps: f32 = 0.000001,
+    post_eps: f32 = 0.00000001,
+    theta: f32 = 1000000.0,
+    rotary: u64 = 0,
+    kinds: Vec<str> = [],
+    window: u64 = 0,
+    qscale: f32 = 1.0,
+    logit_scale: f32 = 1.0,
+    softcap: f32 = 0.0,
+    key_heads: u64 = 0,
+    value_heads: u64 = 0,
+    kd: u64 = 0,
+    vd: u64 = 0,
+    kernel: u64 = 4,
+    experts: u64 = 0,
+    top: u64 = 0,
+    shared: u64 = 0,
+    hc: u64 = 1,
+    hc_rank: u64 = 0,
+    tied: bool = false,
+    context: u64 = 4096,
+}
+
+pub fn tiny_shape() -> Shape {
+    Shape { family: "tiny", hidden: 48, layers: 2, vocab: 259, heads: 4, kv: 2, hd: 12, inter: 96, rotary: 12, kinds: ["full_attention","full_attention"] }
+}
+
+pub fn parse_shape(model: Model, raw: str) -> Shape fails { Problem } {
+    let root = std.json.Cursor.new(raw)
+    let c = root.field("text_config") ?? root
+    let kind = get_text(c,"model_type")
+    let family = match kind {
+        "qwen3_5_text" | "qwen3_5" => "qwen3.5"
+        "qwen4_moe_text" | "qwen4_moe" => "qwen4"
+        "muse_glimmer_text" | "muse_glimmer" => "muse"
+        "inkling2_loop_text" | "inkling2_loop" => if model.family == "neutrino" { "neutrino" } else { "inkling" }
+        _ => fail bad("Unsupported text architecture '$kind' in config.json")
+    }
+    if family != model.family { fail bad("${model.repo} expects ${model.family} weights, found $family") }
+    let d = number(c,"hidden_size",0)
+    let count = number(c,"num_hidden_layers",0)
+    let heads = number(c,"num_attention_heads",0)
+    let hd = number(c,"head_dim",d/std.num.max(heads,1u64))
+    let kv = number(c,"num_key_value_heads",heads)
+    let rope = c.field("rope_parameters") ?? c
+    let frac = decimal(rope, "partial_rotary_factor", 1.0)
+    if d == 0 || count == 0 || count > 512 || d > 32768 || heads == 0 || heads > 256 || kv == 0 || heads%kv != 0 || hd == 0 || hd > 512 || frac < 0.0 || frac > 1.0 {
+        fail bad("Invalid attention dimensions in config.json")
+    }
+    let kinds: Vec<str> = if (c.get_field("layer_types") ?? .None) is .Some(k) { k.decode<Vec<str>>() ?? fail bad("Invalid layer_types") } else { [] }
+    let s = Shape {
+        family: family.clone(), hidden: d, layers: count,
+        vocab: number(c,"unpadded_vocab_size",number(c,"vocab_size",0)),
+        heads, kv, hd, inter: number(c,"intermediate_size",number(c,"moe_intermediate_size",0)),
+        eps: decimal(c,"rms_norm_eps",0.000001), post_eps: decimal(c,"post_norm_eps",0.00000001),
+        theta: decimal(rope,"rope_theta",1000000.0), rotary: (hd.to_f32()*frac).to_u64(), kinds: move kinds,
+        window: number(c,"sliding_window",number(c,"sliding_window_size",0)),
+        qscale: decimal(c,"qk_scale_factor",1.0), logit_scale: decimal(c,"output_multiplier",1.0), softcap: decimal(c,"final_logit_softcapping",0.0),
+        key_heads: number(c,"linear_num_key_heads",0), value_heads: number(c,"linear_num_value_heads",0),
+        kd: number(c,"linear_key_head_dim",0), vd: number(c,"linear_value_head_dim",0),
+        kernel: number(c,"linear_conv_kernel_dim",4),
+        experts: number(c,"num_experts",number(c,"n_routed_experts",0)), top: number(c,"num_experts_per_tok",0),
+        shared: number(c,"shared_expert_intermediate_size",0), hc: number(c,"hc_count",1), hc_rank: number(c,"hc_lowrank",0),
+        tied: c.bool_or("tie_word_embeddings",false) ?? false,
+        context: number(c,"max_position_embeddings",131072),
+    }
+    if s.vocab < 256 || s.vocab > 1_000_000 || s.inter == 0 || s.inter > 131072 || s.rotary%2 != 0 || s.eps <= 0.0 || s.theta <= 0.0 || s.window > 1048576 { fail bad("Invalid decoder dimensions") }
+    if family == "inkling" || family == "neutrino" {
+        if count != 24 || d != 2304 || hd != 128 || heads != 24 || kv != 8 || s.inter != 1152 || s.experts != 128 || s.top != 8 || s.vocab != 200058 {
+            fail bad("Expected the 24-layer Inkling-2-Mini loop configuration")
+        }
+    } else if s.kinds.len() != count { fail bad("Expected one attention type per layer") }
+    if family.starts_with("qwen") && (s.key_heads == 0 || s.value_heads == 0 || s.key_heads > 256 || s.value_heads > 256 || s.value_heads % s.key_heads != 0 || s.kd == 0 || s.kd > 512 || s.vd == 0 || s.vd > 512 || s.kernel == 0 || s.kernel > 64) { fail bad("Invalid Gated DeltaNet configuration") }
+    if family == "qwen4" && (s.hc != 4 || s.hc_rank != 256 || s.experts != 256 || s.top != 8 || s.shared != 512 || d != 2048 || s.rotary != 64 || number(c,"indexer_budget",2048) != 2048 || number(c,"indexer_compress_ratio",4) != 4 || get_text(c,"output_gate_type") != "sigmoid") { fail bad("Expected Qwen4-35B-A3B hyper-connections and expert bank") }
+    move s
+}
+
+test "model names resolve independently and mismatches are rejected" {
+    assert lookup("Qwen4-35B-A3B")?.repo == "Qwen/Qwen4-35B-A3B"
+    assert lookup("Inkling-2-Mini")?.family == "inkling"
+    assert lookup("Muse-Glimmer-1.5-30B")?.family == "muse"
+    assert lookup("Neutrino-2")?.family == "neutrino"
+    let wrong = try parse_shape(lookup("qwen3.5")?, r#"{"model_type":"inkling2_loop_text"}"#)
+    assert wrong.is_err()
+}

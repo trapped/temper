@@ -1,0 +1,104 @@
+namespace grad
+
+priv fn short_conv_grad(dy: [f32], weights: [f32], d: u64) -> Vec<f32> {
+    let dx = zeros(dy.len)
+    let inv: f32 = 1.0/5.0f32.sqrt()
+    for t in 0..dy.len/d {
+        for j in 0..d {
+            let g = dy[t*d+j]*inv
+            dx[t*d+j] += g
+            for i in 0..std.num.min(t+1,4u64) { dx[(t-i)*d+j] += g*weights[j*4+3-i] }
+        }
+    }
+    move dx
+}
+
+priv fn clip_grad(x: [f32], dy: [f32], scale: [f32], limit: f32, d: u64, heads: u64, logarithmic: bool) -> Vec<f32> {
+    let dx = zeros(x.len)
+    let v = zeros(d)
+    for i in 0..x.len/d {
+        let start = i*d
+        let first = (i%heads)*d
+        for j in 0..d { v[j] = x[start+j]*(if scale.len == 0 { 1.0 } else { scale[first+j] }) }
+        let length = dot(v,v).sqrt()
+        let denom = length+0.000001
+        let clip = denom > limit
+        let f = if clip { limit/denom } else { 1.0 }
+        if logarithmic && i/heads >= 8192 { f *= 1.0+0.1*((i/heads+1).to_f32()/8192.0).ln() }
+        let coeff = if clip { dot(v,dy[start..start+d])/(length*denom) } else { 0.0 }
+        for j in 0..d {
+            let w = if scale.len == 0 { 1.0f32 } else { scale[first+j] }
+            dx[start+j] = w*f*(dy[start+j]-coeff*v[j])
+        }
+    }
+    move dx
+}
+
+priv fn ink_proj_grad(w: Weights, layer: u64, key: str, x: [f32], dy: [f32], d: u64, out: u64,
+                      mut u: Updates) -> Vec<f32> needs { Apple } fails { Problem } {
+    let dx = if !w.pack.is_empty() { fv_attn_grad(w,layer,key,dy,d,out)? } else {
+        let name = ink_projection_name(w,layer,key)?
+        row_adjoint(w,"$name.weight",dy,d,out)?
+    }
+    correct_adjoint(w,ink_target_name(layer,key),x,dy,mut dx,mut u)?
+    move dx
+}
+
+priv fn kv_adjoint(w: Weights, s: Shape, layer: u64, which: str, states: [f32], source: [f32],
+                   dy: [f32], mut u: Updates) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.kv*s.hd
+    let a = "layers.$layer.attn.${which}_sconv"
+    let b = "layers.$layer.self_attn.${which}_sconv"
+    let c = "layers.$layer.self_attn.${which}_proj.sconv"
+    if layer%6 != 5 {
+        let taps = w.vector(ink_key(w,"$a.weight","$b.conv.weight","$c.conv1d.weight"),d*4)?
+        let g = short_conv_grad(dy,taps,d)
+        return ink_proj_grad(w,layer,which,source,g,s.hidden,d,mut u)?
+    }
+    let static_w = w.vector(ink_key(w,"$a.static_w","$b.static_weight","$c.static_weight"),4*d)?
+    let name = ink_key(w,"$a.weight_proj","$b.weight_proj.weight","$c.weight_proj.weight")
+    let dynamic = project_rows(w,name,source,s.hidden,s.kv*4,0)?
+    let ds = zeros(states.len)
+    let dg = zeros(dynamic.len())
+    for t in 0..states.len/d {
+        for j in 0..d {
+            let g = dy[t*d+j]/3.0
+            ds[t*d+j] += g
+            for lag in 0..std.num.min(4u64,t+1) {
+                let idx = (t*s.kv+j/s.hd)*4+lag
+                let coeff = static_w[lag*d+j]+dynamic[idx]
+                let at = (t-lag)*d+j
+                ds[at] += g*coeff
+                dg[idx] += g*states[at]
+            }
+        }
+    }
+    let dx = ink_proj_grad(w,layer,which,source,ds,s.hidden,d,mut u)?
+    residual(mut dx,row_adjoint(w,name,dg,s.hidden,s.kv*4)?)
+    move dx
+}
+
+priv fn ink_attention_grad(w: Weights, s: Shape, layer: u64, qkv: Vec<Vec<f32>>, tape: InkTrace, dy: [f32], mut u: Updates)
+    -> Vec<Vec<f32>> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let qd = s.heads*s.hd
+    let global = layer%6 == 5
+    let t = tape.t
+    let dc = ink_proj_grad(w,layer,"o",t.output,dy,qd,d,mut u)?
+    let dg = split_output_gate(t,mut dc)
+    let g = attention_adjoint(s,t,dc,if global { 0 } else { 1024 },tape.bias)
+    let dq = clip_grad(t.raw_q,g.q,tape.qs,22.627417,s.hd,s.heads,global)
+    let dk = clip_grad(t.raw_k,g.k,[],22.627417,s.hd,s.kv,false)
+    let dv = norm_gradient(tape.raw_v,g.v,s.hd,[],s.eps,0.0)
+    let dr = clip_grad(tape.raw_rel,g.rel,tape.rs,8.0,16,s.heads,global)
+    let dx = ink_proj_grad(w,layer,"q",qkv[0],dq,d,qd,mut u)?
+    residual(mut dx,ink_proj_grad(w,layer,"rel",qkv[0],dr,d,s.heads*16,mut u)?)
+    residual(mut dx,ink_proj_grad(w,layer,"og",qkv[0],dg,d,qd,mut u)?)
+    let a = "layers.$layer.attn"
+    let b = "layers.$layer.self_attn"
+    let sink = ink_key(w,"$a.attn_sink_proj","$b.sink_proj","$b.sink_proj")
+    residual(mut dx,row_adjoint(w,"$sink.weight",g.sink,d,s.heads)?)
+    let k = kv_adjoint(w,s,layer,"k",tape.k_proj,qkv[1],dk,mut u)?
+    let v = kv_adjoint(w,s,layer,"v",tape.v_proj,qkv[2],dv,mut u)?
+    [move dx,move k,move v]
+}

@@ -1,0 +1,137 @@
+namespace grad
+
+priv fn project_list(e: Endpoint) -> Vec<Project> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if e.remote.is_empty() { return workspace_projects(e.root)? }
+    api<Vec<Project>>(e,"projects")?
+}
+
+priv fn select_training_project(e: Endpoint, a: Args) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let choice = project_selection(a)?
+    if !choice.name.is_empty() { return choice.name.clone() }
+    let items = project_list(e)?
+    if items.is_empty() { return "default-project" }
+    if items.len() == 1 { return items[0].name.clone() }
+    fail bad("Multiple projects. Use --project NAME or grad projects link NAME.")
+}
+
+pub fn projects_cli(e: Endpoint, a: Args) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client,
+} fails { Problem } {
+    let cmd = a.word(1,"list")
+    if cmd == "current" {
+        a.accept(2,"project")?
+        let p = project_selection(a)?
+        if a.has("json") { json_out(p)? }
+        else if p.name.is_empty() { say("No project linked in this directory")? }
+        else { say("${p.name}   ${clean(p.source)}")? }
+        return
+    }
+    if cmd == "list" {
+        a.accept(2,"")?
+        let items = project_list(e)?
+        if a.has("json") { json_out(items)?; return }
+        if items.is_empty() { say("Create a project with grad projects create NAME --link")? }
+        for item in items { say("${item.name}   ${item.runs} runs")? }
+        return
+    }
+    if cmd == "move" {
+        a.accept(4,"")?
+        let key = a.required(2,"a run")?
+        let name = project_name(a.required(3,"a destination project")?)?
+        check_key(key)?
+        let p = if e.remote.is_empty() { project_move(e.root,key,name)? }
+            else { api<Project>(e,"runs/$key/project",std.json.encode(Project { name: name.clone() }))? }
+        if a.has("json") { json_out(ProjectMove { run: key.clone(), project: p.name.clone() })? }
+        else { say("$key  →  ${p.name}")? }
+        return
+    }
+    if cmd == "create" || cmd == "link" {
+        a.accept(3,if cmd == "create" { "link" } else { "" })?
+        let name = project_name(a.required(2,"a project name")?)?
+        let entry = Project { name: name.clone() }
+        if cmd == "create" {
+            entry = if e.remote.is_empty() { project_create(e.root,name)? }
+                else { api<Project>(e,"projects",std.json.encode(entry))? }
+        } else {
+            let found = false
+            for item in project_list(e)? {
+                if item.name == name { found = true; entry = item.clone(); break }
+            }
+            if !found { fail bad("Unknown project $name") }
+        }
+        let link = cmd == "link" || a.has("link")
+        if link { set_project_link(".",name)? }
+        if a.has("json") { json_out(entry)? }
+        else if link { say("$name   linked in grad.toml")? }
+        else { say("Created project $name")? }
+        return
+    }
+    fail bad("Expected projects create, link, list, current or move")
+}
+
+@derive(std.Json)
+priv struct ProjectMove { run: str, project: str }
+
+@derive(std.Json)
+priv struct RunCounts {
+    total: u64 = 0, queued: u64 = 0, running: u64 = 0, succeeded: u64 = 0, cancelled: u64 = 0, failed: u64 = 0,
+}
+
+priv fn filtered_runs(e: Endpoint, a: Args, counts: bool) needs {
+    http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+} fails { Problem } {
+    a.accept(2,if counts { "search" } else { "project all-projects search status limit offset" })?
+    if a.has("project") && a.has("all-projects") { fail bad("Choose --project or --all-projects") }
+    let chosen = if counts || a.has("all-projects") { ProjectSelection {} } else {
+        project_selection(a) catch { Problem { message } => {
+            if a.has("project") { fail bad(move message) }
+            std.sys.Stdio.eprintln("grad  ${clean(message)}")
+            ProjectSelection {}
+        } }
+    }
+    let runs = run_list(e)?
+    if !chosen.name.is_empty() {
+        let known = false
+        for r in runs { if r.config.project == chosen.name { known = true; break } }
+        if !known {
+            for item in project_list(e)? { if item.name == chosen.name { known = true; break } }
+        }
+        if !known {
+            if a.has("project") { fail bad("Unknown project ${chosen.name}") }
+            std.sys.Stdio.eprintln("grad  Unknown project ${chosen.name}. Showing all runs.")
+            chosen.name = ""
+        }
+    }
+    let shown: Vec<Run> = []
+    let n = a.uint("limit",50)?
+    let offset = a.uint("offset")?
+    let q = lower(a.opt("search"))
+    let tally = RunCounts {}
+    for r in runs {
+        if !chosen.name.is_empty() && r.config.project != chosen.name { continue }
+        if !q.is_empty() && !lower(r.config.name).contains(q) && !lower(r.id).contains(q) { continue }
+        if a.has("status") && r.status != a.opt("status") { continue }
+        tally.total += 1
+        if counts {
+            match r.status {
+                "queued" => tally.queued += 1
+                "running" => tally.running += 1
+                "succeeded" => tally.succeeded += 1
+                "cancelled" => tally.cancelled += 1
+                "failed" => tally.failed += 1
+                _ => {}
+            }
+        } else if tally.total > offset {
+            if shown.len() == n { break }
+            shown.push(r.clone())
+        }
+    }
+    if counts {
+        if a.has("json") { json_out(tally)? }
+        else { say("${tally.total} runs   ${tally.running} running   ${tally.queued} queued   ${tally.succeeded} succeeded   ${tally.failed} failed   ${tally.cancelled} cancelled")? }
+    } else if a.has("json") { json_out(shown)? }
+    else {
+        if shown.is_empty() { say("No matching runs. Start with grad train --help.")? }
+        for r in shown { say(run_line(r))? }
+    }
+}

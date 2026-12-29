@@ -1,0 +1,43 @@
+namespace grad
+
+priv fn test_extraction(family: str) needs { std.sys.Fs } fails { Problem } {
+    let path = "tests/fixtures/$family"
+    let raw = read_text("$path-dialogue.json")?
+    let f = std.json.decode<DialogueFixture>(raw) ?? fail bad("Invalid dialogue fixture")
+    let t = tokenizer_json(bpe_fixture(family)?,family,200256)?
+    let row = parse_dataset(read_text("tests/fixtures/dialogue.jsonl")?,"sft")?[0]
+    let out = declared_calls(row.context.tools)?
+    let channel = Recipient { header: family == "muse" }
+    let start = f.spans[0][0]
+    let end = f.spans[0][1]
+    let text = ""
+    for i in start..end {
+        let id = f.ids[i]
+        let piece = if !stop_token(t,id) && route_token(mut channel,t,id) && !channel.reasoning { decode(t,[id]) } else { "" }
+        text.push(collect_piece(mut out,"test",channel.target,piece,i+1 == end,false))
+    }
+    if out.calls.len() != 1 || text != "Checking." || out.visible != text { fail bad("$family emitted unexpected text '$text'") }
+    let args = template_json(std.json.Cursor.new(out.calls[0].arguments),true,true)?
+    let original = template_json(std.json.Cursor.new(row.messages[2].calls[0].arguments),true,true)?
+    if args != original || out.calls[0].name != "add" { fail bad("$family failed call round trip $args") }
+    let encoded = std.json.Cursor.new(call_json(out.calls[0],0,true))
+    let parsed = parse_call(encoded)?
+    if parsed.name != "add" || parsed.arguments != out.calls[0].arguments { fail bad("Invalid tool call stream event") }
+}
+
+test "Muse ATEM and Inkling and Neutrino call tokens round trip as JSON without leaking control text" {
+    provide { std.sys.Host } {
+        for family in ["muse","inkling","neutrino"] { test_extraction(family)? }
+    }
+}
+
+test "ATEM honors strings and preserves incomplete or undeclared function output" {
+    let o = declared_calls(r#"[{"type":"function","function":{"name":"go","parameters":{"properties":{"code":{"type":"string"}}}}}]"#)?
+    let call = Invocation { id: "", name: "go", arguments: r#"{"code":"34","enabled":true,"count":3}"# }
+    let raw = muse_call(call)?
+    assert atem_args(o.specs[0],raw)? == call.arguments
+    assert collect_piece(mut o,"test","go",raw,true,true) == raw
+    assert collect_piece(mut o,"test","other",raw,true,false) == raw
+    assert collect_piece(mut o,"test","go","<atem:",true,false) == "<atem:"
+    assert o.calls.is_empty()
+}

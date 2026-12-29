@@ -1,0 +1,235 @@
+namespace grad
+
+priv struct ExpertTrace {
+    record: bool = false,
+    gate: Vec<f32> = [], up: Vec<f32> = [], mid: Vec<f32> = [],
+}
+
+priv struct ExpertLayout {
+    prefix: str, gu: str, down: str, interleaved: bool,
+    separate: bool, packed: bool, ink: bool,
+}
+
+priv fn layout(w: Weights, s: Shape, layer: u64) -> ExpertLayout {
+    expert_layout_for(w,s.family != "qwen4",layer)
+}
+
+priv fn expert_layout_for(w: Weights, ink: bool, layer: u64) -> ExpertLayout {
+    let p = "layers.$layer.mlp"
+    let prefix = "$p.switch_mlp"
+    let separate = w.has("$prefix.gate_proj.weight")
+    let packed = !w.pack.is_empty()
+    let gu = if ink { "$p.experts.w13_weight" } else { "$p.experts.gate_up_proj" }
+    let down = if separate { "$prefix.down_proj.weight" } else if ink { "$p.experts.w2_weight" } else { "$p.experts.down_proj" }
+    ExpertLayout { prefix, gu, down, interleaved: ink && !packed, separate, packed, ink }
+}
+
+priv fn split_expert(both: [f32], h: u64, interleaved: bool) -> (Vec<f32>,Vec<f32>) {
+    let n = both.len/(2*h)
+    let gate = zeros(n*h)
+    let up = zeros(n*h)
+    for t in 0..n {
+        for j in 0..h {
+            let at = 2*t*h+if interleaved { j*2 } else { j }
+            gate[t*h+j] = both[at]
+            up[t*h+j] = both[at+if interleaved { 1u64 } else { h }]
+        }
+    }
+    (move gate,move up)
+}
+
+priv fn activate_expert(ink: bool, move gate: Vec<f32>, up: [f32], mut t: ExpertTrace) -> Vec<f32> {
+    if t.record { t.gate = gate.clone(); t.up = up.to_vec() }
+    if ink { for j in 0..gate.len() { gate[j] = ink_swiglu(gate[j],up[j]) } }
+    else { gated(mut gate,up) }
+    move gate
+}
+
+priv const EXPERT_BATCH: u64 = 64
+
+// Bound the number of live routed activations. A single very large bank
+// uses the ordinary one-expert path. Preserve the router's scatter order.
+priv fn routed_group(w: Weights, s: Shape, layer: u64, x: [f32], banks: Vec<Bank>, mut cursor: u64, record: bool)
+    -> Vec<Routed> needs { Apple } fails { Problem } {
+    let calls: Vec<Routed> = []
+    let rows: u64 = 0
+    let limit = std.num.max(1u64,16777216/(3*s.hidden+5*s.inter))
+    let max_calls = if w.backend is .Metal(_) { EXPERT_BATCH } else { 1u64 }
+    while cursor < banks.len() {
+        let i = cursor
+        let n = banks[i].tokens.len()
+        if n == 0 { cursor += 1; continue }
+        if !calls.is_empty() && (rows+n > limit || calls.len() == max_calls) { break }
+        cursor += 1
+        rows += n
+        calls.push(Routed { index: i,x: gather_rows(x,banks[i],s.hidden),tape: ExpertTrace { record } })
+    }
+    if calls.is_empty() { return move calls }
+    if w.backend is .Metal(m) && rows <= limit {
+        let e = layout(w,s,layer)
+        if e.packed && (s.hidden != 2304 || s.inter != 1152) { fail bad("Invalid FV51 expert dimensions") }
+        metal_expert_up(m,w,s,layer,e,mut calls)?
+        metal_expert_down(m,w,s,layer,e,mut calls)?
+    } else {
+        for j in 0..calls.len() {
+            calls[j].y = expert_forward(w,s,layer,calls[j].index,calls[j].x,mut calls[j].tape)?
+        }
+    }
+    move calls
+}
+
+priv fn scatter_experts(w: Weights, s: Shape, layer: u64, x: [f32], banks: Vec<Bank>, mut y: Vec<f32>)
+    needs { Apple } fails { Problem } {
+    let cursor: u64 = 0
+    while cursor < banks.len() {
+        let calls = routed_group(w,s,layer,x,banks,mut cursor,false)?
+        for call in calls { scatter_rows(mut y,call.y,banks[call.index],s.hidden) }
+    }
+}
+
+priv fn expert_forward(w: Weights, s: Shape, layer: u64, i: u64, x: [f32], mut t: ExpertTrace)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let e = layout(w,s,layer)
+    let p = e.prefix
+    let d = s.hidden
+    let h = s.inter
+    let gate: Vec<f32> = []
+    let up: Vec<f32> = []
+    if e.separate {
+        gate = project_rows(w,"$p.gate_proj.weight",x,d,h,i*h)?
+        up = project_rows(w,"$p.up_proj.weight",x,d,h,i*h)?
+    } else {
+        let both = if e.packed { fv_expert_matrix(w,layer,i,false,x)? } else { project_rows(w,e.gu,x,d,2*h,i*2*h)? }
+        let (g,u) = split_expert(both,h,e.interleaved)
+        gate = move g
+        up = move u
+    }
+    correct_projection(w,"$p.gate_proj",x,mut gate,i)?
+    correct_projection(w,"$p.up_proj",x,mut up,i)?
+    gate = activate_expert(e.ink,move gate,up,mut t)
+    let out = if e.packed { fv_expert_matrix(w,layer,i,true,gate)? } else { project_rows(w,e.down,gate,h,d,i*d)? }
+    correct_projection(w,"$p.down_proj",gate,mut out,i)?
+    if t.record { t.mid = move gate }
+    move out
+}
+
+priv fn expert_adjoint(w: Weights, s: Shape, layer: u64, i: u64, x: [f32], t: ExpertTrace, dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let e = layout(w,s,layer)
+    let p = e.prefix
+    let d = s.hidden
+    let h = s.inter
+    let dm = if e.packed { fv_expert_grad(w,layer,i,true,dy)? } else { row_adjoint(w,e.down,dy,h,d,i*d)? }
+    correct_adjoint(w,"$p.down_proj",t.mid,dy,mut dm,mut u,i)?
+    let g = gated_adjoint(t.gate,t.up,dm,e.ink)
+    let dx: Vec<f32> = []
+    if e.separate {
+        dx = row_adjoint(w,"$p.gate_proj.weight",g.gate,d,h,i*h)?
+        residual(mut dx,row_adjoint(w,"$p.up_proj.weight",g.up,d,h,i*h)?)
+    } else {
+        let both = zeros(g.gate.len()*2)
+        for t0 in 0..x.len/d {
+            for j in 0..h {
+                let at = 2*t0*h+if e.interleaved { j*2 } else { j }
+                both[at] = g.gate[t0*h+j]
+                both[at+if e.interleaved { 1u64 } else { h }] = g.up[t0*h+j]
+            }
+        }
+        dx = if e.packed { fv_expert_grad(w,layer,i,false,both)? } else { row_adjoint(w,e.gu,both,d,2*h,i*2*h)? }
+    }
+    correct_adjoint(w,"$p.gate_proj",x,g.gate,mut dx,mut u,i)?
+    correct_adjoint(w,"$p.up_proj",x,g.up,mut dx,mut u,i)?
+    move dx
+}
+
+priv fn shared_adjoint(w: Weights, s: Shape, p: str, x: [f32], dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let h = s.shared
+    let k = "$p.shared_expert"
+    let gate = project(w,"$k.gate_proj",x,d,h)?
+    let up = project(w,"$k.up_proj",x,d,h)?
+    let mid = gate.clone()
+    gated(mut mid,up)
+    let raw = project(w,"$k.down_proj",mid,h,d)?
+    let weight = project(w,"$p.shared_expert_gate",x,d,1)?
+    let g = dy.to_vec()
+    for i in 0..weight.len() {
+        let scale = sigmoid(weight[i])
+        weight[i] = scale*(1.0-scale)*dot(raw.view_of()[i*d..i*d+d],dy[i*d..i*d+d])
+        for j in i*d..i*d+d { g[j] *= scale }
+    }
+    let dx = row_adjoint(w,"$p.shared_expert_gate.weight",weight,d,1)?
+    let dm = project_adjoint(w,"$k.down_proj",mid,g,h,d,mut u)?
+    let adj = gated_adjoint(gate,up,dm,false)
+    residual(mut dx,project_adjoint(w,"$k.gate_proj",x,adj.gate,d,h,mut u)?)
+    residual(mut dx,project_adjoint(w,"$k.up_proj",x,adj.up,d,h,mut u)?)
+    move dx
+}
+
+// The active set is discrete. Differentiate the normalized weights of every
+// selected expert, including the sigmoid derivative for Inkling's router.
+// The additive top-k selection bias does not enter the output probabilities.
+priv fn experts_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.mlp"
+    let d = s.hidden
+    let ink = s.family != "qwen4"
+    let key = if ink { ink_key(w,"$p.gate.weight","$p.gate_weight","$p.gate.weight") } else { "$p.gate.weight" }
+    let logits = project_rows(w,key,x,d,s.experts,0)?
+    let bias = if ink { ink_bias(w,s,layer)? } else { [] }
+    let gain: f32 = if ink { 8.0 } else { 1.0 }
+    let banks = route(logits,bias,s.experts,s.top,gain,ink)
+    if !ink && w.backend is .Metal(m) && can_route(w,s,x.len/d,true) {
+        return qwen_expert_pull(m,w,s,layer,x,dy,logits,banks,mut u)?
+    }
+    let dx = if ink { zeros(x.len) } else { shared_adjoint(w,s,p,x,dy,mut u)? }
+    let avg = zeros(x.len/d)
+    let dl = zeros(logits.len())
+    if ink && w.backend is .Metal(m) && can_route(w,s,x.len/d,true) {
+        let (result,scores) = metal_routed_grad(m,w,s,layer,x,dy,banks,mut u)?
+        dx = move result
+        let j: u64 = 0
+        for i in 0..banks.len() {
+            for k in 0..banks[i].tokens.len() {
+                let t = banks[i].tokens[k]
+                avg[t] += scores[j]*banks[i].weights[k]/gain
+                dl[t*s.experts+i] = scores[j]
+                j += 1
+            }
+        }
+    } else {
+        let cursor: u64 = 0
+        while cursor < banks.len() {
+            let calls = routed_group(w,s,layer,x,banks,mut cursor,true)?
+            for call in calls {
+                let i = call.index
+                let b = banks[i]
+                let y = call.y
+                let g = gather_rows(dy,b,d)
+                for j in 0..b.tokens.len() {
+                    let token = b.tokens[j]
+                    let delta = dot(y.view_of()[j*d..j*d+d],g.view_of()[j*d..j*d+d])
+                    avg[token] += delta*b.weights[j]/gain
+                    dl[token*s.experts+i] = delta
+                    for k in j*d..j*d+d { g[k] *= b.weights[j] }
+                }
+                let grad = expert_adjoint(w,s,layer,i,call.x,call.tape,g,mut u)?
+                for j in 0..b.tokens.len() {
+                    let at = b.tokens[j]*d
+                    axpy(mut dx.slice_mut(at,at+d),grad.view_of()[j*d..j*d+d],1.0)
+                }
+            }
+        }
+    }
+    for i in 0..s.experts {
+        for j in 0..banks[i].tokens.len() {
+            let t = banks[i].tokens[j]
+            let at = t*s.experts+i
+            let factor = if ink { 1.0-sigmoid(logits[at]) } else { 1.0 }
+            dl[at] = (dl[at]-avg[t])*banks[i].weights[j]*factor
+        }
+    }
+    residual(mut dx,row_adjoint(w,key,dl,d,s.experts)?)
+    move dx
+}

@@ -1,0 +1,141 @@
+namespace grad
+
+// Bound the increase in resident tensor storage, not the total model size.
+// A fixed ceiling makes --plan deterministic even on a different Mac from
+// the one that will eventually load the result.
+priv const PROMOTION_LIMIT: u64 = 2*1024*1024*1024
+
+@derive(std.Json)
+priv struct AffineSource {
+    bits: u64, group_size: u64, scale_dtype: str, projections: u64 = 0, weights: u64 = 0,
+}
+
+priv fn count_affine(mut layouts: Vec<AffineSource>, m: Matrix) {
+    if m.kind != 4 && m.kind != 8 { return }
+    let kind = match m.scale_kind { 1 => "F32", 2 => "BF16", _ => "F16" }
+    for i in 0..layouts.len() {
+        let v = layouts[i]
+        if v.bits == m.kind && v.group_size == m.group && v.scale_dtype == kind {
+            layouts[i].projections += 1
+            layouts[i].weights += m.cols*m.rows
+            return
+        }
+    }
+    layouts.push(AffineSource { bits: m.kind, group_size: m.group, scale_dtype: kind.clone(),
+        projections: 1, weights: m.cols*m.rows })
+}
+
+priv fn tensor_size_label(bytes: u64) -> str {
+    if bytes >= 1073741824 { return "${fixed(bytes.to_f32()/1073741824.0,2)} GiB" }
+    if bytes >= 1048576 { return "${fixed(bytes.to_f32()/1048576.0,2)} MiB" }
+    "$bytes bytes"
+}
+
+@derive(std.Json)
+priv struct Fusion {
+    model: str, rank: u64, alpha: f32, scale: f32, modules: Vec<str> = [],
+    dtype: str, effective_dtype: str = "source", promoted: u64 = 0, mlx_affine: u64 = 0,
+    source_tensor_bytes: u64 = 0, output_tensor_bytes: u64 = 0, affine_sources: Vec<AffineSource> = [],
+    promotion_growth_bytes: u64 = 0, promotion_limit_bytes: u64 = PROMOTION_LIMIT,
+    warning: str = "", planned: bool = true, adapter_sha256: str,
+    verified_tensors: u64 = 0, verified_bytes: u64 = 0,
+    parameters: u64 = 0, output: str, version: str = VERSION,
+}
+
+priv struct FusionPlan { info: Fusion, list: Vec<Patch>, cfg: Repack }
+
+priv fn tensor_payload(w: Weights) -> u64 {
+    let n: u64 = 0
+    let offset = if w.pack.is_empty() { 8u64 } else { 16u64 }
+    for i in 0..w.files.len() {
+        let data = w.files[i].view_of()
+        n += data.len-offset-le64(data,offset-8)
+    }
+    n
+}
+
+priv fn select_precision(mut info: Fusion, cfg: Repack) {
+    if cfg.expanded_bytes > cfg.replaced_bytes {
+        info.promotion_growth_bytes = cfg.expanded_bytes-cfg.replaced_bytes
+    }
+    info.effective_dtype = if info.dtype == "auto" { "mixed" } else { info.dtype.clone() }
+    if cfg.replace.len() == 0 { info.effective_dtype = "source" }
+    if info.promotion_growth_bytes <= info.promotion_limit_bytes { return }
+    let size = tensor_size_label(info.promotion_growth_bytes)
+    if info.dtype == "auto" {
+        info.effective_dtype = "source"
+        info.warning = "FP16 promotion would add $size across ${cfg.replace.len()} projections, above the 2 GiB automatic limit. Keeping the source precision. Use --dtype f16 to override."
+    } else {
+        info.warning = "Explicit --dtype ${info.dtype} adds $size to tensor storage. This can cause paging or loader failures. Use --dtype source to keep the original size."
+    }
+}
+
+priv fn plan_fusion(session: Session, dest: str, dtype: str) -> FusionPlan fails { Problem } {
+    let w = session.weights
+    if w.tuning.targets.is_empty() { fail bad("Pass a run or an adapter to fuse") }
+    let l = w.tuning.params[0]
+    let sha = digest(tuning_file(w.tuning,session.model.family,true).view_of())
+    let info = Fusion { model: session.model.id.clone(), rank: l.rank, alpha: l.alpha, scale: l.gain(),
+        dtype: dtype.clone(), adapter_sha256: sha, output: dest.clone(), source_tensor_bytes: tensor_payload(w) }
+    for t in w.tuning.targets {
+        info.modules.push(t.name.clone())
+        let copies = if t.name.contains(".mlp.switch_mlp.") { session.shape.experts } else { 1u64 }
+        info.parameters += t.input*t.output*copies
+    }
+    let list: Vec<Patch> = []
+    if w.pack.is_empty() { list = patches(w,session.shape)? }
+    else if dtype != "source" && dtype != "auto" { fail bad("Native Fermion checkpoints require --dtype auto or source") }
+    let cfg = repack_plan(w,list,dtype)?
+    select_precision(mut info,cfg)
+    // All adapted layers use the same policy. Partial promotion changes the
+    // model again and depends on the order projections happen to be visited.
+    if info.effective_dtype == "source" && cfg.replace.len() > 0 { cfg = repack_plan(w,list,"source")? }
+    info.promoted = cfg.replace.len()
+    info.mlx_affine = cfg.mlx_affine
+    info.affine_sources = cfg.affine_sources.clone()
+    if info.source_tensor_bytes < cfg.replaced_bytes { fail bad("Invalid tensor payload size") }
+    info.output_tensor_bytes = info.source_tensor_bytes-cfg.replaced_bytes+cfg.expanded_bytes
+    FusionPlan { info: move info, list: move list, cfg: move cfg }
+}
+
+test "auto fusion limits aggregate growth while explicit precision remains available" {
+    let cfg = Repack { format: 3, dtype: "F16", expanded_bytes: 15485370368, replaced_bytes: 4113301504 }
+    for i in 0..128u64 { cfg.replace.insert("p$i",i) }
+    for dtype in ["auto","F16"] {
+        let info = Fusion { model: "muse", rank: 16, alpha: 256.0, scale: 16.0, dtype: dtype.clone(), adapter_sha256: "", output: "" }
+        select_precision(mut info,cfg)
+        assert info.promotion_growth_bytes == 11372068864 && info.warning.contains("10.59 GiB")
+        if dtype == "auto" { assert info.effective_dtype == "source" && info.warning.contains("128 projections") }
+        else { assert info.effective_dtype == "F16" && info.warning.contains("paging") }
+    }
+    let small = Fusion { model: "muse", rank: 8, alpha: 16.0, scale: 2.0, dtype: "auto", adapter_sha256: "", output: "" }
+    cfg.expanded_bytes = cfg.replaced_bytes+PROMOTION_LIMIT
+    select_precision(mut small,cfg)
+    assert small.effective_dtype == "mixed" && small.warning.is_empty()
+    cfg.expanded_bytes += 1
+    select_precision(mut small,cfg)
+    assert small.effective_dtype == "source" && !small.warning.is_empty()
+}
+
+test "fusion plans separate mixed affine groups by bits, width and scale type" {
+    let source: Vec<AffineSource> = []
+    let m = Matrix { data: Span {}, kind: 4, rows: 256, cols: 128, group: 128, scale_kind: 2 }
+    count_affine(mut source,m)
+    m.group = 64
+    count_affine(mut source,m)
+    m.group = 128
+    m.scale_kind = 3
+    count_affine(mut source,m)
+    m.scale_kind = 2
+    m.kind = 8
+    count_affine(mut source,m)
+    m.kind = 4
+    m.rows = 128
+    count_affine(mut source,m)
+    m.kind = 14
+    count_affine(mut source,m)
+    assert source.len() == 4 && source[0].projections == 2 && source[0].weights == 49152
+    assert source[0].group_size == 128 && source[0].scale_dtype == "BF16"
+    assert source[1].group_size == 64 && source[2].scale_dtype == "F16" && source[3].bits == 8
+    assert tensor_size_label(16505475072) == "15.37 GiB"
+}

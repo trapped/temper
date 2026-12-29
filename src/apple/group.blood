@@ -1,0 +1,201 @@
+namespace grad
+
+// A group shares its prompt and diverges into independent continuations.
+// Each layer owns two planes [prompt..., step0 × lanes, step1 × lanes, ...].
+// No state needs to cross back to the CPU between steps. One allocation
+// lasts until all of these answers have been sampled or cancelled.
+priv struct GroupKV {
+    buffer: Obj, plane: u64, prefix: Vec<u64>, lanes: u64, start: u64, budget: u64,
+}
+
+@derive(Copy)
+priv struct KVStep {
+    keys: Binding, values: Binding, prefix: u64, step: u64, lanes: u64, prefill: bool = false,
+}
+
+priv fn group_memory(s: Shape, start: u64, budget: u64, lanes: u64) -> u64 {
+    2*s.layers*(start+lanes*budget)*(4*s.kv*s.hd)
+}
+
+priv fn allocate_group(m: Metal, s: Shape, start: u64, budget: u64, lanes: u64)
+    -> GroupKV needs { Apple } fails { Problem } {
+    let bytes = group_memory(s,start,budget,lanes)
+    if !muse_eligible(s) || budget == 0 || lanes == 0 || bytes == 0 || bytes > m.slab_limit*ARENA_BYTES {
+        fail bad("Invalid Muse group allocation")
+    }
+    let plane = bytes/(2*s.layers)
+    let buffer = Apple.buffer(m.device,bytes,0) ?? fail bad("Cannot reserve group KV memory. Reduce --rollout-batch-size.")
+    let stats = load_stats(m)
+    stats[9] = std.num.max(stats[9],bytes)
+    save_stats(m,stats)
+    GroupKV { buffer,plane,prefix: Vec.filled<u64>(s.layers,start),lanes,start,budget }
+}
+
+priv fn group_storage(m: Metal, s: Shape, h: History, budget: u64, lanes: u64)
+    -> GroupKV needs { Apple } fails { Problem } {
+    if !h.keep || h.layers.len() != s.layers { fail bad("Invalid Muse group history") }
+    let kv = allocate_group(m,s,h.pos,budget,lanes)?
+    errdefer Apple.drop_obj(kv.buffer)
+    let stride = 4*s.kv*s.hd
+    let stats = load_stats(m)
+    for i in 0..s.layers {
+        let block = h.layers[i]
+        let n = 4*block.keys.len()
+        if n%stride != 0 || n > h.pos*stride || block.values.len() != block.keys.len() {
+            fail bad("Invalid group prompt history")
+        }
+        let base = Apple.contents(kv.buffer)+2*i*kv.plane
+        if n > 0 {
+            let _ = Apple.fill(base,block.keys,n)
+            let _ = Apple.fill(base+kv.plane,block.values,n)
+        }
+        kv.prefix[i] = n/stride
+        stats[4] += 2*n
+    }
+    save_stats(m,stats)
+    move kv
+}
+
+priv fn group_layer(store: GroupKV, index: u64, step: u64) -> KVStep {
+    KVStep {
+        keys: Binding { buffer: store.buffer, offset: 2*index*store.plane, bytes: store.plane },
+        values: Binding { buffer: store.buffer, offset: (2*index+1)*store.plane, bytes: store.plane },
+        prefix: store.prefix[index], step, lanes: store.lanes,
+    }
+}
+
+priv fn group_write(mut b: MetalBatch, from: Binding, plane: Binding, at: u64) needs { Apple } fails { Problem } {
+    if at+from.bytes > plane.bytes || from.bytes%4 != 0 { fail bad("Group cache write past end") }
+    let dest = Binding { buffer: plane.buffer, offset: plane.offset+at, bytes: from.bytes }
+    let _ = dispatch_fields(mut b,b.m.append_kv,[from,from],[0],from.bytes/4,1,1,3,false,.Some(dest))?
+}
+
+priv fn group_context(mut b: MetalBatch, s: Shape, q: Binding, k: Binding, v: Binding,
+                      page: KVStep, window: u64, n: u64, scale: f32) -> Binding needs { Apple } fails { Problem } {
+    let kd = s.kv*s.hd
+    let prior = if page.prefill { page.step } else { page.prefix+page.step*n }
+    if (page.prefill && prior+n > page.prefix) || (!page.prefill && n != page.lanes) ||
+       k.bytes != 4*n*kd || v.bytes != k.bytes || (prior+n)*kd > 0xffffffffu64 {
+        fail bad("Invalid Muse group dimensions")
+    }
+    group_write(mut b,k,page.keys,prior*kd*4)?
+    group_write(mut b,v,page.values,prior*kd*4)?
+    if page.prefill {
+        // Prompt entries are consecutive. Restrict each query to its own
+        // causal prefix, including all earlier chunks in the same buffer.
+        let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),(prior+n).to_u32(),n.to_u32()]
+        return dispatch_fields(mut b,b.m.attend,[q,page.keys,page.values],dims,s.heads,n,128,4)?
+    }
+    let dims: [u32;9] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),
+                         (page.prefix+page.step+1).to_u32(),0,page.prefix.to_u32(),n.to_u32()]
+    dispatch_fields(mut b,b.m.attend,[q,page.keys,page.values],dims,s.heads,n,128,4)?
+}
+
+priv fn group_logits(m: Metal, w: Weights, s: Shape, storage: GroupKV, step: u64, ids: [u64])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let empty: Vec<f32> = []
+    group_step(m,w,s,storage,step,ids,mut empty)?
+}
+
+priv fn group_step(m: Metal, w: Weights, s: Shape, storage: GroupKV, step: u64, ids: [u64], mut frozen: Vec<f32>)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let y = group_hidden(m,w,s,storage,step,ids,mut frozen)?
+    let scores = base_scores(w,s,y)?
+    finish_logits(s,mut scores.slice_mut(0,ids.len*s.vocab))
+    for value in scores { if !value.is_finite() { fail bad("Nonfinite group logit") } }
+    move scores
+}
+
+// A larger working set can fit the whole stack in a command. Keep
+// bounded submissions for models that need to page through the weights.
+priv fn group_layer_limit(m: Metal, w: Weights) -> u64 {
+    let size: u64 = 0
+    for i in 0..w.files.len() { size += w.files[i].view_of().len }
+    if size > 8*m.slab_limit*ARENA_BYTES { return 16 }
+    std.num.min(64u64,4*m.slab_limit)
+}
+
+// A caller may request one row per lane at the frozen/trainable boundary.
+// Reading the existing binding after finish needs no extra GPU submission.
+priv fn group_hidden(m: Metal, w: Weights, s: Shape, storage: GroupKV, step: u64, ids: [u64], mut frozen: Vec<f32>)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if !frozen.is_empty() && (frozen.len() != s.hidden*ids.len || w.tuning.first == 0 || w.tuning.first >= s.layers) {
+        fail bad("Invalid group checkpoint dimensions")
+    }
+    if step >= storage.budget || storage.start+step >= s.context || ids.len != storage.lanes || w.tuning.training {
+        fail bad("Invalid group decode position")
+    }
+    let n = ids.len
+    let x = dense_embeddings(w,s,ids)?
+    let limit = group_layer_limit(m,w)
+    let angles = muse_angles(s,storage.start+step,n,true)
+    let i: u64 = 0
+    while i < s.layers {
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let current = batch.upload(x)?
+        let rotation = batch.upload(angles)?
+        let start = i
+        let checkpoint: Option<Binding> = .None
+        while i < s.layers {
+            let required = muse_working_set(w,s,i,n,0)
+            if i > start && (batch.cursor+required > 3*ARENA_BYTES || !batch.extra.is_empty() || i-start == limit) { break }
+            let kv = group_layer(storage,i,step)
+            let pass = encode_muse(mut batch,w,s,i,current,rotation,LayerState {},0,.Some(kv))?
+            current = pass.result
+            retire_pass(mut batch,pass)
+            i += 1
+            if !frozen.is_empty() && i == w.tuning.first { checkpoint = .Some(current) }
+        }
+        batch.finish()?
+        if checkpoint is .Some(view) { batch.download(view,mut frozen.slice_mut(0,frozen.len()))? }
+        batch.download(current,mut x.slice_mut(0,x.len()))?
+    }
+    norm(w,"norm.weight",x,s.hidden,s.eps,0.0)?
+}
+
+// The same allocation holds every prompt chunk and all later KV lanes.
+// Use the decoder's existing 512-token chunk boundaries and absolute RoPE
+// positions. Only a requested frozen boundary and the very last state
+// leave the GPU. The caller owns storage even on cancellation or failure.
+priv fn prefill_muse(w: Weights, s: Shape, ids: [u64], lanes: u64, budget: u64, mut h: History,
+                     mut storage: DecodeStorage) -> Option<Vec<f32>> needs { Apple } fails { Problem } {
+    let .Metal(m) = w.backend else { return .None }
+    if !muse_eligible(s) || ids.len == 0 || ids.len > s.context || budget == 0 || lanes == 0 ||
+       group_memory(s,ids.len,budget,lanes) > activation_budget(w) { return .None }
+    let width = std.num.min(PREFILL_CHUNK,ids.len)
+    let .Some(tape) = reserve_tape(w,s,width,false,true)? else { return .None }
+    if storage.group is .Some(_) || h.pos > 0 || !h.keep || w.tuning.training ||
+       (h.capture && (w.tuning.first == 0 || !h.frozen.is_empty())) { fail bad("Invalid group prompt") }
+    storage.group = .Some(allocate_group(m,s,ids.len,budget,lanes)?)
+    let first = if h.capture { w.tuning.first } else { 0u64 }
+    let last: Vec<f32> = []
+    let pos: u64 = 0
+    while pos < ids.len {
+        let n = std.num.min(width,ids.len-pos)
+        if pos > 0 {
+            tape.plane = n*s.hidden*4
+            tape.angles.bytes = n*128*4
+            write_plane(tape.angles,muse_angles(s,pos,n))?
+        }
+        let x = dense_embeddings(w,s,ids[pos..pos+n])?
+        write_plane(tape_plane(tape,first%2)?,x)?
+        let stats = load_stats(m)
+        stats[4] += tape.plane+(if pos > 0 { tape.angles.bytes } else { 0u64 })
+        save_stats(m,stats)
+        if h.capture {
+            let boundary: Vec<f32> = []
+            resident_chain(tape,w,s,0,first,mut boundary,false,storage.group,pos)?
+            h.frozen.append_copy(boundary)
+        }
+        resident_chain(tape,w,s,first,s.layers,mut last,false,storage.group,pos)?
+        pos += n
+    }
+    h.pos = ids.len
+    h.layers.clear()
+    let y = norm(w,"norm.weight",last,s.hidden,s.eps,0.0)?
+    let scores = base_scores(w,s,y)?
+    finish_logits(s,mut scores.slice_mut(0,s.vocab))
+    for value in scores { if !value.is_finite() { fail bad("Nonfinite group logit") } }
+    .Some(move scores)
+}

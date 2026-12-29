@@ -1,0 +1,92 @@
+namespace grad
+
+// Compare the complete frozen vocabulary objective on identical weights,
+// input activations and supervision. Every score and every entry of dX
+// must match the 32-label schedule, including its scalar final rows.
+@derive(std.Json)
+priv struct VocabTime {
+    labels: u64, old_submissions: u64, submissions: u64, old_ms: f32, gpu_ms: f32,
+    speedup: f32, scratch_bytes: u64, gradient_sha256: str,
+}
+
+@derive(std.Json)
+priv struct VocabReport {
+    model: str, vocabulary: u64, hidden: u64, repeats: u64, samples: Vec<VocabTime> = [],
+}
+
+priv fn vocab_evaluate(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32], labels: [u64], grouped: bool,
+                       mut score: Score) -> Vec<f32> needs { Apple } fails { Problem } {
+    let gradient: Vec<f32> = []
+    let at: u64 = 0
+    while at < labels.len {
+        let n = vocab_count(if grouped { .Some(head) } else { .None },s,labels.len-at)
+        let dx = vocab_objective(m,w,s,head,x[at*s.hidden..(at+n)*s.hidden],labels[at..at+n],[],at,
+                                 1.0/labels.len.to_f32(),1.0,.None,mut score)?
+        for v in dx { gradient.push(v) }
+        at += n
+    }
+    move gradient
+}
+
+priv fn vocab_timing(m: Metal, w: Weights, s: Shape, head: VocabHead, n: u64, repeats: u64)
+    -> VocabTime needs { Apple } fails { Problem } {
+    if n < 1 || n > 512 || s.hidden > 16384 { fail bad("Profile between 1 and 512 vocabulary labels") }
+    let rng = Generator { state: 57 }
+    let x = rng.init(n*s.hidden,0.5)
+    let labels: Vec<u64> = []
+    for _ in 0..n { labels.push(rng.next()%s.vocab) }
+    let expected = Score { tokens: n }
+    let ref: Vec<f32> = []
+    let first: Vec<u64> = []
+    let next: Vec<u64> = []
+    let old: u64 = 0
+    let current: u64 = 0
+    let scratch: u64 = 0
+    for round in 0..repeats+1 {
+        for phase in 0..2u64 {
+            let grouped = (round+phase)%2 == 1
+            let score = Score { tokens: n }
+            clear_stats(w.backend)
+            let dx = vocab_evaluate(m,w,s,head,x,labels,grouped,mut score)?
+            let stats = load_stats(m)
+            if stats[2] == 0 || stats[7] != 0 { fail bad("Missing GPU timing or scratch overflow in vocabulary profile") }
+            if round == 0 && !grouped {
+                if dx.len() != n*s.hidden || score.logprobs.len() != n || !score.total_nll.is_finite() ||
+                   !dot(dx,dx).is_finite() || dot(dx,dx) <= 0.0 { fail bad("Invalid reference vocabulary result") }
+                ref = move dx
+                expected = move score
+                continue
+            }
+            if ref != dx || score.logprobs != expected.logprobs || score.correct != expected.correct ||
+               score.total_nll != expected.total_nll { fail bad("The vocabulary batch changed the score or input gradient") }
+            if round == 0 { continue }
+            if grouped { next.push(stats[2]); current = stats[0]; scratch = stats[3] }
+            else { first.push(stats[2]); old = stats[0] }
+        }
+    }
+    let file = TensorFile {}
+    file.put("dx",[n,s.hidden],ref)
+    let baseline = profile_time(mut first)
+    let elapsed = profile_time(mut next)
+    VocabTime { labels: n,old_submissions: old,submissions: current,old_ms: baseline,gpu_ms: elapsed,
+                speedup: baseline/elapsed,scratch_bytes: scratch,gradient_sha256: digest(file.finish()) }
+}
+
+priv fn vocabulary_profile(a: Args, mut w: Weights, s: Shape, model: str, repeats: u64)
+    -> u8 needs { std.sys.Stdio, Apple } fails { Problem } {
+    if a.has("baseline") || a.has("layer") { fail bad("The vocabulary comparison uses the frozen output weights and 32-label baseline") }
+    let m = open_metal()?
+    defer close_metal(m)
+    w.backend = .Metal(m)
+    let head = vocab_matrix(w,s)? ?? fail bad("Cannot locate the vocabulary matrix")
+    if vocab_count(.Some(head),s,64) != 64 { fail bad("This profile requires a dense MLX affine Q4 vocabulary projection") }
+    let report = VocabReport { model: model.clone(), vocabulary: s.vocab, hidden: s.hidden, repeats }
+    for text in std.text.split(a.opt("lengths","43,64,128,202"),",") {
+        let n = std.num.parse_u64(text.trim()) ?? fail bad("Use --lengths 43,64,128,202")
+        let t = vocab_timing(m,w,s,head,n,repeats)?
+        if !a.has("json") { say("$n labels   ${t.old_submissions} → ${t.submissions} submissions   ${fixed(t.old_ms,3)} → ${fixed(t.gpu_ms,3)} ms   ${fixed(t.speedup,2)}×   exact")? }
+        report.samples.push(move t)
+    }
+    if a.has("json") { json_out(report)? }
+    0
+}

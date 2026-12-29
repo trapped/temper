@@ -1,0 +1,177 @@
+namespace metal
+
+// matmul_* specifies one coefficient of the right-hand matrix in ordinary
+// Blood. Lower the contraction over k to four SIMD groups sharing the same
+// 32x32 input tiles. The synthetic lhs binding is a row-major f32 matrix.
+// Padded edge lanes participate in every barrier, even for one output row.
+priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
+    let n = sig.params.len()
+    let name = sig.name
+    let quad = sig.kind == "quad"
+    let eight = sig.kind == "oct"
+    let transpose = name.starts_with("matmul_transposed_") || name.starts_with("matmul_outer_")
+    if n < 4 || n > 29 || (!quad && !eight && sig.kind != "f32") { fail err(p,"$name must decode to f32, [f32;4] or [f32;8]") }
+    for i in 0..2u64 {
+        let v = sig.params[n-2+i]
+        let wanted = if i == 0 { "k" } else { "row" }
+        if v.slice || v.kind != "u32" || v.name != wanted { fail err(p,"$name must end with k: u32, row: u32") }
+    }
+    if sig.params[1].name != "dims" || sig.params[1].kind != "u32" { fail err(p,"$name needs dims: [u32] as the second input") }
+    let grouped = name.starts_with("matmul_grouped_") || name.starts_with("matmul_transposed_grouped_")
+    if grouped {
+        if n < 6 || sig.params[2].name != "groups" || sig.params[2].kind != "u32" || !sig.params[2].slice {
+            fail err(p,"Grouped products need groups: [u32] as the third input")
+        }
+        let id = sig.params[n-3]
+        if id.name != "group" || id.kind != "u32" || id.slice { fail err(p,"Expected group: u32 before k and row") }
+    }
+    let kernel = Kernel { grouped, name: name.clone(), symbol: "blood_$name", kind: "matmul", output: 2, checked: p.checked, lanes: 128, coefficient_width: if eight { 8 } else if quad { 4 } else { 1 } }
+    let rect = name.starts_with("matmul_128x64_") || name.starts_with("matmul_transposed_128x64_")
+    if rect && !eight { fail err(p,"128×64 products require eight coefficients") }
+    let wide = rect || name.starts_with("matmul_wide_") || name.starts_with("matmul_transposed_wide_")
+    if wide && !quad && !eight { fail err(p,"Wide products require four or eight coefficients") }
+    if eight && !wide { fail err(p,"Use matmul_wide_ or matmul_transposed_wide_ with eight coefficients") }
+    kernel.tile = if rect { 128 } else if wide { 64 } else { 32 }
+    kernel.tile_samples = if wide { 64 } else { 32 }
+    kernel.inputs.push(Binding { name: "lhs", element: "f32", slot: 0 })
+    let out = "kernel void blood_$name(\n    device const float *lhs [[buffer(0)]],\n"
+    let call = "b_$name("
+    let inputs = if grouped { n-3 } else { n-2 }
+    for i in 0..inputs {
+        let v = sig.params[i]
+        if !v.slice || v.name == "lhs" { fail err(p,"Expected a slice. lhs is reserved for the input matrix.") }
+        let slot = if i == 0 { 1u64 } else { i+2 }
+        kernel.inputs.push(Binding { name: v.name.clone(), element: v.kind.clone(), slot })
+        out.push("    ${arg_text(v)} [[buffer($slot)]],\n")
+        call.push("v_${v.name}, ")
+        if p.checked { call.push("limits[$slot], ") }
+    }
+    if grouped { call.push("group, ") }
+    call.push("k, row")
+    if p.checked {
+        out.push("    constant uint *limits [[buffer(30)]],\n")
+        call.push(", fault, fuel")
+    }
+    call.push(")")
+    if name.starts_with("matmul_grouped_compact_") || name.starts_with("matmul_transposed_grouped_compact_") {
+        if !quad { fail err(p,"Compact products require a [f32;4] decoder") }
+        kernel.tile_samples = 16
+        out.push(compact_body(call,transpose,p.checked))
+        p.kernels.push(move kernel)
+        return move out
+    }
+    if wide {
+        out.push(wide_body(call,transpose,p.checked,eight,rect))
+        p.kernels.push(move kernel)
+        return move out
+    }
+    out.push(r#"    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+"#)
+    if grouped {
+        if p.checked { out.push("    if (tile.y + 1 >= limits[4]) return;\n") }
+        out.push(r#"    const uint group = tile.y, r0 = 32 * tile.x;
+    const uint rows = extent[0], depth = extent[2];
+    const uint first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+"#)
+    } else {
+        out.push(r#"    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 32 * tile.x, t0 = 32 * tile.y;
+"#)
+    }
+    out.push(r#"    threadgroup float left[1024], dst[1024];
+    threadgroup float4 packed_tile[256];
+    threadgroup float *right = reinterpret_cast<threadgroup float *>(packed_tile);
+"#)
+    if grouped { out.push("    for (uint t0 = first; t0 < samples; t0 += 32) {\n") }
+    out.push(r#"    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+"#)
+    if p.checked { out.push("    uint fuel = 1048576u;\n") }
+    out.push(r#"    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 1024; i += 128) {
+            uint a = i / 32, b = i % 32, t = t0 + a;
+            left[i] = t < samples && start+b < depth ? lhs[t*depth+start+b] : 0.0f;
+"#)
+    if name.starts_with("matmul_outer_") {
+        out = std.text.replace(out,"lhs[t*depth+start+b]","lhs[(start+b)*samples+t]")
+    }
+    if quad {
+        out.push(r#"        }
+        for (uint i = tid; i < 256; i += 128) {
+            uint a = i / 8, b = 4 * (i % 8);
+"#)
+    }
+    if transpose { out.push("            uint k = start + a, row = r0 + b;\n") }
+    else { out.push("            uint k = start + b, row = r0 + a;\n") }
+    if p.checked { out.push("            bool fault = false;\n") }
+    let value = if quad { "float4" } else { "float" }
+    out.push("            $value v = k < depth && row < rows ? $call : $value(0.0f);\n")
+    if p.checked { out.push("            if (fault) v = $value(as_type<float>(0x7fc00000u));\n") }
+    if quad { out.push("            packed_tile[i] = v;\n") } else { out.push("            right[i] = v;\n") }
+    out.push(r#"        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<float,8,8> x, w;
+"#)
+    if transpose { out.push("            simdgroup_load(w, right+j*32+sg*8, 32, ulong2(0), false);\n") }
+    else { out.push("            simdgroup_load(w, right+sg*256+j, 32, ulong2(0), true);\n") }
+    for i in 0..4u64 {
+        out.push("            simdgroup_load(x, left+${i*256}+j, 32, ulong2(0), false);\n")
+        out.push("            simdgroup_multiply_accumulate(c$i, x, w, c$i);\n")
+    }
+    out.push("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+    for i in 0..4u64 { out.push("    simdgroup_store(c$i, dst+${i*256}+8*sg, 32, ulong2(0), false);\n") }
+    out.push(r#"    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 1024; i += 128) {
+        uint t = t0 + i/32, row = r0 + i%32;
+        if (t < samples && row < rows) result[t*rows+row] = dst[i];
+    }
+"#)
+    if grouped { out.push("    threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n") }
+    out.push("}\n")
+    p.kernels.push(move kernel)
+    move out
+}
+
+test "matrix decoder creates a tiled contraction with reserved bindings" {
+    let src = "fn matmul_dense(w: [f32], dims: [u32], k: u32, row: u32) -> f32 { w[row*dims[0]+k] }"
+    let lib = compile(src)?
+    assert lib.kernels[0].inputs[0].name == "lhs" && lib.kernels[0].inputs[2].slot == 3
+    assert lib.kernels[0].lanes == 128 && lib.kernels[0].kind == "matmul"
+    assert lib.msl().contains("simdgroup_multiply_accumulate")
+    assert lib.msl().contains("limits[3]")
+    assert (try compile("fn matmul_bad(x: [u8], k: u32, row: u32) -> f32 { 0.0 }")).is_err()
+}
+
+test "matmul decoders can return four contiguous coefficients in either layout" {
+    let source = r#"fn load4(w: [f32], i: u32) -> [f32;4] { [w[i],w[i+1],w[i+2],w[i+3]] }
+fn matmul_four(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] { load4(w,row*dims[0]+k) }
+fn matmul_transposed_four(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] { load4(w,k*dims[1]+row) }"#
+    let lib = compile(source)?
+    assert lib.kernels.len() == 2
+    for k in lib.kernels { assert k.coefficient_width == 4 && k.output_width == 1 && k.lanes == 128 }
+    assert lib.msl().contains("packed_tile[i] = v")
+    assert lib.msl().contains("right+j*32+sg*8") && lib.msl().contains("right+sg*256+j")
+}
+
+test "grouped contractions expose sample offsets and pass the group index to the coefficient decoder" {
+    let source = r#"fn matmul_grouped_dense(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> f32 { w[group+k+row] }
+fn matmul_transposed_grouped_dense(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> f32 { w[group+k+row] }"#
+    let lib = compile(source)?
+    for k in lib.kernels {
+        assert k.grouped && k.inputs.len() == 4 && k.inputs[3].name == "groups" && k.inputs[3].slot == 4
+    }
+    assert lib.msl().contains("tile.y + 1 >= limits[4]")
+    assert lib.msl().contains("v_groups[group+1]")
+    assert lib.msl().contains("t0 = first; t0 < samples;")
+    assert (try compile("fn matmul_grouped_bad(w:[f32],dims:[u32],k:u32,row:u32) -> f32 { w[k] }")).is_err()
+    assert (try compile("fn matmul_grouped_bad(w:[f32],dims:[u32],groups:[f32],group:u32,k:u32,row:u32) -> f32 { w[k] }")).is_err()
+    assert (try compile("fn matmul_grouped_bad(w:[f32],dims:[u32],groups:[u32],g:u32,k:u32,row:u32) -> f32 { w[k] }")).is_err()
+}

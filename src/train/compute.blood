@@ -1,0 +1,100 @@
+namespace grad
+
+pub fn decoder(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let h = History.create(s,false)
+    forward_chunk(w,s,ids,mut h)?
+}
+
+pub fn forward_chunk(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    if ids.len == 0 || ids.len+h.pos > s.context { fail bad("Input length exceeds model context or is empty") }
+    let x = match s.family {
+        "qwen3.5" | "muse" | "tiny" => dense_decoder(w,s,ids,mut h)?
+        "inkling" | "neutrino" => ink_decoder(w,s,ids,mut h)?
+        "qwen4" => qwen4_decoder(w,s,ids,mut h)?
+        _ => fail bad("Unsupported decoder ${s.family}")
+    }
+    h.pos += ids.len
+    move x
+}
+
+pub fn base_scores(w: Weights, s: Shape, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    if !w.pack.is_empty() { return fv_scores(w,x)? }
+    if w.has("unembed.weight") { return project(w,"unembed",x,s.hidden,s.vocab)? }
+    let head = if s.tied { "embed_tokens" } else { "lm_head" }
+    project(w,head,x,s.hidden,s.vocab)?
+}
+
+pub fn transpose(x: [f32], cols: u64) -> Vec<f32> {
+    let rows = x.len/cols
+    let y = zeros(x.len)
+    for i in 0..rows { for j in 0..cols { y[j*rows+i] = x[i*cols+j] } }
+    move y
+}
+
+priv fn mm(b: Backend, x: [f32], w: [f32], d: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let count = (x.len/d)*(w.len/d)
+    let y = zeros(count)
+    multiply(b,x,w,d,mut y.slice_mut(0,count))?
+    move y
+}
+
+// The backward products use the selected backend too. Form dB transposed
+// so large vocabularies occupy the wide dimension of the ANE tile.
+pub fn adapter_backward(b: Backend, l: Adapter, mut o: Optimizer, x: [f32], z: [f32], dy: [f32]) needs { Apple } fails { Problem } {
+    let n = x.len/l.input
+    let r = z.len/n
+    if b is .Cpu {
+        for t in 0..n { backward(l,mut o,x[t*l.input..(t+1)*l.input],z[t*r..(t+1)*r],dy[t*l.output..(t+1)*l.output]) }
+        return
+    }
+    let gain = l.gain()
+    let db = mm(b,transpose(z,r),transpose(dy,l.output),n)?
+    for i in 0..l.output { for j in 0..r { o.b.grad[i*r+j] += gain*db[j*l.output+i] } }
+    if l.rank > 0 {
+        let dz = mm(b,dy,transpose(l.b,r),l.output)?
+        let da = mm(b,transpose(dz,r),transpose(x,l.input),n)?
+        for i in 0..da.len() { o.a.grad[i] += gain*da[i] }
+    }
+}
+
+pub fn adapter_forward(b: Backend, l: Adapter, x: [f32], mut scores: Vec<f32>) -> Vec<f32> needs { Apple } fails { Problem } {
+    let z = if l.rank == 0 { x.to_vec() } else { mm(b,x,l.a,l.input)? }
+    let r = if l.rank == 0 { l.input } else { l.rank }
+    let delta = mm(b,z,l.b,r)?
+    let n = scores.len()
+    axpy(mut scores.slice_mut(0,n),delta,l.gain())
+    move z
+}
+
+pub struct Score { total_nll: f64 = 0.0, logprobs: Vec<f32> = [], terms: Vec<Surrogate> = [], loss: f32 = 0.0, gain: f32 = 0.0, correct: u64 = 0, tokens: u64 = 0 }
+
+test "all backends lower language loss and update both low-rank factors" {
+    provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("grad-gradients")?
+        defer dir.close() ?? ()
+        for name in ["cpu","metal","mlx","ane"] {
+            if name != "cpu" && !std.os.macos() { continue }
+            let w = tiny_weights()?
+            defer w.close()
+            let backend = open_backend(name,dir.path())?
+            defer close_backend(backend)
+            w.backend = backend
+            let s = tiny_shape()
+            let t = Tokenizer { family: "tiny" }
+            let seq = prepare(t,pair_record("Say yes","yes"),64,false)?
+            let f = Prefix {}
+            w.tuning = build_tuning(s,Config { rank: 4, alpha: 8.0, seed: 32 })?
+            let before = w.tuning.params[0].a.clone()
+            let o = updates(w.tuning,32)
+            let start = decoder_objective(w,s,seq,mut f,mut o,0.0)?
+            for _ in 0..5u64 {
+                let sc = decoder_objective(w,s,seq,mut f,mut o,1.0)?
+                let _ = update_tuning(mut w.tuning,mut o,0.01,sc.tokens.to_f32(),0.0,1.0)?
+            }
+            let finish = decoder_objective(w,s,seq,mut f,mut o,0.0)?
+            assert finish.loss < 0.8*start.loss
+            assert w.tuning.params[0].a != before
+            for l in w.tuning.params { assert dot(l.b,l.b) > 0.0 }
+        }
+    }
+}

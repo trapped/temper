@@ -1,0 +1,140 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Dataset {
+    name: str, version: u64, sha256: str, records: u64, bytes: u64,
+    recipe: str, created: str,
+}
+
+pub fn dataset_ref(name: str) -> str fails { Problem } {
+    let pair = std.text.split_once(name,"@") ?? return name.clone()
+    pair.before.clone()
+}
+
+pub fn dataset_info(root: str, ref: str) -> Dataset needs { std.sys.Fs } fails { Problem } {
+    let name = dataset_ref(ref)?
+    if !safe_name(name) { fail bad("Expected a JSONL file or dataset name") }
+    let dir = "$root/datasets/$name"
+    let path = "$dir/latest.json"
+    if ref != name && ref != "$name@latest" {
+        let version = std.num.parse_u64(ref[name.len()+1..]) ?? fail bad("Invalid dataset version")
+        path = "$dir/$version.json"
+    }
+    if !exists(path) { fail bad("No dataset or file named $ref") }
+    let meta = std.json.decode<Dataset>(read_text(path)?) ?? fail bad("Invalid dataset metadata")
+    if meta.name != name { fail bad("Dataset name mismatch") }
+    move meta
+}
+
+pub fn dataset_bytes(root: str, ref: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let info = dataset_info(root,ref)?
+    let raw = read_text("$root/datasets/${info.name}/${info.version}.jsonl")?
+    if digest(raw) != info.sha256 { fail bad("Dataset checksum mismatch for $ref") }
+    move raw
+}
+
+pub fn dataset_input(root: str, ref: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if ref == "-" {
+        if std.sys.Stdio.is_tty(0) { fail bad("Pipe JSONL to stdin or pass a file") }
+        let source = std.bytes.Bytes.new()
+        loop {
+            let buf = std.bytes.Bytes.with_capacity(65536)
+            let n = std.sys.Stdio.read_in(mut buf) ?? fail bad("Cannot read standard input")
+            if n == 0 { break }
+            source.push_bytes(buf.view_of()[0..n])
+        }
+        return source.to_str() ?? fail bad("Expected UTF-8 data on stdin")
+    }
+    if exists(ref) { return read_text(ref)? }
+    dataset_bytes(root,ref)?
+}
+
+pub fn store_dataset(root: str, name: str, raw: str, recipe: str, router: Routing = Routing {}) -> Dataset needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if !safe_name(name) { fail bad("Invalid dataset name") }
+    let records = parse_dataset(raw,recipe,router)?.len()
+    let sha256 = digest(raw)
+    let dir = "$root/datasets/$name"
+    make_dir("$root/datasets")?
+    if !exists(dir) { std.sys.Fs.create_dir_mode(dir,0o700) ?? fail bad("Cannot create dataset directory") }
+    let lock = std.sys.Fs.lock_path("$dir/latest") ?? fail bad("Cannot lock dataset")
+    defer lock.release()
+    let version: u64 = 1
+    if exists("$dir/latest.json") {
+        let latest = dataset_info(root,name)?
+        if latest.sha256 == sha256 && latest.recipe == recipe && latest.records == records { return latest }
+        version = latest.version+1
+    }
+    let meta = Dataset { name: name.clone(), version, sha256: move sha256, records,
+        bytes: raw.len(), recipe: recipe.clone(), created: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    atom("$dir/$version.jsonl",raw)?
+    atom("$dir/$version.json",std.json.encode(meta))?
+    atom("$dir/latest.json",std.json.encode(meta))?
+    move meta
+}
+
+pub fn datasets(root: str, filter: str) -> Vec<Dataset> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Dataset> = []
+    let dir = "$root/datasets"
+    if !exists(dir) { return out }
+    let entries = std.sys.Fs.list(dir) ?? fail bad("Cannot read dataset library")
+    for e in entries {
+        if safe_name(e.name) && e.name.contains(filter) && exists("$dir/${e.name}/latest.json") {
+            out.push(dataset_info(root,e.name)?)
+        }
+    }
+    out.sort_by { a,b => a.name.cmp(b.name) }
+    move out
+}
+
+pub fn model_key(m: Model) -> str { std.text.replace(m.id,"/","--") }
+
+pub fn model_path(root: str, m: Model, explicit: str = "") -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if m.family == "tiny" && explicit.is_empty() { return "" }
+    let file = "$root/models/${model_key(m)}.json"
+    let path = if !explicit.is_empty() { explicit.clone() }
+        else if exists(file) { std.json.decode<str>(read_text(file)?) ?? fail bad("Malformed model location") }
+        else { default_dir(m) }
+    if path.starts_with("~/") { path = "${std.sys.Env.var("HOME") ?? "."}/${path[2..]}" }
+    if exists(path) { return std.sys.Fs.resolve(path) ?? fail bad("Cannot resolve $path") }
+    move path
+}
+
+pub fn register_model(root: str, m: Model, path: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if m.family == "tiny" { fail bad("The tiny test model is built in") }
+    let resolved = model_path(root,m,path)?
+    if !weights_ready(m,resolved) { fail bad("Incomplete checkpoint for ${m.repo} at $resolved") }
+    let _ = read_shape(m,resolved)?
+    make_dir("$root/models")?
+    let file = "$root/models/${model_key(m)}.json"
+    let lock = std.sys.Fs.lock_path(file) ?? fail bad("Cannot lock model location")
+    defer lock.release()
+    atom(file,std.json.encode(resolved))?
+}
+
+@derive(std.Json)
+pub struct Installed { model: Model, available: bool, path: str }
+
+pub fn installed(root: str, local: bool) -> Vec<Installed> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let out: Vec<Installed> = []
+    for m in catalog() {
+        let path = model_path(root,m)?
+        let available = weights_ready(m,path)
+        out.push(Installed { model: m.clone(), available, path: if local { path.clone() } else { "" } })
+    }
+    move out
+}
+
+test "dataset versions persist old input and deduplicate consecutive pushes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-data")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"text\":\"hello\"}"
+        assert store_dataset(root,"hi",raw,"sft")?.version == 1
+        assert store_dataset(root,"hi",raw,"sft")?.version == 1
+        assert store_dataset(root,"hi","{\"text\":\"bye\"}","sft")?.version == 2
+        assert dataset_bytes(root,"hi@1")? == raw
+        assert datasets(root,"")?[0].version == 2
+        assert !(try dataset_bytes(root,"../hi")).is_ok()
+    }
+}

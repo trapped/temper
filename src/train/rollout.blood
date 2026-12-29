@@ -1,0 +1,233 @@
+namespace grad
+
+// Draw from the full temperature-scaled categorical distribution. Training
+// evaluates that same normalized distribution without top-k truncation.
+priv fn policy_token(mut logits: [f32], temperature: f32, draw: f32) -> u64 {
+    for j in 0..logits.len { logits[j] /= temperature }
+    let _ = softmax(mut logits)
+    let target = draw.to_f64()
+    let last: u64 = 0
+    for i in 0..logits.len {
+        if logits[i] > 0.0 { last = i }
+        target -= logits[i].to_f64()
+        if target < 0.0 { return i }
+    }
+    last
+}
+
+priv fn verifier_request(t: Tokenizer, ex: Example, generated: Vec<u64>, thinking: bool) -> (str,str) {
+    let output: Vec<u64> = []
+    let reasoning: Vec<u64> = []
+    let qwen = t.family.starts_with("qwen")
+    let state = Recipient { header: t.family == "muse", reasoning: qwen && thinking }
+    let finish = "length"
+    for id in generated {
+        if stop_token(t,id) { finish = "stop"; break }
+        if !route_token(mut state,t,id) { continue }
+        if state.reasoning { reasoning.push(id) } else { output.push(id) }
+    }
+    let answer = std.json.encode(decode(t,output))
+    let thought = std.json.encode(decode(t,reasoning))
+    let prompt = std.json.encode(ex.prompt)
+    let ids = std.json.encode(generated)
+    let body = "{\"record\":${ex.source},\"prompt\":$prompt,\"completion\":$answer,\"reasoning_content\":$thought,\"token_ids\":$ids,\"finish_reason\":\"$finish\"}"
+    (move body,digest(ids))
+}
+
+// Preassign an independent block of draws to every member. Early stopping,
+// falling back to scalar decoding and splitting a group into sub-batches
+// must not perturb any other answer or the next optimizer checkpoint.
+priv fn policy_draws(p: Policy, budget: u64, mut rng: Generator) -> Vec<f32> {
+    if p.rollout_batch_size == 0 { return [] }
+    let draws = zeros(p.group_size*budget)
+    for i in 0..draws.len() { draws[i] = rng.uniform() }
+    move draws
+}
+
+priv fn prefill_policy(w: Weights, s: Shape, ids: [u64], p: Policy, budget: u64, mut h: History,
+                      mut storage: DecodeStorage) -> Vec<f32> needs { Apple } fails { Problem } {
+    if p.group_size > 1 && p.group_size <= p.rollout_batch_size &&
+       prefill_muse(w,s,ids,p.group_size,budget,mut h,mut storage)? is .Some(scores) { return move scores }
+    decoder_logits(w,s,ids,mut h)?
+}
+
+priv fn policy_responses(w: Weights, s: Shape, t: Tokenizer, p: Policy, base: History, prefetched: Vec<f32>,
+                         dir: str, budget: u64, mut rng: Generator, mut saved: Vec<Prefix>,
+                         prompt: Option<GroupKV> = .None) -> Vec<Vec<u64>>
+    needs { Apple, std.sys.Fs } fails { Problem } {
+    if base.capture && base.frozen.len() != base.pos*s.hidden { fail bad("Missing frozen prompt checkpoint") }
+    if !saved.is_empty() { fail bad("Expected empty rollout checkpoint list") }
+    let draws = policy_draws(p,budget,mut rng)
+    let responses: Vec<Vec<u64>> = []
+    let width: u64 = 1
+    if w.backend is .Metal(_) && muse_eligible(s) && p.rollout_batch_size > 1 {
+        width = std.num.min(p.rollout_batch_size,p.group_size)
+        while width > 1 && group_memory(s,base.pos,budget,width) > activation_budget(w) { width -= 1 }
+    }
+    while responses.len() < p.group_size {
+        let start = responses.len()
+        let n = std.num.min(width,p.group_size-start)
+        if w.backend is .Metal(m) && n > 1 {
+            let local = DecodeStorage {}
+            defer local.close()
+            let kv = if prompt is .Some(cached) {
+                if n != p.group_size || cached.lanes != n || cached.start != base.pos || cached.budget != budget {
+                    fail bad("Inconsistent resident prompt")
+                }
+                cached.clone()
+            } else {
+                let group = group_storage(m,s,base,budget,n)?
+                local.group = .Some(group.clone())
+                move group
+            }
+            let ids = Vec.filled<u64>(n,0)
+            let done = Vec.filled<bool>(n,false)
+            let next = Vec.filled<u64>(n,0)
+            let pick = zeros(n)
+            for b in 0..n {
+                responses.push([])
+                let logits = prefetched.clone()
+                next[b] = policy_token(mut logits.slice_mut(0,s.vocab),p.temperature,draws[(start+b)*budget])
+            }
+            let frozen: Vec<f32> = []
+            if base.capture {
+                frozen = zeros(n*s.hidden)
+                for _ in 0..n {
+                    let x = Vec.with_capacity<f32>((base.pos+budget-1)*s.hidden)
+                    x.append_copy(base.frozen)
+                    saved.push(Prefix { x: move x })
+                }
+            }
+            let left = n
+            for step in 0..budget {
+                if exists("$dir/cancel") { fail bad("Cancelled") }
+                for b in 0..n {
+                    if done[b] { continue }
+                    let row = start+b
+                    ids[b] = next[b]
+                    responses[row].push(ids[b])
+                    if stop_token(t,ids[b]) { done[b] = true; left -= 1 }
+                }
+                if left == 0 || step+1 == budget { break }
+                // Finished rows retain their stop ID. Their KV lanes are
+                // isolated from every active row and consume no more draws.
+                let y = group_hidden(m,w,s,kv,step,ids,mut frozen)?
+                for b in 0..n { pick[b] = draws[(start+b)*budget+step+1] }
+                next = sample_projected(m,w,s,y,p.temperature,pick,done)?
+                if base.capture {
+                    for b in 0..n {
+                        if done[b] { continue }
+                        // The final sample is a label, never a decoder input.
+                        saved[start+b].x.append_copy(frozen.slice(b*s.hidden,(b+1)*s.hidden))
+                    }
+                }
+            }
+        } else {
+            let h = base.clone()
+            let logits: Vec<f32> = []
+            logits.append_copy(prefetched)
+            let generated: Vec<u64> = []
+            for step in 0..budget {
+                if exists("$dir/cancel") { fail bad("Cancelled") }
+                let draw = if draws.is_empty() { rng.uniform() } else { draws[start*budget+step] }
+                let id = policy_token(mut logits.slice_mut(0,s.vocab),p.temperature,draw)
+                generated.push(id)
+                if stop_token(t,id) || step+1 == budget { break }
+                logits = decoder_logits(w,s,[id],mut h)?
+            }
+            if base.capture { saved.push(Prefix { x: move h.frozen }) }
+            responses.push(move generated)
+        }
+    }
+    move responses
+}
+
+priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Example, dir: str, mut rng: Generator,
+                      mut dest: Vec<Rollout>, mut batch: Batch, mut remaining: u64) needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let c = plan.config
+    let p = c.policy
+    let first = dest.len()
+    let base = History.create(s,true)
+    let budget = std.num.min(p.max_new_tokens,s.context-ex.choice.ids.len())
+    if budget == 0 { fail bad("No room for a policy response in the model context") }
+    let bytes = 4*s.hidden*(ex.choice.ids.len()+budget-1)*p.group_size
+    if w.backend is .Metal(_) && muse_eligible(s) && w.tuning.first > 0 && w.tuning.first < s.layers && bytes <= remaining {
+        base.capture = true
+        remaining -= bytes
+    }
+    let storage = DecodeStorage {}
+    defer storage.close()
+    let prefetched = prefill_policy(w,s,ex.choice.ids,p,budget,mut base,mut storage)?
+    let saved: Vec<Prefix> = []
+    let answers = policy_responses(w,s,t,p,base,prefetched,dir,budget,mut rng,mut saved,storage.group)?
+    for i in 0..answers.len() {
+        let generated = answers[i]
+        let seq = ex.choice.clone()
+        add_ids(mut seq,generated,true)
+        let (raw,ids_sha256) = verifier_request(t,ex,generated,c.thinking)
+        let score = external_reward(plan.verifier_argv,p.timeout,raw)?
+        batch.tokens += generated.len()
+        batch.decisions += 1
+        if score > 0.0 { batch.correct += 1 }
+        let prefix = Prefix {}
+        if base.capture {
+            let count = (seq.ids.len()-1)*s.hidden
+            if saved[i].x.len() != count { fail bad("Missing frozen rollout positions") }
+            prefix = saved[i].clone()
+        }
+        dest.push(Rollout { seq: move seq, reward: score, weight: ex.weight, prefix: move prefix, ids_sha256: move ids_sha256 })
+    }
+    let (mean,sigma) = normalize_rewards(mut dest,first)
+    let weight = ex.weight*p.group_size.to_f32()
+    batch.reward += mean*weight
+    batch.reward_std += sigma*weight
+    batch.count += weight
+}
+
+priv fn policy_step(mut w: Weights, s: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, indices: [u64], dir: str,
+                    mut u: Updates, lr: f32, mut b: Batch, mut hashes: Vec<str>) -> f32 needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
+    w.tuning.training = false
+    pin_factors(w.backend,s,mut w.tuning)?
+    let candidates: Vec<Rollout> = []
+    let remaining = p.config.cache_mib*1048576
+    for i in indices { rollout_group(w,s,t,p,data[i],dir,mut u.rng,mut candidates,mut b,mut remaining)? }
+    for r in candidates { hashes.push(r.ids_sha256.clone()) }
+    optimize_rollouts(mut w,s,p.config,mut u,lr,mut candidates,mut b)?
+}
+
+priv fn evaluate_policy(w: Weights, s: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, last: u64, dir: str,
+                        mut b: Batch) needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let rng = Generator { state: p.config.seed ^ 0x517cc1b727220a95 }
+    for i in p.records..last {
+        let group: Vec<Rollout> = []
+        let remaining: u64 = 0
+        rollout_group(w,s,t,p,data[i],dir,mut rng,mut group,mut b,mut remaining)?
+    }
+    // A monotonically decreasing, nonnegative score lets the checkpoint
+    // selector maximize signed mean reward with the existing loss schema.
+    let mean = b.reward/b.count
+    b.loss = b.count*(if mean < -20.0 { -mean } else { (-mean).exp().log1p() })
+}
+
+test "policy verifier sees the original record and a separate sampled completion" {
+    let t = Tokenizer { family: "tiny" }
+    let row = parse_dataset(r#"{"prompt":"2+2","ground_truth":4,"verifier_type":"exact_int","id":"original"}"#,"grpo")?[0]
+    let ex = Example { source: row.source.clone(), prompt: row.messages[0].content.clone(), choice: Sequence {}, other: Sequence {}, weight: 1.0 }
+    let (v,hash) = verifier_request(t,ex,[52,257],false)
+    assert hash == digest("[52,257]")
+    let c = std.json.Cursor.new(v)
+    assert get_text(c,"prompt") == "2+2" && get_text(c,"finish_reason") == "stop"
+    assert get_text(c.field("record")?,"id") == "original" && exact_reward(v)? == 1.0
+    assert (try parse_dataset(r#"{"messages":[{"role":"assistant","content":"leak"}]}"#,"rlvr")).is_err()
+}
+
+test "remote jobs cannot supply a verifier path or arguments" {
+    let c = Config { recipe: "grpo" }
+    c.policy.verifier = ["server"]
+    authorize_policy(c,["operator-command"])?
+    assert (try authorize_policy(c,[])).is_err()
+    c.policy.verifier = ["server","--other"]
+    assert (try authorize_policy(c,["operator-command"])).is_err()
+    c.policy.verifier = ["client-command"]
+    assert (try authorize_policy(c,["operator-command"])).is_err()
+}

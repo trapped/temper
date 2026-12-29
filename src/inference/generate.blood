@@ -1,0 +1,244 @@
+namespace grad
+
+pub linear struct Session {
+    base_path: str, model: Model, shape: Shape, weights: Weights, shards: Shards, tok: Tokenizer,
+    retrieval: Retrieval = Retrieval {}, router: Option<Routing> = .None,
+}
+
+pub fn Session.close(move session: Session) needs { Apple, std.sys.Fs } {
+    close_backend(session.weights.backend)
+    let Session { weights, shards, .. } = move session
+    weights.close()
+    shards.close()
+}
+
+pub fn model_session(root: str, spec: str, a: Args, scratch: str) -> Session needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    let key = spec.clone()
+    let run_path = ""
+    let model_dir = a.opt("model-dir")
+    let name = key.clone()
+    let named = (try lookup(key)).is_ok()
+    let path: Option<str> = if named && !model_dir.is_empty() { .None } else { checkpoint_path(key)? }
+    if path is .Some(dir) {
+        if !model_dir.is_empty() { fail bad("The checkpoint path was supplied twice") }
+        model_dir = dir.clone()
+        name = local_model(model_dir)?.id.clone()
+    } else if !named {
+        let run = resolve_run(root,key)?
+        if run.artifact.is_empty() { fail bad("Run ${run.id} has no completed adapter") }
+        run_path = run_dir(root,run.id)?
+        let p = read_plan(run_path)?
+        if model_dir.is_empty() { model_dir = p.base_path.clone() }
+        name = p.model.id.clone()
+    }
+    let m = lookup(name)?
+    let dir = model_path(root,m,model_dir)?
+    if !weights_ready(m,dir) { fail bad("Missing model ${m.repo} at $dir") }
+    let shape = read_shape(m,dir)?
+    let routing: Option<Routing> = .None
+    if !dir.is_empty() && exists("$dir/grad_router.json") {
+        routing = .Some(std.json.decode<Routing>(read_text("$dir/grad_router.json")?) ?? fail bad("Invalid router settings"))
+    }
+    let retrieval = Retrieval {}
+    if exists("$dir/grad_embedding.json") { retrieval = std.json.decode<Retrieval>(read_text("$dir/grad_embedding.json")?) ?? fail bad("Invalid embedding settings") }
+    let tok = tokenizer(dir,shape)?
+    let date = a.opt("current-date",utc_date())
+    if date != "none" && !valid_date(date) { fail bad("Expected --current-date YYYY-MM-DD or none") }
+    tok.current_date = if date == "none" { "" } else { date.clone() }
+    tok.reasoning_effort = lower(a.opt("reasoning-effort"))
+    let adapter_path = expand_home(a.opt("adapter"))
+    if !adapter_path.is_empty() && !run_path.is_empty() { fail bad("Choose an existing run or --adapter") }
+    let shards = open_shards()
+    errdefer shards.close()
+    let device = resolve_device(a.opt("device","auto"))?
+    let w = if m.family == "tiny" && dir.is_empty() { tiny_weights()? } else { read_weights(dir,mut shards,device == "metal")? }
+    errdefer w.close()
+    if !run_path.is_empty() {
+        w.tuning = load_adapter(run_path,shape,m)?
+        let info = read_artifact(run_path)?
+        if info.retrieval is .Some(v) { retrieval = v.clone() }
+        routing = info.router.clone()
+    }
+    else if !adapter_path.is_empty() {
+        if exists(adapter_path) {
+            w.tuning = read_external_tuning(adapter_path,shape)?
+            if exists("$adapter_path/manifest.json") {
+                if (try std.json.decode<Artifact>(read_text("$adapter_path/manifest.json")?)) is .Ok(info) {
+                    if info.retrieval is .Some(v) { retrieval = v.clone() }
+                    routing = info.router.clone()
+                }
+            }
+        }
+        else {
+            let run = resolve_run(root,adapter_path)?
+            w.tuning = load_adapter(run_dir(root,run.id)?,shape,m)?
+            if run.config.recipe == "router" { routing = .Some(run.config.router.clone()) }
+            if run.config.recipe == "embedding" { retrieval = run.config.retrieval.clone() }
+        }
+    }
+    if routing is .Some(router) { check_routing(router,true)? }
+    check_retrieval(retrieval,shape.hidden)?
+    w.backend = open_backend(device,scratch)?
+    errdefer close_backend(w.backend)
+    pin_factors(w.backend,shape,mut w.tuning)?
+    Session { base_path: move dir, model: move m, shape: move shape, weights: move w, shards: move shards, tok: move tok, retrieval: move retrieval, router: move routing }
+}
+
+@derive(std.Json)
+pub struct Sampling {
+    max_tokens: u64 = 32, temperature: f32 = 0.0, top_p: f32 = 1.0, top_k: u64 = 40,
+    seed: u64 = 42, thinking: bool = false, stops: Vec<str> = [], raw: bool = false,
+}
+
+@derive(std.Json)
+pub struct Prediction { id: u64, text: str, logit: f32 }
+
+@derive(std.Json)
+pub struct Completion {
+    text: str = "", reasoning_content: str = "", ids: Vec<u64> = [], prompt_tokens: u64, completion_tokens: u64 = 0,
+    finish_reason: str = "length", predictions: Vec<Prediction> = [],
+}
+
+pub fn sampling(a: Args, family: str = "") -> Sampling fails { Problem } {
+    let thinking = if a.has("thinking") { on_off(a.opt("thinking"))? } else { default_thinking(family) }
+    let raw = a.has("raw") || a.has("token-ids")
+    Sampling {
+        max_tokens: a.uint("max-tokens",if thinking && !raw { 512u64 } else { 32u64 })?, temperature: a.real("temperature",0.0)?,
+        top_k: a.uint("top-k",40)?, top_p: a.real("top-p",1.0)?, seed: a.uint("seed",42)?,
+        thinking, raw, stops: if a.has("stop") { [a.opt("stop")] } else { [] },
+    }
+}
+
+pub fn sample_token(y: [f32], c: Sampling, mut rng: Generator) -> u64 {
+    if c.temperature == 0.0 { return argmax(y) }
+    let ids = top_k(y,c.top_k)
+    let v = zeros(ids.len())
+    for i in 0..ids.len() { v[i] = (y[ids[i]]-y[ids[0]])/c.temperature }
+    let _ = softmax(mut v.slice_mut(0,ids.len()))
+    let total: f32 = 0.0
+    let size: u64 = 0
+    while size < ids.len() && total < c.top_p { total += v[size]; size += 1 }
+    let draw = rng.uniform()*total
+    for i in 0..size {
+        draw -= v[i]
+        if draw <= 0.0 { return ids[i] }
+    }
+    ids[size-1]
+}
+
+pub fn logits(session: Session, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    decoder_logits(session.weights,session.shape,ids,mut h)?
+}
+
+priv const PREFILL_CHUNK: u64 = 512
+
+priv fn decoder_logits(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    // Prefill long prompts in bounded chunks. Only KV entries survive a
+    // normal decode. Policy training can also save the frozen layer boundary.
+    let start: u64 = 0
+    while ids.len-start > PREFILL_CHUNK {
+        let _ = forward_chunk(w,s,ids[start..start+PREFILL_CHUNK],mut h)?
+        start += PREFILL_CHUNK
+    }
+    let x = forward_chunk(w,s,ids[start..],mut h)?
+    let last = x.view_of()[x.len()-s.hidden..]
+    let y = base_scores(w,s,last)?
+    finish_logits(s,mut y.slice_mut(0,s.vocab))
+    for value in y { if !value.is_finite() { fail bad("Invalid logit in model output") } }
+    move y
+}
+
+priv fn stop_token(t: Tokenizer, n: u64) -> bool {
+    if n == eos(t) || n == (t.special.get("<|endoftext|>") ?? std.u64.MAX) { return true }
+    if t.family == "muse" { return n == (t.special.get("<|end_of_text|>") ?? std.u64.MAX) }
+    false
+}
+
+pub fn generate(session: Session, input: [u64], c: Sampling, inspect: u64) -> Completion needs { Apple } fails { Problem } {
+    let g = generation(session,input,c,inspect)?
+    let store = DecodeStorage {}
+    defer store.close()
+    while !g.done { let _ = g.next(session,mut store)? }
+    move g.result
+}
+
+pub fn prompt_ids(t: Tokenizer, prompt: str, system: str, c: Sampling, raw: bool) -> Vec<u64> fails { Problem } {
+    if raw { return encode(t,prompt) }
+    let turns: Vec<Turn> = []
+    if !system.is_empty() { turns.push(Turn { role: "system", content: system.clone() }) }
+    turns.push(Turn { role: "user", content: prompt.clone() })
+    chat_sequence(t,turns,true,c.thinking)?.ids.clone()
+}
+
+priv fn prompt_text(a: Args) -> str needs { std.sys.Stdio } fails { Problem } {
+    let i = if a.has("model") { 1u64 } else { 2u64 }
+    if a.pos.len() > i+1 || (a.pos.len() > i && a.has("prompt")) { fail bad("Pass the prompt only once") }
+    let prompt = a.opt("prompt",a.word(i))
+    if (prompt.is_empty() || prompt == "-") && !std.sys.Stdio.is_tty(0) {
+        let input = std.sys.Stdio.read_all_bytes(4194304) ?? fail bad("Cannot read prompt from standard input")
+        prompt = input.to_str() ?? fail bad("Expected a UTF-8 prompt")
+        if prompt.ends_with("\n") { prompt = prompt[0..prompt.len()-1].clone() }
+        if prompt.ends_with("\r") { prompt = prompt[0..prompt.len()-1].clone() }
+    }
+    if prompt.is_empty() { fail bad("Pass a prompt as an argument or on stdin") }
+    move prompt
+}
+
+pub fn embed_cli(e: Endpoint, a: Args) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(3,"model model-dir adapter device prompt local compute offline dimensions input-type pool")?
+    if !e.remote.is_empty() { fail bad("Use the serving host's /v1/embeddings endpoint") }
+    let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }
+    let prompt = prompt_text(a)?
+    let tmp = std.r#test.TempDir.with_prefix("grad-embed") ?? fail bad("Cannot prepare embedding scratch directory")
+    defer tmp.close() ?? ()
+    let session = model_session(e.root,spec,a,tmp.path())?
+    defer session.close()
+    if a.has("pool") { session.retrieval.pool = lower(a.opt("pool")) }
+    let ids = embedding_ids(session,prompt,a.opt("input-type","query"))?
+    let dims = a.uint("dimensions",session.shape.hidden)?
+    if dims == 0 { fail bad("Dimensions must be positive") }
+    let values = embedding(session,ids,dims)?
+    if a.has("json") { json_out(values)? } else { say(std.json.encode(values))? }
+}
+
+pub fn inference_cli(e: Endpoint, a: Args) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Apple, objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(3,"model model-dir adapter device max-tokens temperature top-p top-k seed thinking reasoning-effort current-date raw token-ids top-logits prompt system local compute stream stop offline")?
+    if a.has("stream") && (a.has("json") || a.has("top-logits")) { fail bad("Streaming requires text output without --top-logits") }
+    if !e.remote.is_empty() { fail bad("Use grad serve on the model host for HTTP inference") }
+    let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }
+    let scratch = std.r#test.TempDir.with_prefix("grad-infer") ?? fail bad("Cannot prepare inference scratch directory")
+    defer scratch.close() ?? ()
+    let session = model_session(e.root,spec,a,scratch.path())?
+    defer session.close()
+    let c = sampling(a,session.tok.family)?
+    let ids: Vec<u64> = []
+    if a.has("token-ids") {
+        for entry in std.text.split(a.opt("token-ids"),",") {
+            ids.push(std.num.parse_u64(entry.trim()) ?? fail bad("Invalid token ID"))
+        }
+    } else {
+        let prompt = prompt_text(a)?
+        ids = prompt_ids(session.tok,prompt,a.opt("system"),c,a.has("raw"))?
+    }
+    if a.has("stream") { let _ = print_generation(session,ids,c)?; return }
+    let result = generate(session,ids,c,a.uint("top-logits")?)?
+    if a.has("json") { json_out(result)? }
+    else {
+        for p in result.predictions { say("${right("${p.id}",7)}   ${fixed(p.logit,4)}   ${std.json.encode(p.text)}")? }
+        let text = std.bytes.Bytes.new()
+        terminal.push_sanitized(mut text,result.text,true)
+        say(text.to_str() ?? "")?
+    }
+}
+
+test "top-k sampling is seeded and never selects a filtered candidate" {
+    let g = Generator { state: 12 }
+    let c = Sampling { temperature: 0.7, top_k: 2, top_p: 0.8 }
+    for _ in 0..32u64 { assert sample_token([1.0,2.0,-52.0],c,mut g) < 2 }
+}

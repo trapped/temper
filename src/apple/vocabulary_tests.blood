@@ -1,0 +1,187 @@
+namespace grad
+
+test "Metal vocabulary reduction preserves ties, tail mass and gradients across the full Muse vocabulary" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = muse_fixture_shape()
+        let rng = Generator { state: 169 }
+        for width in [2u64,255u64,256u64,257u64,200256u64] {
+            s.vocab = width
+            let raw = rng.init(4*width,6.0)
+            let labels: Vec<u64> = [0,width-1,width/2,width-2]
+            // Ties within a SIMD group and across different tiles select
+            // the earliest index. The final row holds a near-certain label.
+            raw[0] = 9.0
+            raw[width-1] = 9.0
+            raw[2*width-1] = 9.0
+            raw[3*width+labels[3]] = 20.0
+            for cap in [0.0f32,4.0f32] {
+                s.softcap = cap
+                s.logit_scale = if cap == 0.0 { 1.0 } else { 0.17 }
+                let temp: f32 = 0.91
+                let weights: Vec<f32> = [0.3,-1.7,0.0,0.8]
+                let gains = zeros(4)
+                for i in 0..4u64 { gains[i] = weights[i]*s.logit_scale/temp }
+                let batch = begin_metal(m)?
+                defer batch.close()
+                let source = batch.upload(raw)?
+                let fields = encode_vocabulary(mut batch,source,s,labels,temp)?
+                let deriv = encode_vocab_gradient(mut batch,fields,gains)?
+                batch.finish()?
+                let score = Score { tokens: 4 }
+                read_vocabulary(batch,fields,s,temp,.None,1.0,mut gains,mut score)?
+                let actual = zeros(raw.len())
+                batch.download(deriv,mut actual.slice_mut(0,raw.len()))?
+                let expected = raw.clone()
+                let correct: u64 = 0
+                for i in 0..4u64 {
+                    if argmax(raw.view_of()[width*i..width*(i+1)]) == labels[i] { correct += 1 }
+                    let nll = cross_entropy(s,mut expected.slice_mut(i*width,(i+1)*width),labels[i],weights[i],temp)
+                    if (score.logprobs[i].to_f64()+nll).abs() > 0.000002 { fail bad("GPU NLL mismatch at $width, $i and $cap") }
+                }
+                assert correct == score.correct
+                assert max_difference(expected,actual) < 0.000003
+            }
+        }
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let source = batch.upload([20.0,0.0])?
+        s.vocab = 2; s.logit_scale = 1.0; s.softcap = 0.0
+        let tiny = encode_vocabulary(mut batch,source,s,[0],1.0)?
+        let dx = encode_vocab_gradient(mut batch,tiny,[1.0])?
+        batch.finish()?
+        let values = read_result(batch,dx)?
+        assert values[0] < 0.0 && values[1] > 0.0
+        assert (values[0]/values[1]+1.0).abs() < 0.000001
+        let score = Score { tokens: 1 }
+        let gains = zeros(1)
+        read_vocabulary(batch,tiny,s,1.0,.None,0.0,mut gains,mut score)?
+        assert (score.total_nll-0.000000002061153620314381).abs() < 0.00000000000001
+    }
+}
+
+test "SFT and policy objectives keep logits on Metal and return only compact statistics and dX" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let s = tiny_shape()
+        let matrix = vocab_matrix(w,s)? ?? fail bad("Missing frozen vocabulary matrix")
+        let rng = Generator { state: 4192 }
+        let x = rng.init(s.hidden*5,0.2)
+        let labels: Vec<u64> = [22,30,254,12,100]
+        let policy = Policy { temperature: 0.91, kl: 0.03 }
+        let old = Vec.filled<f32>(5,-5.5)
+        for rl in [false,true] {
+            let rule = PolicyLoss { policy: policy.clone(), old: old.clone(), reference: old.clone(), advantage: 0.6 }
+            let criterion: Option<PolicyLoss> = if rl { .Some(rule.clone()) } else { .None }
+            let score = Score { tokens: 5 }
+            let before = load_stats(m)
+            let dx = vocab_objective(m,w,s,matrix,x,labels,[],0,1.0,policy.temperature,criterion,mut score)?
+            let after = load_stats(m)
+            assert after[0]-before[0] == (if rl { 2u64 } else { 1u64 })
+            assert after[5]-before[5] == x.len()*4+5*((s.vocab+255)/256)*16
+            let y = base_scores(w,s,x)?
+            for i in 0..5u64 {
+                let pos = i*s.vocab
+                let row = distribution(s,mut y.slice_mut(pos,pos+s.vocab),labels[i],policy.temperature,true)
+                let factor = if rl { policy_term(rule,i,-row.nll.to_f32())?.coefficient/5.0 } else { 1.0f32 }
+                nll_gradient(s,mut y.slice_mut(pos,pos+s.vocab),labels[i],factor,policy.temperature,row)
+                assert (row.nll.to_f32()+score.logprobs[i]).abs() < 0.000002
+            }
+            assert max_difference(dx,head_adjoint(w,s,y)?) < 0.000003
+        }
+    }
+}
+
+test "the FV51 vocabulary permutation and its adjoint restore every token including the four tier edges" {
+    let n: u64 = 200058
+    let ids = std.bytes.Bytes.with_capacity(n*4)
+    for i in 0..n { ids.push_u32_le(((i*5+101699)%n).to_u32()) }
+    let perm = vocab_permutation(ids)?
+    assert (try vocab_permutation(ids.view_of()[4..n*4])).is_err()
+    for bad_id in [101699u32,200058u32] {
+        let invalid = std.bytes.Bytes.new()
+        invalid.push_bytes(ids.view_of()[0..n*4-4])
+        invalid.push_u32_le(bad_id)
+        assert (try vocab_permutation(invalid)).is_err()
+    }
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let b = begin_metal(m)?
+        defer b.close()
+        let order = b.raw(perm)?
+        let inv = b.raw(ids)?
+        let rng = Generator { state: 348901 }
+        let dx = rng.init(3*n,1.0)
+        let input = b.upload(dx)?
+        let a = pick_tier(mut b,input,order,0,32768)?
+        let h = pick_tier(mut b,input,order,32768,65536)?
+        let c = pick_tier(mut b,input,order,98304,101696)?
+        let t = pick_tier(mut b,input,order,200000,58)?
+        let y = dispatch_fields(mut b,m.restore_vocab,[a,h,c,t,inv],[],3*n,1,1,5,false)?
+        b.finish()?
+        assert max_difference(read_result(b,y)?,dx) == 0.0
+        let first = read_result(b,a)?
+        let last = read_result(b,t)?
+        for i in 0..3u64 {
+            for j in 0..32768u64 { assert first[i*32768+j] == dx[i*n+le32(perm,4*j).to_u64()] }
+            for j in 0..58u64 { assert last[i*58+j] == dx[i*n+le32(perm,4*(200000+j)).to_u64()] }
+        }
+    }
+}
+
+test "wide Q4 vocabulary groups reproduce every 32-row loss and adjoint including scalar tails" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let w = Weights.empty()
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let s = muse_fixture_shape()
+        s.vocab = 768
+        let rng = Generator { state: 65721 }
+        let bytes = std.bytes.Bytes.new()
+        let scales = std.bytes.Bytes.new()
+        let offsets = std.bytes.Bytes.new()
+        for _ in 0..s.hidden*s.vocab/2 { bytes.push_byte((rng.next()&255).to_u8()) }
+        for _ in 0..s.hidden*s.vocab/64 {
+            scales.push_u16_le((0x3c00+(rng.next()&127)).to_u16())
+            offsets.push_u16_le((0xbd80+(rng.next()&127)).to_u16())
+        }
+        mixed_blob(mut w,"lm_head.weight","U32",[s.vocab,s.hidden/8],move bytes)
+        mixed_blob(mut w,"lm_head.scales","BF16",[s.vocab,s.hidden/64],move scales)
+        mixed_blob(mut w,"lm_head.biases","BF16",[s.vocab,s.hidden/64],move offsets)
+        let head = vocab_matrix(w,s)? ?? fail bad("Missing frozen Q4 head")
+        for n in [33u64,39u64,40u64,64u64,67u64,127u64,128u64,129u64,202u64] {
+            let x = rng.init(n*s.hidden,0.5)
+            let labels: Vec<u64> = []
+            for _ in 0..n { labels.push(rng.next()%s.vocab) }
+            let a = Score { tokens: n }
+            let b = Score { tokens: n }
+            clear_stats(w.backend)
+            let direct = vocab_evaluate(m,w,s,head,x,labels,false,mut a)?
+            let old = load_stats(m)
+            assert old[0] == (n+31)/32
+            clear_stats(w.backend)
+            let grouped = vocab_evaluate(m,w,s,head,x,labels,true,mut b)?
+            let current = load_stats(m)
+            assert a.logprobs == b.logprobs && a.total_nll == b.total_nll && a.correct == b.correct
+            assert direct == grouped && dot(direct,direct) > 0.0
+            let tail = n%32 > 0 && n%32 < 8
+            assert current[0] == (if n > 128 || tail { 2u64 } else { 1u64 })
+            assert current[5] == old[5] && current[7] == 0
+        }
+        assert vocab_count(.None,s,202) == 32 && vocab_count(.Some(.Packed),s,202) == 32
+        s.vocab = ARENA_BYTES/(4*VOCAB_BATCH)+1
+        assert vocab_count(.Some(head),s,202) == 32
+    }
+}

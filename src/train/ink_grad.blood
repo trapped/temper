@@ -1,0 +1,144 @@
+namespace grad
+
+priv fn plain_grad(x: [f32], dy: [f32], d: u64) -> Vec<f32> {
+    norm_gradient(x,dy,d,[],0.000001,0.0)
+}
+
+// Values and keys are the same normalized state. Both terms contribute.
+priv fn mix_grad(blocks: Vec<Vec<f32>>, partial: [f32], query: [f32], d: u64,
+                 dy: [f32], mut db: Vec<Vec<f32>>) -> Vec<f32> {
+    let count = blocks.len()
+    let scores = zeros(count+1)
+    let factor: f32 = 1.0/d.to_f32().sqrt()
+    let dp = zeros(partial.len)
+    for t in 0..partial.len/d {
+        let start = t*d
+        let end = start+d
+        for i in 0..count { scores[i] = dot(query,blocks[i].view_of()[start..end])*factor }
+        scores[count] = dot(query,partial[start..end])*factor
+        let _ = softmax(mut scores.slice_mut(0,count+1))
+        let g = dy[start..end]
+        let last = dot(g,partial[start..end])
+        let avg = scores[count]*last
+        for i in 0..count { avg += scores[i]*dot(g,blocks[i].view_of()[start..end]) }
+        for i in 0..count {
+            let ds = scores[i]*(dot(g,blocks[i].view_of()[start..end])-avg)
+            axpy(mut db[i].slice_mut(start,end),g,scores[i])
+            axpy(mut db[i].slice_mut(start,end),query,ds*factor)
+        }
+        axpy(mut dp.slice_mut(start,end),g,scores[count])
+        axpy(mut dp.slice_mut(start,end),query,scores[count]*(last-avg)*factor)
+    }
+    move dp
+}
+
+priv struct InkGrad {
+    x: Vec<f32>, blocks: Vec<Vec<f32>> = [], complete: Vec<Vec<f32>> = [], partial: Vec<f32> = [],
+}
+
+priv fn controller_grad(w: Weights, layer: u64, branch: str, x: [f32], prior: PriorPass, queries: [f32],
+                        d: u64, dy: [f32], mut g: InkGrad) -> Vec<f32> needs { Apple } fails { Problem } {
+    if prior.partial.is_empty() { return dy.to_vec() }
+    let offset: u64 = match branch { "q" => 0, "k" => 1, "v" => 2, _ => 3 }
+    let at = (4*(layer-6)+offset)*d
+    let query = queries[at..at+d]
+    let msg = mix_states(prior.complete,prior.partial,query,d)
+    let a = plain_norm(x,d)
+    let b = plain_norm(msg,d)
+    let joined = zeros(x.len*2)
+    for t in 0..x.len/d {
+        for j in 0..d {
+            joined[t*2*d+j] = a[t*d+j]
+            joined[t*2*d+d+j] = b[t*d+j]
+        }
+    }
+    let (down,forget,gain) = controller_keys(w,layer,branch)
+    let mid = project_rows(w,down,joined,2*d,64,0)?
+    let f = project_rows(w,forget,mid,64,d,0)?
+    let m = project_rows(w,gain,mid,64,d,0)?
+    let dx = zeros(x.len)
+    let dm = zeros(x.len)
+    for j in 0..x.len {
+        let forget_gate = f[j].tanh()
+        let msg_gate = m[j].tanh()
+        dx[j] = dy[j]*(1.0-forget_gate)
+        dm[j] = dy[j]*msg_gate
+        f[j] = -dy[j]*x[j]*(1.0-forget_gate*forget_gate)
+        m[j] = dy[j]*msg[j]*(1.0-msg_gate*msg_gate)
+    }
+    let grad = row_adjoint(w,forget,f,64,d)?
+    residual(mut grad,row_adjoint(w,gain,m,64,d)?)
+    let both = row_adjoint(w,down,grad,2*d,64)?
+    for t in 0..x.len/d {
+        for j in 0..d {
+            a[t*d+j] = both[2*t*d+j]
+            b[t*d+j] = both[2*t*d+d+j]
+        }
+    }
+    residual(mut dx,plain_grad(x,a,d))
+    residual(mut dm,plain_grad(msg,b,d))
+    let dp = mix_grad(prior.complete,prior.partial,query,d,dm,mut g.complete)
+    residual(mut g.partial,dp)
+    move dx
+}
+
+priv fn ink_layer_grad(w: Weights, s: Shape, layer: u64, x: [f32], blocks: Vec<Vec<f32>>,
+                      prior: PriorPass, queries: [f32], dy: [f32], mut u: Updates)
+    -> InkGrad needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let p = "layers.$layer"
+    let global = layer%6 == 5
+    let boundary = layer%6 == 0
+    let qkv = ink_inputs(w,s,layer,x,blocks,prior,queries)?
+    let trace = InkTrace { record: true }
+    let state = LayerState {}
+    let out = ink_attention_forward(w,s,layer,qkv[0],qkv[1],qkv[2],0,mut state,mut trace)?
+    let taps = w.vector(ink_key(w,"$p.attn_sconv.weight","$p.attn_sconv.conv.weight","$p.post_attention_convolution.conv1d.weight"),4*d)?
+    let y = short_conv(out,taps,d)
+    let all = blocks.clone()
+    if boundary { all.push(plain_norm(x,d)) } else { residual(mut y,x) }
+    let q = w.vector(ink_key(w,"attn_res.mlp_queries.$layer","$p.mlp_input.query","$p.mlp_input.query"),d)?
+    let normed = plain_norm(y,d)
+    let mix = mix_states(all,normed,q,d)
+    let gated = controller(w,layer,"mlp",mix,prior,queries,d)?
+    let name = ink_key(w,"$p.mlp_norm.weight","$p.post_attention_layernorm.weight","$p.post_attention_layernorm.weight")
+    let expert_in = norm(w,name,gated,d,s.eps,0.0)?
+    let mlp = w.vector(ink_key(w,"$p.mlp_sconv.weight","$p.mlp_sconv.conv.weight","$p.post_mlp_convolution.conv1d.weight"),4*d)?
+    let g = InkGrad { x: zeros(x.len) }
+    for _ in all { g.blocks.push(zeros(x.len)) }
+    if !prior.partial.is_empty() { g.complete.push(zeros(x.len)); g.partial = zeros(x.len) }
+    let de = experts_adjoint(w,s,layer,expert_in,short_conv_grad(dy,mlp,d),mut u)?
+    let dg = norm_adjoint(w,name,gated,de,d,s.eps,0.0)?
+    let dm = controller_grad(w,layer,"mlp",mix,prior,queries,d,dg,mut g)?
+    let dn = mix_grad(all,normed,q,d,dm,mut g.blocks)
+    let da = plain_grad(y,dn,d)
+    residual(mut da,dy)
+    if boundary {
+        let last = g.blocks.pop() ?? fail bad("Missing boundary gradient")
+        g.x = plain_grad(x,last,d)
+    } else { g.x = da.clone() }
+    let grads = ink_attention_grad(w,s,layer,qkv,trace,short_conv_grad(da,taps,d),mut u)?
+    let partial = plain_norm(x,d)
+    let heads = if global { 3u64 } else { 1u64 }
+    let aq = if layer > 0 { w.vector(ink_key(w,"attn_res.attn_queries.${layer-1}","$p.attention_input.query","$p.attention_input.query"),heads*d)? }
+        else { zeros(d) }
+    let branches = ["q","k","v"]
+    for i in 0..3u64 {
+        let branch = branches[i]
+        let at = if global { i*d } else { 0u64 }
+        let query = aq.view_of()[at..at+d]
+        let input = if layer == 0 { x.to_vec() } else { mix_states(blocks,partial,query,d) }
+        let gate = controller(w,layer,branch,input,prior,queries,d)?
+        let key = if global { "${branch}_input_norm" } else { "attn_norm" }
+        let alt = if global { "${branch}_input_layernorm" } else { "input_layernorm" }
+        let fname = ink_key(w,"$p.$key.weight","$p.$alt.weight","$p.$alt.weight")
+        let grad = norm_adjoint(w,fname,gate,grads[i],d,s.eps,0.0)?
+        let di = controller_grad(w,layer,branch,input,prior,queries,d,grad,mut g)?
+        if layer == 0 { residual(mut g.x,di) }
+        else {
+            let dp = mix_grad(blocks,partial,query,d,di,mut g.blocks)
+            residual(mut g.x,plain_grad(x,dp,d))
+        }
+    }
+    move g
+}

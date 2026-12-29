@@ -1,0 +1,96 @@
+namespace grad
+
+// JSON-quoted strings are valid YAML scalars, including paths, dates,
+// verifier arguments and prefixes with significant trailing whitespace.
+priv fn yaml_text(mut s: str, key: str, text: str) {
+    if !text.is_empty() { s.push("$key: ${std.json.encode(text)}\n") }
+}
+
+priv fn recipe_yaml(c: Config, base: str = "", validation: str = "", initial: str = "") -> str {
+    let s = ""
+    yaml_text(mut s,"name",c.name)
+    yaml_text(mut s,"project",c.project)
+    yaml_text(mut s,"recipe",c.recipe)
+    yaml_text(mut s,"model",if base.is_empty() || c.model == "test/tiny-qwen3" { c.model } else { base })
+    yaml_text(mut s,"device",c.device)
+    yaml_text(mut s,"dataset",c.dataset)
+    yaml_text(mut s,"eval_dataset",validation)
+    if c.eval_split > 0.0 { s.push("eval_split: ${c.eval_split}\n") }
+    yaml_text(mut s,"adapter_from",initial)
+    if c.rank > 0 { s.push("adapter: lora\nrank: ${c.rank}\nlora_alpha: ${c.alpha}\n") }
+    else { s.push("adapter: dense\n") }
+    s.push("num_layers: ${c.num_layers}\n")
+    yaml_text(mut s,"target_modules",c.target_modules)
+    s.push("lora_dropout: ${c.dropout}\ngrad_checkpoint: ${c.grad_checkpoint}\n")
+    if c.iters > 0 { s.push("iters: ${c.iters}\n") } else { s.push("epochs: ${c.epochs}\n") }
+    if c.max_steps > 0 { s.push("max_steps: ${c.max_steps}\n") }
+    s.push("batch_size: ${c.batch_size}\ngrad_accumulation_steps: ${c.accumulation}\nmax_length: ${c.max_length}\n")
+    s.push("learning_rate: ${c.learning_rate}\nschedule: ${c.schedule}\nwarmup_steps: ${c.warmup_steps}\n")
+    if c.warmup_init >= 0.0 { s.push("warmup_init: ${c.warmup_init}\n") }
+    s.push("schedule_steps: ${c.schedule_steps}\nmin_lr: ${c.min_lr}\nweight_decay: ${c.decay}\nmax_grad_norm: ${c.clip}\n")
+    s.push("seed: ${c.seed}\neval_every: ${c.eval_every}\nval_batches: ${c.val_batches}\n")
+    s.push("save_every: ${c.save_every}\nsteps_per_report: ${c.report_every}\ncache_mib: ${c.cache_mib}\n")
+    s.push("mask_prompt: ${c.mask_prompt}\nthinking: ${c.thinking}\n")
+    yaml_text(mut s,"reasoning_effort",c.reasoning_effort)
+    yaml_text(mut s,"current_date",c.current_date)
+    if reinforcement(c.recipe) {
+        let p = c.policy
+        s.push("verifier: ${std.json.encode(p.verifier)}\nverifier_timeout: ${p.timeout}\n")
+        s.push("group_size: ${p.group_size}\nrollout_batch_size: ${p.rollout_batch_size}\nmax_new_tokens: ${p.max_new_tokens}\ntemperature: ${p.temperature}\n")
+        yaml_text(mut s,"kl_ref",p.kl_ref)
+        s.push("clip_epsilon: ${p.epsilon}\ngrpo_beta: ${p.kl}\npolicy_steps: ${p.updates}\n")
+    } else if c.beta != 0.1 || c.recipe == "dpo" { s.push("beta: ${c.beta}\n") }
+    if c.recipe == "embedding" {
+        let r = c.retrieval
+        s.push("pool: ${r.pool}\ntemperature: ${r.temperature}\n")
+        if !r.dimensions.is_empty() { s.push("matryoshka_dims: ${std.json.encode(r.dimensions)}\n") }
+        yaml_text(mut s,"query_prefix",r.query_prefix)
+        yaml_text(mut s,"doc_prefix",r.doc_prefix)
+    }
+    if c.recipe == "router" {
+        let r = c.router
+        if !r.candidates.is_empty() { s.push("candidates: ${std.json.encode(r.candidates)}\n") }
+        yaml_text(mut s,"fallback",r.fallback)
+        yaml_text(mut s,"rubric",r.rubric)
+        yaml_text(mut s,"pricing",r.pricing)
+        s.push("max_quality_drop: ${r.max_quality_drop}\nscore_range: [${r.low}, ${r.high}]\n")
+    }
+    move s
+}
+
+// Local replay pins the immutable data snapshots. Deliberately omit the
+// output destination so replay cannot overwrite an existing export.
+priv fn replay_yaml(e: Endpoint, r: Run) -> str needs { std.sys.Fs } fails { Problem } {
+    let c = r.config.clone()
+    if !e.remote.is_empty() {
+        let eval = if r.eval_records > 0 && c.eval_split == 0.0 { "valid.jsonl" } else { "" }
+        return recipe_yaml(c,"",eval,r.adapter_from)
+    }
+    let dir = std.sys.Fs.resolve(run_dir(e.root,r.id)?) ?? fail bad("Missing run snapshot")
+    let p = read_plan(dir)?
+    let base = if p.weights_available { p.base_path.clone() } else { "" }
+    c.dataset = "$dir/train.jsonl"
+    let validation = if r.eval_records > 0 && c.eval_split == 0.0 { "$dir/eval.jsonl" } else { "" }
+    let initial = if !p.reference_sha256.is_empty() && c.rank > 0 { "$dir/reference" }
+        else if !p.initial_path.is_empty() { p.initial_path.clone() } else { p.adapter_from.clone() }
+    if reinforcement(c.recipe) { c.policy.kl_ref = p.config.policy.kl_ref.clone() }
+    recipe_yaml(c,base,validation,initial)
+}
+
+test "YAML export preserves the exact optimizer, policy, retrieval and routing inputs" {
+    let c = Config { dataset: "a path #1.jsonl", model: "test/tiny-qwen3", dropout: 0.1, alpha: 30.0,
+        iters: 23, num_layers: 1, schedule_steps: 40, warmup_steps: 2, min_lr: 0.000002,
+        mask_prompt: false, thinking: true, current_date: "2026-02-28", seed: 493 }
+    for recipe in ["sft","embedding","rlvr","router","dpo","cpt"] {
+        let item = c.clone()
+        item.recipe = recipe.clone()
+        if recipe == "rlvr" { item.mask_prompt = true; item.policy = Policy { verifier: ["/a path/verify","x #1","--format","\"a\""], kl: 0.009, kl_ref: "base" }; item.dropout = 0.0 }
+        if recipe == "embedding" { item.retrieval = Retrieval { query_prefix: "Q: ", doc_prefix: "Doc:\n", dimensions: [8,16] } }
+        if recipe == "dpo" { item.dropout = 0.0; item.beta = 0.05 }
+        if recipe == "cpt" { item.rank = 0; item.alpha = 16.0 }
+        if recipe == "router" { item.router = Routing { candidates: ["A","B"], fallback: "A", pricing: r#"{"A":0.1,"B":0.2}"# } }
+        let args = training_file(recipe_yaml(item,"","validation set","my-baseline"))?
+        assert args.opt("adapter-from") == "my-baseline" && args.opt("eval-dataset") == "validation set"
+        assert std.json.encode(training_config(args)?) == std.json.encode(item)
+    }
+}

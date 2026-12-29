@@ -1,0 +1,69 @@
+namespace grad
+
+// Benchmark identical segmented products. Uniform random scores give a
+// repeatable mix of short, empty and longer routes without a training set.
+@derive(std.Json)
+priv struct BankTime {
+    tokens: u64, depth: u64, rows: u64, direction: str, active_experts: u64, longest: u64,
+    regular_ms: f32, compact_ms: f32, speedup: f32, max_error: f32,
+}
+
+@derive(std.Json)
+priv struct BankProfile {
+    model: str, layer: u64, projection: str, repeats: u64, samples: Vec<BankTime> = [],
+}
+
+priv fn profile_bank(m: Metal, w: Weights, bank: CodeBank, tokens: u64, backward: bool, repeats: u64)
+    -> BankTime needs { Apple } fails { Problem } {
+    let d = if backward { 2304u64 } else { bank.d }
+    let rows = if backward { bank.d } else { 2304u64 }
+    let rng = Generator { state: 57 }
+    let banks = route(rng.init(tokens*128,0.5),[],128,8,8.0,true)
+    let count: u64 = 0
+    let longest: u64 = 0
+    for v in banks {
+        if !v.tokens.is_empty() { count += 1 }
+        longest = std.num.max(longest,v.tokens.len())
+    }
+    let x = rng.init(tokens*8*d,0.2)
+    let pair = TimingPair {}
+    for round in 0..repeats+1 {
+        for phase in 0..2u64 {
+            let compact = (round+phase)%2 == 1
+            let b = begin_metal(m)?
+            defer b.close()
+            let r = route_table(mut b,banks,tokens,8)?
+            let input = b.upload(x)?
+            let result = b.scratch(4*tokens*8*rows)?
+            encode_bank(mut b,r,w,bank,input,result,backward,compact)?
+            b.finish()?
+            record_time(mut pair,b,result,round == 0,compact)?
+        }
+    }
+    let first = profile_time(mut pair.baseline)
+    let next = profile_time(mut pair.candidate)
+    BankTime { tokens,depth: d,rows,direction: if backward { "backward" } else { "forward" },
+               active_experts: count,longest,regular_ms: first,compact_ms: next,speedup: first/next,max_error: pair.error }
+}
+
+priv fn profile_neutrino(a: Args, w: Weights, model: str, layer: u64, proj: str, repeats: u64)
+    -> u8 needs { std.sys.Stdio, Apple } fails { Problem } {
+    if proj != "gate" && proj != "up" && proj != "down" { fail bad("Use gate or down for Neutrino-2") }
+    let bank = expert_bank(w,layer,proj == "down")?
+    let m = open_metal()?
+    defer close_metal(m)
+    let report = BankProfile { model: model.clone(),layer,projection: if bank.down { "down" } else { "gate_up" },repeats }
+    for text in std.text.split(a.opt("lengths","32,64,123,134,256"),",") {
+        let n = std.num.parse_u64(text.trim()) ?? fail bad("Use --lengths 32,64,123,134,256")
+        if n == 0 || n > ARENA_BYTES/(8*2304*4) { fail bad("Profile exceeds a scratch slab") }
+        for backward in [false,true] {
+            let t = profile_bank(m,w,bank,n,backward,repeats)?
+            if !a.has("json") {
+                say("$n tokens   ${t.direction}   32×32 ${fixed(t.regular_ms,3)} ms   16×32 ${fixed(t.compact_ms,3)} ms   ${fixed(t.speedup,2)}×   exact")?
+            }
+            report.samples.push(move t)
+        }
+    }
+    if a.has("json") { json_out(report)? }
+    0
+}

@@ -1,0 +1,269 @@
+namespace grad
+
+priv fn metal_add(mut batch: MetalBatch, base: Binding, delta: Binding, scale: f32, destination: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    if base.bytes != delta.bytes { fail bad("Invalid Metal residual") }
+    dispatch_fields(mut batch,batch.m.combine,[base,delta],[scale.to_bits()],base.bytes/4,1,1,3,false,destination)?
+}
+
+priv fn encode_delta(mut batch: MetalBatch, a: Adapter, x: Binding, index: u64 = 0) -> Binding needs { Apple } fails { Problem } {
+    let z = x
+    let r = a.input
+    if a.rank != 0 {
+        let down = batch.factor(2*index,a.a)?
+        z = batch.dense(x,down,a.input)?
+        r = a.rank
+    }
+    let up = batch.factor(2*index+1,a.b)?
+    let out = batch.dense(z,up,r)?
+    if a.rank != 0 { batch.retire(z) }
+    out
+}
+
+priv fn metal_correct(device: Metal, a: Adapter, x: [f32], mut y: Vec<f32>) needs { Apple } fails { Problem } {
+    let batch = begin_metal(device)?
+    defer batch.close()
+    let activation = batch.upload(x)?
+    let base = batch.upload(y)?
+    let delta = encode_delta(mut batch,a,activation)?
+    let result = metal_add(mut batch,base,delta,a.gain())?
+    batch.finish()?
+    batch.download(result,mut y.slice_mut(0,y.len()))?
+}
+
+priv fn encode_matrix(mut batch: MetalBatch, w: Weights, m: Matrix, x: Binding, first: u64,
+                      rows: u64, backward: bool, dest: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    if first > m.rows || rows > m.rows-first || rows == 0 { fail bad("Invalid Metal weight slice") }
+    let factor = outer_factor(w,m,first)
+    if m.expert_rows > 0 {
+        if rows > m.expert_rows-first%m.expert_rows { fail bad("Metal projection crosses an expert scale boundary") }
+    }
+    let depth = if backward { rows } else { m.cols }
+    let width = if backward { m.cols } else { rows }
+    let dims: [u32;6] = [depth.to_u32(),width.to_u32(),m.kind.to_u32(),m.group.to_u32(),m.scale_kind.to_u32(),factor.to_bits()]
+    batch.project(w,x,row_span(m.data,first,rows,m.rows),dims,row_span(m.scales,first,rows,m.rows),
+                  row_span(m.biases,first,rows,m.rows),backward,dest)?
+}
+
+priv fn metal_rows(device: Metal, w: Weights, m: Matrix, x: [f32], first: u64, rows: u64, backward: bool,
+                   mut out: Vec<f32>) needs { Apple } fails { Problem } {
+    let batch = begin_metal(device)?
+    defer batch.close()
+    let a = batch.upload(x)?
+    let y = encode_matrix(mut batch,w,m,a,first,rows,backward)?
+    batch.finish()?
+    batch.download(y,mut out.slice_mut(0,out.len()))?
+}
+
+// Jump directly to a row in the same SplitMix64 sequence that an
+// unpartitioned activation would have consumed.
+@overflow(wrap)
+priv fn offset_seed(seed: u64, elements: u64) -> u64 {
+    seed+elements*0x9e3779b97f4a7c15
+}
+
+// Reserve room for the weight tiles, scales and alignment slack in the
+// four-slab arena. Keep each split aligned to the SIMD contraction tile.
+priv fn projection_rows(per_row: u64, limit: u64) -> u64 {
+    if limit > 0 { return limit }
+    std.num.max(32u64,(67108864/per_row)/32*32)
+}
+
+// The per-element random counter runs on the GPU in both passes.
+priv fn encode_dropout(mut batch: MetalBatch, l: Adapter, input: Binding, seed: u64, residual: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let gain: f32 = 1.0/(1.0-l.dropout)
+    let dims: [u32;5] = [(seed&0xffffffff).to_u32(),(seed>>32).to_u32(),l.dropout.to_bits(),gain.to_bits(),l.gain().to_bits()]
+    if residual is .Some(base) {
+        if base.bytes != input.bytes { fail bad("Invalid masked residual") }
+        return dispatch_fields(mut batch,batch.m.dropout_sum,[base,input],dims,input.bytes/4,1,1,3,false)?
+    }
+    dispatch_fields(mut batch,batch.m.dropout,[input],dims,input.bytes/4,1,1,2,false)?
+}
+
+priv fn encode_projection(mut batch: MetalBatch, w: Weights, key: str, a: Binding, d: u64, width: u64, first: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    let m = matrix(w,"$key.weight",d)?
+    let y = encode_matrix(mut batch,w,m,a,0,width,false)?
+    if !w.tuning.enabled { return y }
+    let i = w.tuning.index.get(key) ?? return y
+    let l = w.tuning.params[i]
+    if l.input != d || l.output != width { fail bad("Adapter shape mismatch for $key") }
+    let input = a
+    if w.tuning.training && l.dropout > 0.0 {
+        input = encode_dropout(mut batch,l,a,offset_seed(mask_seed(w.tuning,i,0),first*d))?
+    }
+    let delta = encode_delta(mut batch,l,input,i)?
+    let sum = metal_add(mut batch,y,delta,l.gain())?
+    batch.retire(y)
+    batch.retire(delta)
+    if w.tuning.training && l.dropout > 0.0 { batch.retire(input) }
+    sum
+}
+
+priv fn read_result(batch: MetalBatch, view: Binding) -> Vec<f32> needs { Apple } fails { Problem } {
+    let y = zeros(view.bytes/4)
+    batch.download(view,mut y.slice_mut(0,y.len()))?
+    move y
+}
+
+// Sibling projections share one upload, one command buffer and one wait.
+// Keep LoRA's low-rank activation and the unfused result on the device.
+priv fn metal_siblings(device: Metal, w: Weights, names: [str], x: [f32], d: u64,
+                        widths: [u64]) -> Vec<Vec<f32>> needs { Apple } fails { Problem } {
+    if d == 0 || x.len%d != 0 || names.len != widths.len { fail bad("Invalid projection group") }
+    let n = x.len/d
+    let ys: Vec<Vec<f32>> = []
+    let per = d
+    for j in 0..names.len {
+        let tuned = w.tuning.enabled && w.tuning.index.contains(names[j])
+        per += widths[j]*(if tuned { 3u64 } else { 1u64 })
+        if tuned && w.tuning.training { per += 2*d }
+        ys.push(zeros(n*widths[j]))
+    }
+    let stride = projection_rows(per,0)
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n,at+stride)
+        let batch = begin_metal(device)?
+        defer batch.close()
+        let a = batch.upload(x[at*d..end*d])?
+        let outputs: Vec<Binding> = []
+        for j in 0..names.len {
+            outputs.push(encode_projection(mut batch,w,names[j],a,d,widths[j],at)?)
+        }
+        batch.finish()?
+        for j in 0..names.len {
+            batch.download(outputs[j],mut ys[j].slice_mut(at*widths[j],end*widths[j]))?
+        }
+        at = end
+    }
+    move ys
+}
+
+// The normal forward pass needs only the post-MLP residual. During
+// checkpoint replay the activation trace is downloaded after the chain.
+priv fn metal_mlp(m: Metal, w: Weights, p: str, x: [f32], d: u64, h: u64, mut t: DenseTrace, limit: u64 = 0)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let n = x.len/d
+    let result = zeros(x.len)
+    let tuned = w.tuning.enabled && (w.tuning.index.contains("$p.gate_proj") ||
+                w.tuning.index.contains("$p.up_proj") || w.tuning.index.contains("$p.down_proj"))
+    let stride = projection_rows(if tuned { 9*h+7*d } else { 3*h+2*d },limit)
+    if t.record {
+        t.gate = zeros(n*h)
+        t.up = zeros(n*h)
+        t.product = zeros(n*h)
+    }
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n,at+stride)
+        let batch = begin_metal(m)?
+        defer batch.close()
+        let a = batch.upload(x[at*d..end*d])?
+        let gate = encode_projection(mut batch,w,"$p.gate_proj",a,d,h,at)?
+        let up = encode_projection(mut batch,w,"$p.up_proj",a,d,h,at)?
+        let product = dispatch_fields(mut batch,m.swiglu,[gate,up],[],gate.bytes/4,1,1,2,false)?
+        let out = encode_projection(mut batch,w,"$p.down_proj",product,h,d,at)?
+        batch.finish()?
+        if t.record {
+            batch.download(gate,mut t.gate.slice_mut(at*h,end*h))?
+            batch.download(up,mut t.up.slice_mut(at*h,end*h))?
+            batch.download(product,mut t.product.slice_mut(at*h,end*h))?
+        }
+        batch.download(out,mut result.slice_mut(at*d,end*d))?
+        at = end
+    }
+    move result
+}
+
+priv fn outer_product(mut batch: MetalBatch, left: Binding, right: Binding, n: u64) -> Binding needs { Apple } fails { Problem } {
+    let dims: [u32;2] = [n.to_u32(),(right.bytes/4/n).to_u32()]
+    batch.encode(batch.m.outer,left,right,dims,right,right,true)?
+}
+
+priv struct Pullback { dx: Binding, da: Binding, db: Binding }
+
+// The outer products read their inputs in native layout and contract
+// over the batch. All three adjoints exclude gain until accumulation.
+priv fn encode_reverse(mut batch: MetalBatch, l: Adapter, input: Binding, g: Binding, index: u64 = 0,
+                       release_input: bool = false)
+    -> Pullback needs { Apple } fails { Problem } {
+    let n = input.bytes/4/l.input
+    if n == 0 || n*l.input*4 != input.bytes || g.bytes != n*l.output*4 { fail bad("Invalid Metal gradient batch") }
+    let b = batch.factor(2*index+1,l.b)?
+    let dz = batch.dense(g,b,l.output,true)?
+    if l.rank == 0 {
+        let db = outer_product(mut batch,g,input,n)?
+        if release_input { batch.retire(input) }
+        return Pullback { dx: dz, da: input, db }
+    }
+    let a = batch.factor(2*index,l.a)?
+    let z = batch.dense(input,a,l.input)?
+    let da = outer_product(mut batch,dz,input,n)?
+    let db = outer_product(mut batch,g,z,n)?
+    batch.retire(z)
+    // dX is the same shape as the dropped input. Computing it last
+    // lets the encoder recycle that scratch after the dA contraction.
+    if release_input { batch.retire(input) }
+    let dx = batch.dense(dz,a,l.rank,true)?
+    batch.retire(dz)
+    Pullback { dx, da, db }
+}
+
+priv fn accumulate_factors(batch: MetalBatch, l: Adapter, mut o: Optimizer, adj: Pullback) needs { Apple } fails { Problem } {
+    let stats = load_stats(batch.m)
+    stats[12] += 4*(l.a.len()+l.b.len())
+    save_stats(batch.m,stats)
+    let tmp = zeros(std.num.max(l.b.len(),l.a.len()))
+    batch.download(adj.db,mut tmp.slice_mut(0,l.b.len()))?
+    axpy(mut o.b.grad.slice_mut(0,l.b.len()),tmp.view_of()[0..l.b.len()],l.gain())
+    if l.rank > 0 {
+        batch.download(adj.da,mut tmp.slice_mut(0,l.a.len()))?
+        axpy(mut o.a.grad.slice_mut(0,l.a.len()),tmp.view_of()[0..l.a.len()],l.gain())
+    }
+}
+
+priv fn metal_reverse(device: Metal, l: Adapter, mut o: Optimizer, x: [f32], dy: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let batch = begin_metal(device)?
+    defer batch.close()
+    let input = batch.upload(x)?
+    let g = batch.upload(dy)?
+    let adj = encode_reverse(mut batch,l,input,g)?
+    batch.finish()?
+    accumulate_factors(batch,l,mut o,adj)?
+    read_result(batch,adj.dx)?
+}
+
+// Combine dX from the frozen projection and from LoRA before reading
+// the result. The upstream gradient enters the command buffer once.
+priv fn metal_projection_grad(device: Metal, w: Weights, m: Matrix, idx: u64, out: u64,
+                               x: [f32], dy: [f32], mut u: Updates, limit: u64 = 0) -> Vec<f32> needs { Apple } fails { Problem } {
+    let l = w.tuning.params[idx]
+    if l.input != m.cols || l.output != out || x.len%m.cols != 0 || dy.len != x.len/m.cols*out { fail bad("Adapter pullback shape mismatch") }
+    let d = l.input
+    let n = x.len/d
+    let drop = w.tuning.training && l.dropout > 0.0
+    let stride = projection_rows((if drop { 7u64 } else { 4u64 })*d+out+2*l.rank,limit)
+    let result = zeros(x.len)
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n,at+stride)
+        let b = begin_metal(device)?
+        defer b.close()
+        let g = b.upload(dy[at*out..end*out])?
+        let base = encode_matrix(mut b,w,m,g,0,out,true)?
+        let input = b.upload(x[at*d..end*d])?
+        let seed = offset_seed(mask_seed(w.tuning,idx,0),at*d)
+        if drop { input = encode_dropout(mut b,l,input,seed)? }
+        let adj = encode_reverse(mut b,l,input,g)?
+        let correction = if drop { encode_dropout(mut b,l,adj.dx,seed)? } else { adj.dx }
+        let dx = metal_add(mut b,base,correction,l.gain())?
+        b.finish()?
+        accumulate_factors(b,l,mut u.states[idx],adj)?
+        b.download(dx,mut result.slice_mut(at*d,end*d))?
+        at = end
+    }
+    move result
+}

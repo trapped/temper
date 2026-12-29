@@ -1,0 +1,143 @@
+namespace grad
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$line\n") ?? fail bad("Cannot write to stdout")
+}
+
+pub fn clean(value: str) -> str { terminal.sanitize(value) }
+
+pub fn json_out<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Problem } {
+    say("{\"ok\":true,\"data\":${std.json.encode(value)}}")?
+}
+
+pub fn json_event<T: std.Json>(kind: str, data: T) needs { std.sys.Stdio } fails { Problem } {
+    say("{\"type\":\"$kind\",\"data\":${std.json.encode(data)}}")?
+}
+
+pub fn fixed(val: f32, places: u64) -> str { std.text.fmt_f32_fixed(val,places) }
+
+pub fn digits(n: u64) -> str {
+    let v = "$n"
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0 && (v.len()-i)%3 == 0 { out.push(",") }
+        out.push(v[i..i+1])
+    }
+    move out
+}
+
+pub fn quantity(n: f32) -> str {
+    if n >= 1000000000.0 { return "${fixed(n/1000000000.0,1)}B" }
+    if n >= 1000000.0 { return "${fixed(n/1000000.0,1)}M" }
+    if n >= 1000.0 { return "${fixed(n/1000.0,1)}k" }
+    if n < 1.0 && n > 0.0 { return fixed(n,2) }
+    fixed(n,0)
+}
+
+pub fn duration(ms: u64) -> str {
+    let secs = ms/1000
+    if secs >= 3600 { return "${secs/3600}h${secs%3600/60}m" }
+    if secs > 59 { return "${secs/60}m${secs%60}s" }
+    "${secs}s"
+}
+
+pub fn mode(c: Config) -> str {
+    if c.rank == 0 { "dense decoder" } else { "LoRA r${c.rank}  ·  ${c.num_layers} layers  ·  scale ${c.alpha/c.rank.to_f32()}" }
+}
+
+pub fn print_plan(p: Plan) needs { std.sys.Stdio } fails { Problem } {
+    let c = p.config
+    say("${c.name}   ${c.recipe}   ${mode(c)}   ${p.device}")?
+    say("Model       ${p.model.repo}   ${if p.weights_available { "available" } else { "weights required" }}")?
+    say("Dataset     ${clean(c.dataset)}   ${digits(p.records)} train   ${digits(p.eval_records)} eval")?
+    say("Schedule    ${digits(p.steps)} steps   ${c.epochs} epochs   batch ${c.batch_size}   ${c.schedule}")?
+    if c.accumulation > 1 {
+        if p.microbatches == 0 {
+            say("Updates     ${(p.steps+c.accumulation-1)/c.accumulation} AdamW steps   legacy microbatch clock")?
+        } else {
+            say("Updates     ${p.steps} AdamW steps   ${p.microbatches} microbatches   accumulation ${c.accumulation}")?
+        }
+    }
+    if !p.initial_path.is_empty() { say("Start from  ${clean(p.initial_path)}")? }
+    if !p.adapter_from.is_empty() { say("Start from  ${p.adapter_from}")? }
+    if !p.export_path.is_empty() { say("MLX export  ${clean(p.export_path)}")? }
+    say("Optimizer   AdamW   lr ${c.learning_rate}   clip ${c.clip}   decay ${c.decay}")?
+    if p.trainable > 0 { say("Trainable   ${digits(p.trainable)} parameters in the top ${c.num_layers} decoder layers")? }
+    if reinforcement(c.recipe) {
+        say("Policy      ${c.policy.group_size} generations per prompt   ${c.policy.updates} updates   clip ${c.policy.epsilon}   KL ${c.policy.kl}   reference ${c.policy.kl_ref}")?
+    }
+    if p.preflight is .Some(checks) {
+        print_token_stats("Train",checks.train)?
+        if checks.validation.records > 0 { print_token_stats("Validation",checks.validation)? }
+    }
+    say("Input hash  ${p.sha256}")?
+}
+
+pub fn run_line(r: Run) -> str {
+    let loss = if r.step == 0 { "" } else if reinforcement(r.config.recipe) { "  reward ${fixed(r.reward,4)}" } else { "  loss ${fixed(r.loss,4)}" }
+    "${r.id}  ${r.config.name}  ${r.status}  ${r.step}/${r.steps}$loss  ${r.device}"
+}
+
+pub fn result_line(r: Run) needs { std.sys.Stdio } fails { Problem } {
+    say(run_line(r))?
+    if !r.artifact.is_empty() {
+        say("Adapter  ${r.artifact}  ·  ${mode(r.config)}  ·  ${digits(r.tokens)} tokens in ${duration(r.elapsed_ms)}")?
+        say("grad runs view ${r.id}")?
+        say("grad artifacts download ${r.id} --output ./${r.config.name}")?
+    } else if !finished(r) { say("grad runs watch ${r.id}")? }
+    if !r.error.is_empty() { say(clean(r.error))? }
+}
+
+pub fn wait_plain(e: Endpoint, id: str, a: Args) -> Run needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } fails { Problem } {
+    let limit = a.uint("timeout")?
+    let start = std.sys.Clock.now()
+    let progress = a.has("progress-jsonl")
+    let quiet = a.has("json")
+    let events: u64 = 0
+    let metrics: u64 = 0
+    let first = true
+    loop {
+        let s = snapshot(e,id)?
+        if first {
+            if progress { json_event("snapshot",s.run)? }
+            else if !quiet { say("${s.run.config.name}   ${s.run.id}   ${s.run.device}   ${mode(s.run.config)}")? }
+            first = false
+        }
+        while events < s.events.len() {
+            let item = s.events[events]
+            if progress { json_event("event",item)? }
+            else if !quiet && item.message != "Completed" { say("  ${clean(item.message)}")? }
+            events += 1
+        }
+        while metrics < s.metrics.len() {
+            let m = s.metrics[metrics]
+            if progress { json_event("metric",m)? }
+            else if !quiet && (m.step%s.run.config.report_every == 0 || m.step == s.run.steps || m.eval_loss >= 0.0) {
+                let eval = if m.eval_loss >= 0.0 { "   eval ${fixed(m.eval_loss,4)}" } else { "" }
+                if m.generations > 0 {
+                    let score = if m.eval_loss >= 0.0 { "   eval ${fixed(m.eval_reward,4)}" } else { "" }
+                    say("  step ${m.step}/${s.run.steps}   reward ${fixed(m.reward,4)} ± ${fixed(m.reward_std,4)}$score   KL ${fixed(m.kl,4)}   clip ${fixed(m.clip_fraction,3)}   ${quantity(m.tok_s)} tok/s")?
+                } else { say("  step ${m.step}/${s.run.steps}   loss ${fixed(m.loss,4)}$eval   lr ${m.lr}   ${quantity(m.tok_s)} tok/s")? }
+            }
+            metrics += 1
+        }
+        if finished(s.run) { return s.run.clone() }
+        if limit > 0 && (std.sys.Clock.now()-start)/1000000000 >= limit { fail bad("Watch timed out. Resume with grad runs watch $id") }
+        std.sys.Clock.sleep(std.time.millis(if e.remote.is_empty() { 120 } else { 350 }))
+    }
+}
+
+pub fn report(r: Run, a: Args) -> u8 needs { std.sys.Stdio } fails { Problem } {
+    let error = r.status == "failed"
+    if a.has("json") && error { say("{\"ok\":false,\"error\":${std.json.encode(bad(r.error.clone()))},\"data\":${std.json.encode(r)}}")? }
+    else if a.has("json") { json_out(r)? }
+    else if a.has("progress-jsonl") { json_event(if error { "error" } else { "result" },r)? }
+    else { result_line(r)? }
+    if error { 1 } else { 0 }
+}
+
+pub fn follow(e: Endpoint, run: Run, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+    if a.has("detach") { return report(run,a)? }
+    let final_run = if interactive(a) { monitor(e,run.id,a,false)? } else { wait_plain(e,run.id,a)? }
+    report(final_run,a)?
+}

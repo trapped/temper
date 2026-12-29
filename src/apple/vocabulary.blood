@@ -1,0 +1,163 @@
+namespace grad
+
+// Logits and their adjoints stay on Metal. To report accurate likelihoods
+// without a full vocabulary transfer, read just four floats per 256 logits
+// and combine the local maxima and positive tail masses in double precision.
+priv const VOCAB_TILE: u64 = 256
+priv const VOCAB_BATCH: u64 = 128
+
+// Fit each of the logits and dLogits in one scratch slab. Large dense
+// Q4 heads can use the wide kernels once 64 labels share a dispatch.
+// Keep the original last scalar batch (1–7 rows) on its reduction path.
+priv fn vocab_count(head: Option<VocabHead>, s: Shape, remaining: u64) -> u64 {
+    let count = std.num.min(32u64,remaining)
+    if remaining <= 32 || s.vocab > ARENA_BYTES/(4*VOCAB_BATCH) { return count }
+    let .Some(.Dense(a)) = head else { return count }
+    if a.kind != 4 { return count }
+    let n = std.num.min(VOCAB_BATCH,remaining)
+    if n%32 < 8 { n-n%32 } else { n }
+}
+
+priv struct Vocabulary {
+    raw: Binding, tiles: Binding, dims: Vec<u32>, count: u64, cols: u64,
+}
+
+priv fn encode_vocabulary(mut batch: MetalBatch, raw: Binding, s: Shape, labels: [u64], temperature: f32)
+    -> Vocabulary needs { Apple } fails { Problem } {
+    let count = labels.len
+    if count == 0 || count > VOCAB_BATCH || s.vocab == 0 || s.vocab > 0xffffff || raw.bytes != 4*count*s.vocab ||
+        temperature <= 0.0 || s.logit_scale <= 0.0 { fail bad("Invalid Metal vocabulary dimensions") }
+    let columns = (s.vocab+VOCAB_TILE-1)/VOCAB_TILE
+    let dims: Vec<u32> = [s.vocab.to_u32(),VOCAB_TILE.to_u32(),s.logit_scale.to_bits(),s.softcap.to_bits(),temperature.to_bits()]
+    for label in labels {
+        if label >= s.vocab { fail bad("Training token outside vocabulary") }
+        dims.push(label.to_u32())
+    }
+    let tiles = dispatch_fields(mut batch,batch.m.vocab_tiles,[raw],dims,columns,count,4,2)?
+    Vocabulary { raw,tiles,dims: move dims,count,cols: columns }
+}
+
+priv fn encode_vocab_gradient(mut batch: MetalBatch, v: Vocabulary, gains: [f32]) -> Binding needs { Apple } fails { Problem } {
+    if gains.len != v.count { fail bad("Expected one coefficient per prediction") }
+    let rows = dispatch_fields(mut batch,batch.m.vocab_rows,[v.tiles],v.dims,1,v.count,4,2)?
+    let gain = batch.upload(gains)?
+    dispatch_fields(mut batch,batch.m.vocab_dx,[v.raw,rows,gain],v.dims,v.raw.bytes/4,1,1,4,false)?
+}
+
+priv fn vocab_logit(s: Shape, x: f32, temperature: f32) -> f32 {
+    let y = x*s.logit_scale
+    if s.softcap > 0.0 { y = s.softcap*(y/s.softcap).tanh() }
+    y/temperature
+}
+
+priv fn tile_likelihood(s: Shape, v: [f32], temperature: f32) -> (f64,u64) fails { Problem } {
+    let cols = v.len/4
+    let best = argmax(v[0..cols])
+    let winner = v[cols+best]
+    let target = vocab_logit(s,v[2*cols],temperature)
+    let peak = vocab_logit(s,v[best],temperature)
+    let tail = v[3*cols+best].to_f64()
+    for i in 0..cols {
+        if i != best {
+            let hi = vocab_logit(s,v[i],temperature)
+            tail += (v[3*cols+i].to_f64()+1.0)*(hi-peak).to_f64().exp()
+        }
+    }
+    let nll = peak.to_f64()-target.to_f64()+tail.log1p()
+    if !nll.is_finite() || nll < 0.0 || !winner.is_finite() || winner < 0.0 || winner >= s.vocab.to_f32() {
+        fail bad("Invalid Metal log likelihood")
+    }
+    (nll,winner.to_u64())
+}
+
+priv fn read_vocabulary(batch: MetalBatch, v: Vocabulary, s: Shape, temperature: f32,
+                        criterion: Option<PolicyLoss>, factor: f32, mut gains: Vec<f32>, mut score: Score)
+    needs { Apple } fails { Problem } {
+    let stats = zeros(v.tiles.bytes/4)
+    batch.download(v.tiles,mut stats.slice_mut(0,stats.len()))?
+    let len = 4*v.cols
+    for i in 0..v.count {
+        let (loss,id) = tile_likelihood(s,stats.view_of()[i*len..(i+1)*len],temperature)?
+        if id == v.dims[5+i].to_u64() { score.correct += 1 }
+        if criterion is .Some(c) {
+            let term = policy_term(c,score.logprobs.len(),-loss.to_f32())?
+            gains[i] = factor/score.tokens.to_f32()*term.coefficient*s.logit_scale/temperature
+            score.terms.push(move term)
+        }
+        score.total_nll += loss
+        score.logprobs.push(-loss.to_f32())
+    }
+}
+
+@derive(Copy)
+priv enum VocabHead { Dense(Matrix), Packed }
+
+priv fn project_vocab(mut b: MetalBatch, w: Weights, s: Shape, head: VocabHead, x: Binding, backward: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    match head {
+        .Dense(matrix) => encode_matrix(mut b,w,matrix,x,0,s.vocab,backward)?
+        .Packed => encode_fermion_head(mut b,w,x,backward)?
+    }
+}
+
+priv fn vocab_matrix(w: Weights, s: Shape) -> Option<VocabHead> fails { Problem } {
+    if !(w.backend is .Metal(_)) || s.vocab > 0xffffff || s.logit_scale <= 0.0 { return .None }
+    if !w.pack.is_empty() {
+        if s.vocab != 200058 || s.hidden != 2304 { fail bad("Invalid FV51 vocabulary shape") }
+        return .Some(.Packed)
+    }
+    let name = if w.has("unembed.weight") { "unembed" } else if s.tied { "embed_tokens" } else { "lm_head" }
+    if w.tuning.enabled && w.tuning.index.contains(name) { return .None }
+    let head = matrix(w,"$name.weight",s.hidden)?
+    if head.rows < s.vocab || !metal_extent(head,0,s.vocab) { return .None }
+    .Some(.Dense(head))
+}
+
+// For SFT, DPO and evaluation all coefficients are known before dispatch.
+// GRPO uses a second submission because the current per-token likelihood
+// sets each importance ratio. Preserve the first batch's bindings and start
+// the second cursor above them until the adjoint has consumed the logits.
+priv fn vocab_objective(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32], labels: [u64],
+                        weights: [f32], at: u64, factor: f32, temperature: f32,
+                        criterion: Option<PolicyLoss>, mut score: Score) -> Vec<f32> needs { Apple } fails { Problem } {
+    let batch = begin_metal(m)?
+    defer batch.close()
+    batch.replay = true
+    let input = batch.upload(x)?
+    let raw = project_vocab(mut batch,w,s,head,input,false)?
+    let v = encode_vocabulary(mut batch,raw,s,labels,temperature)?
+    let gains = zeros(labels.len)
+    let out: Option<Binding> = .None
+    if factor != 0.0 && criterion is .None {
+        let active = false
+        for i in 0..labels.len {
+            let scale = if weights.len == 0 { factor } else { factor*weights[at+i] }
+            if scale != 0.0 { active = true }
+            gains[i] = scale*s.logit_scale/temperature
+        }
+        if active {
+            let dy = encode_vocab_gradient(mut batch,v,gains)?
+            out = .Some(project_vocab(mut batch,w,s,head,dy,true)?)
+        }
+    }
+    batch.finish()?
+    read_vocabulary(batch,v,s,temperature,criterion,factor,mut gains,mut score)?
+    if out is .Some(dx) {
+        let values = zeros(x.len)
+        batch.download(dx,mut values.slice_mut(0,x.len))?
+        return move values
+    }
+    if factor == 0.0 || criterion is .None { return [] }
+    let active = false
+    for gain in gains { if gain != 0.0 { active = true; break } }
+    if !active { return [] }
+    let next = begin_metal(m)?
+    defer next.close()
+    next.cursor = batch.cursor
+    let dy = encode_vocab_gradient(mut next,v,gains)?
+    let dx = project_vocab(mut next,w,s,head,dy,true)?
+    next.finish()?
+    let values = zeros(x.len)
+    next.download(dx,mut values.slice_mut(0,x.len))?
+    move values
+}

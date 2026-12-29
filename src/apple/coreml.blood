@@ -1,0 +1,128 @@
+namespace grad
+
+// A two-input matmul, emitted directly as a Core ML NeuralNetwork spec.
+// Static tiles keep the graph reusable as weights and activations change.
+// Field numbers follow Core ML Model.proto, FeatureTypes.proto and
+// NeuralNetwork.proto (spec version 5, exact array mapping).
+priv fn feature_description(name: str, rows: u64, cols: u64) -> Vec<u8> {
+    let shape = proto.Writer.new()
+    shape.packed_uint64(1,[1,1,rows,cols])
+    shape.enum_i32(2,65568)
+    let kind = proto.Writer.new()
+    kind.message(5,shape.view_of())
+    let desc = proto.Writer.new()
+    desc.string(1,name)
+    desc.message(3,kind.view_of())
+    desc.finish()
+}
+
+pub fn coreml_graph(n: u64, d: u64, rows: u64) -> Vec<u8> {
+    let desc = proto.Writer.new()
+    desc.message(1,feature_description("x",n,d))
+    desc.message(1,feature_description("w",rows,d))
+    desc.message(10,feature_description("y",n,rows))
+    let mm = proto.Writer.new()
+    mm.bool(2,true)
+    let op = proto.Writer.new()
+    op.string(1,"grad_projection")
+    op.string(2,"x")
+    op.string(2,"w")
+    op.string(3,"y")
+    op.message(1045,mm.view_of())
+    let net = proto.Writer.new()
+    net.message(1,op.view_of())
+    net.enum_i32(5,1)
+    let model = proto.Writer.new()
+    model.int32(1,5)
+    model.message(2,desc.view_of())
+    model.message(500,net.view_of())
+    model.finish()
+}
+
+// Core ML has no ANE-only setting. Ask its planner about the product layer
+// before accepting the model as an ANE backend.
+priv fn uses_ane(url: Obj, config: Obj) -> bool needs { Apple, objc.BlockRuntime } {
+    let sem = Apple.semaphore(0)
+    defer Apple.release_sem(sem)
+    let answer = Apple.new_object(Apple.arrays())
+    defer Apple.drop_obj(answer)
+    let reply = Apple.plan_reply() { plan, _error =>
+        if plan is .Some(p) { Apple.append(answer,p) }
+        let _ = Apple.signal(sem)
+    }
+    defer objc.once_block_release(move reply)
+    Apple.inspect(Apple.plans(),url,config,reply)
+    let _ = Apple.wait(sem,std.u64.MAX)
+    if Apple.count(answer) == 0 { return false }
+    let plan = Apple.item(answer,0)
+    let network = Apple.network(Apple.structure(plan)) ?? return false
+    let layers = Apple.layers(network)
+    if Apple.count(layers) == 0 { return false }
+    let usage = Apple.device_usage(plan,Apple.item(layers,0)) ?? return false
+    Apple.is_class(Apple.preferred(usage),Apple.neural_engines())
+}
+
+@derive(Copy)
+pub struct Ane { model: Obj, n: u64, d: u64, rows: u64, ane: bool }
+
+pub fn open_ane(file: str, n: u64, d: u64, rows: u64) -> Ane needs { Apple, objc.BlockRuntime, std.sys.Fs } fails { Problem } {
+    atom(file,coreml_graph(n,d,rows))?
+    defer { std.sys.Fs.remove(file) ?? () }
+    let pool = Apple.push_pool()
+    defer Apple.pop_pool(pool)
+    let url = Apple.url(Apple.urls(),ns_string(file)?)
+    let compiled = Apple.compile(Apple.models(),url,0) ?? fail bad("Cannot compile Core ML projection")
+    defer { let _ = Apple.remove_url(Apple.manager(Apple.file_managers()),compiled,0) }
+    let config = Apple.new_object(Apple.configurations())
+    defer Apple.drop_obj(config)
+    Apple.units(config,3)
+    let preferred = uses_ane(compiled,config)
+    let model = Apple.load_model(Apple.models(),compiled,config,0) ?? fail bad("Core ML cannot load the projection")
+    Ane { model: Apple.retain(model), n, d, rows, ane: preferred }
+}
+
+priv fn multi_array(data: [f32], rows: u64, cols: u64) -> Obj needs { Apple } fails { Problem } {
+    let shape = Apple.new_object(Apple.arrays())
+    defer Apple.drop_obj(shape)
+    for dim in [1u64,1u64,rows,cols] { Apple.append(shape,Apple.number(Apple.numbers(),dim)) }
+    let a = Apple.new_tensor(Apple.alloc(Apple.tensors()),shape,65568,0) ?? fail bad("Cannot allocate Core ML inputs")
+    let _ = Apple.fill(Apple.ptr(a),data,data.len*4)
+    a
+}
+
+pub fn ane_tile(a: Ane, x: [f32], weights: [f32], mut y: [f32]) needs { Apple } fails { Problem } {
+    if x.len != a.n*a.d || weights.len != a.rows*a.d || y.len != a.n*a.rows { fail bad("Core ML tile shape mismatch") }
+    let pool = Apple.push_pool()
+    defer Apple.pop_pool(pool)
+    let t = multi_array(x,a.n,a.d)?
+    defer Apple.drop_obj(t)
+    let w = multi_array(weights,a.rows,a.d)?
+    defer Apple.drop_obj(w)
+    let inputs = Apple.new_object(Apple.dictionaries())
+    defer Apple.drop_obj(inputs)
+    Apple.assign(inputs,t,ns_string("x")?)
+    Apple.assign(inputs,w,ns_string("w")?)
+    let provider = Apple.provider(Apple.alloc(Apple.providers()),inputs,0) ?? fail bad("Core ML rejected inputs")
+    defer Apple.drop_obj(provider)
+    let prediction = Apple.predict(a.model,provider,0) ?? fail bad("Core ML projection failed")
+    let value = Apple.feature(prediction,ns_string("y")?) ?? fail bad("Core ML output missing")
+    let out = Apple.tensor_value(value) ?? fail bad("Expected Core ML multi-array")
+    if Apple.count(out) != y.len { fail bad("Wrong Core ML output shape") }
+    copy_floats(Apple.ptr(out),mut y)?
+}
+
+test "Core ML reports placement and evaluates a dynamic product" {
+    if !std.os.macos() { return }
+    provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("grad-device")?
+        defer temp.close() ?? ()
+        let a = open_ane("${temp.path()}/tile.mlmodel",16,512,512)?
+        defer Apple.drop_obj(a.model)
+        let x: Vec<f32> = Vec.filled(16*512,0.5)
+        let w: Vec<f32> = Vec.filled(512*512,0.125)
+        let y = zeros(16*512)
+        ane_tile(a,x,w,mut y.slice_mut(0,16*512))?
+        assert y[0] == 32.0 && y[8191] == 32.0
+        assert a.ane
+    }
+}

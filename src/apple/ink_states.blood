@@ -1,0 +1,137 @@
+namespace grad
+
+@derive(Copy)
+priv struct InkPrior { complete: Binding, partial: Binding, queries: Binding }
+
+priv fn encode_mix(mut b: MetalBatch, blocks: [Binding], partial: Binding, query: Binding, d: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    if blocks.len == 0 || blocks.len > 4 || d == 0 || partial.bytes%(d*4) != 0 || query.bytes != 4*d {
+        fail bad("Invalid attention residual shape")
+    }
+    let states = [partial,partial,partial,partial]
+    for i in 0..blocks.len {
+        if blocks[i].bytes != partial.bytes { fail bad("Attention residual length mismatch") }
+        states[i] = blocks[i]
+    }
+    let n = partial.bytes/(4*d)
+    let scale: f32 = 1.0/d.to_f32().sqrt()
+    let dims: [u32;3] = [d.to_u32(),blocks.len.to_u32(),scale.to_bits()]
+    let scores = dispatch_fields(mut b,b.m.ink_scores,[states[0],states[1],states[2],states[3],partial,query],
+                                 dims,blocks.len+1,n,1,2)?
+    let y = dispatch_fields(mut b,b.m.ink_mix,[states[0],states[1],states[2],states[3],partial,scores],dims,n*d,1,1,7,false)?
+    b.retire(scores)
+    y
+}
+
+@derive(Copy)
+priv struct ControlPass { query: Binding, msg: Binding, f: Binding, g: Binding, y: Binding }
+
+priv fn controller_pass(mut b: MetalBatch, w: Weights, layer: u64, branch: str, x: Binding,
+                        prior: InkPrior, d: u64) -> ControlPass needs { Apple } fails { Problem } {
+    if layer < 6 || layer >= 18 || x.bytes != prior.partial.bytes { fail bad("Invalid recurrent message input") }
+    let offset: u64 = match branch { "q" => 0, "k" => 1, "v" => 2, _ => 3 }
+    let i = (layer-6)*4+offset
+    let query = route_views(prior.queries,i,i+1,d)?
+    let msg = encode_mix(mut b,[prior.complete],prior.partial,query,d)?
+    let n = x.bytes/(4*d)
+    let dims = [d.to_u32()]
+    let xs = dispatch_fields(mut b,b.m.squares,[x],dims,1,n,1,2)?
+    let ms = dispatch_fields(mut b,b.m.squares,[msg],dims,1,n,1,2)?
+    let joined = dispatch_fields(mut b,b.m.ink_join,[x,msg,xs,ms],dims,n*2*d,1,1,5,false)?
+    b.retire(xs)
+    b.retire(ms)
+    let (down,forget,gain) = controller_keys(w,layer,branch)
+    let mid = encode_matrix(mut b,w,matrix(w,down,2*d)?,joined,0,64,false)?
+    b.retire(joined)
+    let f = encode_matrix(mut b,w,matrix(w,forget,64)?,mid,0,d,false)?
+    let g = encode_matrix(mut b,w,matrix(w,gain,64)?,mid,0,d,false)?
+    b.retire(mid)
+    let y = dispatch_fields(mut b,b.m.ink_control,[x,msg,f,g],[],n*d,1,1,4,false)?
+    ControlPass { query,msg,f,g,y }
+}
+
+priv fn encode_controller(mut b: MetalBatch, w: Weights, layer: u64, branch: str, x: Binding,
+                          prior: InkPrior, d: u64) -> Binding needs { Apple } fails { Problem } {
+    let t = controller_pass(mut b,w,layer,branch,x,prior,d)?
+    b.retire(t.msg)
+    b.retire(t.f)
+    b.retire(t.g)
+    t.y
+}
+
+priv fn ink_branch_scale(mut b: MetalBatch, w: Weights, layer: u64, branch: str, d: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    let global = layer%6 == 5
+    let p = "layers.$layer"
+    let path = if branch == "mlp" {
+        ink_key(w,"$p.mlp_norm.weight","$p.post_attention_layernorm.weight","$p.post_attention_layernorm.weight")
+    } else {
+        let key = if global { "${branch}_input_norm" } else { "attn_norm" }
+        let alt = if global { "${branch}_input_layernorm" } else { "input_layernorm" }
+        ink_key(w,"$p.$key.weight","$p.$alt.weight","$p.$alt.weight")
+    }
+    metal_vector(mut b,w,path,d)?
+}
+
+priv fn ink_branch(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, branch: str, x: Binding,
+                   prior: Option<InkPrior>, destination: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let source = if prior is .Some(state) { encode_controller(mut b,w,layer,branch,x,state,d)? } else { x }
+    let scale = ink_branch_scale(mut b,w,layer,branch,d)?
+    let value = encode_ink_norm(mut b,source,d,s.eps,.Some(scale),0.0,false,destination)?
+    if prior is .Some(_) { b.retire(source) }
+    value
+}
+
+priv struct InkBlockPass { trace: InkMetalTrace, inputs: [Binding;3], shared: bool, y: Binding }
+
+priv fn retire_block(mut b: MetalBatch, t: InkBlockPass) {
+    retire_ink_trace(mut b,t.trace)
+    b.retire(t.inputs[0])
+    if !t.shared { b.retire(t.inputs[1]); b.retire(t.inputs[2]) }
+}
+
+// Each 6-layer block starts from an unmodified residual, which is also
+// appended to the completed block list. Only global attention has a
+// separate learned mixture for K and V. Message gates are always distinct.
+priv fn ink_block_attention(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding,
+                            blocks: [Binding], prior: Option<InkPrior>, block_save: Option<Binding>, y_save: Binding)
+    -> InkBlockPass needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let global = layer%6 == 5
+    let p = "layers.$layer"
+    let partial = encode_ink_norm(mut b,x,d,0.000001,.None,0.0,false,block_save)?
+    let query = if layer > 0 {
+        let name = ink_key(w,"attn_res.attn_queries.${layer-1}","$p.attention_input.query","$p.attention_input.query")
+        metal_vector(mut b,w,name,if global { 3*d } else { d })?
+    } else { x }
+    let common = if layer == 0 { x } else { encode_mix(mut b,blocks,partial,route_views(query,0,1,d)?,d)? }
+    let q = ink_branch(mut b,w,s,layer,"q",common,prior)?
+    let shared = !global && prior is .None
+    let k = q
+    let v = q
+    if !shared {
+        let mix_k = if global { encode_mix(mut b,blocks,partial,route_views(query,1,2,d)?,d)? } else { common }
+        k = ink_branch(mut b,w,s,layer,"k",mix_k,prior)?
+        if global { b.retire(mix_k) }
+        let mix_v = if global { encode_mix(mut b,blocks,partial,route_views(query,2,3,d)?,d)? } else { common }
+        v = ink_branch(mut b,w,s,layer,"v",mix_v,prior)?
+        if global { b.retire(mix_v) }
+    }
+    if layer > 0 { b.retire(common) }
+    if block_save is .None { b.retire(partial) }
+    let pass = encode_ink_attention(mut b,w,s,layer,q,k,v,shared)?
+    let out = pass.result
+    let name = ink_key(w,"$p.attn_sconv.weight","$p.attn_sconv.conv.weight","$p.post_attention_convolution.conv1d.weight")
+    let taps = metal_vector(mut b,w,name,4*d)?
+    let save: Option<Binding> = if layer%6 == 0 { .Some(y_save) } else { .None }
+    let y = encode_ink_conv(mut b,out,taps,d,.None,0,save)?
+    b.retire(out)
+    if layer%6 != 0 {
+        let result = metal_add(mut b,y,x,1.0,.Some(y_save))?
+        b.retire(y)
+        y = result
+    }
+    InkBlockPass { trace: move pass,inputs: [q,k,v],shared,y }
+}

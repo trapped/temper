@@ -1,0 +1,217 @@
+namespace grad
+
+// A decoder objective owns the session's checkpoint storage until it
+// returns. No other objective can run in that serial session meanwhile.
+// Slabs used by MetalBatch can be reset between submissions without
+// touching this storage, which grows to the largest eligible example.
+priv struct MuseTape {
+    device: Metal, buffer: Obj, plane: u64, planes: u64, angles: Binding,
+    factors: Vec<Binding> = [],
+}
+
+priv fn tape_buffer(m: Metal, bytes: u64) -> Option<Obj> needs { Apple } fails { Problem } {
+    let pool = Apple.push_pool()
+    defer Apple.pop_pool(pool)
+    let key = ns_string("decoder-training-checkpoints")?
+    if Apple.cached(m.mapped,key) is .Some(b) && Apple.buffer_length(b) >= bytes { return .Some(b) }
+    let b = Apple.buffer(m.device,bytes,0) ?? return .None
+    Apple.assign(m.mapped,b,key)
+    Apple.drop_obj(b)
+    .Some(b)
+}
+
+priv fn tape_plane(store: MuseTape, index: u64) -> Binding fails { Problem } {
+    if index >= store.planes { fail bad("Checkpoint exceeds reserved Metal memory") }
+    Binding { buffer: store.buffer, offset: index*store.plane, bytes: store.plane }
+}
+
+priv fn write_plane(view: Binding, src: [f32]) needs { Apple } fails { Problem } {
+    if view.bytes != 4*src.len { fail bad("Incorrect resident tensor size") }
+    let _ = Apple.fill(Apple.contents(view.buffer)+view.offset,src,view.bytes)
+}
+
+priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false) -> Option<MuseTape> needs { Apple } fails { Problem } {
+    let .Metal(m) = w.backend else { return .None }
+    let first = w.tuning.first
+    if !muse_eligible(s) || n == 0 || first >= s.layers ||
+       (w.tuning.params.is_empty() && (!prefill || record)) ||
+       (!w.tuning.params.is_empty() && w.tuning.params[0].rank == 0) || muse_tile(w,s,first,n,0) != n ||
+       (record && !muse_grad_fits(w,s,n)) { return .None }
+    if n > s.context { fail bad("Invalid Muse context length") }
+    let plane = n*s.hidden*4
+    let planes = if record { s.layers-first+2 } else { 2u64 }
+    let bytes = plane*planes+n*128*4
+    let staged = if w.tuning.resident.is_empty() { factor_size(w.tuning) } else { 0u64 }
+    bytes += staged
+    // Leave room for per-layer replay. Longer examples retain the bounded,
+    // host-checkpointed fallback when a device cannot hold the full tape.
+    if bytes > activation_budget(w)/2 { return .None }
+    let buf = tape_buffer(m,bytes)? ?? return .None
+    let angles = Binding { buffer: buf,offset: planes*plane,bytes: n*128*4 }
+    write_plane(angles,muse_angles(s,0,n))?
+    let store = MuseTape { device: m,buffer: buf,plane,planes,angles }
+    if staged > 0 { store.factors = stage_factors(w.tuning,buf,angles.offset+angles.bytes)? }
+    else if w.tuning.enabled { store.factors = w.tuning.resident.clone() }
+    let stats = load_stats(m)
+    stats[4] += bytes-planes*plane
+    stats[11] += staged
+    stats[10] = std.num.max(stats[10],Apple.buffer_length(buf))
+    save_stats(m,stats)
+    .Some(move store)
+}
+
+priv fn retire_pass(mut b: MetalBatch, t: MusePass) {
+    // All trace views have had their last reader. The output was written
+    // directly into the next checkpoint plane and is never scratch.
+    for view in [t.input,t.raw_q,t.raw_k,t.q,t.k,t.v,t.gate,t.context,t.gated,t.attention,t.mid,
+                 t.pre,t.left,t.right,t.product,t.mlp] { b.retire(view) }
+}
+
+// Only positions immediately preceding labels feed the frozen output
+// projection. Copy contiguous runs from the final plane after the same
+// submission. The layer checkpoints themselves retain every position.
+priv fn read_labels(b: MetalBatch, view: Binding, rows: [u64], d: u64) -> Vec<f32>
+    needs { Apple } fails { Problem } {
+    if rows.len == 0 { return read_result(b,view)? }
+    let n = view.bytes/(4*d)
+    if rows.len > n { fail bad("Too many decoder output positions") }
+    let values = zeros(rows.len*d)
+    let i: u64 = 0
+    while i < rows.len {
+        let start = rows[i]
+        if start >= n || (i > 0 && start <= rows[i-1]) { fail bad("Invalid decoder output positions") }
+        let end = i+1
+        while end < rows.len && rows[end] == start+(end-i) { end += 1 }
+        let part = float_slice(view,start*d,(end-i)*d)?
+        b.download(part,mut values.slice_mut(i*d,end*d))?
+        i = end
+    }
+    move values
+}
+
+priv fn expand_labels(mut b: MetalBatch, dx: [f32], rows: [u64], d: u64, dest: Binding)
+    needs { Apple } fails { Problem } {
+    let n = dest.bytes/(4*d)
+    if rows.len == 0 || rows.len >= n || dx.len != rows.len*d || dest.bytes != 4*n*d {
+        fail bad("Invalid sparse decoder adjoint")
+    }
+    let indices = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for t in 0..n {
+        if i < rows.len && rows[i] == t {
+            i += 1
+            indices.push_u32_le(i.to_u32())
+        } else { indices.push_u32_le(0) }
+    }
+    if i != rows.len { fail bad("Invalid labeled decoder positions") }
+    let src = b.upload(dx)?
+    let positions = b.raw(indices)?
+    let _ = dispatch_fields(mut b,b.m.label_dx,[src,positions],[d.to_u32()],n*d,1,1,3,false,.Some(dest))?
+}
+
+priv fn resident_chain(store: MuseTape, w: Weights, s: Shape, start: u64, end: u64,
+                       mut result: Vec<f32>, record: bool, prompt: Option<GroupKV> = .None,
+                       position: u64 = 0, rows: [u64] = []) needs { Apple } fails { Problem } {
+    let n = store.plane/(4*s.hidden)
+    let i = start
+    let frozen = end == w.tuning.first
+    let slot = if frozen { end%2 } else { 0u64 }
+    // Bound a single command's work on large models. Every next block
+    // reuses the same scratch outputs, with no CPU write to those outputs.
+    let width = s.hidden*(3*s.inter+3*s.heads*s.hd+2*s.kv*s.hd)
+    let limit = std.num.max(1u64,std.num.min(16u64,1800000000000/(width*n)))
+    while i < end {
+        let b = begin_metal(store.device)?
+        defer b.close()
+        if !frozen { b.factors = store.factors.clone() }
+        let first = i
+        while i < end && i-first < limit && b.extra.is_empty() {
+            let x = tape_plane(store,slot)?
+            slot = if frozen || !record { 1-slot } else { slot+1 }
+            let dest = tape_plane(store,slot)?
+            let history: Option<KVStep> = .None
+            if prompt is .Some(kv) {
+                let page = group_layer(kv,i,position)
+                page.prefill = true
+                history = .Some(page)
+            }
+            let t = encode_muse(mut b,w,s,i,x,store.angles,LayerState {},0,history,.Some(dest))?
+            retire_pass(mut b,t)
+            i += 1
+        }
+        b.finish()?
+        if i == end {
+            let view = tape_plane(store,slot)?
+            if prompt is .Some(kv) && end == s.layers {
+                if position+n < kv.start { return }
+                // Generation needs only the last token of the complete prompt.
+                view = float_slice(view,(n-1)*s.hidden,s.hidden)?
+            }
+            result = read_labels(b,view,rows,s.hidden)?
+        }
+    }
+}
+
+priv fn resident_forward(store: MuseTape, w: Weights, s: Shape, ids: [u64], mut prefix: Prefix,
+                         mut tape: Checkpoints, rows: [u64] = []) -> Vec<f32> needs { Apple } fails { Problem } {
+    let first = w.tuning.first
+    let missing = prefix.x.is_empty() && first > 0
+    if prefix.x.is_empty() { prefix.x = dense_embeddings(w,s,ids)? }
+    write_plane(tape_plane(store,if missing { first%2 } else { 0u64 })?,prefix.x)?
+    let stats = load_stats(store.device)
+    stats[4] += store.plane
+    save_stats(store.device,stats)
+    // Keep a single reusable copy below the entire trainable suffix.
+    if missing { resident_chain(store,w,s,0,first,mut prefix.x,false)? }
+    resident_chain(store,w,s,first,s.layers,mut tape.raw,tape.record,.None,0,rows)?
+    norm(w,"norm.weight",tape.raw,s.hidden,s.eps,0.0)?
+}
+
+// Replaying a layer includes both its forward and transposed products.
+// Limit each command by work and, for streamed weights, mapped file pages.
+priv fn reverse_limit(w: Weights, s: Shape, n: u64) -> u64 {
+    let width = s.hidden*(3*s.inter+3*s.heads*s.hd+2*s.kv*s.hd)
+    let layers = if w.backend is .Metal(m) && w.mapped_bytes > m.working_set { 4u64 } else { 16u64 }
+    std.num.max(1u64,std.num.min(layers,900000000000/(width*n)))
+}
+
+priv fn resident_reverse(store: MuseTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32],
+                         mut u: Updates, rows: [u64] = []) needs { Apple } fails { Problem } {
+    let i = s.layers
+    let top = tape_plane(store,store.planes-1)?
+    if tape.raw.len() != dy.len { fail bad("Decoder output adjoint shape mismatch") }
+    let gradient = norm_adjoint(w,"norm.weight",tape.raw,dy,s.hidden,s.eps,0.0)?
+    let sparse = rows.len > 0 && rows.len*s.hidden*4 < top.bytes
+    if !sparse {
+        write_plane(top,gradient)?
+        let stats = load_stats(store.device)
+        stats[4] += top.bytes
+        save_stats(store.device,stats)
+    }
+    let accumulate = !u.sums.active.is_empty()
+    let limit = if accumulate { reverse_limit(w,s,store.plane/(4*s.hidden)) } else { 1u64 }
+    while i > w.tuning.first {
+        let b = begin_metal(store.device)?
+        defer b.close()
+        b.factors = store.factors.clone()
+        if sparse && i == s.layers { expand_labels(mut b,gradient,rows,s.hidden,top)? }
+        b.recycle_layers = limit > 1
+        let factors = FactorBatch {}
+        let end = i
+        while i > w.tuning.first && end-i < limit && b.extra.is_empty() {
+            i -= 1
+            let slot = i-w.tuning.first
+            // Descending order frees x[i+1] before the gradient of x[i] is
+            // produced. Reuse that plane, keeping x[i] and dy disjoint.
+            let _ = encode_muse_grad(mut b,w,s,i,tape_plane(store,slot)?,store.angles,
+                                     tape_plane(store,slot+2)?,mut factors,.Some(tape_plane(store,slot+1)?))?
+            if accumulate {
+                sum_factors(mut b,w.tuning,factors,mut u.sums)?
+                factors = FactorBatch {}
+                if b.recycle_layers { b.end_replay_layer() }
+            }
+        }
+        b.finish()?
+        if !accumulate { finish_factors(b,w,factors,mut u)? }
+    }
+}

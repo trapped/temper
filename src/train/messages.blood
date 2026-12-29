@@ -1,0 +1,114 @@
+namespace grad
+
+// Call arguments stay in the order supplied by the caller. Muse uses that
+// order while Inkling and Neutrino sort the outer argument keys.
+@derive(std.Json)
+pub struct Invocation { id: str, name: str, arguments: str }
+
+@derive(std.Json)
+pub struct ChatContext { tools: str = "", schema: str = "", short_tools: bool = false }
+
+priv fn json_source(c: std.json.Cursor) -> str fails { Problem } {
+    std.text.from_utf8_lossy(c.raw() ?? fail bad("Invalid JSON in chat"))
+}
+
+priv fn chat_context(row: std.json.Cursor) -> ChatContext fails { Problem } {
+    let extra = ChatContext {}
+    if (row.get_field("tools") ?? .None) is .Some(tools) && !((tools.kind() ?? .Null) is .Null) {
+        let copy = tools
+        if (copy.next_elem() ?? fail bad("Expected tools to be an array")) is .Some(_) {
+            extra.tools = json_source(tools)?
+            extra.short_tools = get_text(row,"deferred_render_mode") == "tool_name_only"
+        }
+    }
+    if (row.get_field("response_format") ?? .None) is .Some(fmt) && get_text(fmt,"type") == "json_schema" {
+        let spec = fmt.field("json_schema") ?? fail bad("Missing response_format.json_schema")
+        let schema = spec.field("schema") ?? fail bad("Missing JSON schema")
+        if !((schema.kind() ?? .Null) is .Object) { fail bad("Expected an object for the JSON schema") }
+        extra.schema = json_source(schema)?
+    }
+    move extra
+}
+
+priv fn parse_call(v: std.json.Cursor) -> Invocation fails { Problem } {
+    let f = v.field("function") ?? fail bad("Expected tool_call.function")
+    let name = get_text(f,"name")
+    if name.is_empty() { fail bad("A tool call needs a function name") }
+    let raw = "{}"
+    if (f.get_field("arguments") ?? .None) is .Some(args) {
+        if (args.kind() ?? .Null) is .Str { raw = args.as_str() ?? fail bad("Invalid arguments") }
+        else { raw = json_source(args)? }
+    }
+    // Accept the JSON string used on the OpenAI wire as well as a parsed
+    // object in a training record. Reject trailing documents in either case.
+    let c = std.json.Cursor.new(raw)
+    let doc = c.next_doc() ?? fail bad("Malformed tool arguments")
+    if !c.at_end() || !((std.json.Cursor.new(raw).kind() ?? .Null) is .Object) || doc is .None {
+        fail bad("Expected tool arguments to be a JSON object")
+    }
+    Invocation { id: get_text(v,"id"), name: move name, arguments: move raw }
+}
+
+priv fn text_parts(value: std.json.Cursor) -> Vec<str> fails { Problem } {
+    let parts = value
+    let out: Vec<str> = []
+    while (parts.next_elem() ?? fail bad("Expected an array of text parts")) is .Some(part) {
+        if (part.kind() ?? .Null) is .Str { out.push(part.as_str() ?? fail bad("Invalid text")); continue }
+        match get_text(part,"type") {
+            "" | "text" | "input_text" | "output_text" =>
+                out.push((part.opt_str("text") ?? fail bad("Expected a text part")) ?? fail bad("Missing text in part"))
+            _ => fail bad("This text model accepts only text content parts")
+        }
+    }
+    move out
+}
+
+priv fn message_list(messages: std.json.Cursor) -> Vec<Turn> fails { Problem } {
+    let turns = messages
+    let out: Vec<Turn> = []
+    while (turns.next_elem() ?? fail bad("Expected a messages array")) is .Some(m) {
+        let role = get_text(m,"role")
+        match role {
+            "user" | "assistant" | "system" | "developer" | "tool" => {}
+            _ => fail bad("Unsupported message role")
+        }
+        let turn = Turn { role: move role, content: "", reasoning_content: get_text(m,"reasoning_content"),
+            recipient: get_text(m,"recipient"), name: get_text(m,"name"), tool_call_id: get_text(m,"tool_call_id"),
+            end_turn: m.bool_or("end_turn",false) ?? false }
+        if turn.reasoning_content.is_empty() { turn.reasoning_content = get_text(m,"reasoning") }
+        if m.bool_or("render_timestamp",false) ?? false { turn.timestamp = get_text(m,"timestamp") }
+        if (m.get_field("tool_calls") ?? .None) is .Some(calls) && !((calls.kind() ?? .Null) is .Null) {
+            if turn.role != "assistant" { fail bad("Only assistant messages may contain tool calls") }
+            let items = calls
+            while (items.next_elem() ?? fail bad("Expected tool_calls to be an array")) is .Some(item) {
+                turn.calls.push(parse_call(item)?)
+            }
+        }
+        if (m.get_field("content") ?? .None) is .Some(v) && !((v.kind() ?? .Null) is .Null) {
+            if (v.kind() ?? .Null) is .Str { turn.content = v.as_str() ?? fail bad("Expected message text") }
+            else {
+                turn.parts = text_parts(v)?
+                for part in turn.parts { turn.content.push(part) }
+            }
+        } else if turn.calls.is_empty() && turn.reasoning_content.is_empty() { fail bad("Missing message content") }
+        out.push(move turn)
+    }
+    move out
+}
+
+priv fn tool_response_name(turns: Vec<Turn>, i: u64, family: str) -> str {
+    let current = turns[i]
+    if !current.name.is_empty() || current.tool_call_id.is_empty() { return current.name.clone() }
+    let name = ""
+    // Neutrino pairs a reused id with the latest *earlier* assistant.
+    let end = if family == "neutrino" { i } else { turns.len() }
+    for j in 0..end {
+        for call in turns[j].calls {
+            if call.id != current.tool_call_id { continue }
+            if family == "inkling" { name.push(call.name) }
+            else { name = call.name.clone() }
+        }
+    }
+    if name.is_empty() && family == "muse" { name = current.tool_call_id.clone() }
+    move name
+}

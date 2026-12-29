@@ -1,0 +1,210 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Run {
+    id: str, config: Config, device: str, created: str, created_ms: u64,
+    steps: u64, per_epoch: u64, microbatches: u64 = 0, microbatch: u64 = 0, records: u64, eval_records: u64,
+    status: str = "queued", phase: str = "Queued", error: str = "",
+    step: u64 = 0, tokens: u64 = 0, elapsed_ms: u64 = 0,
+    loss: f32 = 0.0, eval_loss: f32 = -1.0, best_loss: f32 = -1.0, best_step: u64 = 0,
+    reward: f32 = 0.0, eval_reward: f32 = 0.0, best_reward: f32 = 0.0,
+    checkpoint: u64 = 0, artifact: str = "", parent: str = "", adapter_from: str = "", reference_sha256: str = "",
+}
+
+@derive(std.Json)
+pub struct Metric {
+    step: u64, microbatch: u64 = 0, epoch: f32, tokens: u64, elapsed_ms: u64, tok_s: f32,
+    loss: f32, lr: f32, grad_norm: f32, accuracy: f32, eval_loss: f32 = -1.0,
+    eval_accuracy: f32 = -1.0, eval_tokens: u64 = 0,
+    reward: f32 = 0.0, reward_std: f32 = 0.0, kl: f32 = 0.0, kl_before_update: f32 = 0.0, clip_fraction: f32 = 0.0,
+    step_ms: f32 = 0.0, metal_gpu_ms: f32 = 0.0, metal_submissions: u64 = 0, metal_dispatches: u64 = 0,
+    metal_peak_scratch: u64 = 0, metal_peak_kv: u64 = 0, metal_peak_checkpoints: u64 = 0, metal_upload: u64 = 0, metal_readback: u64 = 0, metal_mapped: u64 = 0, metal_cached: u64 = 0, metal_overflow: u64 = 0,
+    metal_factor_upload: u64 = 0, metal_factor_readback: u64 = 0, metal_retained: u64 = 0,
+    rollout_sha256: Vec<str> = [],
+    optimizer_step: u64 = 0, generations: u64 = 0, policy_updates: u64 = 0, eval_reward: f32 = 0.0,
+}
+
+@derive(std.Json)
+pub struct Event { step: u64, elapsed_ms: u64, message: str }
+
+@derive(std.Json)
+pub struct Checkpoint {
+    microbatch: u64 = 0, partial: Option<Batch> = .None,
+    step: u64, optimizer_step: u64 = std.u64.MAX, policy_updates: u64 = std.u64.MAX, pending: u64 = 0, tokens: u64, rng: u64, loss: f32, eval_loss: f32,
+    sha256: str, reference_sha256: str = "", size: u64, elapsed_ms: u64, reward: f32 = 0.0, eval_reward: f32 = 0.0,
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+pub fn new_id(prefix: str) -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(12) ?? fail bad("Cannot generate a run identifier")
+    "${prefix}_${std.enc.hex_str(bytes)}"
+}
+
+pub fn finished(run: Run) -> bool {
+    run.status == "succeeded" || run.status == "cancelled" || run.status == "failed"
+}
+
+pub fn run_dir(root: str, id: str) -> str fails { Problem } {
+    if !id.starts_with("run_") || !safe_name(id) { fail bad("Invalid run ID") }
+    "$root/runs/$id"
+}
+
+// Preserve the objective of existing policy checkpoints. New CLI, YAML
+// and HTTP submissions default to initial, including on warm starts.
+priv fn stored_policy(raw: str, mut c: Config) fails { Problem } {
+    if !reinforcement(c.recipe) { return }
+    let cfg = std.json.Cursor.new(raw).field("config") ?? fail bad("Missing run configuration")
+    let policy = cfg.field("policy") ?? fail bad("Missing run policy")
+    if (try policy.field("kl_ref")).is_err() { c.policy.kl_ref = "base" }
+}
+
+pub fn read_plan(dir: str) -> Plan needs { std.sys.Fs } fails { Problem } {
+    let raw = read_text("$dir/plan.json")?
+    let p = std.json.decode<Plan>(raw) ?? fail bad("Invalid run plan at $dir")
+    stored_policy(raw,mut p.config)?
+    move p
+}
+
+pub fn read_run(dir: str) -> Run needs { std.sys.Fs } fails { Problem } {
+    let raw = read_text("$dir/run.json")?
+    let run = std.json.decode<Run>(raw) ?? fail bad("Invalid run state at $dir")
+    stored_policy(raw,mut run.config)?
+    if exists("$dir/project.json") {
+        let key = std.json.decode<str>(read_text("$dir/project.json")?) ?? fail bad("Invalid project assignment at $dir")
+        run.config.project = project_name(key)?
+    }
+    move run
+}
+
+pub fn save_run(dir: str, run: Run) needs { std.sys.Fs } fails { Problem } {
+    atom("$dir/run.json", std.json.encode(run))?
+}
+
+pub fn append_line(path: str, line: str) needs { std.sys.Fs } fails { Problem } {
+    let f = std.sys.Fs.open(path,.Append) ?? fail bad("Cannot open $path")
+    let ok = try std.sys.Fs.write_all(f, "$line\n")
+    std.sys.Fs.close(move f) ?? fail bad("Cannot close $path")
+    if !ok.is_ok() { fail bad("Cannot append to $path") }
+}
+
+pub fn event(dir: str, run: Run, message: str) needs { std.sys.Fs } fails { Problem } {
+    append_line("$dir/events.jsonl",std.json.encode(Event { step: run.step, elapsed_ms: run.elapsed_ms, message: message.clone() }))?
+}
+
+pub fn phase(dir: str, mut run: Run, title: str) needs { std.sys.Fs } fails { Problem } {
+    run.phase = title.clone()
+    event(dir,run,title)?
+    save_run(dir,run)?
+}
+
+pub fn create_run(root: str, p: Plan, raw: str, validation: str) -> Run needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    if !p.weights_available { fail bad("Missing model ${p.model.repo} at ${p.base_path}. Use grad models pull or --model-dir.") }
+    if digest(raw) != p.sha256 || digest(validation) != p.eval_sha256 { fail bad("Input changed after planning") }
+    let id = new_id("run")?
+    make_dir("$root/runs")?
+    let dir = run_dir(root,id)?
+    std.sys.Fs.create_dir_mode(dir,0o700) ?? fail bad("Cannot create private run directory")
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    make_dir("$dir/checkpoints")?
+    let snapshot = p.clone()
+    snapshot.reference_sha256 = snapshot_reference(root,dir,p)?
+    atom("$dir/plan.json",std.json.encode(snapshot))?
+    atom("$dir/train.jsonl",raw)?
+    atom("$dir/eval.jsonl",validation)?
+    for log in ["metrics","events","checkpoints"] { atom("$dir/$log.jsonl","")? }
+    let run = Run {
+        id: move id, config: p.config.clone(), device: p.device.clone(),
+        created: std.time.format_rfc3339(std.sys.Clock.wall()), created_ms: wall_ms(),
+        steps: p.steps, per_epoch: p.per_epoch, microbatches: p.microbatches, records: p.records, eval_records: p.eval_records,
+        parent: p.resume_from.clone(), adapter_from: p.adapter_from.clone(), reference_sha256: snapshot.reference_sha256.clone(),
+    }
+    event(dir,run,"Run created")?
+    save_run(dir,run)?
+    move run
+}
+
+// A worker holds this lock for its whole lifetime. An abrupt exit releases
+// the descriptor even if there was no chance to update run.json.
+pub fn inspect_run(dir: str) -> Run needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let run = read_run(dir)?
+    if run.status == "running" || (run.status == "queued" && wall_ms() > run.created_ms+30000) {
+        let guard = std.sys.Fs.try_lock_path("$dir/worker") ?? fail bad("Cannot inspect worker")
+        if move guard is .Some(lock) {
+            defer lock.release()
+            run = read_run(dir)?
+            if !finished(run) {
+                run.status = "failed"
+                run.phase = "Interrupted"
+                run.error = "Worker exited unexpectedly. Check worker.log and resume from a saved checkpoint."
+            }
+        }
+    }
+    move run
+}
+
+pub fn list_runs(root: str) -> Vec<Run> needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let runs: Vec<Run> = []
+    if !exists("$root/runs") { return runs }
+    let files = std.sys.Fs.list("$root/runs") ?? fail bad("Cannot list runs")
+    for f in files {
+        let dir = run_dir(root,f.name) ?? continue
+        if !exists("$dir/run.json") { continue }
+        let run = inspect_run(dir)?
+        runs.push(move run)
+    }
+    runs.sort_by { a, b => b.created_ms.cmp(a.created_ms) }
+    move runs
+}
+
+pub fn resolve_run(root: str, key: str) -> Run needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if key.starts_with("run_") && safe_name(key) {
+        let dir = run_dir(root,key)?
+        if exists("$dir/run.json") { return inspect_run(dir)? }
+    }
+    let version = key.ends_with("@latest") && key.len() > 7
+    let name = if version { key[0..key.len()-7].clone() } else { key.clone() }
+    for run in list_runs(root)? {
+        if version && (run.status != "succeeded" || run.artifact.is_empty()) { continue }
+        if name == "latest" || name == "@latest" || run.config.name == name || run.artifact == name { return run.clone() }
+    }
+    fail bad("No run matching $key")
+}
+
+pub fn cancel(root: str, id: str) -> Run needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let run = resolve_run(root,id)?
+    if !finished(run) {
+        let dir = run_dir(root,run.id)?
+        atom("$dir/cancel","1")?
+    }
+    move run
+}
+
+pub fn get_metrics(dir: str) -> Vec<Metric> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Metric> = []
+    for line in read_text("$dir/metrics.jsonl")?.lines() {
+        let item = std.json.decode<Metric>(line) ?? continue
+        out.push(move item)
+    }
+    move out
+}
+
+pub fn get_events(dir: str) -> Vec<Event> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Event> = []
+    for line in read_text("$dir/events.jsonl")?.lines() {
+        let item = std.json.decode<Event>(line) ?? continue
+        out.push(move item)
+    }
+    move out
+}
+
+pub fn get_checkpoints(dir: str) -> Vec<Checkpoint> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Checkpoint> = []
+    for line in read_text("$dir/checkpoints.jsonl")?.lines() {
+        let item = std.json.decode<Checkpoint>(line) ?? continue
+        out.push(move item)
+    }
+    move out
+}

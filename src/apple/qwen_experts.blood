@@ -1,0 +1,68 @@
+namespace grad
+
+// Qwen4 adds a sigmoid-weighted shared expert to the routed branches.
+// Keep its value on the device so scatter starts from the shared branch
+// in the same order as the scalar forward and reverse passes.
+priv struct SharedPass {
+    left: Binding, right: Binding, mid: Binding, raw: Binding, gate: Binding,
+}
+
+priv fn shared_pass(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding)
+    -> SharedPass needs { Apple } fails { Problem } {
+    let p = "layers.$layer.mlp"
+    let d = s.hidden
+    let h = s.shared
+    let left = encode_projection(mut b,w,"$p.shared_expert.gate_proj",x,d,h,0)?
+    let right = encode_projection(mut b,w,"$p.shared_expert.up_proj",x,d,h,0)?
+    let mid = dispatch_fields(mut b,b.m.swiglu,[left,right],[],left.bytes/4,1,1,2,false)?
+    let raw = encode_projection(mut b,w,"$p.shared_expert.down_proj",mid,h,d,0)?
+    let gate = encode_projection(mut b,w,"$p.shared_expert_gate",x,d,1,0)?
+    SharedPass { left,right,mid,raw,gate }
+}
+
+priv fn shared_gate(mut b: MetalBatch, x: Binding, gate: Binding, d: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    if x.bytes != gate.bytes*d { fail bad("Invalid shared expert gate") }
+    dispatch_fields(mut b,b.m.shared_gate,[x,gate],[d.to_u32()],x.bytes/4,1,1,3,false)?
+}
+
+priv fn shared_pull(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, dy: Binding,
+                    mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.$layer.mlp"
+    let d = s.hidden
+    let h = s.shared
+    let t = shared_pass(mut b,w,s,layer,x)?
+    let dg = dispatch_fields(mut b,b.m.shared_gate_dx,[t.raw,dy,t.gate],[d.to_u32()],t.gate.bytes/4,1,1,2)?
+    let g = shared_gate(mut b,dy,t.gate,d)?
+    b.retire(t.raw)
+    b.retire(t.gate)
+    let dx = encode_muse_pull(mut b,w,"$p.shared_expert_gate",x,dg,d,1,mut factors)?
+    let dm = encode_muse_pull(mut b,w,"$p.shared_expert.down_proj",t.mid,g,h,d,mut factors)?
+    b.retire(dg)
+    b.retire(g)
+    b.retire(t.mid)
+    let (a,z) = paired_grad(mut b,b.m.swiglu_dx,t.left,t.right,dm)?
+    b.retire(dm)
+    b.retire(t.left)
+    b.retire(t.right)
+    let left = encode_muse_pull(mut b,w,"$p.shared_expert.gate_proj",x,a,d,h,mut factors)?
+    let right = encode_muse_pull(mut b,w,"$p.shared_expert.up_proj",x,z,d,h,mut factors)?
+    dx = add_grad(mut b,dx,left)?
+    add_grad(mut b,dx,right)?
+}
+
+priv fn qwen_expert_pull(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32],
+                         logits: [f32], banks: Vec<Bank>, mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    b.replay = true
+    let a = b.upload(x)?
+    let g = b.upload(dy)?
+    let router = b.upload(logits)?
+    let factors = FactorBatch {}
+    let dx = encode_experts_dx(mut b,w,s,layer,a,g,router,banks,mut factors)?
+    b.finish()?
+    finish_factors(b,w,factors,mut u)?
+    read_result(b,dx)?
+}

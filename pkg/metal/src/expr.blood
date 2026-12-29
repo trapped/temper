@@ -1,0 +1,264 @@
+namespace metal
+
+priv struct Value { code: str, kind: str, len: str = "", slice: bool = false }
+
+priv fn lookup(p: Parser, name: str) -> Variable fails { Error } {
+    let n = p.vars.len()
+    for i in 0..n {
+        if p.vars[n-i-1].name == name { return p.vars[n-i-1].clone() }
+    }
+    fail err(p,"Unknown device variable '$name'")
+}
+
+priv fn check_type(p: Parser, value: Value, kind: str) fails { Error } {
+    if value.slice || value.kind != kind { fail err(p,"Expected $kind, got ${value.kind}${if value.slice { " slice" } else { "" }}") }
+}
+
+priv fn literal(p: Parser, text: str) -> Value fails { Error } {
+    let raw = std.text.replace(text,"_","")
+    let wide = raw.ends_with("u64")
+    if wide { raw = raw[0..raw.len()-3].clone() }
+    if raw.starts_with("0x") {
+        if raw.ends_with("u32") { raw = raw[0..raw.len()-3].clone() }
+        if raw.len() <= 2 || raw.len() > (if wide { 18u64 } else { 10u64 }) { fail err(p,"Hexadecimal literal out of range") }
+        for i in 2..raw.len() {
+            let b = raw.byte(i)
+            if !digit(b) && !(b >= 'a' && b <= 'f') && !(b >= 'A' && b <= 'F') { fail err(p,"Invalid hex literal '$text'") }
+        }
+        if wide { return Value { code: "${raw}ul", kind: "u64" } }
+        return Value { code: "${raw}u", kind: "u32" }
+    }
+    if wide {
+        let n = std.num.parse_u64(raw) ?? fail err(p,"Invalid u64 literal '$text'")
+        return Value { code: "${n}ul", kind: "u64" }
+    }
+    let floating = raw.ends_with("f32") || raw.contains(".") || raw.contains("e") || raw.contains("E")
+    if raw.ends_with("f32") || raw.ends_with("u32") { raw = raw[0..raw.len()-3].clone() }
+    if floating {
+        let v = std.num.parse_f64(raw) ?? fail err(p,"Invalid float '$text'")
+        if !v.to_f32().is_finite() { fail err(p,"f32 literal out of range") }
+        if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") { raw.push(".0") }
+        return Value { code: "${raw}f", kind: "f32" }
+    }
+    let n = std.num.parse_u64(raw) ?? fail err(p,"Invalid u32 literal '$text'")
+    if n > 0xffffffffu64 { fail err(p,"u32 literal out of range") }
+    Value { code: "${n}u", kind: "u32" }
+}
+
+priv fn arguments(mut p: Parser) -> Vec<Value> fails { Error } {
+    let args: Vec<Value> = []
+    expect(mut p,"(")?
+    while !take(mut p,")") {
+        args.push(expr(mut p,1)?)
+        if take(mut p,")") { break }
+        expect(mut p,",")?
+    }
+    move args
+}
+
+priv fn call_expr(p: Parser, name: str, args: Vec<Value>) -> Value fails { Error } {
+    let code = ""
+    if name == "simd_hadamard" {
+        if !p.cooperative || args.len() != 3 || args[2].code != "v_lane" || !args[0].slice || args[0].kind != "f32" {
+            fail err(p,"simd_hadamard expects (f32 slice, offset, lane) inside a simd_ entry")
+        }
+        check_type(p,args[1],"u32")?
+        check_type(p,args[2],"u32")?
+        code = "cooperative_hadamard(${args[0].code}, ${args[1].code}, v_lane"
+        if p.checked { code.push(", ${args[0].len}, fault, fuel") }
+        code.push(")")
+        return Value { code: move code,kind: "quad" }
+    }
+    if name == "simd_argmax" {
+        if !p.cooperative || args.len() != 4 || args[3].code != "v_lane" {
+            fail err(p,"simd_argmax expects (x, offset, count, lane) inside a simd_ or reduce_ entry")
+        }
+        if !args[0].slice || args[0].kind != "f32" { fail err(p,"Expected an f32 slice for simd_argmax") }
+        for i in 1..4u64 { check_type(p,args[i],"u32")? }
+        code = "cooperative_argmax(${args[0].code}, ${args[1].code}, ${args[2].code}, v_lane"
+        if p.checked { code.push(", ${args[0].len}, fault, fuel") }
+        code.push(")")
+        return Value { code: move code, kind: "u32" }
+    }
+    if name == "simd_dot" {
+        if !p.cooperative || args.len() != 6 || args[5].code != "v_lane" {
+            fail err(p,"simd_dot expects (x, y, x_offset, y_offset, count, lane) inside a simd_ or reduce_ entry")
+        }
+        for i in 0..2u64 {
+            if !args[i].slice || args[i].kind != "f32" { fail err(p,"Expected two f32 slices for simd_dot") }
+        }
+        for i in 2..6u64 { check_type(p,args[i],"u32")? }
+        code = "cooperative_dot(${args[0].code}, ${args[1].code}, ${args[2].code}, ${args[3].code}, ${args[4].code}, v_lane"
+        if p.checked { code.push(", ${args[0].len}, ${args[1].len}, fault, fuel") }
+        code.push(")")
+        return Value { code: move code, kind: "f32" }
+    }
+    if p.functions.contains(name) {
+        let f = p.functions.get(name) ?? fail err(p,"Missing device function")
+        if f.params.len() != args.len() { fail err(p,"Expected ${f.params.len()} arguments for $name") }
+        code = "b_$name("
+        for i in 0..args.len() {
+            if i > 0 { code.push(", ") }
+            if f.params[i].kind != args[i].kind || f.params[i].slice != args[i].slice {
+                fail err(p,"Incorrect type for parameter ${f.params[i].name} of $name")
+            }
+            code.push(args[i].code)
+            if args[i].slice && p.checked { code.push(", ${args[i].len}") }
+        }
+        if p.checked {
+            if !args.is_empty() { code.push(", ") }
+            code.push("fault, fuel")
+        }
+        code.push(")")
+        return Value { code: move code, kind: f.kind.clone() }
+    }
+    let inputs: Vec<str> = []
+    let output = "f32"
+    let callee = match name {
+        "as_uint" => { inputs = ["u8"]; output = "u32"; "uint" }
+        "as_float" => { inputs = ["u32"]; "float" }
+        "float_bits" | "std.f32.from_bits" => { inputs = ["u32"]; "as_type<float>" }
+        "half_bits" => { inputs = ["u32"]; "b_half" }
+        "mul_add" => { inputs = ["f32","f32","f32"]; "fma" }
+        "std.num.min" | "std.num.max" => {
+            if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64") { fail err(p,"Expected two numbers") }
+            output = args[0].kind.clone()
+            inputs = [output.clone(),output.clone()]
+            if name == "std.num.min" { "min" } else { "max" }
+        }
+        _ => fail err(p,"Unsupported device function '$name'. Declare pure helpers before their callers.")
+    }
+    if args.len() != inputs.len() { fail err(p,"Expected ${inputs.len()} arguments to $name") }
+    code = "$callee("
+    for i in 0..args.len() {
+        check_type(p,args[i],inputs[i])?
+        if i > 0 { code.push(", ") }
+        code.push(args[i].code)
+    }
+    code.push(")")
+    Value { code: move code, kind: move output }
+}
+
+priv fn access(mut p: Parser, v: Variable) -> Value fails { Error } {
+    let code = "v_${v.name}"
+    let count = "n_${v.name}"
+    // A new-line array literal can be the tail expression following a
+    // scalar assignment. A slice access can still span multiple lines.
+    let tail = !v.slice && channels(p.result) > 1 && p.at > 0 && p.stream[p.at].line > p.stream[p.at-1].line
+    if !tail && take(mut p,"[") {
+        if !v.slice { fail err(p,"Cannot index a scalar") }
+        let i = expr(mut p,1)?
+        check_type(p,i,"u32")?
+        expect(mut p,"]")?
+        let read = if p.checked { "checked_read($code, $count, ${i.code}, fault)" } else { "$code[${i.code}]" }
+        return Value { code: move read, kind: v.kind.clone() }
+    }
+    Value { code: move code, kind: v.kind.clone(), slice: v.slice, len: move count }
+}
+
+priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
+    let op = ident(mut p)?
+    if x.slice {
+        if op != "len" || !p.checked { fail err(p,"Only checked input slices expose .len") }
+        if take(mut p,"(") { expect(mut p,")")? }
+        return Value { code: x.len.clone(), kind: "u32" }
+    }
+    let args = arguments(mut p)?
+    if op == "pow" {
+        if args.len() != 1 { fail err(p,"pow requires one exponent") }
+        check_type(p,x,"f32")?
+        check_type(p,args[0],"f32")?
+        return Value { code: "pow(${x.code}, ${args[0].code})", kind: "f32" }
+    }
+    if !args.is_empty() { fail err(p,"$op takes no arguments") }
+    if op == "to_u64" && (x.kind == "u8" || x.kind == "u32" || x.kind == "u64") {
+        return Value { code: "ulong(${x.code})", kind: "u64" }
+    }
+    if op == "to_f32" && channels(x.kind) == 1 { return Value { code: "float(${x.code})", kind: "f32" } }
+    if op == "to_u32" && (x.kind == "u8" || x.kind == "u32" || x.kind == "u64") { return Value { code: "uint(${x.code})", kind: "u32" } }
+    check_type(p,x,"f32")?
+    let f = match op {
+        "abs" => "fabs"
+        "ln" => "log"
+        "tanh" | "sin" | "cos" | "sqrt" | "exp" | "exp2" | "floor" | "ceil" | "log2" => op.clone()
+        _ => fail err(p,"Unsupported device method '$op'")
+    }
+    Value { code: "$f(${x.code})", kind: "f32" }
+}
+
+priv fn primary(mut p: Parser) -> Value fails { Error } {
+    let first = peek(p)
+    if take(mut p,"[") {
+        let n = channels(p.result)
+        if n == 1 { fail err(p,"Use [f32;4], [f32;8] or [f32;16] as the return type to construct an array") }
+        let code = if n > 4 { "${msl_type(p.result)}{float4(" } else { "float4(" }
+        for i in 0..n {
+            if i != 0 { expect(mut p,",")?; code.push(if i%4 == 0 { "),float4(" } else { ", " }) }
+            let x = expr(mut p,1)?
+            check_type(p,x,"f32")?
+            code.push(x.code)
+        }
+        expect(mut p,"]")?
+        code.push(if n > 4 { ")}" } else { ")" })
+        return Value { code: move code, kind: p.result.clone() }
+    }
+    if take(mut p,"(") {
+        let x = expr(mut p,1)?
+        expect(mut p,")")?
+        return x
+    }
+    if take(mut p,"-") || take(mut p,"!") {
+        let x = expr(mut p,12)?
+        check_type(p,x,if first == "-" { "f32" } else { "bool" })?
+        return Value { code: "($first${x.code})", kind: x.kind.clone() }
+    }
+    if take(mut p,"true") || take(mut p,"false") { return Value { code: first, kind: "bool" } }
+    if !first.is_empty() && digit(first.byte(0)) {
+        let v = literal(p,first)?
+        p.at += 1
+        return v
+    }
+    let name = ident(mut p)?
+    if name == "std" {
+        while take(mut p,".") { name.push(".${ident(mut p)?}") }
+    }
+    if peek(p) == "(" { return call_expr(p,name,arguments(mut p)?)? }
+    let v = lookup(p,name)?
+    access(mut p,v)?
+}
+
+priv fn binary(p: Parser, a: Value, op: str, b: Value) -> Value fails { Error } {
+    if a.slice || b.slice || channels(a.kind) > 1 || a.kind != b.kind { fail err(p,"'$op' needs two scalars of the same type") }
+    let r = priority(op)
+    let kind = a.kind.clone()
+    if r < 3 {
+        check_type(p,a,"bool")?
+    } else if r == 4 || r == 5 {
+        kind = "bool"
+    } else if (r >= 6 && r <= 9) || op == "%" {
+        if kind != "u32" && kind != "u64" { fail err(p,"Integer operations require u32 or u64") }
+    } else if kind != "u32" && kind != "u64" && kind != "f32" { fail err(p,"Arithmetic needs u32, u64 or f32") }
+    let rhs = b.code.clone()
+    if p.checked && (kind == "u32" || kind == "u64") {
+        if op == "/" || op == "%" { rhs = "divisor($rhs, fault)" }
+        if op == ">>" || op == "<<" { rhs = "shift_amount($rhs, fault)" }
+    }
+    Value { code: "(${a.code} $op $rhs)", kind: move kind }
+}
+
+priv fn expr(mut p: Parser, floor: u64) -> Value fails { Error } {
+    if p.depth >= 128 { fail err(p,"Expression nesting limit reached") }
+    p.depth += 1
+    defer p.depth -= 1
+    let x = primary(mut p)?
+    while take(mut p,".") { x = method(mut p,x)? }
+    loop {
+        let op = peek(p)
+        let rank = priority(op)
+        if rank < floor { break }
+        p.at += 1
+        let rhs = expr(mut p,rank+1)?
+        x = binary(p,x,op,rhs)?
+    }
+    move x
+}

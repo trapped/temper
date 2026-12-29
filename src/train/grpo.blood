@@ -1,0 +1,323 @@
+namespace grad
+
+priv struct Rollout {
+    seq: Sequence, reward: f32, weight: f32,
+    advantage: f32 = 0.0, old: Vec<f32> = [], reference: Vec<f32> = [],
+    prefix: Prefix = Prefix {}, ids_sha256: str = "",
+}
+
+priv struct PolicyLoss {
+    policy: Policy, old: Vec<f32>, reference: Vec<f32>, advantage: f32, same_reference: bool = false,
+}
+
+priv fn policy_term(criterion: PolicyLoss, i: u64, current: f32) -> Surrogate fails { Problem } {
+    let old = if criterion.old.is_empty() { current } else { criterion.old[i] }
+    let base = if criterion.same_reference || criterion.policy.kl == 0.0 { current } else { criterion.reference[i] }
+    surrogate(criterion.policy,current,old,base,criterion.advantage)?
+}
+
+priv struct Surrogate {
+    loss: f32, coefficient: f32, kl: f32, clipped: bool,
+}
+
+// The decoder differentiates C = -log p. For the unclipped term
+// d[-A exp(log p - log old)]/dC = A * ratio. The sampled nonnegative
+// reference penalty is exp(log ref - log p) - (log ref - log p) - 1.
+priv fn surrogate(p: Policy, current: f32, old: f32, reference: f32, advantage: f32) -> Surrogate fails { Problem } {
+    let ratio = (current-old).exp()
+    let clipped = (advantage > 0.0 && ratio > 1.0+p.epsilon) || (advantage < 0.0 && ratio < 1.0-p.epsilon)
+    let selected = if clipped { std.num.max(1.0-p.epsilon,std.num.min(1.0+p.epsilon,ratio)) } else { ratio }
+    let log_q = if p.kl == 0.0 { 0.0f32 } else { reference-current }
+    // Resolve the small post-update drift without cancelling the linear
+    // term in f32. At equality both penalty and derivative are exactly zero.
+    let delta = log_q.to_f64().expm1()
+    let kl = std.num.max(0.0f64,delta-log_q.to_f64()).to_f32()
+    let gain = if clipped { 0.0f32 } else { ratio*advantage }
+    let loss = -selected*advantage+p.kl*kl
+    let coefficient = gain+p.kl*delta.to_f32()
+    if !loss.is_finite() || !coefficient.is_finite() { fail bad("Unstable policy ratio. Reduce the learning rate or --policy-steps.") }
+    Surrogate { loss, coefficient, kl, clipped }
+}
+
+priv fn normalize_rewards(mut rollouts: Vec<Rollout>, first: u64) -> (f32,f32) {
+    let n = (rollouts.len()-first).to_f64()
+    let mean: f64 = 0.0
+    for i in first..rollouts.len() { mean += rollouts[i].reward.to_f64() }
+    mean /= n
+    let variance: f64 = 0.0
+    for i in first..rollouts.len() {
+        let v = rollouts[i].reward.to_f64()-mean
+        variance += v*v
+    }
+    let stddev = (variance/n).sqrt()
+    for i in first..rollouts.len() {
+        rollouts[i].advantage = ((rollouts[i].reward.to_f64()-mean)/(stddev+0.00000001)).to_f32()
+    }
+    (mean.to_f32(),stddev.to_f32())
+}
+
+// A fresh LoRA with an all-zero B is exactly the base policy. Compare the
+// coefficients directly, since squaring a small nonzero delta can underflow.
+priv fn equals_base(tuning: Tuning) -> bool {
+    for l in tuning.params { for v in l.b { if v != 0.0 { return false } } }
+    true
+}
+
+// The snapshot is read only and has the same frozen decoder prefix as the
+// live policy. Exchange the tuning handles without copying whole adapters.
+priv fn reference_logprobs(mut w: Weights, s: Shape, policy: Policy, mut u: Updates,
+                           mut r: Rollout) -> Vec<f32> needs { Apple } fails { Problem } {
+    let initial = policy.kl_ref == "initial" && !u.reference.params.is_empty()
+    let enabled = w.tuning.enabled
+    if initial {
+        pin_factors(w.backend,s,mut u.reference,true)?
+        std.mem.swap(mut w.tuning,mut u.reference)
+    }
+    else { w.tuning.enabled = false }
+    let frozen = try decoder_objective(w,s,r.seq,mut r.prefix,mut u,0.0,[],policy.temperature)
+    if initial { std.mem.swap(mut w.tuning,mut u.reference) }
+    w.tuning.enabled = enabled
+    let scored = frozen?
+    move scored.logprobs
+}
+
+priv fn matches_reference(t: Tuning, p: Policy, u: Updates) -> bool {
+    if p.kl_ref == "base" || u.reference.params.is_empty() { return equals_base(t) }
+    if t.params.len() != u.reference.params.len() { return false }
+    for i in 0..t.params.len() {
+        let a = t.params[i]
+        let b = u.reference.params[i]
+        if a.alpha != b.alpha || a.rank != b.rank || a.a != b.a || a.b != b.b { return false }
+    }
+    true
+}
+
+// Keep the behavior distribution fixed for the full optimization round.
+// The prefix is independent of every trainable layer and of the verifier.
+priv fn policy_gradient(mut w: Weights, s: Shape, policy: Policy, mut u: Updates,
+                        mut r: Rollout, mut b: Batch, mut remaining: u64, same_reference: bool) needs { Apple } fails { Problem } {
+    let fresh = r.prefix.x.is_empty()
+    if !same_reference && r.old.is_empty() && policy.kl > 0.0 {
+        r.reference = reference_logprobs(mut w,s,policy,mut u,mut r)?
+    }
+    let criterion = PolicyLoss {
+        policy: policy.clone(), old: r.old.clone(), reference: r.reference.clone(), advantage: r.advantage, same_reference,
+    }
+    let score = decoder_objective(w,s,r.seq,mut r.prefix,mut u,r.weight,[],policy.temperature,.Some(move criterion))?
+    if r.old.is_empty() { r.old = score.logprobs.clone() }
+    if same_reference && policy.kl > 0.0 { r.reference = score.logprobs.clone() }
+    let n = score.tokens
+    for term in score.terms {
+        b.loss += term.loss*r.weight/n.to_f32()
+        b.kl += term.kl*r.weight/n.to_f32()
+        if term.clipped { b.clip_fraction += r.weight/n.to_f32() }
+    }
+    b.count += r.weight
+    if fresh {
+        let cost = nbytes(r.prefix)
+        if cost <= remaining { remaining -= cost } else { r.prefix = Prefix {} }
+    }
+}
+
+priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, lr: f32,
+                          mut rollouts: Vec<Rollout>, mut batch: Batch) -> f32 needs { Apple } fails { Problem } {
+    let remaining = c.cache_mib*1048576
+    for r in rollouts { remaining = sub(remaining,nbytes(r.prefix)) }
+    let norm: f32 = 0.0
+    let updates = c.policy.updates
+    // A public step and a checkpoint cover one rollout batch. AdamW bias
+    // correction counts the actual number of inner parameter updates.
+    let outer = u.step
+    // Tied rewards produce no advantage. If there is no reference
+    // regularization (or the two policies still coincide), avoid replaying the
+    // decoder and leave both Adam moments and bias correction untouched.
+    let tied = true
+    let count: f32 = 0.0
+    for r in rollouts {
+        count += r.weight
+        if r.advantage != 0.0 { tied = false }
+    }
+    let same = c.policy.kl > 0.0 && matches_reference(w.tuning,c.policy,u)
+    if tied && (c.policy.kl == 0.0 || same) {
+        batch.count = count
+        u.step = outer+1
+        return 0.0
+    }
+    u.step = u.policy_updates
+    for inner in 0..updates {
+        pin_factors(w.backend,s,mut w.tuning)?
+        begin_gradient_sums(w,s,mut u)?
+        let b = Batch {}
+        for i in 0..rollouts.len() {
+            policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
+        }
+        finish_gradient_sums(w,mut u)?
+        let active = false
+        for state in u.states {
+            if dot(state.a.grad,state.a.grad) != 0.0 || dot(state.b.grad,state.b.grad) != 0.0 { active = true; break }
+        }
+        if active { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
+        else { norm = 0.0 }
+        batch.loss += b.loss/updates.to_f32()
+        if inner == 0 { batch.kl_before_update = b.kl }
+        batch.kl += b.kl/updates.to_f32()
+        batch.clip_fraction += b.clip_fraction/updates.to_f32()
+        batch.count = b.count
+    }
+    u.policy_updates = u.step
+    u.step = outer+1
+    norm
+}
+
+test "a tied GRPO round does not advance AdamW bias correction or alter parameters" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let c = Config { recipe: "rlvr", rank: 4, alpha: 8.0, policy: Policy { group_size: 2, updates: 3 } }
+        w.tuning = build_tuning(s,c)?
+        let u = updates(w.tuning,c.seed)
+        let seq = Sequence { ids: [1,2], mask: [false,true] }
+        let tied: Vec<Rollout> = [
+            Rollout { seq: seq.clone(), reward: 0.0, weight: 1.0 },
+            Rollout { seq: seq.clone(), reward: 0.0, weight: 1.0 },
+        ]
+        let _ = normalize_rewards(mut tied,0)
+        let b = Batch {}
+        let before = digest(tuning_state(w.tuning,u).view_of())
+        assert optimize_rollouts(mut w,s,c,mut u,0.001,mut tied,mut b)? == 0.0
+        assert u.step == 1 && u.policy_updates == 0 && b.count == 2.0
+        assert digest(tuning_state(w.tuning,u).view_of()) == before
+    }
+}
+
+test "GRPO surrogate and sampled KL match central differences on both clipping branches" {
+    let p = Policy { kl: 0.08, epsilon: 0.2 }
+    for a in [-0.75f32,1.5f32] {
+        for logp in [-0.6f32,-1.0f32,-1.7f32] {
+            let eps: f32 = 0.001
+            let v = surrogate(p,logp,-1.0,-0.75,a)?
+            let hi = surrogate(p,logp-eps,-1.0,-0.75,a)?
+            let lo = surrogate(p,logp+eps,-1.0,-0.75,a)?
+            let slope = (hi.loss-lo.loss)/(2.0*eps)
+            assert (v.coefficient-slope).abs() < 0.0002
+            assert v.clipped == ((a > 0.0 && logp > -0.75) || (a < 0.0 && logp < -1.5))
+        }
+    }
+}
+
+test "group relative advantages center per prompt and ties have zero signal" {
+    let v: Vec<Rollout> = []
+    for score in [1.0f32,0.0f32,1.0f32,1.0f32] { v.push(Rollout { seq: Sequence {}, reward: score, weight: 1.0 }) }
+    let (mean,sd) = normalize_rewards(mut v,2)
+    assert mean == 1.0 && sd == 0.0 && v[2].advantage == 0.0
+    let _ = v.pop()?
+    let _ = v.pop()?
+    let (avg,sigma) = normalize_rewards(mut v,0)
+    assert avg == 0.5 && sigma == 0.5
+    assert (v[0].advantage-1.0).abs() < 0.00001 && (v[1].advantage+1.0).abs() < 0.00001
+}
+
+
+test "two full GRPO updates increase the rewarded sequence's relative likelihood" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let c = Config { recipe: "grpo", rank: 4, alpha: 8.0, policy: Policy { group_size: 2, temperature: 0.8, updates: 2 } }
+        w.tuning = build_tuning(s,c)?
+        let u = updates(w.tuning,c.seed)
+        let token = Tokenizer { family: "tiny" }
+        let yes = prepare(token,pair_record("Pick A","A"),48,false)?
+        let no = prepare(token,pair_record("Pick A","B"),48,false)?
+        let candidates: Vec<Rollout> = [
+            Rollout { seq: yes.clone(), reward: 1.0, weight: 1.0 },
+            Rollout { seq: no.clone(), reward: 0.0, weight: 1.0 },
+        ]
+        let _ = normalize_rewards(mut candidates,0)
+        let batch = Batch {}
+        let norm = optimize_rollouts(mut w,s,c,mut u,0.001,mut candidates,mut batch)?
+        assert norm > 0.0 && batch.kl > 0.0 && u.step == 1 && u.policy_updates == 2
+        let a = Prefix {}
+        let b = Prefix {}
+        let pos = decoder_objective(w,s,yes,mut a,mut u,0.0,[],0.8)?
+        let neg = decoder_objective(w,s,no,mut b,mut u,0.0,[],0.8)?
+        let margin = candidates[0].old[0]-candidates[1].old[0]
+        assert pos.logprobs[0]-neg.logprobs[0] > margin
+    }
+}
+
+test "one-pass GRPO reproduces the two-pass decoder gradients on every matrix across vocabulary tiles" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        s.softcap = 3.0
+        s.logit_scale = 0.62
+        let p = Policy { kl: 0.075, epsilon: 0.2, temperature: 0.83 }
+        w.tuning = build_tuning(s,Config { rank: 4, num_layers: 2, alpha: 9.0 })?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Count","01234567890123456789012345678901234567890123456789012345678901234"),96,false)?
+        let cache = Prefix {}
+        let a = updates(w.tuning,577)
+        let b = updates(w.tuning,577)
+        let ref = decoder_objective(w,s,seq,mut cache,mut a,0.0,[],p.temperature)?
+        assert ref.tokens > 64
+        let old = ref.logprobs.clone()
+        let base = ref.logprobs.clone()
+        let weights = zeros(ref.tokens)
+        let advantage: f32 = 0.68
+        for i in 0..ref.tokens {
+            if i%2 == 0 { old[i] -= 0.4 }
+            base[i] -= 0.12
+            weights[i] = surrogate(p,ref.logprobs[i],old[i],base[i],advantage)?.coefficient
+        }
+        let prior = decoder_objective(w,s,seq,mut cache,mut a,1.3/ref.tokens.to_f32(),weights,p.temperature)?
+        let loss = PolicyLoss { policy: p.clone(), old: move old, reference: move base, advantage }
+        let fused = decoder_objective(w,s,seq,mut cache,mut b,1.3,[],p.temperature,.Some(move loss))?
+        assert prior.logprobs == fused.logprobs && fused.terms.len() == ref.tokens
+        for i in 0..ref.tokens {
+            assert fused.terms[i].clipped == (i%2 == 0) && weights[i] == fused.terms[i].coefficient
+        }
+        for i in 0..a.states.len() {
+            assert a.states[i].a.grad == b.states[i].a.grad && a.states[i].b.grad == b.states[i].b.grad
+        }
+    }
+}
+
+test "the zero-B policy reuses exact reference log probabilities once and preserves every gradient" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        w.tuning = build_tuning(s,Config { rank: 4, num_layers: 2, alpha: 9.0 })?
+        assert equals_base(w.tuning)
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Pick A","A"),48,false)?
+        let a = updates(w.tuning,716)
+        let b = updates(w.tuning,716)
+        let policy = Policy { kl: 0.1, temperature: 0.9 }
+        let direct = Rollout { seq: seq.clone(), reward: 1.0, weight: 1.0, advantage: 1.0 }
+        let cached = direct.clone()
+        let ba = Batch {}
+        let bb = Batch {}
+        let ra: u64 = 1048576
+        let rb: u64 = 1048576
+        for i in 0..2u64 {
+            policy_gradient(mut w,s,policy,mut a,mut direct,mut ba,mut ra,false)?
+            policy_gradient(mut w,s,policy,mut b,mut cached,mut bb,mut rb,i == 0)?
+            assert ba.loss == bb.loss && ba.kl == bb.kl && ra == rb
+            assert direct.reference == cached.reference && cached.reference == cached.old
+            for j in 0..a.states.len() {
+                assert a.states[j].a.grad == b.states[j].a.grad
+                assert a.states[j].b.grad == b.states[j].b.grad
+            }
+            if i == 0 {
+                let _ = update_tuning(mut w.tuning,mut a,0.001,1.0,0.0,1.0)?
+                assert !equals_base(w.tuning)
+                b = updates(w.tuning,716)
+            }
+        }
+        assert ba.kl > 0.0
+    }
+}

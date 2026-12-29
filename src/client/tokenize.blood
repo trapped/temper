@@ -1,0 +1,63 @@
+namespace grad
+
+@derive(std.Json)
+priv struct Tokenized {
+    ids: Vec<u64>, mask: Vec<bool>, tokens: u64,
+    supervised: u64, first_label: u64, text: str, truncated: bool,
+}
+
+priv fn tokenize_cli(root: str, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    a.accept(3,"model model-dir limit recipe max-length thinking reasoning-effort current-date mask-prompt no-mask-prompt $ROUTER_KEYS")?
+    let options = a.clone()
+    localize_model(mut options)?
+    let key = a.required(2,"a dataset")?
+    options.put("dataset",key)?
+    let c = if reinforcement(options.opt("recipe")) {
+        let prompt = text_config(options)?
+        validate_text(prompt)?
+        if !prompt.mask_prompt { fail bad("Policy prompts are always masked") }
+        move prompt
+    } else { training_config(options)? }
+    let m = lookup(c.model)?
+    let dir = model_path(root,m,options.opt("model-dir"))?
+    let t = tokenizer(dir,read_shape(m,dir)?)?
+    t.mask_prompt = c.mask_prompt
+    t.reasoning_effort = c.reasoning_effort.clone()
+    t.current_date = if c.current_date.is_empty() { utc_date() } else if c.current_date == "none" { "" } else { c.current_date.clone() }
+    let rows = parse_dataset(dataset_input(root,key)?,c.recipe,c.router)?
+    let result: Vec<Tokenized> = []
+    for i in 0..std.num.min(rows.len(),a.uint("limit",1)?) {
+        let seq = if reinforcement(c.recipe) { policy_prompt(t,rows[i],c.thinking,c.max_length)? }
+            else { prepare(t,rows[i],c.max_length,c.thinking)? }
+        let tokens = seq.ids.len()
+        let first = tokens
+        let count: u64 = 0
+        for j in 0..tokens { if seq.mask[j] { first = std.num.min(first,j); count += 1 } }
+        let text = decode(t,seq.ids)
+        if !a.has("json") {
+            say("Row ${i+1}   $tokens tokens   $count supervised   first label $first")?
+            say(std.json.encode(text))?
+        }
+        result.push(Tokenized { ids: move seq.ids, mask: move seq.mask, tokens, supervised: count,
+            first_label: first, text: move text, truncated: seq.truncated })
+    }
+    if a.has("json") { json_out(result)? }
+}
+
+test "tokenizing a policy prompt needs no verifier and masks every previous assistant turn" {
+    let source = r#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"next"}]}"#
+    let tokenizer = Tokenizer { family: "tiny" }
+    for recipe in ["grpo","rlvr"] {
+        let options = parse_args(["datasets","tokenize","prompts.jsonl","--recipe",recipe.clone(),"--model","test/tiny-qwen3"])?
+        let c = text_config(options)?
+        validate_text(c)?
+        assert (try training_config(options)).is_err()
+        let rows = parse_dataset(source,recipe)?
+        let seq = policy_prompt(tokenizer,rows[0],false,c.max_length)?
+        let generation = chat_sequence(tokenizer,rows[0].messages,true,false)?
+        assert seq.ids == generation.ids && seq.ids.len() == seq.mask.len()
+        assert seq.ids.len() > 5
+        for bit in seq.mask { assert !bit }
+        assert (try policy_prompt(tokenizer,rows[0],false,seq.ids.len()-1)).is_err()
+    }
+}

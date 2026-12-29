@@ -1,0 +1,121 @@
+{
+  "checkpoint": "mlx-community/Qwen3.5-0.8B-4bit",
+  "revision": "da28692b5f139cb0ec58a356b437486b7dac7462",
+  "model_sha256": "f5a0d9dd3efa73510542a8023d610ff26be2b4b020d181cfc4bedaa1fcc5dd9e",
+  "reference": "Transformers 5.27.1 Qwen3_5TextModel, eager FP32 with the affine Q4 weights unpacked, depthwise kernels transposed and folded RMSNorm weights converted back to offsets. Full-prefix greedy decoding without KV cache.",
+  "cases": [
+    {
+      "prompt": "Return the capital of Italy using one word.",
+      "prompt_ids": [
+        248045,
+        846,
+        198,
+        5423,
+        279,
+        6511,
+        314,
+        14898,
+        1608,
+        799,
+        3299,
+        13,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        271,
+        248069,
+        271
+      ],
+      "transformers_top5": [
+        [
+          57229,
+          19.56130599975586
+        ],
+        [
+          211085,
+          19.524694442749023
+        ],
+        [
+          49,
+          19.32132911682129
+        ],
+        [
+          68121,
+          17.864730834960938
+        ],
+        [
+          44,
+          17.715978622436523
+        ]
+      ],
+      "transformers_ids": [
+        57229,
+        276,
+        248046
+      ],
+      "max_tokens": 6
+    },
+    {
+      "prompt": "What is the capital of Italy?",
+      "prompt_ids": [
+        248045,
+        846,
+        198,
+        3710,
+        369,
+        279,
+        6511,
+        314,
+        14898,
+        30,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        271,
+        248069,
+        271
+      ],
+      "transformers_top5": [
+        [
+          760,
+          25.649625778198242
+        ],
+        [
+          68121,
+          19.351524353027344
+        ],
+        [
+          332,
+          19.036142349243164
+        ],
+        [
+          40,
+          18.60772705078125
+        ],
+        [
+          27775,
+          18.325641632080078
+        ]
+      ],
+      "transformers_ids": [
+        760,
+        6511,
+        314,
+        14898,
+        369,
+        2972,
+        49,
+        617,
+        159034,
+        271
+      ],
+      "max_tokens": 10
+    }
+  ]
+}

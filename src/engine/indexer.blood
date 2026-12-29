@@ -1,0 +1,88 @@
+namespace grad
+
+// Qwen4 sparse attention ranks complete groups of four tokens. A partial
+// group is causal and sits outside the 2048-token retrieval budget.
+pub struct Pool { keys: Vec<f32> = [], sum: Vec<f32> = [] }
+
+priv fn pool_tokens(mut pool: Pool, mut qk: Vec<f32>, qnorm: [f32], knorm: [f32], s: Shape, pos: u64) {
+    if pool.sum.is_empty() { pool.sum = zeros(128) }
+    for t in 0..qk.len()/640 {
+        let start = t*640
+        for j in 0..128u64 { pool.sum[j] += qk[start+512+j]*0.25 }
+        if (pos+t)%4 == 3 {
+            rms(mut pool.sum.slice_mut(0,128),knorm,s.eps,1.0)
+            rotary(mut pool.sum.slice_mut(0,128),pos+t-3,s.rotary,s.theta)
+            pool.keys.append_copy(pool.sum)
+            for i in 0..128u64 { pool.sum[i] = 0.0 }
+        }
+        if pos+t+1 < 2052 { continue }
+        for h in 0..4u64 {
+            let at = start+h*128
+            rms(mut qk.slice_mut(at,at+128),qnorm,s.eps,1.0)
+            rotary(mut qk.slice_mut(at,at+128),pos+t,s.rotary,s.theta)
+        }
+    }
+}
+
+pub fn index_tokens(w: Weights, s: Shape, p: str, x: [f32], pos: u64, mut pool: Pool) -> Vec<f32> needs { Apple } fails { Problem } {
+    let qk = project(w,"$p.index_qk_proj",x,s.hidden,640)?
+    let q = w.vector("$p.q_layernorm.weight",128)?
+    let k = w.vector("$p.k_layernorm.weight",128)?
+    pool_tokens(mut pool,mut qk,q,k,s,pos)
+    move qk
+}
+
+priv struct Candidate { score: f32, group: u64 }
+
+pub fn sparse_indices(q: [f32], keys: [f32], visible: u64, budget: u64) -> Vec<u64> {
+    let groups = visible/4
+    let scores: Vec<Candidate> = []
+    for i in 0..groups {
+        let v = keys[i*128..(i+1)*128]
+        let score: f32 = 0.0
+        // Every score has the same positive 1/sqrt(128) factor.
+        for h in 0..4u64 { score += std.num.max(0.0f32,dot(q[h*128..(h+1)*128],v)) }
+        scores.push(Candidate { score, group: i })
+    }
+    scores.sort_by({ a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else if a.group < b.group { .Less } else if a.group > b.group { .Greater } else { .Equal }
+    })
+    let ids: Vec<u64> = []
+    for i in 0..std.num.min(groups,budget/4) {
+        for j in 0..4u64 { ids.push(4*scores[i].group+j) }
+    }
+    for i in groups*4..visible { ids.push(i) }
+    move ids
+}
+
+test "indexer excludes future groups and appends the visible tail outside the budget" {
+    let q = zeros(512)
+    let k = zeros(4*128)
+    q[0] = 1.0
+    q[129] = 1.0
+    k[0] = 0.75
+    k[128] = -9.0
+    k[129] = 1.0
+    k[256] = 20.0
+    k[384] = 40.0
+    assert sparse_indices(q,k,11,4) == [4,5,6,7,8,9,10]
+    assert sparse_indices(q,k,12,4) == [8,9,10,11]
+    assert sparse_indices(q,k,2,4) == [0,1]
+}
+
+test "indexer group norm and angles are invariant to chunk boundaries" {
+    let rng = Generator { state: 57 }
+    let raw = rng.init(9*640,1.0)
+    let weights = rng.init(128,0.2)
+    let s = tiny_shape()
+    s.rotary = 64
+    let full = Pool {}
+    let split = Pool {}
+    let a = raw.slice(0,3*640)
+    let b = raw.slice(3*640,raw.len())
+    pool_tokens(mut full,mut raw,weights,weights,s,0)
+    pool_tokens(mut split,mut a,weights,weights,s,0)
+    pool_tokens(mut split,mut b,weights,weights,s,3)
+    assert full.keys.len() == 256 && split.keys == full.keys && full.sum == split.sum
+}

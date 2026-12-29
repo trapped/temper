@@ -1,0 +1,177 @@
+namespace grad
+
+pub const VERSION: str = "0.1.0"
+
+pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
+    if topic == "fuse" {
+        say(r#"grad fuse RUN -o DIR
+grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
+
+  Merge LoRA into a standalone local checkpoint. Choose a new output directory.
+
+  --plan                    Show sizes, quantization and warnings without writing
+  --dtype auto              Promote supported dense projections to FP16 when the
+                            total growth is at most 2 GiB. Keep source precision
+                            across all projections above that limit. Default.
+  --dtype source            Keep the original format. For MLX affine Q4 and Q8,
+                            refit codes, scales and biases at the same group size.
+  --dtype f16|bf16|f32      Force a supported precision, overriding the size limit
+  --verify-against DIR      Compare all text tensor names, shapes, dtypes and
+                            bytes against a reference checkpoint before publishing
+  --json                    Print the plan or completed fusion manifest as JSON
+
+  Quantization can lose small updates. Check generation against the live adapter.
+  For a remote run, export the adapter first and run fuse beside the base model."#)?
+        return
+    }
+    if topic == "train" {
+        say(r#"grad train [DATA.jsonl] [options]
+
+  -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid directory or saved dataset
+  -m, --model NAME|PATH              Model ID or local checkpoint
+      --model-dir PATH               Local checkpoint directory
+  -f, --file TRAIN.yaml              Grad or MLX-LM config, also --config
+      --name NAME --project NAME     Name the run and group it
+      --recipe sft|cpt|decision|router|dpo|embedding|grpo|rlvr
+      --rubric resolved --max-quality-drop 0.02 --candidates MODEL1,MODEL2
+      --fallback MODEL --pricing JSON --score-range 0,1
+      --pool mean|last|cls --temp 0.05 --matryoshka-dims 64,128,256
+      --verifier PROGRAM [--verifier-args JSON] [--verifier-timeout 30]
+      --group-size 4 --rollout-batch-size 4 --max-new-tokens 64 --temperature 1
+      --clip-epsilon 0.2 --grpo-beta 0.02 --policy-steps 2
+      --kl-ref initial|base          Freeze the starting policy by default
+      --device auto|metal|mlx|ane|cpu
+      --lora --rank 8 --lora-alpha 16 --lora-dropout 0
+      --num-layers 2                 Train the last N decoder layers
+      --target-modules all           Or q,k,v,o,gate,up,down
+      --lora-scale 2                 Equivalent to --lora-alpha (scale × rank)
+      --grad-checkpoint              Replay layers on backward (default)
+      --dense                        Train dense decoder deltas
+      --epochs 1 --batch-size 1 --max-length 512 --max-steps N
+      --iters N --grad-accumulation-steps N --steps-per-report N
+      Iterations, save/eval intervals and LR schedules count optimizer updates.
+      --val-batches N --warmup-init LR --min-lr LR --schedule-steps N
+      --learning-rate 0.001 --schedule constant|cosine|linear --warmup-steps N
+      --max-grad-norm 1 --weight-decay 0.01 --seed 42 --beta 0.1
+      --eval-split FRACTION | --eval-dataset FILE
+      --save-every 10 --eval-every 10 --cache-mib 128 --thinking on|off
+      --mask-prompt | --no-mask-prompt
+      --reasoning-effort LEVEL --current-date YYYY-MM-DD
+      --resume RUN [--step N]        Restore weights, AdamW and random state
+      --adapter-from RUN|DIR         Initial MLX or PEFT weights
+      --adapter-path DIR|none        Export the promoted MLX adapter
+      --plan [--yaml]                Validate and print the plan
+      --preflight                    Also verify all token lengths and masks
+      --local                        Use this machine (default)
+      --remote URL                   Send the dataset to your grad server
+      --wait | --detach              Watch by default or return a run ID
+      --plain | --json | --progress-jsonl"#)?
+        return
+    }
+    say(r#"grad  ·  train and serve language models
+
+  grad metal compile|check|run FILE.blood
+  grad models list|get|add|pull|recommend
+  grad datasets inspect|validate|preview|tokenize|import|push|list|get|versions
+  grad datasets import hf OWNER/NAME --split train
+  grad train --dataset FILE --model NAME --lora --wait
+  grad eval MODEL_OR_RUN [--dataset FILE] [--metric loss|exact|retrieval|router|reward] [--baseline base]
+  grad evals list|get
+  grad projects list|create|link|current|move
+  grad runs plan|create|list|counts|get|watch|wait|view|cancel|resume|metrics|checkpoints|logs
+  grad runs get RUN --yaml             Print a reusable training recipe
+  grad runs view RUN [--metrics] [--svg FILE]
+  grad artifacts list|get|download|export
+  grad fuse RUN -o DIR [--verify-against CHECKPOINT] | grad fuse --model PATH --adapter-path DIR --save-path DIR
+  grad fuse RUN --plan [--dtype auto|source|f16|bf16|f32]
+  grad route RUN "Prompt" [--min-confidence 0.6]
+  grad embed MODEL_OR_RUN "Text" [--input-type query|document] [--dimensions N]
+  grad infer MODEL_OR_RUN "Prompt" [--max-tokens 32] [--stream]
+  grad chat MODEL_OR_RUN [--resume ID] [--ephemeral]
+  grad ui [RUN] [--no-open | --stop] [--port 18786]
+  grad deploy MODEL_OR_RUN [--port 8000]      Start a local model server
+  grad serve MODEL_OR_RUN [--port 8000] [--detach]
+  grad ps | logs MODEL | stop MODEL
+  grad server [--port 18787] [--verifier PROGRAM --verifier-args JSON]
+  grad verify                        Score exact or numeric answers on stdin
+  grad doctor [--device NAME] [--gradients --model PATH --num-layers 2]
+  grad doctor --metal-profile --model PATH [--projection gate --lengths 512,1024,1536]
+
+  Work locally by default. Set GRAD_HOME to change the .grad directory.
+  Use --json for scripts, --plain for logs and grad train --help for options."#)?
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
+    terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
+} fails { Problem } {
+    if args.len() == 3 && args[0] == "__worker" { train_worker(args[1],args[2])?; return 0 }
+    let a = parse_args(args)?
+    let cmd = a.word(0)
+    if a.has("version") || cmd == "version" { say("grad $VERSION")?; return 0 }
+    if cmd.is_empty() || cmd == "help" || a.has("help") {
+        help(if cmd == "help" { a.word(1) } else { cmd })?
+        return 0
+    }
+    let e = endpoint(a)?
+    match cmd {
+        "verify" => verify_cli(a)?
+        "metal" => metal_cli(a)?
+        "fuse" => fuse_cli(e,a)?
+        "infer" => inference_cli(e,a)?
+        "route" => route_cli(e,a)?
+        "embed" => embed_cli(e,a)?
+        "chat" => chat_cli(e,a)?
+        "serve" | "deploy" => serve_cli(e,a)?
+        "ui" => workspace_cli(e,a)?
+        "ps" | "logs" | "stop" => serving_cli(e,a)?
+        "server" => training_server(e,a)?
+        "train" => return train_cli(e,a)?
+        "eval" => return eval_cli(e,a)?
+        "evals" => evals_cli(e,a)?
+        "projects" => projects_cli(e,a)?
+        "runs" => return runs_cli(e,a)?
+        "doctor" => return doctor_cli(a)?
+        "models" => models_cli(e,a)?
+        "datasets" => dataset_cli(e,a)?
+        "artifacts" => artifact_cli(e,a)?
+        _ => fail bad("Unknown command $cmd. See grad --help.")
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, Apple, objc.BlockSys, objc.DarwinBlockRuntime, http.DnsLookup } {
+        // New datasets, checkpoints, exports and worker logs are private
+        // even in shells with a permissive umask. Workers inherit this mask.
+        let _ = Apple.file_mask(0o077)
+        let args = std.os.args()
+        let pull = false
+        let config = http.ClientFetchConfig {}
+        if (try parse_args(args)) is .Ok(a) {
+            pull = a.word(0) == "models" && a.word(1) == "pull"
+            if a.has("remote") || a.opt("compute") == "remote" {
+                if (try endpoint(a)) is .Ok(e) {
+                    config.allow_http = e.remote.starts_with("http://")
+                    config.allow_private_ips = !e.remote.is_empty()
+                }
+            }
+        }
+        let outcome = if pull {
+            provide { std.tasks.PoolTasks, http.Client.Live } { try dispatch(args) }
+        } else {
+            provide { http.ClientFetch(config) } { try dispatch(args) }
+        }
+        match outcome {
+            .Ok(status) => status
+            .Err(Problem { message }) => {
+                if args.contains("--json") {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(bad(message.clone()))}}\n") ?? ()
+                } else if args.contains("--progress-jsonl") {
+                    json_event("error",bad(message.clone())) ?? ()
+                } else { std.sys.Stdio.eprintln("grad  ${clean(message)}") }
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,40 @@
+namespace grad
+
+test "offline evaluation reloads the promoted checkpoint, reproduces validation and gates against the frozen base" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-eval-test")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = "{\"text\":\"what\"}\n{\"text\":\"what\"}\n{\"text\":\"wha\"}\n"
+        let c = Config { model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", eval_split: 0.25, iters: 4, eval_every: 1, save_every: 3, learning_rate: 0.005 }
+        let p = plan_run(c,raw,"","")?
+        let r = create_run(root,p,raw,"")?
+        train_worker(root,r.id)?
+        let run = resolve_run(root,r.id)?
+        let dir = run_dir(root,run.id)?
+        let artifact = read_artifact(dir)?
+        assert run.best_step == artifact.step && run.best_step >= 1
+        let config = Args {}
+        config.put("device","cpu")?
+        let s = model_session(root,r.id,config,root)?
+        defer s.close()
+        let path = ""
+        let text = eval_inputs(Endpoint { root: root.clone() },r.id,mut path)?
+        let rows = evaluation_rows(text,"loss","sft",0)?
+        assert rows.len() == 1 && rows[0].record.text == "wha"
+        let report = Evaluation {
+            id: "eval_test", name: "check", metric: "loss", model: run.id.clone(), records: rows.len(),
+            samples: 1, dataset: move path, sha256: digest(text), created: "test",
+        }
+        let tuned = evaluate_session(s,rows,report,config,[])?
+        s.weights.tuning.enabled = false
+        let original = evaluate_session(s,rows,report,config,[])?
+        assert (tuned.score-run.best_loss).abs() < 0.00001
+        assert tuned.score < original.score
+        config.put("max-drop","0")?
+        compare_scores(mut report,tuned,.Some(original.clone()),config)?
+        assert report.passed
+        compare_scores(mut report,original,.Some(tuned.clone()),config)?
+        assert !report.passed
+    }
+}

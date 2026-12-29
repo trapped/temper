@@ -1,0 +1,382 @@
+namespace grad
+
+priv struct Example {
+    choice: Sequence, other: Sequence, weight: f32, negatives: Vec<Vec<u64>> = [],
+    cached: Prefix = Prefix {}, rejected: Prefix = Prefix {},
+    reference: Option<f32> = .None, source: str = "", prompt: str = "",
+}
+
+@derive(std.Json, Copy)
+pub struct Batch {
+    loss: f32 = 0.0, count: f32 = 0.0,
+    correct: u64 = 0, tokens: u64 = 0, decisions: u64 = 0,
+    reward: f32 = 0.0, reward_std: f32 = 0.0, kl: f32 = 0.0, kl_before_update: f32 = 0.0, clip_fraction: f32 = 0.0,
+}
+
+priv fn nbytes(f: Prefix) -> u64 {
+    let n = f.x.len()
+    for b in f.blocks { n += b.len() }
+    n*4
+}
+
+priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated: u64) -> Vec<Example> fails { Problem } {
+    let c = p.config
+    let out: Vec<Example> = []
+    for part in 0..2u64 {
+        let source = if part == 0 { raw } else { validation }
+        if source.is_empty() { continue }
+        let rows = parse_dataset(source,c.recipe,c.router)?
+        for row in rows {
+            if c.recipe == "embedding" {
+                out.push(retrieval_example(t,row,c)?)
+                continue
+            }
+            if reinforcement(c.recipe) {
+                let seq = policy_prompt(t,row,c.thinking,c.max_length)?
+                if seq.ids.len()+c.policy.max_new_tokens > c.max_length {
+                    fail bad("Policy prompt plus --max-new-tokens exceeds --max-length. Increase context or reduce completion length.")
+                }
+                let prompt = row.messages[row.messages.len()-1].content.clone()
+                out.push(Example { choice: move seq, other: Sequence {}, weight: row.weight, source: row.source.clone(), prompt: move prompt })
+                continue
+            }
+            let yes = prepare(t,row,c.max_length,c.thinking)?
+            let no = Sequence {}
+            if c.recipe == "dpo" {
+                no = prepare(t,pair_record(row.messages[0].content,row.rejected),c.max_length,c.thinking)?
+                if no.ids == yes.ids { fail bad("Preference answers became identical after tokenization. Increase --max-length.") }
+            }
+            if yes.truncated || no.truncated { truncated += 1 }
+            out.push(Example { choice: move yes, other: move no, weight: row.weight })
+        }
+    }
+    if out.len() != p.records+p.eval_records { fail bad("Incorrect snapshot record count") }
+    move out
+}
+
+// Normalize each microbatch independently before averaging accumulated
+// gradients. Include the same label shift and example weights as the loss.
+priv fn batch_divisor(c: Config, data: Vec<Example>, indices: [u64]) -> f32 fails { Problem } {
+    if c.accumulation == 1 { return 1.0 }
+    let count: f32 = 0.0
+    for i in indices {
+        let ex = data[i]
+        let n: u64 = 0
+        if c.recipe == "dpo" { n = 1 }
+        else { for j in 1..ex.choice.mask.len() { if ex.choice.mask[j] { n += 1 } } }
+        count += n.to_f32()*ex.weight
+    }
+    if count <= 0.0 || !count.is_finite() { fail bad("Invalid batch weight") }
+    count
+}
+
+// Only frozen prefix activations are reusable across steps. The trainable
+// suffix is evaluated at the current parameters even on a cache hit.
+priv fn accumulate(mut w: Weights, s: Shape, c: Config, mut o: Updates,
+    mut ex: Example, mut batch: Batch, mut remaining: u64, train: bool, divisor: f32 = 1.0) needs { Apple } fails { Problem } {
+    let fresh = ex.cached.x.is_empty()
+    let factor = if train { ex.weight/divisor } else { 0.0 }
+    w.tuning.training = train
+    if train { w.tuning.seed = o.rng.next() }
+    let res = if c.recipe == "dpo" {
+        if ex.reference is .None {
+            w.tuning.enabled = false
+            let pos = decoder_objective(w,s,ex.choice,mut ex.cached,mut o,0.0)?
+            let neg = decoder_objective(w,s,ex.other,mut ex.rejected,mut o,0.0)?
+            w.tuning.enabled = true
+            ex.reference = .Some(neg.loss-pos.loss)
+        }
+        let base = ex.reference ?? fail bad("Missing reference likelihood")
+        compare_preferences(w,s,ex.choice,ex.other,mut ex.cached,mut ex.rejected,mut o,factor,c.beta,base)?
+    } else {
+        decoder_objective(w,s,ex.choice,mut ex.cached,mut o,factor)?
+    }
+    let decisions = if c.recipe == "dpo" { 1u64 } else { res.tokens }
+    batch.loss += res.loss*ex.weight
+    batch.count += decisions.to_f32()*ex.weight
+    batch.tokens += res.tokens
+    batch.correct += res.correct
+    batch.decisions += decisions
+    if fresh {
+        let cost = nbytes(ex.cached)+nbytes(ex.rejected)
+        if cost <= remaining { remaining -= cost }
+        else { ex.cached = Prefix {}; ex.rejected = Prefix {} }
+    }
+}
+
+@overflow(wrap)
+pub fn permutation(n: u64, seed: u64, epoch: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let rng = Generator { state: seed ^ ((epoch+1)*0x9e3779b97f4a7c15) }
+    let k = n
+    while k > 1 {
+        let at = rng.next()%k
+        k -= 1
+        let last = order[k]
+        order[k] = order[at]
+        order[at] = last
+    }
+    move order
+}
+
+pub fn base_weights(p: Plan) -> Weights needs { std.sys.Fs } fails { Problem } {
+    if p.model.family == "tiny" && p.base_path.is_empty() { return tiny_weights()? }
+    load_weights(p.base_path)?
+}
+
+priv fn elapsed(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now()-start)/1000000
+}
+
+priv fn cancelled(dir: str, mut run: Run) needs { std.sys.Fs } fails { Problem } {
+    run.status = "cancelled"
+    phase(dir,mut run,"Cancelled")?
+}
+
+priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    let c = p.config
+    if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    phase(dir,mut run,"Loading model")?
+    let s = read_shape(p.model,p.base_path)?
+    let shards = open_shards()
+    defer shards.close()
+    let w = if p.device == "metal" && !p.base_path.is_empty() { read_weights(p.base_path,mut shards,true)? } else { base_weights(p)? }
+    defer w.close()
+    // Drop retained Metal page bindings before unmapping the checkpoint.
+    let device = open_backend(p.device,dir)?
+    defer close_backend(device)
+    w.backend = device
+    if p.reference_sha256 != run.reference_sha256 { fail bad("KL reference checksum differs from the run record") }
+    w.tuning = starting_tuning(root,dir,p,s)?
+    let o = updates(w.tuning,c.seed)
+    if !p.reference_sha256.is_empty() {
+        o.reference = w.tuning.clone()
+        event(dir,run,"Frozen initial KL reference ${p.reference_sha256}")?
+    } else if reinforcement(c.recipe) && c.policy.kl > 0.0 {
+        event(dir,run,"Frozen base KL reference")?
+    }
+    let interrupted = Batch {}
+    if !p.resume_from.is_empty() {
+        interrupted = restore_checkpoint(root,p,mut run,mut w.tuning,mut o)?
+        event(dir,run,"Resuming at step ${run.step}")?
+    }
+    phase(dir,mut run,"Tokenizing")?
+    let raw = read_text("$dir/train.jsonl")?
+    let val = read_text("$dir/eval.jsonl")?
+    if digest(raw) != p.sha256 || digest(val) != p.eval_sha256 { fail bad("Input snapshot checksum mismatch") }
+    let t = training_tokenizer(p,s)?
+    let truncated: u64 = 0
+    let data = examples(t,p,raw,val,mut truncated)?
+    if truncated > 0 { event(dir,run,"Truncated $truncated records at ${c.max_length} tokens")? }
+    let remaining = c.cache_mib*1048576
+    let order: Vec<u64> = []
+    run.elapsed_ms = elapsed(start)
+    phase(dir,mut run,"Training")?
+    let val_end = if c.val_batches > 0 { std.num.min(p.records+c.val_batches*c.batch_size,data.len()) } else { data.len() }
+    while run.step < p.steps {
+        clear_stats(w.backend)
+        let policy = reinforcement(c.recipe)
+        let hashes: Vec<str> = []
+        let legacy = p.microbatches == 0
+        let tick = std.sys.Clock.now()
+        let batch = interrupted
+        interrupted = Batch {}
+        let previous_tokens = batch.tokens
+        let lr = learning_rate(p,o.step+1)
+        let end = if legacy { run.microbatch+1 }
+            else { std.num.min(p.microbatches,run.microbatch+c.accumulation-o.pending) }
+        // Keep one live factor copy and a pair of gradient planes for the
+        // whole update. On resume the partial gradients already live in
+        // the host optimizer, so finish that group with host accumulation.
+        if !legacy && !policy && (c.recipe == "sft" || c.recipe == "cpt" || c.recipe == "decision") &&
+           (end > run.microbatch+1 || c.batch_size > 1) {
+            pin_factors(w.backend,s,mut w.tuning)?
+            if o.pending == 0 { begin_gradient_sums(w,s,mut o)? }
+        }
+        let epoch: f32 = 0.0
+        let norm: f32 = 0.0
+        while run.microbatch < end {
+            // Advance the shuffle and data cursor for every microbatch.
+            // Evaluation, reporting, promotion and saves observe only a
+            // complete update, even if it straddles an epoch boundary.
+            let pass = run.microbatch/p.per_epoch
+            let first = run.microbatch%p.per_epoch*c.batch_size
+            let last = std.num.min(first+c.batch_size,p.records)
+            if first == 0 || order.is_empty() { order = permutation(p.records,c.seed,pass) }
+            let previous_rng = o.rng.state
+            if exists("$dir/cancel") {
+                run.elapsed_ms = elapsed(start)
+                finish_gradient_sums(w,mut o)?
+                let partial: Option<Batch> = if !legacy && o.pending > 0 { .Some(batch) } else { .None }
+                save_checkpoint(dir,mut run,w.tuning,o,-1.0,partial)?
+                return cancelled(dir,mut run)?
+            }
+            if policy {
+                norm = policy_step(mut w,s,t,p,data,order.view_of()[first..last],dir,mut o,lr,mut batch,mut hashes) catch { Problem { message } => {
+                    if message == "Cancelled" && exists("$dir/cancel") {
+                        o.rng.state = previous_rng
+                        run.elapsed_ms = elapsed(start)
+                        save_checkpoint(dir,mut run,w.tuning,o,-1.0)?
+                        return cancelled(dir,mut run)?
+                    }
+                    fail bad(move message)
+                } }
+            } else {
+                if c.recipe == "embedding" {
+                    retrieval_step(mut w,s,c,mut o,data,order.view_of()[first..last],0,p.records,true,mut batch)?
+                } else {
+                    let divisor = batch_divisor(c,data,order.view_of()[first..last])?
+                    for pos in first..last {
+                        // With no earlier pending gradient we can roll back
+                        // this batch by restoring the pre-batch RNG.
+                        if o.pending == 0 && exists("$dir/cancel") {
+                            o.rng.state = previous_rng
+                            o.sums = GradientSums {}
+                            run.elapsed_ms = elapsed(start)
+                            save_checkpoint(dir,mut run,w.tuning,o,-1.0)?
+                            return cancelled(dir,mut run)?
+                        }
+                        accumulate(mut w,s,c,mut o,mut data[order[pos]],mut batch,mut remaining,true,divisor)?
+                    }
+                }
+                o.pending += 1
+            }
+            epoch = pass.to_f32()+last.to_f32()/p.records.to_f32()
+            run.microbatch += 1
+            if run.microbatch < end {
+                run.elapsed_ms = elapsed(start)
+                save_run(dir,run)?
+            }
+        }
+        finish_gradient_sums(w,mut o)?
+        if !policy && (o.pending == c.accumulation || run.step+1 == p.steps) {
+            let count = if c.accumulation > 1 { o.pending.to_f32() } else { batch.count }
+            norm = update_tuning(mut w.tuning,mut o,lr,count,c.decay,c.clip)?
+            o.pending = 0
+        }
+        if !legacy && (o.step != run.step+1 || o.pending != 0) { fail bad("Incomplete optimizer update") }
+        run.loss = batch.loss/batch.count
+        run.tokens += batch.tokens
+        run.step += 1
+        let dt = std.num.max(1u64,std.sys.Clock.now()-tick)
+        let metric = Metric {
+            step: run.step, optimizer_step: o.step, microbatch: run.microbatch, epoch,
+            tokens: run.tokens, elapsed_ms: elapsed(start), tok_s: sub(batch.tokens,previous_tokens).to_f32()*1e9/dt.to_f32(),
+            loss: run.loss, lr, grad_norm: norm, accuracy: batch.correct.to_f32()/batch.decisions.to_f32(),
+        }
+        metric.step_ms = dt.to_f32()/1e6
+        step_stats(w.backend,mut metric)
+        if policy {
+            metric.reward = batch.reward/batch.count
+            run.reward = metric.reward
+            metric.reward_std = batch.reward_std/batch.count
+            metric.kl = batch.kl/batch.count
+            metric.kl_before_update = batch.kl_before_update/batch.count
+            metric.clip_fraction = batch.clip_fraction/batch.count
+            metric.generations = batch.decisions
+            metric.rollout_sha256 = move hashes
+            metric.policy_updates = o.policy_updates
+        }
+        let final_step = run.step == p.steps
+        let best = false
+        if p.eval_records > 0 && (final_step || run.step%c.eval_every == 0) && !exists("$dir/cancel") {
+            run.phase = "Evaluating"
+            run.elapsed_ms = elapsed(start)
+            save_run(dir,run)?
+            let evaluation = Batch {}
+            if policy {
+                pin_factors(w.backend,s,mut w.tuning)?
+                evaluate_policy(w,s,t,p,data,val_end,dir,mut evaluation) catch { Problem { message } => {
+                    if message != "Cancelled" || !exists("$dir/cancel") { fail bad(move message) }
+                } }
+                if evaluation.count > 0.0 { metric.eval_reward = evaluation.reward/evaluation.count }
+            } else if c.recipe == "embedding" {
+                let pos = p.records
+                while pos < val_end && !exists("$dir/cancel") {
+                    let end = std.num.min(val_end,pos+c.batch_size)
+                    let indices: Vec<u64> = []
+                    for j in pos..end { indices.push(j) }
+                    retrieval_step(mut w,s,c,mut o,data,indices,p.records,val_end,false,mut evaluation)?
+                    pos = end
+                }
+            } else {
+                for pos in p.records..val_end {
+                    if exists("$dir/cancel") { break }
+                    accumulate(mut w,s,c,mut o,mut data[pos],mut evaluation,mut remaining,false)?
+                }
+            }
+            if !exists("$dir/cancel") {
+                metric.eval_loss = evaluation.loss/evaluation.count
+                metric.eval_tokens = evaluation.tokens
+                if evaluation.decisions > 0 { metric.eval_accuracy = evaluation.correct.to_f32()/evaluation.decisions.to_f32() }
+                let detail = if policy { "reward ${fixed(metric.eval_reward,4)}" }
+                    else { "loss ${fixed(metric.eval_loss,4)}  ·  accuracy ${fixed(metric.eval_accuracy,3)}" }
+                run.elapsed_ms = elapsed(start)
+                event(dir,run,"Eval at step ${run.step}  ·  $detail")?
+                run.eval_loss = metric.eval_loss
+                run.eval_reward = metric.eval_reward
+                let better = if policy { run.eval_reward > run.best_reward } else { run.eval_loss < run.best_loss }
+                if run.best_step == 0 || better {
+                    run.best_reward = metric.eval_reward
+                    run.best_step = run.step
+                    run.best_loss = run.eval_loss
+                    best = true
+                }
+            }
+            run.phase = "Training"
+        }
+        run.elapsed_ms = elapsed(start)
+        metric.elapsed_ms = run.elapsed_ms
+        append_line("$dir/metrics.jsonl",std.json.encode(metric))?
+        if best || final_step || run.step%c.save_every == 0 || exists("$dir/cancel") {
+            save_checkpoint(dir,mut run,w.tuning,o,metric.eval_loss)?
+        } else { save_run(dir,run)? }
+        if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    }
+    phase(dir,mut run,"Saving adapter")?
+    publish_adapter(dir,mut run,p,mut w.tuning)?
+    if !p.export_path.is_empty() {
+        publish_mlx(dir,p.export_path,run.id)?
+        event(dir,run,"Saved MLX adapter to ${p.export_path}")?
+    }
+    run.elapsed_ms = elapsed(start)
+    run.status = "succeeded"
+    phase(dir,mut run,"Completed")?
+}
+
+priv fn run_job(root: str, dir: str, mut run: Run, start: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    let plan = read_plan(dir)?
+    if !plan.serial { return train_steps(root,dir,mut run,plan,start)? }
+    phase(dir,mut run,"Waiting for device")?
+    loop {
+        if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+        let slot = std.sys.Fs.try_lock_path("$root/device") ?? fail bad("Cannot lock compute device")
+        if move slot is .Some(guard) {
+            defer guard.release()
+            return train_steps(root,dir,mut run,plan,start)?
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+pub fn train_worker(root: str, id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    let dir = run_dir(root,id)?
+    let .Some(lock) = std.sys.Fs.try_lock_path("$dir/worker") ?? fail bad("Cannot lock worker") else { fail bad("Worker already active") }
+    defer lock.release()
+    let run = read_run(dir)?
+    if run.status != "queued" || run.id != id { fail bad("Run is no longer queued") }
+    let start = std.sys.Clock.now()
+    run.status = "running"
+    phase(dir,mut run,"Starting")?
+    run_job(root,dir,mut run,start) catch { Problem { message } => {
+        run.elapsed_ms = elapsed(start)
+        run.status = "failed"
+        run.error = message.clone()
+        phase(dir,mut run,"Failed")?
+        event(dir,run,message)?
+        fail bad(move message)
+    } }
+}

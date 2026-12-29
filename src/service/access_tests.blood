@@ -1,0 +1,66 @@
+namespace grad
+
+test "job and inference APIs accept only loopback authorities from non-browser clients" {
+    for host in ["localhost","LOCALHOST:42","127.0.0.1:18787","[::1]:65535","[::1]"] {
+        assert api_client(.Some(host.clone()),.None,.None)
+    }
+    for host in ["","localhost:","127.0.0.1:0","127.0.0.1:65536","localhost:1:2","localhost:+80","localhost.example","127.0.0.1,example.org","0.0.0.0","example.org:18787","::1"] {
+        assert !api_client(.Some(host.clone()),.None,.None)
+    }
+    assert !api_client(.None,.None,.None)
+    assert !api_client(.Some("localhost"),.Some("null"),.None)
+    assert !api_client(.Some("localhost"),.Some(""),.None)
+    assert !api_client(.Some("localhost"),.None,.Some("same-origin"))
+    assert !api_client(.Some("localhost"),.None,.Some("cross-site"))
+    assert json_media_type(.Some("Application/JSON; charset=utf-8"))
+    assert json_media_type(.Some("application/json"))
+    assert !json_media_type(.Some("application/jsonp"))
+    assert !json_media_type(.Some("text/plain; application/json"))
+    assert !json_media_type(.None)
+}
+
+test "worker URLs reject credentials and off-machine plaintext before any upload" {
+    assert remote_url("http://LOCALHOST:18788/")? == "http://127.0.0.1:18788"
+    assert remote_url("http://127.0.0.1")? == "http://127.0.0.1:80"
+    assert remote_url("http://[::1]:8000/")? == "http://[::1]:8000"
+    assert remote_url("https://worker.example:8443/prefix/")? == "https://worker.example:8443/prefix"
+    for url in ["","http://","http://example.org","http://localhost.example:443","https://user@worker.example",
+            "https://user%40worker.example","https://worker.example?data","https://worker.example/#part",
+            "https://worker.example\\file","https://worker.example/../data","http://127.0.0.1:65536",
+            "https://localhost:","http://localhost:0","http://127.0.0.1\n","https://a.example//b","file:///tmp/x"] {
+        assert (try remote_url(url)).is_err()
+    }
+    assert (try parse_args(["train","--local","--compute","remote"])).is_err()
+    provide { std.sys.Host } {
+        assert (try parse_args(["train","--remote="])).is_err()
+        let empty = Args {}
+        empty.values.insert("remote","")
+        assert (try endpoint(empty)).is_err()
+        assert endpoint(parse_args(["train","--local"])?)?.remote.is_empty()
+    }
+}
+
+test "remote requests cannot inject verifier arguments, even in a supervised recipe" {
+    let c = Config {}
+    let allowed: Vec<str> = ["grad","verify"]
+    authorize_policy(c,allowed)?
+    c.policy.verifier = ["other","--arg"]
+    assert (try authorize_policy(c,allowed)).is_err()
+    c.recipe = "rlvr"
+    assert (try authorize_policy(c,allowed)).is_err()
+    c.policy.verifier = ["server"]
+    authorize_policy(c,allowed)?
+    assert (try authorize_policy(c,[])).is_err()
+}
+
+test "run snapshots omit local dataset paths and verifier arguments" {
+    let c = Config { dataset: "datasets/training.jsonl" }
+    c.policy.verifier = ["checker","local-argument"]
+    let r = Run { id: "run_demo", config: move c, device: "cpu", created: "", created_ms: 0,
+        steps: 1, per_epoch: 1, records: 1, eval_records: 0 }
+    let display = shared_run(r.clone())
+    assert display.config.dataset == "training.jsonl"
+    assert display.config.policy.verifier.is_empty()
+    assert r.config.policy.verifier == ["checker","local-argument"]
+    assert r.config.dataset == "datasets/training.jsonl"
+}

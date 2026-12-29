@@ -1,0 +1,141 @@
+SHELL := /bin/sh
+.DEFAULT_GOAL := build
+PREFIX ?= $(HOME)/.local
+BLOOD ?= blood
+GRAD := .build/grad
+DB := .blood/build
+B := $(BLOOD) --db $(DB) --frozen
+BLOOD_VERSION := 0.0.25
+BUNDLE := .build/grad-macos-arm64
+MLX := /opt/homebrew/opt/mlx
+MLXC := /opt/homebrew/opt/mlx-c
+LEGAL := LICENSE NOTICE.md SECURITY.md
+NOTICES := docs/Gradiated-LICENSE docs/Apache-2.0-LICENSE docs/Inferrax-LICENSE
+RUNTIME_NOTICES := docs/blood/LICENSE docs/blood/THIRD-PARTY-NOTICES.md docs/blood/UNICODE-LICENSE.txt
+WORKER_FILES := grad lib/libmlxc.dylib lib/libmlx.dylib lib/libjaccl.dylib lib/mlx.metallib \
+	$(addprefix licenses/,$(LEGAL) $(NOTICES) $(RUNTIME_NOTICES)) \
+	licenses/MLX-C-LICENSE licenses/MLX-LICENSE requirements.txt
+SOURCES := $(shell find src pkg examples/metal -name '*.blood') workspace.blood package.blood package.lock
+KERNELS := src/apple/lanes.blood
+LIBRARY := src/apple/library_gen.blood
+
+.PHONY: setup build kernels check-kernels doctor lint check test smoke bundle install clean prune
+
+setup:
+	@command -v mise >/dev/null || { echo "Install mise first (https://mise.jdx.dev)"; exit 1; }
+	mise install github:anomalyco/blood@$(BLOOD_VERSION)
+	@if [ "$$(uname -s)" = Darwin ] && [ ! -r /opt/homebrew/lib/libmlxc.dylib ]; then \
+		command -v brew >/dev/null || { echo "Homebrew with mlx-c is required"; exit 1; }; \
+		brew install mlx-c; \
+	fi
+	@$(BLOOD) --version | grep -F '$(BLOOD_VERSION)' || { echo "Activate mise in your shell first"; exit 1; }
+	$(BLOOD) --frozen pkg fetch
+	$(MAKE) build
+
+build: $(GRAD)
+
+$(GRAD): $(SOURCES)
+	@mkdir -p $(@D)
+	$(B) build --release -o $@
+
+kernels: $(GRAD)
+	$(GRAD) metal compile $(KERNELS) --emit bundle -o $(LIBRARY)
+	$(MAKE) build
+
+check-kernels: $(GRAD)
+	@$(GRAD) metal compile $(KERNELS) --emit bundle -o .build/expected.blood
+	@cmp $(LIBRARY) .build/expected.blood || { echo 'Run make kernels'; exit 1; }
+
+doctor: $(GRAD)
+	$(GRAD) doctor
+
+check: check-kernels
+	$(B) check
+	$(MAKE) test
+
+lint:
+	$(B) lint src
+
+test:
+	$(B) test --engine native
+
+smoke: $(GRAD)
+	@set -eu; export GRAD_HOME="$$(mktemp -d "$$PWD/.build/smoke.XXXXXX")"; \
+	  trap 'rm -rf "$$GRAD_HOME"' EXIT; \
+	  $(GRAD) train -f examples/quickstart.yaml --device cpu --plain --timeout 120; \
+	  $(GRAD) runs view support-sft --width 88 --height 24; \
+	  $(GRAD) infer support-sft "Hello" --max-tokens 2 --json; \
+	  $(GRAD) fuse support-sft --plan -o "$$GRAD_HOME/fused"; \
+	  test ! -e "$$GRAD_HOME/fused"; \
+	  $(GRAD) fuse support-sft -o "$$GRAD_HOME/fused"; \
+	  $(GRAD) infer "$$GRAD_HOME/fused" "Hello" --max-tokens 2 --json; \
+	  if $(GRAD) fuse support-sft -o "$$GRAD_HOME/fused" 2>/dev/null; then exit 1; fi; \
+	  $(GRAD) fuse support-sft --verify-against "$$GRAD_HOME/fused" -o "$$GRAD_HOME/verified"; \
+	  if $(GRAD) fuse support-sft --dtype f16 --verify-against "$$GRAD_HOME/fused" -o "$$GRAD_HOME/mismatch" 2>/dev/null; then exit 1; fi; \
+	  test ! -e "$$GRAD_HOME/mismatch"
+
+# Only allow the distributable files and their parent directories. Never
+# pick up a local dataset, old library or symlink from a prior build.
+define check_worker_tree
+	@set -eu; test ! -L "$(BUNDLE)"; \
+	if test -e "$(BUNDLE)"; then \
+	  cd "$(BUNDLE)"; \
+	  extras=$$(find . -mindepth 1 \( -type f $(foreach f,$(WORKER_FILES) SHA256SUMS,! -path './$(f)') \) \
+	    -o \( -type d ! -path './lib' ! -path './licenses' ! -path './licenses/docs' ! -path './licenses/docs/blood' \) \
+	    -o \( ! -type f ! -type d \)); \
+	  test -z "$$extras" || { echo "Move the existing worker folder aside. It contains unexpected files or links."; exit 1; }; \
+	fi
+endef
+
+# A relocatable, ad-hoc signed worker for another Apple Silicon Mac.
+# Keep the MLX kernels adjacent to libmlx so it can resolve its own library.
+bundle: $(GRAD)
+	@test "$$(uname -s)-$$(uname -m)" = Darwin-arm64
+	$(check_worker_tree)
+	install -d "$(BUNDLE)/lib" "$(BUNDLE)/licenses/docs/blood"
+	install -m 755 $(GRAD) "$(BUNDLE)/grad"
+	install -m 755 "$(MLXC)/lib/libmlxc.dylib" "$(MLX)/lib/libmlx.dylib" "$(MLX)/lib/libjaccl.dylib" "$(BUNDLE)/lib/"
+	install -m 644 "$(MLX)/lib/mlx.metallib" "$(BUNDLE)/lib/"
+	install -m 644 $(LEGAL) "$(BUNDLE)/licenses/"
+	install -m 644 $(NOTICES) "$(BUNDLE)/licenses/docs/"
+	install -m 644 $(RUNTIME_NOTICES) "$(BUNDLE)/licenses/docs/blood/"
+	install -m 644 "$(MLXC)/LICENSE" "$(BUNDLE)/licenses/MLX-C-LICENSE"
+	install -m 644 "$(MLX)/LICENSE" "$(BUNDLE)/licenses/MLX-LICENSE"
+	install_name_tool -change "$(MLXC)/lib/libmlxc.dylib" @executable_path/lib/libmlxc.dylib "$(BUNDLE)/grad"
+	install_name_tool -id @loader_path/libmlxc.dylib -change "$(MLX)/lib/libmlx.dylib" @loader_path/libmlx.dylib "$(BUNDLE)/lib/libmlxc.dylib"
+	install_name_tool -id @loader_path/libmlx.dylib -change @rpath/libjaccl.dylib @loader_path/libjaccl.dylib "$(BUNDLE)/lib/libmlx.dylib"
+	install_name_tool -id @loader_path/libjaccl.dylib "$(BUNDLE)/lib/libjaccl.dylib"
+	@set -e; for bin in "$(BUNDLE)"/lib/*.dylib "$(BUNDLE)/grad"; do \
+	  codesign --force --sign - "$$bin"; codesign --verify "$$bin"; \
+	  if otool -L "$$bin" | grep -q /opt/homebrew; then echo "Unresolved dependency in $$bin"; exit 1; fi; \
+	done
+	"$(BUNDLE)/grad" --version
+	@set -eu; cd "$(BUNDLE)"; \
+	for bin in grad lib/*.dylib; do \
+	  version=$$(otool -l "$$bin" | awk '$$1 == "minos" {print $$2; exit}'); \
+	  test -n "$$version" || { echo "Missing deployment target in $$bin" >&2; exit 1; }; \
+	  printf '%s requires macOS %s or newer\n' "$$bin" "$$version"; \
+	done > requirements.txt; \
+	cat requirements.txt; \
+	shasum -a 256 $(WORKER_FILES) > SHA256SUMS; \
+	shasum -a 256 -c SHA256SUMS
+	$(check_worker_tree)
+
+install: $(GRAD)
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 $(GRAD) "$(DESTDIR)$(PREFIX)/bin/grad"
+	@set -e; dir="$(DESTDIR)$(PREFIX)/share/grad.blood"; \
+	install -d "$$dir/docs/blood"; \
+	install -m 644 $(LEGAL) "$$dir/"; \
+	install -m 644 $(NOTICES) "$$dir/docs/"; \
+	install -m 644 $(RUNTIME_NOTICES) "$$dir/docs/blood/"
+
+# Never remove .grad, saved checkpoints, a user's global mise profile or models.
+CLEAN_CMD := $(if $(filter 1,$(DRY_RUN)),echo rm,rm) -rf
+clean:
+	@$(CLEAN_CMD) .build
+
+prune: clean
+	@$(CLEAN_CMD) $(DB)
+
+include tests/verify.mk tests/audit.mk

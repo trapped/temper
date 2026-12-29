@@ -1,0 +1,164 @@
+namespace grad
+
+// Separators give data, scale and bias independent offsets. Use the same
+// bytes twice, once from the file and once via an aligned control copy.
+priv fn offset_planes(dir: str, kind: u32, skip: u64, group: u32, scale: u32, tail: bool = false) -> Weights
+    needs { std.sys.Fs } fails { Problem } {
+    let count: u64 = 1024*1024
+    let bytes = std.bytes.Bytes.new()
+    let rng = Generator { state: 609 }
+    for _ in 0..skip { bytes.push_byte(0xff) }
+    if kind <= 3 {
+        for _ in 0..count {
+            let v = (rng.uniform()-0.5)*0.25
+            if kind == 1 { bytes.push_u32_le(v.to_bits()) }
+            else if kind == 2 { bytes.push_u16_le((v.to_bits() >> 16).to_u16()) }
+            else { bytes.push_u16_le(v.to_f16().to_bits()) }
+        }
+    } else {
+        for _ in 0..count*kind.to_u64()/8 { bytes.push_byte((rng.next()&255).to_u8()) }
+        for sign in [1.0f32,-7.0f32] {
+            bytes.push_byte(0xff)
+            for _ in 0..count/group.to_u64() {
+                let v = sign*(1.0+rng.uniform())/256.0
+                bytes.push_u16_le(if scale == 2 { (v.to_bits()>>16).to_u16() } else { v.to_f16().to_bits() })
+            }
+        }
+    }
+    if !tail {
+        for _ in 0..16384u64 { bytes.push_byte(0) }
+        while bytes.len()%4 != 1 { bytes.push_byte(0) }
+    }
+    let size = bytes.len()
+    let f = TensorFile { body: move bytes }
+    f.header.push("\"planes\":{\"dtype\":\"U8\",\"shape\":[$size],\"data_offsets\":[0,$size]}")
+    atom("$dir/model.safetensors",f.finish().view_of())?
+    load_weights(dir)?
+}
+
+priv fn check_planes(w: Weights, m: Metal, kind: u32, group: u32, scale: u32, skip: u64)
+    needs { Apple } fails { Problem } {
+    let t = w.tensor("planes")?
+    let size = if kind == 1 { 4194304u64 } else if kind <= 3 { 2097152u64 } else { 131072u64*kind.to_u64() }
+    let data = Span { start: t.start+skip,size }
+    let count = if kind <= 3 { 0u64 } else { 2097152u64/group.to_u64() }
+    let gain = Span { start: data.start+size+1,size: count }
+    let zero = Span { start: gain.start+count+1,size: count }
+    let rng = Generator { state: 609 }
+    let dims: [u32;6] = [1024,1024,kind,group,scale,0]
+    for n in [1u64,4u64,9u64,65u64] {
+        let x = rng.init(n*1024,0.05)
+        for backward in [false,true] {
+            let b = begin_metal(m)?
+            defer b.close()
+            let a = b.upload(x)?
+            let y = b.project(w,a,data,dims,gain,zero,backward)?
+            assert b.uploads == x.len()*4 && b.extra.is_empty() && load_stats(m)[8] == 0
+            let raw = b.raw(parts(w,data))?
+            let s = if count > 0 { b.raw(parts(w,gain))? } else { raw }
+            let z = if count > 0 { b.raw(parts(w,zero))? } else { raw }
+            let tile = n >= (if backward { 2u64 } else { 8u64 })
+            let pipe = packed_pipeline(m,dims,raw,s,z,tile,backward,n == 65)
+            let control = b.encode(pipe,a,raw,dims,s,z,tile)?
+            b.finish()?
+            assert read_result(b,y)? == read_result(b,control)?
+        }
+    }
+    // A shifted word may never read past the final byte, even when the
+    // requested logical range ends exactly at the end of the shard.
+    let last = Span { start: t.start+t.size-m.page,size: m.page }
+    let (fallback,pad) = plane_range(w,last,m.page,true)
+    assert last.start%4 == 1 && fallback.start == last.start && fallback.size == last.size && pad == 0
+}
+
+test "unaligned affine and scalar mappings preserve every Metal product without staging" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-affine-offsets")?
+        defer tmp.close() ?? ()
+        for kind in [4u32,8u32,1u32,2u32,3u32] {
+            for skip in [1u64,2u64,3u64] {
+                if kind < 4 && kind.to_u64() != skip { continue }
+                let group = if skip == 1 { 32u32 } else if skip == 2 { 64u32 } else { 128u32 }
+                let scale = if skip == 2 { 3u32 } else { 2u32 }
+                let w = offset_planes(tmp.path(),kind,skip,group,scale)?
+                defer w.close()
+                let m = open_metal()?
+                defer close_metal(m)
+                if kind == 4 {
+                    let one = Span { start: 17,size: m.page }
+                    let (cached,pad) = plane_range(w,one,m.page,true)
+                    assert cached.start == one.start && pad == 0
+                }
+                // Simulate the remaining shards of a 35B model without
+                // allocating their storage in the unit test.
+                w.mapped_bytes += STAGING_LIMIT
+                check_planes(w,m,kind,group,scale,skip)?
+            }
+        }
+    }
+}
+
+// Test both compact and regular tiles with an empty middle expert.
+// In the second layout the final bias plane touches an incomplete VM
+// page. Only the last expert should stage that one plane.
+test "grouped Q4 expert banks map independent offsets in both directions and split the partial tail" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-grouped-affine")?
+        defer tmp.close() ?? ()
+        for layout in 0..4u64 {
+            let tail = layout%2 == 1
+            let sparse = layout >= 2
+            let w = offset_planes(tmp.path(),4,1,32,2,tail)?
+            defer w.close()
+            w.mapped_bytes += STAGING_LIMIT
+            let t = w.tensor("planes")?
+            let a = Matrix {
+                cols: 1024,rows: 1024,kind: 4,scale_kind: 2,group: 32,
+                data: Span { start: t.start+1,size: 524288 },
+                scales: Span { start: t.start+524290,size: 65536 },
+                biases: Span { start: t.start+589827,size: 65536 },
+            }
+            let m = open_metal()?
+            defer close_metal(m)
+            if sparse { m.working_set = w.mapped_bytes-1 }
+            assert partial_bank(w,a.biases,4,m.page) == tail
+            let rng = Generator { state: 604 }
+            for n in [5u64,35u64] {
+                let banks: Vec<Bank> = [Bank {},Bank {},Bank {},Bank {}]
+                for i in [0u64,2u64,3u64] {
+                    for j in 0..n { banks[i].tokens.push(j); banks[i].weights.push(0.25) }
+                }
+                let x = rng.init(3*n*1024,0.03)
+                let g = rng.init(3*n*256,0.05)
+                let b = begin_metal(m)?
+                defer b.close()
+                let r = route_table(mut b,banks,n,3)?
+                assert compact_groups(r.starts) == (n == 5)
+                let input = b.upload(x)?
+                let dy = b.upload(g)?
+                let initial = b.uploads
+                let y = expert_stack(mut b,w,r,a,256,input,false)?
+                let dx = expert_stack(mut b,w,r,a,256,dy,true)?
+                let empty_split = if sparse { 2u64 } else { 0u64 }
+                assert b.dispatches == empty_split+(if tail { 4u64 } else { 2u64 })
+                if sparse { assert b.paged < 655360 }
+                assert b.extra.is_empty() && b.uploads-initial <= (if tail { m.page } else { 0u64 })
+                b.finish()?
+                let left = read_result(b,y)?
+                let right = read_result(b,dx)?
+                let at: u64 = 0
+                for i in [0u64,2u64,3u64] {
+                    let ref = zeros(256*1024)
+                    for j in 0..256u64 { unpack(w,a,i*256+j,mut ref.slice_mut(j*1024,j*1024+1024)) }
+                    let f = matmul(x.slice(at*1024,(at+n)*1024),ref,1024,256)
+                    let v = matmul(g.slice(at*256,(at+n)*256),transpose(ref,1024),256,1024)
+                    assert max_difference(f,left.slice(at*256,(at+n)*256)) < 0.00001
+                    assert max_difference(v,right.slice(at*1024,(at+n)*1024)) < 0.00001
+                    at += n
+                }
+            }
+        }
+    }
+}

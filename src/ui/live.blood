@@ -1,0 +1,146 @@
+namespace grad
+
+pub fn interactive(a: Args) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    !a.has("plain") && !a.has("json") && !a.has("no-tui") && !a.has("progress-jsonl") &&
+    !a.has("width") && !a.has("height") && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(0) &&
+    (std.sys.Env.var("TERM") ?? "") != "dumb"
+}
+
+pub fn look(a: Args) -> terminal.Look needs { std.sys.Env } {
+    let no_color = a.has("no-color") || !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    terminal.Look { theme: .Dark, depth: if no_color { .Mono } else { .C16 } }
+}
+
+@derive(Copy)
+pub enum Action { Stay, Detach, Cancel }
+
+pub fn key_press(mut view: View, code: u32, mods: u8, complete: bool, max_offset: u64) -> Action {
+    let esc = code == terminal.KEY_ESCAPE
+    if mods & terminal.MOD_CTRL != 0 && (code == 'c' || code == 'd') { return .Detach }
+    if view.confirm {
+        view.confirm = false
+        if !complete && (code == 'y' || code == 'Y') { return .Cancel }
+        return .Stay
+    }
+    if code == 'q' { return .Detach }
+    if code == '?' || code == terminal.KEY_F1 { view.help = !view.help; return .Stay }
+    if view.help { if esc { view.help = false }; return .Stay }
+    if code == 'l' { view.metrics = false; view.logs = !view.logs; view.offset = 0; return .Stay }
+    if code == 'm' { view.logs = false; view.metrics = !view.metrics; return .Stay }
+    if esc && view.metrics { view.metrics = false; return .Stay }
+    if view.logs {
+        if esc { view.logs = false }
+        if code == 'k' || code == terminal.KEY_UP { view.offset = std.num.min(max_offset,view.offset+1) }
+        if code == 'j' || code == terminal.KEY_DOWN { view.offset = sub(view.offset,1) }
+        if code == terminal.KEY_PAGE_UP { view.offset = std.num.min(max_offset,view.offset+10) }
+        if code == terminal.KEY_PAGE_DOWN { view.offset = sub(view.offset,10) }
+        if code == 'g' || code == terminal.KEY_HOME { view.offset = max_offset }
+        if code == 'G' || code == terminal.KEY_END { view.offset = 0 }
+        return .Stay
+    }
+    if code == 'c' && !complete && !view.pending { view.confirm = true }
+    if esc { return .Detach }
+    .Stay
+}
+
+pub fn text_frame(s: Snapshot, cols: u64, rows: u64, details: bool = false) -> str fails { Problem } {
+    if cols == 0 || cols > 512 || rows == 0 || rows > 256 { fail bad("Expected 1–512 columns and 1–256 rows") }
+    let g = terminal.new_grid(cols,rows)
+    dashboard(mut g,s,View { metrics: details })
+    grid_text(g)
+}
+
+pub fn monitor(e: Endpoint, id: str, a: Args, stay: bool) -> Run needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+} fails { Problem } {
+    let limit = a.uint("timeout")?
+    let s = snapshot(e,id)?
+    let run_id = s.run.id.clone()
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = h.close() }
+    if !h.is_tty() { fail bad("Cannot enter terminal mode. Use --plain.") }
+    let initial = h.size()
+    let screen = terminal.Screen.new(look(a),initial.ws_col,initial.ws_row)
+    let view = View { metrics: a.has("metrics") }
+    let start = h.now()
+    let done_at: u64 = 0
+    let refresh_at = start + 120000000
+    let failure_at: u64 = 0
+    let buf: Vec<u8> = Vec.filled(8192,0)
+    loop {
+        let now = h.now()
+        if limit > 0 && (now-start)/1000000000 >= limit { fail bad("Watch timed out. Resume with grad runs watch $run_id") }
+        if !finished(s.run) && now >= refresh_at {
+            refresh_at = now + if e.remote.is_empty() { 160000000u64 } else { 500000000u64 }
+            let update = try snapshot(e,run_id)
+            match move update {
+                .Ok { value } => { s = move value; view.offline = false; failure_at = 0 }
+                .Err { error } => {
+                    if failure_at == 0 { failure_at = now }
+                    if now-failure_at >= 15000000000 { fail error }
+                    view.offline = true
+                }
+            }
+        }
+        if finished(s.run) && done_at == 0 { done_at = now; view.confirm = false }
+        if !finished(s.run) { s.run.elapsed_ms = std.num.max(s.run.elapsed_ms,sub(wall_ms(),s.run.created_ms)) }
+        let size = h.size()
+        screen.fit(size.ws_col,size.ws_row)
+        dashboard(mut screen.grid,s,view)
+        view.tick += 1
+        let n = screen.present(view.tick)
+        if !h.show(mut screen,n) { break }
+        if !stay && done_at != 0 && now-done_at >= 450000000 { break }
+        let deadline = screen.wait_deadline(now+if finished(s.run) && stay { 1000000000u64 } else { 100000000u64 })
+        let got = h.read(deadline,mut buf.slice_mut(0,8192))
+        if got < 0 { break }
+        screen.keys_from_host(h)
+        loop {
+            let ev = screen.read_event(buf.view_of()[0..got.to_u64()])
+            if ev is .None { break }
+            if ev is .Key { code,mods,kind,.. } {
+                if kind == terminal.KEY_RELEASE { continue }
+                let offset = sub(s.events.len(),sub(screen.grid.rows,4))
+                match key_press(mut view,code,mods,finished(s.run),offset) {
+                    .Detach => return s.run.clone()
+                    .Cancel => {
+                        let _ = run_cancel(e,run_id)?
+                        view.pending = true
+                        refresh_at = 0
+                    }
+                    .Stay => {}
+                }
+            }
+        }
+    }
+    s.run.clone()
+}
+
+pub fn view_run(e: Endpoint, key: str, a: Args) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+} fails { Problem } {
+    if a.has("svg") {
+        if a.has("json") { fail bad("Choose --svg or --json") }
+        let dest = expand_home(a.opt("svg"))
+        if dest != "-" && exists(dest) { fail bad("Choose a new SVG path. $dest already exists.") }
+        let frame = svg_dashboard(snapshot(e,key)?,a.uint("width",100)?,a.uint("height",28)?,a.has("metrics"))?
+        if dest == "-" { say(frame.trim_end())? } else { atom(dest,frame)? }
+        return
+    }
+    if interactive(a) { let _ = monitor(e,key,a,true)?; return }
+    let s = snapshot(e,key)?
+    if a.has("json") { json_out(s)? }
+    else { say(text_frame(s,a.uint("width",100)?,a.uint("height",28)?,a.has("metrics"))?)? }
+}
+
+test "cancellation requires explicit confirmation, q and control-c always detach safely" {
+    let v = View {}
+    assert key_press(mut v,'c',0,false,0) is .Stay
+    assert v.confirm
+    assert key_press(mut v,'n',0,false,0) is .Stay
+    assert !v.confirm
+    let _ = key_press(mut v,'c',0,false,0)
+    assert key_press(mut v,'y',0,false,0) is .Cancel
+    assert key_press(mut v,'q',0,false,0) is .Detach
+    assert key_press(mut v,'c',terminal.MOD_CTRL,false,0) is .Detach
+}

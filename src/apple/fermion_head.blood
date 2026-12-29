@@ -1,0 +1,79 @@
+namespace grad
+
+// The inverse permutation is mapped with the checkpoint. Cache the
+// validated reverse lookup once for the lifetime of the decoder.
+priv fn bind_vocab_order(mut b: MetalBatch, w: Weights) -> Binding needs { Apple } fails { Problem } {
+    let bytes = w.vocab_order.len()
+    if bytes != 200058*4 { fail bad("Missing FV51 vocabulary order") }
+    let key = ns_string("fv51-head-order")?
+    if Apple.cached(b.m.mapped,key) is .Some(view) { return Binding { buffer: view,bytes } }
+    let buf = Apple.buffer(b.m.device,bytes,0) ?? fail bad("Cannot prepare the FV51 vocabulary order")
+    defer Apple.drop_obj(buf)
+    let _ = Apple.fill_bytes(Apple.contents(buf),w.vocab_order.view_of(),bytes)
+    Apple.assign(b.m.mapped,buf,key)
+    let counters = load_stats(b.m)
+    counters[8] += bytes
+    save_stats(b.m,counters)
+    b.uploads += bytes
+    Binding { buffer: buf,bytes }
+}
+
+priv fn pick_tier(mut b: MetalBatch, dy: Binding, perm: Binding, start: u64, width: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    if start >= 200058 || width == 0 || width > 200058-start || dy.bytes%(4*200058) != 0 || perm.bytes != 4*200058 {
+        fail bad("Invalid FV51 gradient selection")
+    }
+    let n = dy.bytes/(4*200058)
+    dispatch_fields(mut b,b.m.pick_vocab,[dy,perm],[width.to_u32(),start.to_u32()],n*width,1,1,3,false)?
+}
+
+priv fn encode_fermion_head(mut b: MetalBatch, w: Weights, x: Binding, backward: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let d: u64 = 2304
+    let depth = if backward { 200058u64 } else { d }
+    let n = x.bytes/(4*depth)
+    if n == 0 || n > 32 || n*depth*4 != x.bytes || w.vocab_order.len() != 4*200058 { fail bad("Invalid FV51 head request") }
+    let rot = Rotation { sign: metal_vector(mut b,w,"head.sg",d)?,mix: metal_vector(mut b,w,"head.Q",81)?,groups: 9,width: d }
+    let tiers = [nf_layout(w,"head.t1_",4,d,32768)?,nf_layout(w,"head.t2_",3,d,65536)?,trellis_head(w)?]
+    let control = matrix(w,"head.t0_w",d)?
+    if !backward {
+        let v = encode_rotation(mut b,rot,x,false)?
+        let a = encode_codebook(mut b,w,tiers[0],v,false)?
+        let h = encode_codebook(mut b,w,tiers[1],v,false)?
+        let c = encode_codebook(mut b,w,tiers[2],v,false)?
+        let t = encode_matrix(mut b,w,control,x,0,58,false)?
+        let inv = b.pages(w,pack_span(w,"head.inv_perm",200058*4)?)?
+        let y = dispatch_fields(mut b,b.m.restore_vocab,[a,h,c,t,inv],[],n*200058,1,1,5,false)?
+        for view in [v,a,h,c,t] { b.retire(view) }
+        return y
+    }
+    let perm = bind_vocab_order(mut b,w)?
+    let sum = x
+    let start: u64 = 0
+    for tier in tiers {
+        let dy = pick_tier(mut b,x,perm,start,tier.rows)?
+        let g = encode_codebook(mut b,w,tier,dy,true)?
+        b.retire(dy)
+        if start == 0 { sum = g }
+        else {
+            let next = metal_add(mut b,sum,g,1.0)?
+            b.retire(sum)
+            b.retire(g)
+            sum = next
+        }
+        start += tier.rows
+    }
+    let raw = encode_rotation(mut b,rot,sum,true)?
+    let special = pick_tier(mut b,x,perm,start,58)?
+    let dx = encode_matrix(mut b,w,control,special,0,58,true)?
+    metal_add(mut b,raw,dx,1.0)?
+}
+
+priv fn metal_fermion_head(m: Metal, w: Weights, x: [f32], backward: bool) -> Vec<f32> needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    let view = b.upload(x)?
+    let y = encode_fermion_head(mut b,w,view,backward)?
+    b.finish()?
+    read_result(b,y)?
+}

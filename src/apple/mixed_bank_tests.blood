@@ -1,0 +1,256 @@
+namespace grad
+
+priv fn mixed_blob(mut w: Weights, name: str, kind: str, move shape: Vec<u64>, move bytes: std.bytes.Bytes) {
+    let v = Tensor { file: w.files.len(),start: 0,size: bytes.len(),dtype: kind.clone(),shape: move shape }
+    w.files.push(std.ReadMap.from_bytes(move bytes))
+    w.tensors.insert(name.clone(),move v)
+}
+
+priv fn mixed_stack_fixture(mut w: Weights, mut f: TensorFile, mut rng: Generator, name: str,
+                            rows: u64, cols: u64, separate: bool, fp8: bool) {
+    let n = 4*rows*cols
+    let bytes = std.bytes.Bytes.new()
+    let scales = std.bytes.Bytes.new()
+    let data_name = if separate { "$name.weight" } else { name.clone() }
+    let scale_name = if separate { "$name.scales" } else { "${name}_scale" }
+    if fp8 {
+        for _ in 0..n { bytes.push_byte(((rng.next()&31)|(rng.next()&128)).to_u8()) }
+        for _ in 0..n/32 { scales.push_byte((125+(rng.next()&3)).to_u8()) }
+        mixed_blob(mut w,data_name,if separate { "U8" } else { "F8_E4M3" },[4,rows,cols],move bytes)
+        mixed_blob(mut w,scale_name,"U8",[4,rows,cols/32],move scales)
+    } else {
+        for _ in 0..n/2 { bytes.push_byte((rng.next()&255).to_u8()) }
+        for _ in 0..n/16 { scales.push_byte((32+(rng.next()&7)).to_u8()) }
+        mixed_blob(mut w,data_name,"U8",[4,rows,cols/2],move bytes)
+        mixed_blob(mut w,scale_name,if separate { "U8" } else { "F8_E4M3" },[4,rows,cols/16],move scales)
+        if separate { f.put("$name.weight_scale_2",[4],[0.25,0.125,0.375,0.5]) }
+        else {
+            f.put("${name}_amax",[4],[2.0,1.0,3.0,4.0])
+            f.put("${name}_outer_scale_denominator",[1],[8.0])
+        }
+    }
+}
+
+priv fn mixed_fixture(separate: bool, fp8: bool) -> Weights fails { Problem } {
+    let w = Weights.empty()
+    errdefer w.close()
+    let f = TensorFile {}
+    let rng = Generator { state: 1986 }
+    let p = "layers.0.mlp"
+    if separate {
+        for name in ["gate_proj","up_proj"] {
+            mixed_stack_fixture(mut w,mut f,mut rng,"$p.switch_mlp.$name",32,64,true,fp8)
+        }
+        mixed_stack_fixture(mut w,mut f,mut rng,"$p.switch_mlp.down_proj",64,32,true,fp8)
+    } else {
+        mixed_stack_fixture(mut w,mut f,mut rng,"$p.experts.w13_weight",64,64,false,fp8)
+        mixed_stack_fixture(mut w,mut f,mut rng,"$p.experts.w2_weight",64,32,false,fp8)
+    }
+    f.put("anchor",[1],[1.0])
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+// Recover a canonical gate-then-up matrix on the CPU, one expert at a time.
+// This is independent of the Metal channel order and packed quad readers.
+priv fn mixed_reference(w: Weights, expert: u64, down: bool) -> Vec<f32> fails { Problem } {
+    let e = expert_layout_for(w,true,0)
+    let d: u64 = if down { 32 } else { 64 }
+    let weights = zeros(d*64)
+    let left = if down { matrix(w,e.down,d)? } else if !e.separate { matrix(w,e.gu,d)? }
+        else { matrix(w,"${e.prefix}.gate_proj.weight",d)? }
+    let right = if !down && e.separate { matrix(w,"${e.prefix}.up_proj.weight",d)? } else { left }
+    for row in 0..64u64 {
+        let m = if row < 32 { left } else { right }
+        let index = if down { 64*expert+row } else if e.separate { 32*expert+row%32 }
+            else { 64*expert+2*(row%32)+row/32 }
+        unpack(w,m,index,mut weights.slice_mut(row*d,(row+1)*d))
+    }
+    move weights
+}
+
+test "Inkling NVFP4 and MXFP8 expert stacks preserve both channel layouts, scales and input gradients" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 737 }
+        for separate in [false,true] {
+            for fp8 in [false,true] {
+                let w = mixed_fixture(separate,fp8)?
+                defer w.close()
+                for n in [2u64,5u64,18u64,37u64] {
+                    let banks: Vec<Bank> = []
+                    for i in 0..4u64 {
+                        let bank = Bank {}
+                        if i == 0 || i == 2 {
+                            for t in 0..n { bank.tokens.push(t); bank.weights.push(0.5) }
+                        }
+                        banks.push(move bank)
+                    }
+                    let b = begin_metal(m)?
+                    defer b.close()
+                    let route = route_table(mut b,banks,n,2)?
+                    let a = rng.init(2*n*64,0.3)
+                    let v = rng.init(2*n*32,0.3)
+                    let dy = rng.init(2*n*64,0.1)
+                    let da = b.upload(a)?
+                    let dv = b.upload(v)?
+                    let g = b.upload(dy)?
+                    let y = stacked_experts(mut b,route,w,0,da,false,false,32,64)?
+                    let z = stacked_experts(mut b,route,w,0,dv,true,false,32,64)?
+                    let dx = stacked_experts(mut b,route,w,0,g,false,true,32,64)?
+                    let dm = stacked_experts(mut b,route,w,0,g,true,true,32,64)?
+                    b.finish()?
+                    let u = read_result(b,y)?
+                    let d = read_result(b,z)?
+                    let ux = read_result(b,dx)?
+                    let vx = read_result(b,dm)?
+                    for i in 0..2u64 {
+                        let gu = mixed_reference(w,2*i,false)?
+                        let down = mixed_reference(w,2*i,true)?
+                        let lo = i*n*64
+                        let hi = lo+n*64
+                        let e = dy.slice(lo,hi)
+                        assert max_difference(u.slice(lo,hi),matmul(a.slice(lo,hi),gu,64,64)) < 0.00001
+                        assert max_difference(d.slice(lo,hi),matmul(v.slice(lo/2,hi/2),down,32,64)) < 0.00001
+                        assert max_difference(ux.slice(lo,hi),matmul(e,transpose(gu,64),64,64)) < 0.00001
+                        assert max_difference(vx.slice(lo/2,hi/2),matmul(e,transpose(down,32),64,32)) < 0.00001
+                    }
+                }
+            }
+        }
+    }
+}
+
+// End the file in the middle of a VM page, as in the original checkpoint.
+// Make the very last expert active so both grouped dispatches are required.
+test "Inkling maps the aligned prefix of a bank and stages only the final expert" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-ink-tail")?
+        defer tmp.close() ?? ()
+        let f = TensorFile {}
+        f.put("bank.weight_scale_2",[4],[0.25,0.125,0.375,0.5])
+        f.header.push(r#","bank.scales":{"dtype":"U8","shape":[4,256,16],"data_offsets":[16,16400]}"#)
+        f.header.push(r#","bank.weight":{"dtype":"U8","shape":[4,256,128],"data_offsets":[16400,147472]}"#)
+        let rng = Generator { state: 1986 }
+        for _ in 0..16384u64 { f.body.push_byte((32+(rng.next()&7)).to_u8()) }
+        for _ in 0..131072u64 { f.body.push_byte((rng.next()&255).to_u8()) }
+        let blob = f.finish()
+        atom("${tmp.path()}/model.safetensors",blob.view_of())?
+        let w = load_weights(tmp.path())?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let a = matrix(w,"bank.weight",256)?
+        assert partial_bank(w,a.data,4,m.page)
+        let n: u64 = 5
+        let banks: Vec<Bank> = []
+        for i in 0..4u64 {
+            let bank = Bank {}
+            if i == 1 || i == 3 {
+                for j in 0..n { bank.tokens.push(j); bank.weights.push(0.5) }
+            }
+            banks.push(move bank)
+        }
+        let x = rng.init(2*n*256,0.01)
+        let b = begin_metal(m)?
+        defer b.close()
+        let route = route_table(mut b,banks,n,2)?
+        let input = b.upload(x)?
+        let start = b.uploads
+        let out = expert_stack(mut b,w,route,a,256,input,false)?
+        let dx = expert_stack(mut b,w,route,a,256,input,true)?
+        assert b.paged >= 3*32768 && b.uploads-start <= 32768+2*16384+32
+        assert b.dispatches == 4
+        b.finish()?
+        let y = read_result(b,out)?
+        let v = read_result(b,dx)?
+        for i in 0..2u64 {
+            let weight = zeros(256*256)
+            for row in 0..256u64 {
+                unpack(w,a,(2*i+1)*256+row,mut weight.slice_mut(row*256,(row+1)*256))
+            }
+            let lo = i*n*256
+            let hi = lo+n*256
+            assert max_difference(y.slice(lo,hi),matmul(x.slice(lo,hi),weight,256,256)) < 0.00001
+            assert max_difference(v.slice(lo,hi),matmul(x.slice(lo,hi),transpose(weight,256),256,256)) < 0.00001
+        }
+    }
+}
+
+// Recreate non-padded MLX shards with independently misaligned payload and
+// scale planes. The padding after both tensors keeps their last pages valid.
+priv fn offset_stack(dir: str, bits: u64, skip: u64) -> Weights needs { std.sys.Fs } fails { Problem } {
+    let n: u64 = 4*256*512
+    let size = n*bits/8
+    let fields = n/(if bits == 4 { 16u64 } else { 32u64 })
+    let start = size+1
+    let last = start+fields
+    let header = "{\"bank.weight\":{\"dtype\":\"U32\",\"shape\":[4,256,${size/4096}],\"data_offsets\":[0,$size]},"
+    header.push("\"separator\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[$size,$start]},")
+    header.push("\"bank.scales\":{\"dtype\":\"U8\",\"shape\":[4,256,${fields/1024}],\"data_offsets\":[$start,$last]},")
+    header.push("\"padding\":{\"dtype\":\"U8\",\"shape\":[16384],\"data_offsets\":[$last,${last+16384}]}}")
+    while header.len()%4 != skip { header.push(" ") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(header.len())
+    bytes.push_str(header)
+    let rng = Generator { state: 607 }
+    for _ in 0..size {
+        let v = rng.next()&255
+        bytes.push_byte((if bits == 4 { v } else { v&159 }).to_u8())
+    }
+    bytes.push_byte(0xff)
+    for _ in 0..fields {
+        bytes.push_byte(((if bits == 4 { 32u64 } else { 125u64 })+(rng.next()&3)).to_u8())
+    }
+    for _ in 0..16384u64 { bytes.push_byte(0) }
+    atom("$dir/model.safetensors",bytes.view_of())?
+    load_weights(dir)?
+}
+
+test "Inkling byte-addressed kernels map unaligned U32 banks and scales for grouped and single-token replay" {
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-byte-banks")?
+        defer tmp.close() ?? ()
+        for bits in [4u64,8u64] {
+            for skip in [1u64,2u64,3u64] {
+                let w = offset_stack(tmp.path(),bits,skip)?
+                defer w.close()
+                let m = open_metal()?
+                defer close_metal(m)
+                let a = matrix(w,"bank.weight",512)?
+                assert a.data.start%4 == skip && a.scales.start%4 == (skip+1)%4
+                let coeff = zeros(256*512)
+                for row in 0..256u64 {
+                    unpack(w,a,3*256+row,mut coeff.slice_mut(row*512,(row+1)*512))
+                }
+                let rng = Generator { state: 608 }
+                for n in [5u64,21u64,1u64] {
+                    let banks: Vec<Bank> = [Bank {},Bank {},Bank {},Bank {}]
+                    for i in 0..n { banks[3].tokens.push(i); banks[3].weights.push(1.0) }
+                    let b = begin_metal(m)?
+                    defer b.close()
+                    let route = route_table(mut b,banks,n,1)?
+                    let x = rng.init(n*512,0.01)
+                    let g = rng.init(n*256,0.01)
+                    let input = b.upload(x)?
+                    let dy = b.upload(g)?
+                    let begin = b.uploads
+                    let forward = expert_stack(mut b,w,route,a,256,input,false)?
+                    let backward = expert_stack(mut b,w,route,a,256,dy,true)?
+                    if n == 5 { assert b.paged >= a.data.size+a.scales.size }
+                    // Small one-expert scale slices can be shorter than a page.
+                    assert b.uploads-begin <= (if n == 1 { a.scales.size/2 } else { 32u64 })
+                    assert b.extra.is_empty() && load_stats(m)[8] == 0
+                    b.finish()?
+                    let y = read_result(b,forward)?
+                    let v = read_result(b,backward)?
+                    assert max_difference(y,matmul(x,coeff,512,256)) < 0.00001
+                    assert max_difference(v,matmul(g,transpose(coeff,512),256,512)) < 0.00001
+                }
+            }
+        }
+    }
+}

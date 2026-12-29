@@ -1,0 +1,78 @@
+namespace grad
+
+test "KL reference is selectable in CLI, both YAML forms and remote JSON" {
+    let a = parse_args(["train","d","--recipe","rlvr","--verifier","server","--kl-ref","base"])?
+    let c = training_config(a)?
+    assert c.policy.kl_ref == "base"
+    let raw = std.json.encode(Submission { config: c.clone(),raw: "" })
+    assert std.json.decode<Submission>(raw)?.config.policy.kl_ref == "base"
+    let yaml = "data: d\nrecipe: grpo\nverifier: server\n"
+    assert training_config(training_file(yaml)?)?.policy.kl_ref == "initial"
+    assert training_config(training_file("${yaml}kl_ref: base\n")?)?.policy.kl_ref == "base"
+    assert training_config(training_file("${yaml}policy:\n  kl_ref: base\n")?)?.policy.kl_ref == "base"
+    assert (try training_config(training_file("${yaml}kl_ref: latest\n")?)).is_err()
+    assert (try training_config(parse_args(["train","d","--kl-ref","base"])?)).is_err()
+}
+
+test "KL penalty retains its gradient close to the frozen policy" {
+    let p = Policy { kl: 1.0 }
+    let h = 0.00000001f32
+    let tiny = surrogate(p,0.0,0.0,-h,0.0)?
+    assert tiny.kl > 0.0 && (tiny.kl/(h*h)-0.5).abs() < 0.00001
+    assert (tiny.coefficient/h+1.0).abs() < 0.00001
+}
+
+test "warm-start GRPO uses immutable initial probabilities on every round and distinguishes base" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let c = Config { recipe: "grpo", rank: 4, alpha: 8.0, policy: Policy { group_size: 2, kl: 0.5, updates: 2 } }
+        w.tuning = build_tuning(s,c)?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let u = updates(w.tuning,716)
+        u.reference = w.tuning.clone()
+        let checksum = digest(tuning_file(u.reference,"tiny",false).view_of())
+        assert !equals_base(w.tuning) && matches_reference(w.tuning,c.policy,u)
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Pick A","A"),48,false)?
+        let alt = prepare(Tokenizer { family: "tiny" },pair_record("Pick A","B"),48,false)?
+        let prefix = Prefix {}
+        let warm = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+        w.tuning.enabled = false
+        let base = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+        w.tuning.enabled = true
+        assert warm.logprobs != base.logprobs
+        let group: Vec<Rollout> = [
+            Rollout { seq: seq.clone(), reward: 1.0, weight: 1.0 },
+            Rollout { seq: move alt, reward: 0.0, weight: 1.0 },
+        ]
+        let tied = group.clone()
+        let skipped = Batch {}
+        assert optimize_rollouts(mut w,s,c,mut u,0.002,mut tied,mut skipped)? == 0.0
+        assert u.policy_updates == 0 && skipped.kl == 0.0 && matches_reference(w.tuning,c.policy,u)
+        for round in 0..2u64 {
+            let candidates = group.clone()
+            let _ = normalize_rewards(mut candidates,0)
+            let current = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+            let b = Batch {}
+            assert optimize_rollouts(mut w,s,c,mut u,0.002,mut candidates,mut b)? > 0.0
+            assert b.kl > 0.0 && u.policy_updates == 2*(round+1)
+            assert candidates[0].old == current.logprobs
+            assert candidates[0].reference == warm.logprobs
+            assert (b.kl_before_update == 0.0) == (round == 0)
+            assert !matches_reference(w.tuning,c.policy,u)
+            assert digest(tuning_file(u.reference,"tiny",false).view_of()) == checksum
+        }
+        let base_policy = c.policy.clone()
+        base_policy.kl_ref = "base"
+        let r = group[0].clone()
+        assert reference_logprobs(mut w,s,base_policy,mut u,mut r)? == base.logprobs
+        // A failed reference evaluation must restore the live policy too.
+        let live = digest(tuning_file(w.tuning,"tiny",false).view_of())
+        r.seq.mask = Vec.filled(r.seq.ids.len(),false)
+        assert (try reference_logprobs(mut w,s,c.policy,mut u,mut r)).is_err()
+        assert w.tuning.enabled && digest(tuning_file(w.tuning,"tiny",false).view_of()) == live
+        assert digest(tuning_file(u.reference,"tiny",false).view_of()) == checksum
+    }
+}

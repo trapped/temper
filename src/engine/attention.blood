@@ -1,0 +1,278 @@
+namespace grad
+
+// Rotate only the configured head prefix. Text-only M-RoPE uses the same
+// position on all axes, so the usual half-split rotation applies.
+pub fn rotary(mut x: [f32], pos: u64, width: u64, theta: f32) {
+    for j in 0..width/2 {
+        let angle = pos.to_f32() * theta.pow(-2.0 * j.to_f32()/width.to_f32())
+        let lo = x[j]
+        let hi = x[j+width/2]
+        x[j] = lo*angle.cos() - hi*angle.sin()
+        x[j+width/2] = hi*angle.cos() + lo*angle.sin()
+    }
+}
+
+priv fn attend(s: Shape, q: [f32], k: [f32], v: [f32], window: u64) -> Vec<f32> {
+    attend_cached(s,q,k,v,window,[],[])
+}
+
+priv fn attend_cached(s: Shape, q: [f32], k: [f32], v: [f32], window: u64,
+                      index: [f32], groups: [f32]) -> Vec<f32> {
+    let h = s.hd
+    let n = q.len/(h*s.heads)
+    let out = zeros(q.len)
+    let prior = k.len/(h*s.kv)-n
+    let scores = zeros(prior+n)
+    let scale = s.qscale/h.to_f32().sqrt()
+    for t in 0..n {
+        let visible = prior+t+1
+        let start = if window == 0 { 0u64 } else { sub(visible,window) }
+        let sparse = index.len > 0 && visible >= 2052
+        let ids: Vec<u64> = if sparse { sparse_indices(index[640*t..640*t+512],groups,visible,2048) } else { [] }
+        let count = if sparse { ids.len() } else { visible-start }
+        for a in 0..s.heads {
+            let at = (t*s.heads+a)*h
+            let key = a/(s.heads/s.kv)
+            for i in 0..count {
+                let row = if sparse { ids[i] } else { start+i }
+                let b = (row*s.kv+key)*h
+                scores[i] = dot(q[at..at+h],k[b..b+h])*scale
+            }
+            let _ = softmax(mut scores.slice_mut(0,count))
+            for i in 0..count {
+                let row = if sparse { ids[i] } else { start+i }
+                let b = (row*s.kv+key)*h
+                axpy(mut out.slice_mut(at,at+h), v[b..b+h], scores[i])
+            }
+        }
+    }
+    move out
+}
+
+pub fn attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool, mut mem: LayerState) -> Vec<f32> needs { Apple } fails { Problem } {
+    let trace = AttentionTrace {}
+    full_attention(w,s,layer,x,pos,keep,mut mem,mut trace)?
+}
+
+priv struct AttentionTrace {
+    record: bool = false,
+    raw_q: Vec<f32> = [], raw_k: Vec<f32> = [],
+    q: Vec<f32> = [], k: Vec<f32> = [], v: Vec<f32> = [],
+    gate: Vec<f32> = [], context: Vec<f32> = [], output: Vec<f32> = [],
+    index: Vec<f32> = [], groups: Vec<f32> = [],
+}
+
+priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool,
+                       mut mem: LayerState, mut trace: AttentionTrace) -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.self_attn"
+    let n = x.len/s.hidden
+    let d = s.hidden
+    let h = s.hd
+    let qd = h*s.heads
+    let kd = h*s.kv
+    let muse = s.family == "muse"
+    let tiny = s.family == "tiny"
+    let q = zeros(n*qd)
+    let gate = zeros(n*qd)
+    let widths = if muse || tiny { qd } else { 2*qd }
+    let parts = if muse {
+        siblings(w,["$p.q_proj","$p.k_proj","$p.v_proj","$p.gate_proj"],x,d,[widths,kd,kd,qd])?
+    } else { siblings(w,["$p.q_proj","$p.k_proj","$p.v_proj"],x,d,[widths,kd,kd])? }
+    let raw = take_projection(mut parts)?
+    let k = take_projection(mut parts)?
+    let v = take_projection(mut parts)?
+    if muse || tiny {
+        q = move raw
+        if muse { gate = take_projection(mut parts)? }
+    } else {
+        for i in 0..n*s.heads {
+            for j in 0..h {
+                q[i*h+j] = raw[2*i*h+j]
+                gate[i*h+j] = raw[2*i*h+h+j]
+            }
+        }
+    }
+    if trace.record { trace.raw_q = q.clone(); trace.raw_k = k.clone() }
+    let qnorm: Vec<f32> = if muse { [] } else { w.vector("$p.q_norm.weight",h)? }
+    let knorm: Vec<f32> = if muse { [] } else { w.vector("$p.k_norm.weight",h)? }
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let width = if muse && !sliding { 0u64 } else { s.rotary }
+    let bias = decoder_bias(w,s)
+    for i in 0..n*s.heads {
+        rms(mut q.slice_mut(i*h,i*h+h),qnorm,s.eps,bias)
+        rotary(mut q.slice_mut(i*h,i*h+h),pos+i/s.heads,width,s.theta)
+    }
+    for i in 0..n*s.kv {
+        rms(mut k.slice_mut(i*h,i*h+h),knorm,s.eps,bias)
+        rotary(mut k.slice_mut(i*h,i*h+h),pos+i/s.kv,width,s.theta)
+    }
+    let window = if sliding { s.window } else { 0u64 }
+    let index: Vec<f32> = if s.family == "qwen4" && (keep || n+pos >= 2052) {
+        index_tokens(w,s,"$p.indexer",x,pos,mut mem.compressed)?
+    } else { [] }
+    if mem.keys.is_empty() { mem.keys = move k; mem.values = move v }
+    else { mem.keys.append_copy(k); mem.values.append_copy(v) }
+    let out = if w.backend is .Metal(device) && gpu_attention_shape(s,n,pos+n,!index.is_empty()) {
+        metal_attention(device,s,q,mem.keys,mem.values,window)?
+    } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys) }
+    if trace.record { trace.context = out.clone() }
+    if !tiny { for i in 0..out.len() { out[i] *= sigmoid(gate[i]) } }
+    let y = project(w,"$p.o_proj",out,qd,d)?
+    if trace.record {
+        trace.q = move q
+        trace.k = mem.keys.clone()
+        trace.v = mem.values.clone()
+        trace.index = move index
+        trace.groups = mem.compressed.keys.clone()
+        trace.gate = move gate
+        trace.output = move out
+    }
+    trim_kv(mut mem,window,kd)
+    move y
+}
+
+priv fn unit(mut x: [f32]) {
+    let inv: f32 = 1.0 / (dot(x,x) + 0.000001).sqrt()
+    for i in 0..x.len { x[i] *= inv }
+}
+
+// Gated DeltaNet uses a different memory per value head. The time loop is
+// causal and reuses a single key-by-value state across tokens, including GVA.
+pub fn delta_step(mut state: [f32], q: [f32], k: [f32], v: [f32], beta: f32, decay: f32, mut y: [f32]) {
+    let d = v.len
+    let delta = v.to_vec()
+    for j in 0..state.len { state[j] *= decay }
+    for i in 0..k.len { axpy(mut delta.slice_mut(0,d), state[i*d..i*d+d], -k[i]) }
+    let scale: f32 = 1.0/q.len.to_f32().sqrt()
+    for i in 0..k.len {
+        axpy(mut state[i*d..i*d+d], delta, k[i]*beta)
+        axpy(mut y, state[i*d..i*d+d], q[i]*scale)
+    }
+}
+
+pub fn delta_net(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: LayerState) -> Vec<f32> needs { Apple } fails { Problem } {
+    let trace = DeltaTrace {}
+    delta_forward(w,s,layer,x,mut mem,mut trace)?
+}
+
+priv struct DeltaTrace {
+    record: bool = false,
+    a: Vec<f32> = [], b: Vec<f32> = [], z: Vec<f32> = [],
+    conv: Vec<f32> = [], mixed: Vec<f32> = [],
+    unscaled: Vec<f32> = [], out: Vec<f32> = [],
+}
+
+priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: LayerState, mut trace: DeltaTrace)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.linear_attn"
+    let d = s.hidden
+    let n = x.len/d
+    let kh = s.key_heads
+    let vh = s.value_heads
+    let kd = s.kd
+    let vd = s.vd
+    let kk = kh*kd
+    let vv = vh*vd
+    let m = 2*kk+vv
+    let projs = siblings(w,["$p.in_proj_qkv","$p.in_proj_z","$p.in_proj_a","$p.in_proj_b"],x,d,[m,vv,vh,vh])?
+    let raw = take_projection(mut projs)?
+    let z = take_projection(mut projs)?
+    let a = take_projection(mut projs)?
+    let b = take_projection(mut projs)?
+    let kernel = w.vector("$p.conv1d.weight",m*s.kernel)?
+    let transposed = w.tensor("$p.conv1d.weight")?.shape[0] == s.kernel
+    let offset = w.vector("$p.dt_bias",vh)?
+    let log_a = w.vector("$p.A_log",vh)?
+    let weights = w.vector("$p.norm.weight",vd)?
+    let prior = mem.input_conv.len()/m
+    let frame = with_prefix(mut mem.input_conv,raw,(s.kernel-1)*m)
+    let mixed = zeros(n*m)
+    if trace.record { trace.conv = zeros(n*m); trace.unscaled = zeros(n*vv) }
+    for t in 0..n {
+        for j in 0..m {
+            let sum: f32 = 0.0
+            for lag in 0..std.num.min(prior+t+1,s.kernel) {
+                let tap = s.kernel-1-lag
+                let wi = if transposed { tap*m+j } else { j*s.kernel+tap }
+                sum += kernel[wi]*frame[(prior+t-lag)*m+j]
+            }
+            if trace.record { trace.conv[t*m+j] = sum }
+            mixed[t*m+j] = silu(sum)
+        }
+        for i in 0..2*kh {
+            let at = t*m+i*kd
+            unit(mut mixed.slice_mut(at,at+kd))
+        }
+    }
+    let out = zeros(n*vv)
+    if mem.recurrent.is_empty() { mem.recurrent = zeros(vh*kd*vd) }
+    let sigmoid_gate = s.family == "qwen4"
+    for h in 0..vh {
+        let key = h/(vh/kh)
+        for t in 0..n {
+            let qi = t*m+key*kd
+            let ki = qi+kk
+            let vi = t*m+2*kk+h*vd
+            let oi = t*vv+h*vd
+            let rate = a[t*vh+h]+offset[h]
+            let softplus = if rate > 20.0 { rate } else { rate.exp().log1p() }
+            let decay = (-log_a[h].exp()*softplus).exp()
+            delta_step(mut mem.recurrent.slice_mut(h*kd*vd,(h+1)*kd*vd),mixed.view_of()[qi..qi+kd],mixed.view_of()[ki..ki+kd],
+                       mixed.view_of()[vi..vi+vd],sigmoid(b[t*vh+h]),decay,mut out.slice_mut(oi,oi+vd))
+            if trace.record { for j in oi..oi+vd { trace.unscaled[j] = out[j] } }
+            rms(mut out.slice_mut(oi,oi+vd),weights,s.eps,0.0)
+            for j in oi..oi+vd { out[j] *= if sigmoid_gate { sigmoid(z[j]) } else { silu(z[j]) } }
+        }
+    }
+    let y = project(w,"$p.out_proj",out,vv,d)?
+    if trace.record {
+        trace.a = move a; trace.b = move b; trace.z = move z
+        trace.mixed = move mixed; trace.out = move out
+    }
+    move y
+}
+
+// MuseGlimmerTextNormedEmbedding normalizes each lookup without a scale
+// vector. This is separate from the first layer's centered RMSNorm because
+// the unprojected embedding also enters every residual path.
+priv fn dense_embeddings(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> fails { Problem } {
+    let d = s.hidden
+    let x = embeddings(w,"embed_tokens.weight",ids,d)?
+    if s.family == "muse" {
+        for t in 0..ids.len { rms(mut x.slice_mut(t*d,(t+1)*d),[],s.eps,0.0) }
+    }
+    move x
+}
+
+pub fn dense_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let x = dense_embeddings(w,s,ids)?
+    if w.backend is .Metal(m) && muse_eligible(s) {
+        let y = muse_chain(m,w,s,move x,mut h,s.layers)?
+        return norm(w,"norm.weight",y,d,s.eps,0.0)?
+    }
+    for l in 0..s.layers {
+        let tape = DenseTrace {}
+        x = dense_block(w,s,l,x,h.pos,h.keep,mut h.layers[l],mut tape)?
+        h.finish_layer(l)
+    }
+    norm(w,"norm.weight",x,d,s.eps,final_bias(w,s))?
+}
+
+test "delta memory decays and updates toward the next value" {
+    let state: Vec<f32> = [2.0]
+    let out = zeros(1)
+    let key: Vec<f32> = [1.0]
+    let val: Vec<f32> = [5.0]
+    delta_step(mut state.slice_mut(0,1),key,key,val,0.25,0.5,mut out.slice_mut(0,1))
+    assert state[0] == 2.0 && out[0] == 2.0
+}
+
+test "causal grouped attention honors sliding windows" {
+    let s = tiny_shape()
+    let q = zeros(3*48)
+    let k = zeros(3*24)
+    let v = Vec.from_fn(72, { i => (i/24).to_f32() })
+    let y = attend(s,q,k,v,2)
+    assert y[0] == 0.0 && y[48] == 0.5 && y[143] == 1.5
+}

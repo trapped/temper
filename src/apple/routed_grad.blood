@@ -1,0 +1,93 @@
+namespace grad
+
+// Contract all rows of a shared expert adapter at once. The sample number
+// for dropout stays local to the expert in both directions. Keep dA and
+// dB alive until the single submission completes.
+priv fn route_correction_dx(mut b: MetalBatch, r: RouteTable, w: Weights, key: str, x: Binding,
+                            g: Binding, base: Binding, mut factors: FactorBatch)
+    -> Binding needs { Apple } fails { Problem } {
+    if !w.tuning.enabled { return base }
+    let i = w.tuning.index.get(key) ?? return base
+    let l = w.tuning.params[i]
+    if x.bytes != r.tokens*r.top*l.input*4 || g.bytes != r.tokens*r.top*l.output*4 || base.bytes != x.bytes {
+        fail bad("Invalid routed gradient shape for $key")
+    }
+    let drop = w.tuning.training && l.dropout > 0.0
+    let input = if drop { route_mask(mut b,r,w,i,x)? } else { x }
+    let adj = encode_reverse(mut b,l,input,g,i)?
+    let correction = if drop { route_mask(mut b,r,w,i,adj.dx)? } else { adj.dx }
+    let dx = metal_add(mut b,base,correction,l.gain())?
+    if drop { b.retire(input); b.retire(adj.dx) }
+    b.retire(base)
+    b.retire(correction)
+    factors.indices.push(i)
+    factors.grads.push(move adj)
+    dx
+}
+
+priv fn metal_routed_grad(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32],
+                          banks: Vec<Bank>, mut u: Updates)
+    -> (Vec<f32>,Vec<f32>) needs { Apple } fails { Problem } {
+    if dy.len != x.len { fail bad("Invalid expert output adjoint") }
+    let b = begin_metal(m)?
+    defer b.close()
+    let r = route_table(mut b,banks,x.len/s.hidden,s.top)?
+    let input = b.upload(x)?
+    let upstream = b.upload(dy)?
+    let factors = FactorBatch {}
+    let (scattered,scores) = encode_routed_dx(mut b,r,w,s,layer,input,upstream,mut factors)?
+    b.finish()?
+    finish_factors(b,w,factors,mut u)?
+    (read_result(b,scattered)?,read_result(b,scores)?)
+}
+
+priv fn encode_routed_dx(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64,
+                         input: Binding, upstream: Binding, mut factors: FactorBatch)
+    -> (Binding,Binding) needs { Apple } fails { Problem } {
+    let m = b.m
+    let p = "layers.$layer.mlp.switch_mlp"
+    let base: Option<Binding> = .None
+    if s.family == "qwen4" { base = .Some(shared_pull(mut b,w,s,layer,input,upstream,mut factors)?) }
+    let t = routed_forward(mut b,r,w,s,layer,input)?
+    let scores = dispatch_fields(mut b,m.route_score,[t.y,upstream,r.table],[s.hidden.to_u32()],r.tokens*r.top,1,1,2)?
+    b.retire(t.y)
+    let g = route_gather(mut b,r,upstream,true)?
+    let dm = routed_weights(mut b,r,w,s,layer,g,true,true)?
+    dm = route_correction_dx(mut b,r,w,"$p.down_proj",t.mid,g,dm,mut factors)?
+    b.retire(t.mid)
+    b.retire(g)
+    let dg = dispatch_fields(mut b,m.expert_product_dx,[t.both,dm],expert_activation(s),t.both.bytes/4,1,1,3,false)?
+    b.retire(t.both)
+    b.retire(dm)
+    let dx = routed_weights(mut b,r,w,s,layer,dg,false,true)?
+    for side in 0..2u64 {
+        let key = if side == 0 { "$p.gate_proj" } else { "$p.up_proj" }
+        if !w.tuning.enabled || !w.tuning.index.contains(key) { continue }
+        let plane = dispatch_fields(mut b,m.pair_column,[dg],[s.inter.to_u32(),side.to_u32()],dg.bytes/8,1,1,2,false)?
+        dx = route_correction_dx(mut b,r,w,key,t.x,plane,dx,mut factors)?
+        b.retire(plane)
+    }
+    let scattered = route_scatter(mut b,r,dx,false,base)?
+    if base is .Some(v) { b.retire(v) }
+    b.retire(dg)
+    b.retire(dx)
+    if t.x.bytes != input.bytes { b.retire(t.x) }
+    (scattered,scores)
+}
+
+priv fn encode_experts_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, dy: Binding,
+                          logits: Binding, banks: Vec<Bank>, mut factors: FactorBatch)
+    -> Binding needs { Apple } fails { Problem } {
+    let n = x.bytes/(4*s.hidden)
+    if dy.bytes != x.bytes || logits.bytes != n*s.experts*4 { fail bad("Invalid router replay dimensions") }
+    let r = route_table(mut b,banks,n,s.top)?
+    let (dx,scores) = encode_routed_dx(mut b,r,w,s,layer,x,dy,mut factors)?
+    let dims: [u32;3] = [s.experts.to_u32(),s.top.to_u32(),if s.family == "qwen4" { 0 } else { 1 }]
+    let raw = dispatch_fields(mut b,b.m.route_dx,[scores,r.table,r.order,logits],dims,n*s.experts,1,1,5,false)?
+    b.retire(scores)
+    let p = "layers.$layer.mlp"
+    let key = if s.family == "qwen4" { "$p.gate.weight" } else { ink_key(w,"$p.gate.weight","$p.gate_weight","$p.gate.weight") }
+    let extra = encode_matrix(mut b,w,matrix(w,key,s.hidden)?,raw,0,s.experts,true)?
+    b.retire(raw)
+    add_grad(mut b,dx,extra)?
+}

@@ -1,0 +1,213 @@
+namespace grad
+
+pub struct Generation {
+    history: History, ids: Vec<u64>, rng: Generator, c: Sampling, inspect: u64,
+    result: Completion, done: bool = false, partial: str = "", stop_id: Option<u64> = .None,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    channel: Recipient = Recipient {}, reasoning_delta: str = "",
+}
+
+pub fn generation(session: Session, input: [u64], c: Sampling, inspect: u64) -> Generation fails { Problem } {
+    if input.len == 0 || input.len > std.num.min(8192u64,session.shape.context) {
+        fail bad("Expected 1–8192 input tokens within the model context")
+    }
+    if c.max_tokens == 0 || c.max_tokens > 4096 || c.temperature < 0.0 || !c.temperature.is_finite() ||
+        c.top_p <= 0.0 || c.top_p > 1.0 || !c.top_p.is_finite() || c.top_k == 0 || c.top_k > 1024 || inspect > 100 {
+        fail bad("Invalid generation settings. Use 1–4096 tokens, top-k 1–1024 and top-p in (0,1].")
+    }
+    if c.stops.len() > 8 { fail bad("Use at most eight stop sequences") }
+    for stop in c.stops {
+        if stop.is_empty() || stop.len() > 256 { fail bad("Stop sequences must be 1–256 bytes") }
+    }
+    for id in input { if id >= session.shape.vocab { fail bad("Token out of range") } }
+    Generation {
+        history: History.create(session.shape,true), ids: input.to_vec(), rng: Generator { state: c.seed },
+        channel: Recipient { header: !c.raw && session.tok.family == "muse",
+            reasoning: !c.raw && c.thinking && session.tok.family.starts_with("qwen") },
+        c: c.clone(), inspect, result: Completion { prompt_tokens: input.len },
+    }
+}
+
+// Byte BPE can break a Unicode scalar between tokens. Hold only the suffix
+// that may still become valid once more bytes arrive.
+priv fn complete_bytes(b: [u8]) -> u64 {
+    let i = b.len
+    while i > 0 && b[i-1]&192 == 128 && b.len-i < 3 { i -= 1 }
+    if i == 0 { return b.len }
+    let lead = b[i-1]
+    let needed: u64 = if lead >= 194 && lead <= 223 { 2 } else if lead >= 224 && lead <= 239 { 3 }
+        else if lead >= 240 && lead <= 244 { 4 } else { 1 }
+    if b.len-i+1 < needed { i-1 } else { b.len }
+}
+
+priv fn available_text(mut partial: str, stops: Vec<str>, done: bool) -> (str,bool) {
+    let end = partial.len()
+    let keep: u64 = 0
+    for target in stops {
+        if (try std.text.find(partial,target)) is .Ok { value: at } { end = std.num.min(at,end) }
+        if done { continue }
+        let length: u64 = 0
+        for c in target.chars() {
+            length += if c < 128 { 1u64 } else if c < 2048 { 2u64 } else if c < 65536 { 3u64 } else { 4u64 }
+            if length > partial.len() { break }
+            if length > keep && partial.ends_with(target[0..length]) { keep = length }
+        }
+    }
+    if end < partial.len() { return (partial[0..end].clone(),true) }
+    let segment = partial[0..end-keep].clone()
+    partial = partial[end-keep..].clone()
+    (move segment,false)
+}
+
+// Muse routes messages with a recipient header. Inkling and Neutrino use
+// distinct content tokens. Decode the protocol incrementally, retaining all
+// raw IDs for likelihood checks and leaving raw completions untouched.
+priv struct Recipient {
+    header: bool = false, label: str = "", reasoning: bool = false, target: str = "",
+}
+
+priv fn route_token(mut state: Recipient, t: Tokenizer, id: u64) -> bool {
+    if t.family.starts_with("qwen") {
+        if id == (t.special.get("<think>") ?? std.u64.MAX) { state.reasoning = true; return false }
+        if id == (t.special.get("</think>") ?? std.u64.MAX) { state.reasoning = false; return false }
+    } else if t.family == "muse" {
+        if id == (t.special.get("<|start|>") ?? std.u64.MAX) || id == (t.special.get("<|eom|>") ?? std.u64.MAX) {
+            state.label = ""
+            state.target = ""
+            state.header = true
+            return false
+        }
+        if id == (t.special.get("<|message|>") ?? std.u64.MAX) {
+            let pair = std.text.split_once(state.label,"to=") ?? std.text.Pair { before: "", after: "" }
+            let name = pair.after.trim()
+            state.reasoning = name == "self"
+            state.target = if !state.reasoning && name != "user" && name != "commentary" { name.clone() } else { "" }
+            state.header = false
+            state.label = ""
+            return false
+        }
+        if state.header { state.label.push(decode(t,[id])); return false }
+    } else if t.family == "inkling" || t.family == "neutrino" {
+        let start = id == (t.special.get("<|message_model|>") ?? std.u64.MAX)
+        if start || id == (t.special.get("<|end_message|>") ?? std.u64.MAX) {
+            state.header = start
+            state.label = ""
+            state.target = ""
+            return false
+        }
+        let thought = id == (t.special.get("<|content_thinking|>") ?? std.u64.MAX)
+        let call = id == (t.special.get("<|content_invoke_tool_json|>") ?? std.u64.MAX)
+        if thought || call || id == (t.special.get("<|content_text|>") ?? std.u64.MAX) {
+            state.reasoning = thought
+            state.header = false
+            state.target = if call { state.label.clone() } else { "" }
+            state.label = ""
+            return false
+        }
+        if state.header { state.label.push(decode(t,[id])); return false }
+    }
+    true
+}
+
+// Every CLI and HTTP decode owns its GPU history independently. Closing
+// the stream also releases it on errors and client disconnects.
+pub linear struct DecodeStorage {
+    group: Option<GroupKV> = .None,
+}
+
+pub fn DecodeStorage.close(move store: DecodeStorage) needs { Apple } {
+    let DecodeStorage { group } = move store
+    if group is .Some(kv) { Apple.drop_obj(kv.buffer) }
+}
+
+priv fn continuation(session: Session, ids: [u64], mut h: History, mut store: DecodeStorage, limit: u64)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let s = session.shape
+    if h.pos == 0 && ids.len >= 16 && limit > 1 && muse_eligible(s) {
+        let budget = std.num.min(limit-1,sub(std.num.min(8192u64,s.context),ids.len))
+        if prefill_muse(session.weights,s,ids,1,budget,mut h,mut store)? is .Some(scores) { return move scores }
+    }
+    if session.weights.backend is .Metal(m) && ids.len == 1 && h.pos > 0 && muse_eligible(s) {
+        if store.group is .None {
+            let budget = std.num.min(sub(limit,1),sub(std.num.min(8192u64,s.context),h.pos))
+            if budget > 0 && group_memory(s,h.pos,budget,1) <= activation_budget(session.weights) {
+                store.group = .Some(group_storage(m,s,h,budget,1)?)
+                h.layers.clear()
+            }
+        }
+        if store.group is .Some(kv) {
+            let y = group_logits(m,session.weights,s,kv,h.pos-kv.start,ids)?
+            h.pos += 1
+            return move y
+        }
+    }
+    logits(session,ids,mut h)?
+}
+
+pub fn Generation.next(mut g: Generation, session: Session, mut store: DecodeStorage) -> str needs { Apple } fails { Problem } {
+    if g.done { return "" }
+    g.reasoning_delta = ""
+    let from = g.history.pos
+    let y = continuation(session,g.ids.view_of()[from..],mut g.history,mut store,g.c.max_tokens)?
+    if from == 0 && g.inspect > 0 {
+        for id in top_k(y,g.inspect) {
+            g.result.predictions.push(Prediction { id, text: decode(session.tok,[id]), logit: y[id] })
+        }
+    }
+    let id = sample_token(y,g.c,mut g.rng)
+    g.result.completion_tokens += 1
+    if stop_token(session.tok,id) { g.stop_id = .Some(id); g.result.finish_reason = "stop"; g.done = true }
+    else {
+        g.result.ids.push(id)
+        g.ids.push(id)
+        if !g.c.raw && !route_token(mut g.channel,session.tok,id) {
+            // A structural token still consumes a position and token budget.
+        } else if session.tok.family == "tiny" {
+            if id < 256 { g.pending.push_byte(id.to_u8()) }
+        } else if id < session.tok.pieces.len() { g.pending.push_bytes(session.tok.pieces[id]) }
+    }
+    if g.result.completion_tokens >= g.c.max_tokens || g.ids.len() > std.num.min(8192u64,session.shape.context) {
+        g.done = true
+    }
+    let count = if g.done { g.pending.len() } else { complete_bytes(g.pending.view_of()) }
+    let next = std.text.from_utf8_lossy(g.pending.view_of()[0..count])
+    if g.channel.reasoning {
+        g.result.reasoning_content.push(next)
+        g.reasoning_delta = next.clone()
+    } else { g.partial.push(next) }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(g.pending.view_of()[count..])
+    g.pending = move rest
+    let (piece,stop) = available_text(mut g.partial,g.c.stops,g.done)
+    if stop { g.done = true; g.result.finish_reason = "stop" }
+    g.result.text.push(piece)
+    move piece
+}
+
+pub fn print_generation(session: Session, input: [u64], c: Sampling) -> Completion needs { Apple, std.sys.Stdio } fails { Problem } {
+    let g = generation(session,input,c,0)?
+    let store = DecodeStorage {}
+    defer store.close()
+    while !g.done {
+        let text = g.next(session,mut store)?
+        let safe = std.bytes.Bytes.new()
+        terminal.push_sanitized(mut safe,text,true)
+        std.sys.Stdio.write_out(safe.to_str() ?? "") ?? fail bad("Output closed")
+    }
+    say("")?
+    move g.result
+}
+
+test "streaming handles multibyte BPE boundaries and stop phrases spanning tokens" {
+    let b: [u8] = "A🐙Z"
+    assert complete_bytes(b[0..2]) == 1
+    assert complete_bytes(b[0..4]) == 1
+    assert complete_bytes(b[0..5]) == 5
+    let text = "Sí \n😎"
+    let stops: Vec<str> = ["😎 stop","fin"]
+    let (piece,stop) = available_text(mut text,stops,false)
+    assert !stop && piece == "Sí \n" && text == "😎"
+    text.push(" stop and more")
+    let (last,done) = available_text(mut text,stops,false)
+    assert done && last.is_empty()
+}

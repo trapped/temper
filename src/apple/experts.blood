@@ -1,0 +1,133 @@
+namespace grad
+
+// Expert matrices are independent until scatter. Submit all gate/up
+// projections in one phase, then all down projections. The activation and
+// the Fermion rotations use exactly the same math as the scalar replay.
+priv struct Routed {
+    index: u64, x: Vec<f32>, y: Vec<f32> = [], tape: ExpertTrace = ExpertTrace {},
+}
+
+@derive(Copy)
+priv struct BoundFactor {
+    index: u64, a: Binding, b: Binding,
+}
+
+@derive(Copy)
+priv struct Correction { result: Binding, scale: f32 }
+
+priv fn bind_factor(mut batch: MetalBatch, w: Weights, key: str, d: u64, rows: u64)
+    -> Option<BoundFactor> needs { Apple } fails { Problem } {
+    if !w.tuning.enabled { return .None }
+    let i = w.tuning.index.get(key) ?? return .None
+    let l = w.tuning.params[i]
+    if l.input != d || l.output != rows { fail bad("Adapter shape mismatch for $key") }
+    let b = batch.factor(2*i+1,l.b)?
+    let a = if l.rank > 0 { batch.factor(2*i,l.a)? } else { b }
+    .Some(BoundFactor { index: i,a,b })
+}
+
+priv fn encode_correction(mut batch: MetalBatch, w: Weights, factor: Option<BoundFactor>, x: Binding, expert: u64, offset: u64 = 0)
+    -> Option<Correction> needs { Apple } fails { Problem } {
+    let .Some(f) = factor else { return .None }
+    let l = w.tuning.params[f.index]
+    let input = x
+    let drop = w.tuning.training && l.dropout > 0.0
+    if drop { input = encode_dropout(mut batch,l,x,offset_seed(mask_seed(w.tuning,f.index,expert),offset*l.input))? }
+    let result = if l.rank > 0 {
+        let z = batch.dense(input,f.a,l.input)?
+        let y = batch.dense(z,f.b,l.rank)?
+        batch.retire(z)
+        y
+    } else { batch.dense(input,f.b,l.input)? }
+    if drop { batch.retire(input) }
+    .Some(Correction { result,scale: l.gain() })
+}
+
+priv fn apply_expert_delta(batch: MetalBatch, delta: Option<Correction>, mut y: Vec<f32>) needs { Apple } fails { Problem } {
+    if delta is .Some(c) {
+        let value = read_result(batch,c.result)?
+        if value.len() != y.len() { fail bad("Inconsistent expert correction size") }
+        axpy(mut y.slice_mut(0,y.len()),value,c.scale)
+    }
+}
+
+priv struct ExpertInputs {
+    first: Binding, second: Option<Binding> = .None,
+    gate: Option<Correction> = .None, up: Option<Correction> = .None,
+}
+
+priv fn metal_expert_up(m: Metal, w: Weights, s: Shape, layer: u64, e: ExpertLayout, mut calls: Vec<Routed>)
+    needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let h = s.inter
+    let b = begin_metal(m)?
+    defer b.close()
+    let p = e.prefix
+    let gate = bind_factor(mut b,w,"$p.gate_proj",d,h)?
+    let up = bind_factor(mut b,w,"$p.up_proj",d,h)?
+    let pending: Vec<ExpertInputs> = []
+    for call in calls {
+        let i = call.index
+        let input = if e.packed { b.upload(rotate_pack(w,layer,"gu",call.x,d)?)? } else { b.upload(call.x)? }
+        let first = if e.packed {
+            encode_codebook(mut b,w,expert_layout(w,layer,i,false)?,input,false)?
+        } else if e.separate {
+            encode_matrix(mut b,w,matrix(w,"$p.gate_proj.weight",d)?,input,i*h,h,false)?
+        } else {
+            encode_matrix(mut b,w,matrix(w,e.gu,d)?,input,i*2*h,2*h,false)?
+        }
+        let item = ExpertInputs { first }
+        if e.separate { item.second = .Some(encode_matrix(mut b,w,matrix(w,"$p.up_proj.weight",d)?,input,i*h,h,false)?) }
+        if gate is .Some(_) || up is .Some(_) {
+            let raw = if e.packed { b.upload(call.x)? } else { input }
+            item.gate = encode_correction(mut b,w,gate,raw,i)?
+            item.up = encode_correction(mut b,w,up,raw,i)?
+        }
+        pending.push(move item)
+    }
+    b.finish()?
+    for j in 0..calls.len() {
+        let item = pending[j]
+        let left = read_result(b,item.first)?
+        let right: Vec<f32> = []
+        if item.second is .Some(view) { right = read_result(b,view)? }
+        else {
+            let (g,u) = split_expert(left,h,e.interleaved)
+            left = move g
+            right = move u
+        }
+        apply_expert_delta(b,item.gate,mut left)?
+        apply_expert_delta(b,item.up,mut right)?
+        calls[j].tape.mid = activate_expert(e.ink,move left,right,mut calls[j].tape)
+    }
+}
+
+priv fn metal_expert_down(m: Metal, w: Weights, s: Shape, layer: u64, e: ExpertLayout, mut calls: Vec<Routed>)
+    needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    let factor = bind_factor(mut b,w,"${e.prefix}.down_proj",s.inter,s.hidden)?
+    let results: Vec<Binding> = []
+    for call in calls {
+        let x = call.tape.mid
+        let i = call.index
+        let input = if e.packed { b.upload(rotate_pack(w,layer,"dn",x,s.inter)?)? } else { b.upload(x)? }
+        let y = if e.packed {
+            encode_codebook(mut b,w,expert_layout(w,layer,i,true)?,input,false)?
+        } else {
+            encode_matrix(mut b,w,matrix(w,e.down,s.inter)?,input,i*s.hidden,s.hidden,false)?
+        }
+        if factor is .Some(_) {
+            let raw = if e.packed { b.upload(x)? } else { input }
+            if encode_correction(mut b,w,factor,raw,i)? is .Some(c) {
+                let z = metal_add(mut b,y,c.result,c.scale)?
+                b.retire(y)
+                b.retire(c.result)
+                y = z
+            }
+        }
+        results.push(y)
+    }
+    b.finish()?
+    for j in 0..calls.len() { calls[j].y = read_result(b,results[j])? }
+}

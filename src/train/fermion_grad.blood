@@ -1,0 +1,91 @@
+namespace grad
+
+// VJPs for the Neutrino codebooks. In the non-Metal path, decode a bounded
+// block of rows at a time and accumulate dy W. Codebooks stay immutable.
+priv fn coded_grad(w: Weights, layout: CodeMatrix, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let out = layout.rows
+    let d = layout.d
+    let n = dy.len/out
+    if dy.len%out != 0 { fail bad("Invalid coded adjoint shape") }
+    if w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,dy,true)? }
+    let data = code_data(w,layout)
+    let side = code_scales(w,layout)
+    let dx = zeros(n*d)
+    let step = std.num.min(out,1024u64)
+    let tmp = zeros(step*d)
+    let at: u64 = 0
+    while at < out {
+        let count = std.num.min(step,out-at)
+        for j in 0..count {
+            let row = at+j
+            if layout.trellis {
+                let scale = half(side,2*row)/32.0
+                if layout.vocab { trellis_row(data,w.vocab_codes,layout.bits,0,row,scale,mut tmp.slice_mut(j*d,(j+1)*d)) }
+                else { trellis_row(data,w.exp_codes,layout.bits,0,row,scale,mut tmp.slice_mut(j*d,(j+1)*d)) }
+            } else { nf_row(data,side,layout.bits,row,mut tmp.slice_mut(j*d,(j+1)*d)) }
+        }
+        let g = zeros(n*count)
+        for t in 0..n { for k in 0..count { g[t*count+k] = dy[t*out+at+k] } }
+        residual(mut dx,mm(w.backend,g,transpose(tmp.view_of()[0..count*d],d),count)?)
+        at += count
+    }
+    move dx
+}
+
+priv fn nf_gradient(w: Weights, key: str, bits: u64, dy: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    coded_grad(w,nf_layout(w,key,bits,d,out)?,dy)?
+}
+
+priv fn rotation_adjoint(w: Weights, index: u64, kind: str, dy: [f32], d: u64) -> Vec<f32> fails { Problem } {
+    let name = layer_tag(index)
+    let groups = if kind == "o_in" { 3u64 } else { 9u64 }
+    let sign = w.vector("$name.sg.$kind",d)?
+    let q = w.vector("$name.Q.$kind",groups*groups)?
+    rotation(dy,sign,q,groups,true)
+}
+
+priv fn fv_attn_grad(w: Weights, layer: u64, key: str, dy: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let tag = "${layer_tag(layer)}.attn.$key"
+    let typ = if key == "o" { "o_in" } else { "attn_in" }
+    let bits = if w.tensor("$tag.pay")?.size*8 == out*d*5 { 5u64 } else { 4u64 }
+    let dx = rotation_adjoint(w,layer,typ,nf_gradient(w,"$tag.",bits,dy,d,out)?,d)?
+    if w.has("$tag.eora_A") {
+        let dz = row_adjoint(w,"$tag.eora_A",dy,32,out)?
+        residual(mut dx,row_adjoint(w,"$tag.eora_B",dz,d,32)?)
+    }
+    move dx
+}
+
+priv fn fv_expert_grad(w: Weights, layer: u64, i: u64, down: bool, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let layout = expert_layout(w,layer,i,down)?
+    let grad = coded_grad(w,layout,dy)?
+    rotation_adjoint(w,layer,if down { "dn" } else { "gu" },grad,layout.d)?
+}
+
+priv fn fv_head_grad(w: Weights, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d: u64 = 2304
+    let n = dy.len/200058
+    if w.backend is .Metal(m) && n <= 32 { return metal_fermion_head(m,w,dy,true)? }
+    let inv = parts(w,pack_span(w,"head.inv_perm",200058*4)?)
+    let a = zeros(n*32768)
+    let b = zeros(n*65536)
+    let c = zeros(n*101696)
+    let ctrl = zeros(n*58)
+    for j in 0..200058u64 {
+        let row = le32(inv,4*j).to_u64()
+        if row >= 200058 { fail bad("Invalid vocabulary permutation") }
+        for t in 0..n {
+            let g = dy[t*200058+j]
+            if row < 32768 { a[t*32768+row] += g }
+            else if row < 98304 { b[t*65536+row-32768] += g }
+            else if row < 200000 { c[t*101696+row-98304] += g }
+            else { ctrl[t*58+row-200000] += g }
+        }
+    }
+    let grad = nf_gradient(w,"head.t1_",4,a,d,32768)?
+    residual(mut grad,nf_gradient(w,"head.t2_",3,b,d,65536)?)
+    residual(mut grad,coded_grad(w,trellis_head(w)?,c)?)
+    let dx = rotation(grad,w.vector("head.sg",d)?,w.vector("head.Q",81)?,9,true)
+    residual(mut dx,row_adjoint(w,"head.t0_w",ctrl,d,58)?)
+    move dx
+}

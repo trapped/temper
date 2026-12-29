@@ -1,0 +1,253 @@
+namespace grad
+
+@derive(Copy)
+pub struct OffsetKernels {
+    affine_mv: Obj,
+    affine_four: Obj,
+    affine_rows: Obj,
+    affine_block: Obj,
+    affine: Obj,
+    affine_dx: Obj,
+    wide: Obj,
+    wide_dx: Obj,
+    q4: Obj,
+    q4_dx: Obj,
+    q4_rect: Obj,
+    q4_rect_dx: Obj,
+}
+
+@derive(Copy)
+pub struct Metal {
+    shifted: OffsetKernels,
+    page: u64, slab_limit: u64, working_set: u64, device: Obj, queue: Obj, pipeline: Obj, packed: Obj, pullback: Obj,
+    nf_mm: Obj, nf_mm_dx: Obj, nf_wide: Obj, nf_wide_dx: Obj, trellis_mm: Obj, trellis_mm_dx: Obj, trellis_wide: Obj, trellis_wide_dx: Obj,
+    walsh: Obj, butterfly: Obj, sign: Obj, orthogonal: Obj,
+    gather: Obj, scatter: Obj, route_score: Obj, route_dropout: Obj, gate_up: Obj, pair_column: Obj, expert_product: Obj, expert_product_dx: Obj,
+    restore_vocab: Obj, pick_vocab: Obj,
+    ink_squares: Obj, ink_norm: Obj, ink_conv: Obj, ink_context: Obj, ink_scores: Obj, ink_mix: Obj, ink_join: Obj, ink_control: Obj,
+    bank_mm: Obj, bank_dx: Obj,
+    ink_norm_terms: Obj, ink_norm_dx: Obj, ink_conv_dx: Obj, ink_taps: Obj, ink_partition: Obj, ink_sink_dx: Obj, ink_grad: Obj, ink_relative_dx: Obj,
+    mix_terms: Obj, mix_coeff: Obj, mix_dx: Obj, ink_control_dx: Obj, route_dx: Obj,
+    bank_compact: Obj, bank_compact_dx: Obj,
+    q4: Obj, q4_dx: Obj,
+    q4_rect: Obj, q4_rect_dx: Obj,
+    scaled_copy: Obj,
+    sample_bounds: Obj,
+    dropout_sum: Obj,
+    affine_rows: Obj, affine_block: Obj,
+    ink_pairs: Obj, mixed: Obj, mixed_dx: Obj, mixed_compact: Obj, mixed_compact_dx: Obj,
+    label_dx: Obj,
+    shared_gate: Obj, shared_gate_dx: Obj,
+    affine_bank: Obj, affine_bank_dx: Obj, affine_short: Obj, affine_short_dx: Obj,
+    nf: Obj, trellis: Obj, nf_dx: Obj, trellis_dx: Obj,
+    dense_tile: Obj, transpose_tile: Obj, packed_tile: Obj, dx_tile: Obj,
+    wide: Obj, wide_dx: Obj,
+    affine_mv: Obj, affine_four: Obj, affine: Obj, affine_dx: Obj, attend: Obj, partition: Obj, attn_dx: Obj, collect: Obj,
+    swiglu: Obj, dropout: Obj, vocab_tiles: Obj, vocab_rows: Obj, vocab_dx: Obj,
+    norm_stats: Obj, centered_dx: Obj, head_dx: Obj, swiglu_dx: Obj, gate_dx: Obj,
+    squares: Obj, centered: Obj, head_norm: Obj, gate: Obj, append_kv: Obj,
+    arena: Obj, mapped: Obj, outer: Obj, combine: Obj, stats: Obj,
+}
+
+pub fn ns_string(text: str) -> Obj needs { Apple } fails { Problem } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(text) ?? fail bad("NUL in Apple string")
+        Apple.string(Apple.strings(),c)
+    }
+}
+
+priv fn compile_kernel(device: Obj, lib: Obj, symbol: str) -> Obj needs { Apple } fails { Problem } {
+    let f = Apple.function(lib,ns_string(symbol)?) ?? fail bad("Missing Metal kernel $symbol")
+    defer Apple.drop_obj(f)
+    let pipeline = Apple.pipeline(device,f,0) ?? fail bad("Metal pipeline creation failed for $symbol")
+    errdefer Apple.drop_obj(pipeline)
+    if Apple.group_size(pipeline) != 32 { fail bad("Metal reductions require a 32-lane SIMD group") }
+    pipeline
+}
+
+priv fn build_library(device: Obj, source: str, checked: bool) -> Obj needs { Apple } fails { Problem } {
+    let opts = Apple.new_object(Apple.compiler_options())
+    defer Apple.drop_obj(opts)
+    if checked { Apple.math_mode(opts,0) }
+    let code: u64 = 0
+    if Apple.library(device,ns_string(source)?,opts,mut code) is .Some(lib) { return lib }
+    if code != 0 {
+        let detail = Apple.utf8(Apple.message(Obj { raw: code })).to_str() ?? "Invalid MSL"
+        fail bad("Metal compiler  $detail")
+    }
+    fail bad("Metal could not compile the kernel library")
+}
+
+// The session dictionary retains every pipeline for exactly the lifetime
+// of the device cache. A failed initialization drops all earlier kernels
+// in the same cleanup that releases the model's mapped buffers.
+priv fn session_kernel(device: Obj, lib: Obj, cache: Obj, symbol: str) -> Obj needs { Apple } fails { Problem } {
+    let key = ns_string(symbol)?
+    if Apple.cached(cache,key) is .Some(pipeline) { return pipeline }
+    let pipe = compile_kernel(device,lib,symbol)?
+    defer Apple.drop_obj(pipe)
+    Apple.assign(cache,pipe,key)
+    pipe
+}
+
+pub fn open_metal() -> Metal needs { Apple } fails { Problem } {
+    let pool = Apple.push_pool()
+    defer Apple.pop_pool(pool)
+    let device = Apple.default_device() ?? fail bad("No Metal device")
+    errdefer Apple.drop_obj(device)
+    let queue = Apple.queue(device) ?? fail bad("Cannot create Metal command queue")
+    errdefer Apple.drop_obj(queue)
+    let lib = build_library(device,METAL_SOURCE,false)?
+    defer Apple.drop_obj(lib)
+    let arena = Apple.buffer(device,ARENA_BYTES,0) ?? fail bad("Cannot reserve Metal scratch buffer")
+    errdefer Apple.drop_obj(arena)
+    let stats = Apple.buffer(device,112,0) ?? fail bad("Cannot prepare Metal counters")
+    errdefer Apple.drop_obj(stats)
+    let _ = Apple.write_stats(Apple.contents(stats),[0,0,0,0,0,0,0,0,0,0,0,0,0,0],112)
+    let mapped = Apple.new_object(Apple.dictionaries())
+    errdefer Apple.drop_obj(mapped)
+    let working_set = Apple.recommended_bytes(device)
+    let slab_limit = scratch_limit(working_set)
+    Metal {
+        page: Apple.page_size().to_u64(), slab_limit, working_set, device, queue, arena, mapped, stats,
+        shifted: OffsetKernels {
+            affine_mv: session_kernel(device,lib,mapped,"blood_reduce_affine_shifted")?,
+            affine_four: session_kernel(device,lib,mapped,"blood_reduce_affine_four_shifted")?,
+            affine_rows: session_kernel(device,lib,mapped,"blood_reduce_4x1_affine_shifted")?,
+            affine_block: session_kernel(device,lib,mapped,"blood_reduce_4x4_affine_shifted")?,
+            affine: session_kernel(device,lib,mapped,"blood_matmul_affine_shifted")?,
+            affine_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_affine_shifted")?,
+            wide: session_kernel(device,lib,mapped,"blood_matmul_wide_affine_shifted")?,
+            wide_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_wide_affine_shifted")?,
+            q4: session_kernel(device,lib,mapped,"blood_matmul_wide_q4_shifted")?,
+            q4_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_wide_q4_shifted")?,
+            q4_rect: session_kernel(device,lib,mapped,"blood_matmul_128x64_q4_shifted")?,
+            q4_rect_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_128x64_q4_shifted")?,
+        },
+        pipeline: session_kernel(device,lib,mapped,"blood_reduce_dot")?,
+        packed: session_kernel(device,lib,mapped,"blood_reduce_packed")?,
+        pullback: session_kernel(device,lib,mapped,"blood_reduce_pullback")?,
+        nf_mm: session_kernel(device,lib,mapped,"blood_matmul_nf")?,
+        nf_mm_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_nf")?,
+        nf_wide: session_kernel(device,lib,mapped,"blood_matmul_wide_nf")?,
+        nf_wide_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_wide_nf")?,
+        trellis_mm: session_kernel(device,lib,mapped,"blood_matmul_trellis")?,
+        trellis_mm_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_trellis")?,
+        trellis_wide: session_kernel(device,lib,mapped,"blood_matmul_wide_trellis")?,
+        trellis_wide_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_wide_trellis")?,
+        walsh: session_kernel(device,lib,mapped,"blood_simd_walsh")?,
+        butterfly: session_kernel(device,lib,mapped,"blood_map_butterfly")?,
+        sign: session_kernel(device,lib,mapped,"blood_map_sign")?,
+        orthogonal: session_kernel(device,lib,mapped,"blood_map_orthogonal")?,
+        gather: session_kernel(device,lib,mapped,"blood_map_route_gather")?,
+        scatter: session_kernel(device,lib,mapped,"blood_map_route_sum")?,
+        route_score: session_kernel(device,lib,mapped,"blood_reduce_route_score")?,
+        route_dropout: session_kernel(device,lib,mapped,"blood_map_route_dropout")?,
+        gate_up: session_kernel(device,lib,mapped,"blood_map_gate_up")?,
+        pair_column: session_kernel(device,lib,mapped,"blood_map_pair_column")?,
+        expert_product: session_kernel(device,lib,mapped,"blood_map_expert_product")?,
+        expert_product_dx: session_kernel(device,lib,mapped,"blood_map_expert_product_dx")?,
+        restore_vocab: session_kernel(device,lib,mapped,"blood_map_restore_vocab")?,
+        pick_vocab: session_kernel(device,lib,mapped,"blood_map_pick_vocab")?,
+        ink_squares: session_kernel(device,lib,mapped,"blood_reduce_ink_squares")?,
+        ink_norm: session_kernel(device,lib,mapped,"blood_map_ink_norm")?,
+        ink_conv: session_kernel(device,lib,mapped,"blood_map_ink_conv")?,
+        ink_context: session_kernel(device,lib,mapped,"blood_simd_ink_context")?,
+        ink_scores: session_kernel(device,lib,mapped,"blood_reduce_ink_scores")?,
+        ink_mix: session_kernel(device,lib,mapped,"blood_map_ink_mix")?,
+        ink_join: session_kernel(device,lib,mapped,"blood_map_ink_join")?,
+        ink_control: session_kernel(device,lib,mapped,"blood_map_ink_control")?,
+        bank_mm: session_kernel(device,lib,mapped,"blood_matmul_grouped_trellis")?,
+        bank_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_grouped_trellis")?,
+        ink_norm_terms: session_kernel(device,lib,mapped,"blood_reduce_ink_norm_terms")?,
+        ink_norm_dx: session_kernel(device,lib,mapped,"blood_map_ink_norm_dx")?,
+        ink_conv_dx: session_kernel(device,lib,mapped,"blood_map_ink_conv_dx")?,
+        ink_taps: session_kernel(device,lib,mapped,"blood_reduce_ink_taps")?,
+        ink_partition: session_kernel(device,lib,mapped,"blood_reduce_ink_partition")?,
+        ink_sink_dx: session_kernel(device,lib,mapped,"blood_map_ink_sink_dx")?,
+        ink_grad: session_kernel(device,lib,mapped,"blood_simd_ink_grad")?,
+        ink_relative_dx: session_kernel(device,lib,mapped,"blood_map_ink_relative_dx")?,
+        mix_terms: session_kernel(device,lib,mapped,"blood_reduce_mix_terms")?,
+        mix_coeff: session_kernel(device,lib,mapped,"blood_map_mix_coeff")?,
+        mix_dx: session_kernel(device,lib,mapped,"blood_map_mix_dx")?,
+        ink_control_dx: session_kernel(device,lib,mapped,"blood_map_ink_control_dx")?,
+        route_dx: session_kernel(device,lib,mapped,"blood_map_route_dx")?,
+        bank_compact: session_kernel(device,lib,mapped,"blood_matmul_grouped_compact_trellis")?,
+        bank_compact_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_grouped_compact_trellis")?,
+        q4: session_kernel(device,lib,mapped,"blood_matmul_wide_q4")?,
+        q4_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_wide_q4")?,
+        q4_rect: session_kernel(device,lib,mapped,"blood_matmul_128x64_q4")?,
+        q4_rect_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_128x64_q4")?,
+        scaled_copy: session_kernel(device,lib,mapped,"blood_map_scaled_copy")?,
+        sample_bounds: session_kernel(device,lib,mapped,"blood_reduce_sample_bounds")?,
+        dropout_sum: session_kernel(device,lib,mapped,"blood_map_dropout_sum")?,
+        affine_rows: session_kernel(device,lib,mapped,"blood_reduce_4x1_affine")?,
+        affine_block: session_kernel(device,lib,mapped,"blood_reduce_4x4_affine")?,
+        ink_pairs: session_kernel(device,lib,mapped,"blood_map_ink_pairs")?,
+        mixed: session_kernel(device,lib,mapped,"blood_matmul_grouped_mixed")?,
+        mixed_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_grouped_mixed")?,
+        mixed_compact: session_kernel(device,lib,mapped,"blood_matmul_grouped_compact_mixed")?,
+        mixed_compact_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_grouped_compact_mixed")?,
+        label_dx: session_kernel(device,lib,mapped,"blood_map_label_dx")?,
+        shared_gate: session_kernel(device,lib,mapped,"blood_map_shared_gate")?,
+        shared_gate_dx: session_kernel(device,lib,mapped,"blood_reduce_shared_gate_dx")?,
+        affine_bank: session_kernel(device,lib,mapped,"blood_matmul_grouped_affine")?,
+        affine_bank_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_grouped_affine")?,
+        affine_short: session_kernel(device,lib,mapped,"blood_matmul_grouped_compact_affine")?,
+        affine_short_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_grouped_compact_affine")?,
+        nf: session_kernel(device,lib,mapped,"blood_reduce_nf")?,
+        trellis: session_kernel(device,lib,mapped,"blood_reduce_trellis")?,
+        nf_dx: session_kernel(device,lib,mapped,"blood_reduce_nf_dx")?,
+        trellis_dx: session_kernel(device,lib,mapped,"blood_reduce_trellis_dx")?,
+        dense_tile: session_kernel(device,lib,mapped,"blood_matmul_dense")?,
+        transpose_tile: session_kernel(device,lib,mapped,"blood_matmul_transposed_dense")?,
+        packed_tile: session_kernel(device,lib,mapped,"blood_matmul_packed")?,
+        dx_tile: session_kernel(device,lib,mapped,"blood_matmul_transposed_packed")?,
+        affine_mv: session_kernel(device,lib,mapped,"blood_reduce_affine")?,
+        affine_four: session_kernel(device,lib,mapped,"blood_reduce_affine_four")?,
+        affine: session_kernel(device,lib,mapped,"blood_matmul_affine")?,
+        affine_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_affine")?,
+        wide: session_kernel(device,lib,mapped,"blood_matmul_wide_affine")?,
+        wide_dx: session_kernel(device,lib,mapped,"blood_matmul_transposed_wide_affine")?,
+        outer: session_kernel(device,lib,mapped,"blood_matmul_outer_dense")?,
+        combine: session_kernel(device,lib,mapped,"blood_map_scaled_sum")?,
+        attend: session_kernel(device,lib,mapped,"blood_simd_context")?,
+        partition: session_kernel(device,lib,mapped,"blood_reduce_attention_stats")?,
+        attn_dx: session_kernel(device,lib,mapped,"blood_simd_attention_grad")?,
+        collect: session_kernel(device,lib,mapped,"blood_map_collect_kv")?,
+        swiglu: session_kernel(device,lib,mapped,"blood_map_swiglu")?,
+        dropout: session_kernel(device,lib,mapped,"blood_map_dropout")?,
+        squares: session_kernel(device,lib,mapped,"blood_reduce_squares")?,
+        centered: session_kernel(device,lib,mapped,"blood_map_centered")?,
+        head_norm: session_kernel(device,lib,mapped,"blood_simd_head_norm")?,
+        gate: session_kernel(device,lib,mapped,"blood_map_gate")?,
+        append_kv: session_kernel(device,lib,mapped,"blood_map_append")?,
+        norm_stats: session_kernel(device,lib,mapped,"blood_reduce_centered_stats")?,
+        centered_dx: session_kernel(device,lib,mapped,"blood_map_centered_dx")?,
+        head_dx: session_kernel(device,lib,mapped,"blood_simd_head_dx")?,
+        swiglu_dx: session_kernel(device,lib,mapped,"blood_map_swiglu_dx")?,
+        gate_dx: session_kernel(device,lib,mapped,"blood_map_gate_dx")?,
+        vocab_tiles: session_kernel(device,lib,mapped,"blood_reduce_vocab_tiles")?,
+        vocab_rows: session_kernel(device,lib,mapped,"blood_reduce_vocab_rows")?,
+        vocab_dx: session_kernel(device,lib,mapped,"blood_map_vocab_dx")?,
+    }
+}
+
+pub fn close_metal(m: Metal) needs { Apple } {
+    Apple.drop_obj(m.stats)
+    Apple.drop_obj(m.mapped)
+    Apple.drop_obj(m.arena)
+    Apple.drop_obj(m.queue)
+    Apple.drop_obj(m.device)
+}
+
+test "Metal compiles and executes the row reduction on the GPU" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let y = zeros(4)
+        metal_mm(m,[1.0,2.0,3.0,4.0,5.0,6.0],[1.0,0.0,1.0,0.0,1.0,0.0],3,mut y.slice_mut(0,4))?
+        assert y[0] == 4.0 && y[1] == 2.0 && y[2] == 10.0 && y[3] == 5.0
+    }
+}

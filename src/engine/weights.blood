@@ -1,0 +1,252 @@
+namespace grad
+
+// Only tensor descriptors are resident. Safetensors shards and Fermion packs
+// stay mapped, allowing the OS to evict cold experts between tokens.
+pub struct Tensor {
+    file: u64,
+    start: u64,
+    size: u64,
+    dtype: str,
+    shape: Vec<u64>,
+}
+
+pub linear struct Weights {
+    files: Vec<std.ReadMap>, paths: Vec<str> = [],
+    descriptors: Vec<i32> = [], mapped_bytes: u64 = 0,
+    tensors: Map<str, Tensor>,
+    backend: Backend = .Cpu,
+    tuning: Tuning = Tuning {},
+    pack: str = "",
+    exp_codes: Vec<f32> = [], vocab_codes: Vec<f32> = [],
+    vocab_order: std.bytes.Bytes = std.bytes.Bytes.new(),
+    prefix: str = "",
+    mapped: bool = false, folded_norm: bool = false,
+}
+
+pub fn Weights.empty() -> Weights {
+    Weights { files: Vec.new_linear<std.ReadMap>(), tensors: Map.new() }
+}
+
+pub fn Weights.close(move w: Weights) {
+    match w { Weights { files, .. } => files.drain_with { move f => f.close() ?? () } }
+}
+
+pub linear struct Shards { handles: Vec<std.os.Fd> }
+
+priv fn open_shards() -> Shards {
+    Shards { handles: Vec.new_linear<std.os.Fd>() }
+}
+
+pub fn Shards.close(move shards: Shards) needs { std.sys.Fs } {
+    let Shards { handles } = move shards
+    handles.drain_with { move fd => std.sys.Fs.close(move fd) ?? () }
+}
+
+pub fn Weights.tensor(w: Weights, name: str) -> Tensor fails { Problem } {
+    w.tensors.get(name) ?? fail bad("Checkpoint is missing tensor $name")
+}
+
+pub fn Weights.bytes(w: Weights, t: Tensor) -> [u8] from { w } {
+    w.files[t.file].view_of()[t.start..t.start + t.size]
+}
+
+pub fn Weights.has(w: Weights, name: str) -> bool { w.tensors.contains(name) }
+
+@inline(always)
+pub fn le16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+@inline(always)
+pub fn le32(b: [u8], at: u64) -> u32 {
+    le16(b, at).to_u32() | (le16(b, at + 2).to_u32() << 16)
+}
+
+pub fn le64(b: [u8], at: u64) -> u64 {
+    le32(b, at).to_u64() | (le32(b, at + 4).to_u64() << 32)
+}
+
+@inline(always)
+pub fn bf16(b: [u8], at: u64) -> f32 { std.f32.from_bits(le16(b, at).to_u32() << 16) }
+
+@inline(always)
+pub fn half(b: [u8], at: u64) -> f32 { std.f16.from_bits(le16(b, at)).to_f32() }
+
+@inline(always)
+pub fn single(b: [u8], at: u64) -> f32 { std.f32.from_bits(le32(b, at)) }
+
+pub fn elem_size(dtype: str) -> u64 {
+    match dtype {
+        "F16" | "BF16" | "I16" | "U16" | "<f2" | "<i2" | "<u2" => 2
+        "F32" | "I32" | "U32" | "<f4" | "<i4" | "<u4" => 4
+        "F64" | "I64" | "U64" => 8
+        "F8_E4M3" | "F8_E5M2" | "F8_E8M0" | "U8" | "I8" | "BOOL" | "|u1" | "|i1" => 1
+        _ => 0
+    }
+}
+
+priv fn local_key(mut w: Weights, move name: str) -> str from {} {
+    for p in ["model.language_model.", "language_model.model.", "model.llm.", "model."] {
+        if name.starts_with(p) {
+            let tail = name[p.len()..]
+            if tail.starts_with("layers.") { w.prefix = p.clone() }
+            return tail.clone()
+        }
+    }
+    if name.starts_with("language_model.lm_head.") { return name[15..].clone() }
+    name.clone()
+}
+
+@derive(std.Json)
+priv struct Entry {
+    dtype: str,
+    shape: Vec<u64>,
+    data_offsets: Vec<u64>,
+}
+
+priv fn parse_safetensors(mut w: Weights, h: [u8], total: u64) from {} fails { Problem } {
+    let c = std.json.Cursor.new(h)
+    let data = h.len + 8
+    while (c.next_field() ?? fail bad("Invalid safetensors JSON header")) is .Some(field) {
+        let raw = field.key_str() ?? fail bad("Invalid tensor name")
+        if raw == "__metadata__" || raw.starts_with("model.visual.") || raw.starts_with("vision_tower.") || raw.starts_with("mtp.") { continue }
+        let name = local_key(mut w, move raw)
+        let e = field.value.decode<Entry>() ?? fail bad("Invalid safetensors entry $name")
+        if e.data_offsets.len() != 2 || e.data_offsets[0] > e.data_offsets[1] || e.data_offsets[1] > total - data {
+            fail bad("Out-of-range offsets for $name")
+        }
+        let bytes = elem_size(e.dtype)
+        if bytes == 0 { fail bad("Unsupported dtype ${e.dtype} for $name") }
+        for d in e.shape {
+            if d > 1_000_000_000 || bytes > total / std.num.max(1u64, d) { fail bad("Bad shape for $name") }
+            bytes *= d
+        }
+        if e.data_offsets[1] - e.data_offsets[0] != bytes { fail bad("Inconsistent size for $name") }
+        if w.has(name) { fail bad("Duplicate tensor $name") }
+        // Qwen3.5 MLX checkpoints store the depthwise kernel as [C,K,1]
+        // and have already folded +1 into the RMSNorm weights. HF originals
+        // use [C,1,K]. Quantization alone does not distinguish the formats.
+        if name.ends_with(".linear_attn.conv1d.weight") && e.shape.len() == 3 && e.shape[1] > 1 && e.shape[2] == 1 {
+            w.folded_norm = true
+        }
+        let t = Tensor { file: w.files.len(), start: data + e.data_offsets[0], size: bytes, dtype: move e.dtype, shape: move e.shape }
+        w.tensors.insert(move name, move t)
+    }
+}
+
+@derive(std.Json)
+priv struct PackedEntry {
+    name: str, offset: u64, nbytes: u64, dtype: str, shape: Vec<u64>,
+}
+
+priv fn parse_pack(mut w: Weights, h: [u8], total: u64) from {} fails { Problem } {
+    let c = std.json.Cursor.new(h)
+    let entries = c.field("entries") ?? fail bad("Missing Fermion tensor table")
+    while (entries.next_elem() ?? fail bad("Invalid Fermion tensor table")) is .Some(f) {
+        let e = f.decode<PackedEntry>() ?? fail bad("Malformed Fermion tensor entry")
+        if e.offset < h.len + 16 || e.offset > total || e.nbytes > total - e.offset || w.has(e.name) {
+            fail bad("Invalid Fermion tensor ${e.name}")
+        }
+        let t = Tensor { file: w.files.len(), start: e.offset, size: e.nbytes, dtype: move e.dtype, shape: move e.shape }
+        w.tensors.insert(move e.name, move t)
+    }
+    w.pack = std.text.from_utf8_slice(h) ?? fail bad("Malformed Fermion manifest")
+}
+
+pub fn Weights.add(mut w: Weights, move f: std.ReadMap) fails { Problem } {
+    errdefer f.close() ?? ()
+    let b = f.view_of()
+    if b.len < 16 { fail bad("Truncated checkpoint") }
+    let fermion = b[0..8] == b"FV51MAC1"
+    let off = if fermion { 16u64 } else { 8u64 }
+    let n = le64(b, off - 8)
+    if n < 2 || n > b.len - off || n > 100_000_000 { fail bad("Invalid weight header length") }
+    if fermion { parse_pack(mut w, b[off..off+n], b.len)? }
+    else { parse_safetensors(mut w, b[off..off+n], b.len)? }
+    w.files.push_linear(move f)
+}
+
+pub fn Weights.load_file(mut w: Weights, path: str) from {} needs { std.sys.Fs } fails { Problem } {
+    let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? fail bad("Cannot map $path")
+    let size = f.len()
+    w.add(move f)?
+    w.mapped_bytes += size
+    w.paths.push(path.clone())
+}
+
+// Keep a read-only descriptor to the exact file supplying the model.
+// A later replacement at the same path must not alter Metal's weight views.
+priv fn load_shard(mut w: Weights, path: str, mut shards: Shards, windows: bool) from {} needs { std.sys.Fs } fails { Problem } {
+    if !windows { return w.load_file(path)? }
+    let fd = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open $path")
+    errdefer std.sys.Fs.close(move fd) ?? ()
+    let f = std.sys.Fs.mmap_ro_fd(fd) ?? fail bad("Cannot map $path")
+    let size = f.len()
+    w.add(move f)?
+    w.descriptors.push(fd.borrow().raw_fd())
+    shards.handles.push_linear(move fd)
+    w.mapped_bytes += size
+    w.paths.push(path.clone())
+}
+
+pub fn load_weights(dir: str) -> Weights needs { std.sys.Fs } fails { Problem } {
+    let shards = open_shards()
+    defer shards.close()
+    read_weights(dir,mut shards,false)?
+}
+
+priv fn read_weights(dir: str, mut shards: Shards, windows: bool) -> Weights from {} needs { std.sys.Fs } fails { Problem } {
+    let w = Weights.empty()
+    errdefer w.close()
+    if exists("$dir/neutrino-2-mac.weights") {
+        load_shard(mut w,"$dir/neutrino-2-mac.weights",mut shards,windows)?
+        w.exp_codes = expand_lut(parts(w,pack_span(w,"exp_lut_i8",4096)?))
+        w.vocab_codes = expand_lut(parts(w,pack_span(w,"vocab_lut_i8",4096)?))
+        w.vocab_order = vocab_permutation(parts(w,pack_span(w,"head.inv_perm",200058*4)?))?
+    } else if exists("$dir/model.safetensors.index.json") {
+        let index = read_text("$dir/model.safetensors.index.json")?
+        let c = std.json.Cursor.new(index)
+        let files = c.field("weight_map") ?? fail bad("Missing weight_map in $dir")
+        let names: Set<str> = Set.new()
+        while (files.next_field() ?? fail bad("Malformed index in $dir")) is .Some(field) {
+            let name = field.value.as_str() ?? fail bad("Malformed shard name")
+            if !safe_name(name) || !name.ends_with(".safetensors") { fail bad("Invalid shard name") }
+            if names.insert(name.clone()) { load_shard(mut w,"$dir/$name",mut shards,windows)? }
+        }
+    } else {
+        load_shard(mut w,"$dir/model.safetensors",mut shards,windows)?
+    }
+    if w.tensors.len() == 0 { fail bad("Empty checkpoint at $dir") }
+    w.mapped = true
+    move w
+}
+
+pub fn Weights.vector(w: Weights, name: str, n: u64) -> Vec<f32> fails { Problem } {
+    let t = w.tensor(name)?
+    let b = w.bytes(t)
+    let a = zeros(n)
+    if t.size != n * elem_size(t.dtype) { fail bad("Expected $n elements in $name") }
+    match t.dtype.clone() {
+        "BF16" => for i in 0..n { a[i] = bf16(b, i*2) }
+        "F16" | "<f2" => for i in 0..n { a[i] = half(b, i*2) }
+        "F32" | "<f4" => for i in 0..n { a[i] = single(b, i*4) }
+        _ => fail bad("Expected floating point tensor $name")
+    }
+    move a
+}
+
+test "tensor bounds are checked before any numerical work" {
+    let w = Weights.empty()
+    defer w.close()
+    let h = r#"{"x":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(h.len())
+    b.push_str(h)
+    b.push_u16_le(0x3f80)
+    b.push_u16_le(0xc000)
+    w.add(std.ReadMap.from_bytes(move b))?
+    let v = w.vector("x", 2)?
+    assert v[0] == 1.0 && v[1] == -2.0
+    let bad_header = try parse_safetensors(mut w, h, h.len()+8)
+    assert bad_header.is_err()
+}

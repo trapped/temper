@@ -1,0 +1,136 @@
+namespace grad
+
+pub struct Endpoint { root: str, remote: str = "" }
+
+@derive(std.Json)
+pub struct Submission { config: Config, raw: str, validation: str = "", adapter_from: str = "", preflight: bool = false }
+
+@derive(std.Json)
+pub struct Snapshot {
+    run: Run, metrics: Vec<Metric> = [], events: Vec<Event> = [], checkpoints: Vec<Checkpoint> = [],
+}
+
+pub fn endpoint(a: Args) -> Endpoint needs { std.sys.Env } fails { Problem } {
+    let root = a.opt("home",std.sys.Env.var("GRAD_HOME") ?? ".grad")
+    if root.is_empty() { fail bad("Expected a nonempty GRAD_HOME") }
+    let compute = a.opt("compute",if a.has("remote") { "remote" } else { "local" })
+    if compute == "local" { return Endpoint { root: move root } }
+    if compute != "remote" { fail bad("Use --compute local or --remote URL") }
+    let url = if a.has("remote") { a.opt("remote") }
+        else { std.sys.Env.var("GRAD_REMOTE") ?? fail bad("Pass --remote URL or set GRAD_REMOTE") }
+    Endpoint { root: move root, remote: remote_url(url)? }
+}
+
+priv fn request(url: str, body: str = "") -> Vec<u8> needs { http.Client } fails { Problem } {
+    let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+    let query = req.with_max_response_bytes(512*1024*1024).with_timeout(http.ClientTimeout { total_ms: 300000, headers_ms: 300000 })
+    let resp = http.Client.execute(query) ?? fail bad("Could not reach the Grad server")
+    if !resp.is_ok() {
+        let detail = std.json.decode<Problem>(std.text.from_utf8_lossy(resp.body)) ?? fail bad("Server returned HTTP ${resp.status}")
+        fail bad("HTTP ${resp.status} — ${clean(detail.message)}")
+    }
+    move resp.body
+}
+
+pub fn api<T: std.Json>(e: Endpoint, path: str, body: str = "") -> T needs { http.Client } fails { Problem } {
+    let raw = request("${e.remote}/v1/$path",body)?
+    std.json.decode<T>(std.bytes.to_str(raw) ?? fail bad("Invalid response encoding")) ?? fail bad("Invalid response for $path")
+}
+
+pub fn submission_plan(root: str, data: Submission, explicit: str = "") -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let m = lookup(data.config.model)?
+    let dir = model_path(root,m,explicit)?
+    let p = plan_run(data.config,data.raw,data.validation,dir)?
+    if m.family == "muse" && p.config.current_date.is_empty() { p.config.current_date = utc_date() }
+    if data.preflight { p.preflight = .Some(preflight(p,data.raw,data.validation)?) }
+    if !data.adapter_from.is_empty() {
+        let prev = resolve_run(root,data.adapter_from)?
+        if prev.artifact.is_empty() { fail bad("The initial adapter must come from a completed run") }
+        let c = prev.config
+        if lookup(c.model)?.id != m.id || c.rank != p.config.rank || c.alpha != p.config.alpha || c.num_layers != p.config.num_layers || c.target_modules != p.config.target_modules {
+            fail bad("Use matching model, rank, alpha, decoder layers and target modules for --adapter-from")
+        }
+        p.adapter_from = prev.id.clone()
+    }
+    move p
+}
+
+pub fn local_snapshot(root: str, id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let r = resolve_run(root,id)?
+    let dir = run_dir(root,r.id)?
+    Snapshot { run: move r, metrics: get_metrics(dir)?, events: get_events(dir)?, checkpoints: get_checkpoints(dir)? }
+}
+
+pub fn check_key(key: str) fails { Problem } {
+    if key.ends_with("@latest") && safe_name(key[0..key.len()-7]) { return }
+    if !safe_name(key) && key != "@latest" { fail bad("Expected a run ID, name or latest") }
+}
+
+pub fn snapshot(e: Endpoint, id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return local_snapshot(e.root,id)? }
+    check_key(id)?
+    api<Snapshot>(e,"runs/$id/snapshot")?
+}
+
+pub fn run_get(e: Endpoint, id: str) -> Run needs { std.sys.Fs, std.sys.Clock, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return resolve_run(e.root,id)? }
+    check_key(id)?
+    api<Run>(e,"runs/$id")?
+}
+
+pub fn run_list(e: Endpoint) -> Vec<Run> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return list_runs(e.root)? }
+    api<Vec<Run>>(e,"runs")?
+}
+
+pub fn run_cancel(e: Endpoint, id: str) -> Run needs { std.sys.Fs, std.sys.Clock, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return cancel(e.root,id)? }
+    check_key(id)?
+    api<Run>(e,"runs/$id/cancel","{}")?
+}
+
+pub fn run_resume(e: Endpoint, id: str, opts: Resume) -> Run needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return start_run(e.root,resume_run(e.root,id,opts)?)? }
+    check_key(id)?
+    api<Run>(e,"runs/$id/resume",std.json.encode(opts))?
+}
+
+priv fn local_training_plan(e: Endpoint, data: Submission, explicit: str, initial: str, dest: str) -> Plan
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let p = submission_plan(e.root,data,explicit)?
+    if !initial.is_empty() {
+        let _ = initial_tuning(initial,read_shape(p.model,p.base_path)?,p.config)?
+        p.initial_path = initial.clone()
+    }
+    p.export_path = dest.clone()
+    move p
+}
+
+pub fn submit(e: Endpoint, data: Submission, explicit: str, initial: str, dest: str) -> Run needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } fails { Problem } {
+    if e.remote.is_empty() {
+        let p = local_training_plan(e,data,explicit,initial,dest)?
+        return start_run(e.root,create_run(e.root,p,data.raw,data.validation)?)?
+    }
+    api<Run>(e,"runs",std.json.encode(data))?
+}
+
+pub fn plan(e: Endpoint, data: Submission, explicit: str, initial: str, dest: str) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return local_training_plan(e,data,explicit,initial,dest)? }
+    api<Plan>(e,"runs/plan",std.json.encode(data))?
+}
+
+pub fn artifact_get(e: Endpoint, id: str) -> Artifact needs { std.sys.Fs, http.Client } fails { Problem } {
+    if e.remote.is_empty() { return read_artifact(run_dir(e.root,id)?)? }
+    check_key(id)?
+    api<Artifact>(e,"runs/$id/artifact")?
+}
+
+pub fn artifact_download(e: Endpoint, id: str, name: str) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { Problem } {
+    if e.remote.is_empty() {
+        let dir = run_dir(e.root,id)?
+        if name == "archive" { return bundle(dir)? }
+        return artifact_file(dir,name)?
+    }
+    check_key(id)?
+    request("${e.remote}/v1/runs/$id/artifact/$name")?
+}

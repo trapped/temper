@@ -1,0 +1,188 @@
+namespace grad
+
+@derive(std.Json)
+priv struct TextRequest {
+    model: str = "", prompt: str = "",
+    stream: bool = false, max_tokens: u64 = 32, temperature: f32 = 0.0, top_p: f32 = 1.0,
+    top_k: u64 = 40, seed: u64 = 42, thinking: bool = false, reasoning_effort: str = "", n: u64 = 1,
+}
+
+priv struct Answer {
+    id: str, created: u64, model: str, chat: bool, stream: bool, usage: bool, gen: Generation, tools: CallOutput = CallOutput {},
+}
+
+priv fn open_answer(session: Session, served: str, body: str, chat: bool)
+    -> Answer needs { std.sys.Random, std.sys.Clock } fails { Problem } {
+    let r = std.json.decode<TextRequest>(body) ?? fail bad("Expected a text completion request")
+    if !r.model.is_empty() && r.model != served { fail bad("Only $served is loaded at this address") }
+    if r.n != 1 { fail bad("One completion per request is supported") }
+    let raw = std.json.Cursor.new(body)
+    let c = Sampling { max_tokens: r.max_tokens, temperature: r.temperature, top_p: r.top_p,
+        top_k: r.top_k, seed: r.seed, thinking: r.thinking, raw: !chat }
+    if chat && (raw.get_field("thinking") ?? .None) is .None { c.thinking = default_thinking(session.tok.family) }
+    if c.thinking && (raw.get_field("max_tokens") ?? .None) is .None { c.max_tokens = 512 }
+    if (raw.get_field("max_completion_tokens") ?? .None) is .Some(count) {
+        c.max_tokens = count.decode<u64>() ?? fail bad("Expected integer max_completion_tokens")
+    }
+    if (raw.get_field("stop") ?? .None) is .Some(stop) {
+        match stop.kind() ?? .Null {
+            .Null => {}
+            .Str => c.stops.push(stop.as_str() ?? fail bad("Invalid stop string"))
+            _ => c.stops = stop.decode<Vec<str>>() ?? fail bad("Expected stop as a string or string array")
+        }
+    }
+    let usage = if (raw.get_field("stream_options") ?? .None) is .Some(extra) {
+        extra.bool_or("include_usage",false) ?? false
+    } else { false }
+    let ids: Vec<u64> = []
+    let tools = CallOutput {}
+    if chat {
+        let messages = message_list(raw.field("messages") ?? fail bad("Missing chat messages"))?
+        if messages.is_empty() || messages.len() > 4096 { fail bad("Expected one or more chat messages") }
+        let context = chat_context(raw)?
+        if (raw.get_field("tool_choice") ?? .None) is .Some(mode) {
+            match mode.as_str() ?? "" {
+                "auto" => {}
+                "none" => context.tools = ""
+                _ => fail bad("This model server supports tool_choice auto or none")
+            }
+        }
+        ids = chat_sequence(session.tok,messages,true,c.thinking,lower(r.reasoning_effort),context)?.ids.clone()
+        tools = declared_calls(context.tools)?
+    } else {
+        if r.prompt.is_empty() { fail bad("Expected a text prompt") }
+        ids = encode(session.tok,r.prompt)
+    }
+    let prefix = if chat { "chatcmpl" } else { "cmpl" }
+    Answer { id: new_id(prefix)?, created: wall_ms()/1000, model: served.clone(), chat,
+        stream: r.stream, usage, tools: move tools, gen: generation(session,ids,c,0)? }
+}
+
+priv fn usage_json(prompt: u64, generated: u64) -> str {
+    "{\"prompt_tokens\":$prompt,\"completion_tokens\":$generated,\"total_tokens\":${prompt+generated}}"
+}
+
+priv fn choice(a: Answer, text: str, first: bool, last: bool, counts: bool, call: bool = false) -> str {
+    let object = if a.chat {
+        if a.stream { "chat.completion.chunk" } else { "chat.completion" }
+    } else { "text_completion" }
+    let model = std.json.encode(a.model)
+    let out = "{\"id\":\"${a.id}\",\"object\":\"$object\",\"created\":${a.created},\"model\":$model,\"choices\":["
+    let value = std.json.encode(text)
+    if !counts {
+        let sent = !a.tools.calls.is_empty()
+        let finish = if !last { "null" } else if sent && a.gen.result.finish_reason == "stop" { "\"tool_calls\"" }
+            else { std.json.encode(a.gen.result.finish_reason) }
+        out.push("{\"index\":0,\"finish_reason\":$finish,")
+        if !a.chat { out.push("\"text\":$value,\"logprobs\":null") }
+        else if !a.stream {
+            out.push("\"message\":{\"role\":\"assistant\",\"content\":$value")
+            if sent { out.push(",\"tool_calls\":${call_list(a.tools.calls)}") }
+            if !a.gen.result.reasoning_content.is_empty() { out.push(",\"reasoning_content\":${std.json.encode(a.gen.result.reasoning_content)}") }
+            out.push("}")
+        }
+        else if first { out.push("\"delta\":{\"role\":\"assistant\",\"content\":\"\"}") }
+        else if last { out.push("\"delta\":{}") }
+        else if call && sent {
+            let at = a.tools.calls.len()-1
+            out.push("\"delta\":{\"tool_calls\":[${call_json(a.tools.calls[at],at,true)}]}")
+        }
+        else if !a.gen.reasoning_delta.is_empty() { out.push("\"delta\":{\"reasoning_content\":${std.json.encode(a.gen.reasoning_delta)}}") }
+        else { out.push("\"delta\":{\"content\":$value}") }
+        out.push("}")
+    }
+    out.push("]")
+    if counts || !a.stream {
+        out.push(",\"usage\":${usage_json(a.gen.result.prompt_tokens,a.gen.result.completion_tokens)}")
+    } else if a.usage { out.push(",\"usage\":null") }
+    out.push("}")
+    move out
+}
+
+priv fn write_socket(mut socket: http.Socket, data: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Problem } {
+    socket.write_all(data,std.sys.Clock.now()+30_000_000_000) ?? fail bad("Client disconnected")
+    socket.flush(std.sys.Clock.now()+30_000_000_000) ?? fail bad("Client disconnected")
+}
+
+priv fn respond(mut socket: http.Socket, code: u64, body: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Problem } {
+    let reason = match code { 200 => "OK", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 415 => "Unsupported Media Type", _ => "Bad Request" }
+    write_socket(mut socket,"HTTP/1.1 $code $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\r\n$body")?
+}
+
+priv fn token_stream(mut socket: http.Socket, session: Session, mut a: Answer, signals: std.sys.SignalWatcher, stop: str)
+    needs { Apple, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } fails { Problem } {
+    // Each event is flushed immediately. A disconnect stops the decode loop.
+    if a.stream {
+        write_socket(mut socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")?
+        if a.chat { write_socket(mut socket,"data: ${choice(a,"",true,false,false)}\n\n")? }
+    }
+    let store = DecodeStorage {}
+    defer store.close()
+    while !a.gen.done {
+        if shutdown_requested(signals,stop) { fail bad("Server stopping") }
+        let raw = a.gen.next(session,mut store)?
+        let prior = a.tools.calls.len()
+        let piece = collect_piece(mut a.tools,a.id,a.gen.channel.target,raw,a.gen.done,a.gen.result.finish_reason == "length" && a.gen.done)
+        if a.stream && prior != a.tools.calls.len() {
+            write_socket(mut socket,"data: ${choice(a,"",false,false,false,true)}\n\n")?
+        }
+        if a.stream && (!piece.is_empty() || !a.gen.reasoning_delta.is_empty()) {
+            write_socket(mut socket,"data: ${choice(a,piece,false,false,false)}\n\n")?
+        }
+    }
+    if a.stream {
+        write_socket(mut socket,"data: ${choice(a,"",false,true,false)}\n\n")?
+        if a.usage { write_socket(mut socket,"data: ${choice(a,"",false,false,true)}\n\n")? }
+        write_socket(mut socket,"data: [DONE]\n\n")?
+    } else {
+        let reply = if a.tools.specs.is_empty() { a.gen.result.text.clone() } else { a.tools.visible.clone() }
+        respond(mut socket,200,choice(a,reply,false,true,false))?
+    }
+}
+
+pub fn embedding(session: Session, ids: [u64], dimensions: u64 = 0) -> Vec<f32> needs { Apple } fails { Problem } {
+    if ids.len == 0 || ids.len > 8192 { fail bad("Expected 1–8192 embedding tokens") }
+    let d = session.shape.hidden
+    let size = if dimensions == 0 { d } else { dimensions }
+    if size < 2 || size > d { fail bad("Expected between 2 and $d embedding dimensions") }
+    let x = decoder(session.weights,session.shape,ids)?
+    let v = pooled(x,d,session.retrieval.pool)?
+    normalized_pool(v.view_of()[0..size])?.value.clone()
+}
+
+priv fn embedding_ids(session: Session, text: str, kind: str) -> Vec<u64> fails { Problem } {
+    let v = session.retrieval
+    let prefix = match kind {
+        "query" => v.query_prefix.clone()
+        "doc" | "document" => v.doc_prefix.clone()
+        "raw" => ""
+        _ => fail bad("Expected input type query, document or raw")
+    }
+    retrieval_text(session.tok,prefix,text,std.num.min(session.shape.context,8192u64))?
+}
+
+priv fn embedding_answer(session: Session, served: str, body: str) -> str needs { Apple } fails { Problem } {
+    let c = std.json.Cursor.new(body)
+    let model = c.str_or("model",served) ?? fail bad("Invalid model")
+    if model != served { fail bad("Only $served is loaded at this address") }
+    if (c.str_or("encoding_format","float") ?? "") != "float" { fail bad("Expected float embeddings") }
+    let kind = c.str_or("input_type","query") ?? fail bad("Invalid input type")
+    let dims = c.u64_or("dimensions",session.shape.hidden) ?? fail bad("Invalid dimensions")
+    if dims == 0 { fail bad("Dimensions must be positive") }
+    let input = c.field("input") ?? fail bad("Missing input")
+    let texts: Vec<str> = []
+    if (input.kind() ?? .Null) is .Str { texts.push(input.as_str() ?? fail bad("Missing input")) }
+    else { texts = input.decode<Vec<str>>() ?? fail bad("Expected input as text or a string array") }
+    if texts.is_empty() || texts.len() > 64 { fail bad("Expected 1–64 inputs") }
+    let out = "{\"object\":\"list\",\"model\":${std.json.encode(model)},\"data\":["
+    let tokens: u64 = 0
+    for i in 0..texts.len() {
+        let ids = embedding_ids(session,texts[i],kind)?
+        tokens += ids.len()
+        let values = embedding(session,ids,dims)?
+        if i > 0 { out.push(",") }
+        out.push("{\"object\":\"embedding\",\"embedding\":${std.json.encode(values)},\"index\":$i}")
+    }
+    out.push("],\"usage\":{\"prompt_tokens\":$tokens,\"total_tokens\":$tokens}}")
+    move out
+}

@@ -1,0 +1,151 @@
+namespace metal
+
+// One SIMD group owns 32 sample rows and either 32 or 64 output
+// channels. The two shapes both use four groups and 2048 coefficients
+// per reduction step. A padding column avoids shared-memory conflicts.
+priv fn wide_body(call: str, transpose: bool, checked: bool, eight: bool, rect: bool) -> str {
+    let n = if rect { 128u64 } else { 64u64 }
+    let depth = if rect { 16u64 } else { 32u64 }
+    let stride = depth+4
+    let outputs = n/16
+    let left = stride*64
+    let source = r#"    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+"#
+    source.push("    const uint r0 = $n * tile.x, t0 = 64 * tile.y;\n")
+    if rect {
+        source.push("    const uint sr = (sg / 2) * 64, st = (sg % 2) * 32;\n")
+        source.push("    threadgroup float4 scratch[1024];\n")
+    } else {
+        source.push("    const uint sr = (sg % 2) * 32, st = (sg / 2) * 32;\n")
+        source.push("    threadgroup float4 scratch[1152];\n")
+    }
+    source.push("    threadgroup float *left = reinterpret_cast<threadgroup float *>(scratch);\n")
+    source.push("    threadgroup float *right = left + $left;\n")
+    for i in 0..4*outputs {
+        source.push("    simdgroup_matrix<float,8,8> c$i = make_filled_simdgroup_matrix<float,8,8>(0.0f);\n")
+    }
+    if checked { source.push("    uint fuel = 1048576u;\n") }
+    source.push("    for (uint start = 0; start < depth; start += $depth) {\n")
+    source.push("        for (uint i = tid; i < ${depth*16}; i += 128) {\n")
+    source.push("            uint a = i / ${depth/4}, j = i % ${depth/4}, b = 4*j, t = t0+a;\n")
+    source.push(r#"            float4 x = 0.0f;
+            if (t < samples && start+b < depth) {
+                uint address = t*depth+start+b;
+                if (depth % 4 == 0) {
+                    x = reinterpret_cast<device const float4 *>(lhs)[address/4];
+                } else {
+                    for (uint f = 0; f < 4 && start+b+f < depth; f++) x[f] = lhs[address+f];
+                }
+            }
+"#)
+    source.push("            scratch[${stride/4}*a+j] = x;\n")
+    if eight {
+        let span = if transpose { n } else { depth }
+        source.push("        }\n        for (uint i = tid; i < 256; i += 128) {\n")
+        if transpose {
+            source.push("            uint k = start + i/${span/8}, row = r0 + 8*(i%${span/8});\n")
+        } else {
+            source.push("            uint k = start + 8*(i%${span/8}), row = r0 + i/${span/8};\n")
+        }
+        source.push("            uint base = ${left/4}+${span/4+1}*(i/${span/8})+2*(i%${span/8});\n")
+        if checked { source.push("            bool fault = false;\n") }
+        source.push("            b_float8 v = k < depth && row < rows ? $call : b_float8{float4(0.0f),float4(0.0f)};\n")
+        if checked { source.push("            if (fault) { v.lo = float4(as_type<float>(0x7fc00000u)); v.hi = v.lo; }\n") }
+        source.push("            scratch[base] = v.lo;\n            scratch[base+1] = v.hi;\n")
+    } else {
+        if transpose { source.push("            uint k = start + i/16, row = r0 + 4*(i%16);\n") }
+        else { source.push("            uint k = start + b, row = r0 + a;\n") }
+        if checked { source.push("            bool fault = false;\n") }
+        source.push("            float4 v = k < depth && row < rows ? $call : float4(0.0f);\n")
+        if checked { source.push("            if (fault) v = float4(as_type<float>(0x7fc00000u));\n") }
+        if transpose { source.push("            scratch[576+17*(i/16)+(i%16)] = v;\n") }
+        else { source.push("            scratch[576+9*a+j] = v;\n") }
+    }
+    source.push("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    source.push("        for (uint j = 0; j < $depth; j += 8) {\n")
+    for i in 0..4u64 {
+        source.push("            simdgroup_matrix<float,8,8> x$i;\n")
+        source.push("            simdgroup_load(x$i, left+(st+${i*8})*$stride+j, $stride, ulong2(0), false);\n")
+    }
+    for i in 0..outputs {
+        source.push("            simdgroup_matrix<float,8,8> w$i;\n")
+        if transpose { source.push("            simdgroup_load(w$i, right+j*${n+4}+sr+${i*8}, ${n+4}, ulong2(0), false);\n") }
+        else { source.push("            simdgroup_load(w$i, right+(sr+${i*8})*$stride+j, $stride, ulong2(0), true);\n") }
+    }
+    for i in 0..4u64 {
+        for j in 0..outputs {
+            let at = i*outputs+j
+            source.push("            simdgroup_multiply_accumulate(c$at, x$i, w$j, c$at);\n")
+        }
+    }
+    source.push("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+    source.push("    if (r0+$n <= rows && t0+64 <= samples) {\n")
+    for i in 0..4u64 {
+        for j in 0..outputs {
+            source.push("        simdgroup_store(c${i*outputs+j}, result+(t0+st+${i*8})*rows+r0+sr+${j*8}, rows, ulong2(0), false);\n")
+        }
+    }
+    // A partial tile cannot use an unmasked simdgroup_store to the device.
+    // Reuse the contraction scratch for up to 4096 floats at a time.
+    source.push("    } else {\n")
+    if rect { source.push("        for (uint off = 0; off < 64; off += 32) {\n            if (st == off) {\n") }
+    let offset = if rect { "" } else { "st+" }
+    for i in 0..4u64 {
+        for j in 0..outputs {
+            source.push("        simdgroup_store(c${i*outputs+j}, left+($offset${i*8})*$n+sr+${j*8}, $n, ulong2(0), false);\n")
+        }
+    }
+    if rect { source.push("            }\n") }
+    source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    source.push("        for (uint i = tid; i < 4096; i += 128) {\n")
+    let at = if rect { "t0+off" } else { "t0" }
+    source.push("            uint t = $at+i/$n, row = r0+i%$n;\n")
+    source.push("            if (t < samples && row < rows) result[t*rows+row] = left[i];\n        }\n")
+    if rect { source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n        }\n") }
+    source.push("    }\n}\n")
+    move source
+}
+
+test "wide tiled kernels describe their grid and preserve checked coefficient decoding on both axes" {
+    let src = r#"fn matmul_wide_read(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;4] { [w[k],w[k+1],w[k+2],w[k+3]] }
+fn matmul_transposed_wide_read(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;4] { [w[row],w[row+1],w[row+2],w[row+3]] }"#
+    let lib = compile(src)?
+    for k in lib.kernels { assert k.tile == 64 && k.coefficient_width == 4 && k.lanes == 128 && k.checked }
+    assert lib.msl().contains("simdgroup_multiply_accumulate(c15, x3, w3, c15)")
+    assert lib.msl().contains("if (fault) v = float4")
+    assert lib.msl().contains("right+j*68+sr+24") && lib.msl().contains("right+(sr+24)*36+j")
+    assert (try compile("fn matmul_wide_bad(w:[f32],dims:[u32],k:u32,row:u32) -> f32 { w[row] }")).is_err()
+}
+
+test "wide eight-coefficient products share a load and write two successive float4 values" {
+    let source = r#"fn read8(w:[f32],i:u32) -> [f32;8] { [w[i],w[i+1],w[i+2],w[i+3],w[i+4],w[i+5],w[i+6],w[i+7]] }
+fn matmul_wide_read(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;8] { read8(w,row*dims[0]+k) }
+fn matmul_transposed_wide_read(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;8] { read8(w,k*dims[1]+row) }"#
+    let lib = compile(source)?
+    assert lib.kernels.len() == 2
+    for k in lib.kernels { assert k.coefficient_width == 8 && k.tile == 64 && k.checked }
+    assert lib.msl().contains("scratch[base+1] = v.hi")
+    assert lib.msl().contains("uint k = start + i/8, row = r0 + 8*(i%8)")
+    assert (try compile(std.text.replace(source,"matmul_wide_read","matmul_read"))).is_err()
+    assert (try compile(std.text.replace(source,",w[i+7]",""))).is_err()
+    assert (try compile(std.text.replace(source,"w[i+7]","i"))).is_err()
+    assert (try compile(std.text.replace(source,"w[i+7]","w[i+7],w[i+8]"))).is_err()
+    assert (try compile(std.text.replace(source,"matmul_wide_read","reduce_read"))).is_err()
+}
+
+test "rectangular products expose both tile axes and bound the edge store" {
+    let source = r#"fn matmul_128x64_a(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;8] { [w[k],w[k+1],w[k+2],w[k+3],w[k+4],w[k+5],w[k+6],w[k+7]] }
+fn matmul_transposed_128x64_b(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;8] { [w[row],w[row+1],w[row+2],w[row+3],w[row+4],w[row+5],w[row+6],w[row+7]] }"#
+    let lib = compile(source)?
+    for k in lib.kernels {
+        assert k.tile == 128 && k.tile_samples == 64 && k.coefficient_width == 8 && k.lanes == 128
+    }
+    assert lib.msl().contains("scratch[1024]") && lib.msl().contains("start += 16")
+    assert lib.msl().contains("t0+off+i/128") && lib.msl().contains("simdgroup_multiply_accumulate(c31, x3, w7, c31)")
+    assert (try compile("fn matmul_128x64_bad(w:[f32],dims:[u32],k:u32,row:u32) -> [f32;4] { [w[k],w[k],w[k],w[k]] }")).is_err()
+}

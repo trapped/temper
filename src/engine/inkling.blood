@@ -1,0 +1,169 @@
+namespace grad
+
+priv fn plain_norm(x: [f32], d: u64) -> Vec<f32> {
+    let v = x.to_vec()
+    let empty: Vec<f32> = []
+    for t in 0..x.len/d { rms(mut v.slice_mut(t*d,(t+1)*d),empty,0.000001,0.0) }
+    move v
+}
+
+// Completed block states and the partial residual are normalized before
+// both key and value projection. Queries are learned per layer and branch.
+priv fn mix_states(blocks: Vec<Vec<f32>>, partial: [f32], query: [f32], d: u64) -> Vec<f32> {
+    let n = partial.len/d
+    let scores = zeros(blocks.len()+1)
+    let factor: f32 = 1.0/d.to_f32().sqrt()
+    let out = zeros(partial.len)
+    for t in 0..n {
+        let start = t*d
+        let end = start+d
+        for i in 0..blocks.len() { scores[i] = dot(query,blocks[i].view_of()[start..end])*factor }
+        scores[blocks.len()] = dot(query,partial[start..end])*factor
+        let _ = softmax(mut scores.slice_mut(0,blocks.len()+1))
+        for i in 0..blocks.len() { axpy(mut out.slice_mut(start,end),blocks[i].view_of()[start..end],scores[i]) }
+        axpy(mut out.slice_mut(start,end),partial[start..end],scores[blocks.len()])
+    }
+    move out
+}
+
+priv fn ink_queries(w: Weights, d: u64) -> Vec<f32> fails { Problem } {
+    if !w.pack.is_empty() { return w.vector("side.message_input.query",48*d)? }
+    if w.has("message_queries") { return w.vector("message_queries",48*d)? }
+    let raw = w.vector("middle_cycle_cross_pass_queries",24*d)?
+    let kv = w.vector("middle_cycle_cross_pass_kv_queries",24*d)?
+    let queries = zeros(48*d)
+    for i in 0..12u64 {
+        for j in 0..d {
+            queries[i*4*d+j] = raw[i*2*d+j]
+            queries[(i*4+1)*d+j] = kv[i*2*d+j]
+            queries[(i*4+2)*d+j] = kv[(i*2+1)*d+j]
+            queries[(i*4+3)*d+j] = raw[(i*2+1)*d+j]
+        }
+    }
+    move queries
+}
+
+priv struct PriorPass { complete: Vec<Vec<f32>> = [], partial: Vec<f32> = [] }
+
+priv fn controller_keys(w: Weights, layer: u64, branch: str) -> (str,str,str) {
+    let key = if branch == "q" { "attn" } else { branch.clone() }
+    let raw = "layers.$layer.controllers.$key"
+    let packed = "side.layers.$layer.${branch}_message_gate"
+    let down = if w.pack.is_empty() { "$raw.down_weight" } else { "$packed.down_proj.weight" }
+    let forget = if w.pack.is_empty() { "$raw.forget_weight" } else { "$packed.forget_gate_proj.weight" }
+    let gain = if w.pack.is_empty() { "$raw.gain_weight" } else { "$packed.message_gate_proj.weight" }
+    (move down,move forget,move gain)
+}
+
+priv fn controller(w: Weights, layer: u64, branch: str, x: [f32], prior: PriorPass, queries: [f32], d: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    if prior.partial.is_empty() { return x.to_vec() }
+    let offset: u64 = match branch { "q" => 0, "k" => 1, "v" => 2, _ => 3 }
+    let at = (4*(layer-6)+offset)*d
+    let msg = mix_states(prior.complete,prior.partial,queries[at..at+d],d)
+    let a = plain_norm(x,d)
+    let b = plain_norm(msg,d)
+    let joined = zeros(x.len*2)
+    for t in 0..x.len/d {
+        for j in 0..d {
+            joined[t*2*d+j] = a[t*d+j]
+            joined[t*2*d+d+j] = b[t*d+j]
+        }
+    }
+    let (down,forget,gain) = controller_keys(w,layer,branch)
+    let mid = project_rows(w,down,joined,2*d,64,0)?
+    let f = project_rows(w,forget,mid,64,d,0)?
+    let g = project_rows(w,gain,mid,64,d,0)?
+    let out = zeros(x.len)
+    for i in 0..x.len { out[i] = (1.0-f[i].tanh())*x[i]+g[i].tanh()*msg[i] }
+    move out
+}
+
+priv fn ink_inputs(w: Weights, s: Shape, layer: u64, x: [f32], blocks: Vec<Vec<f32>>, prior: PriorPass, queries: [f32])
+    -> Vec<Vec<f32>> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let p = "layers.$layer"
+    let global = layer%6 == 5
+    let partial = plain_norm(x,d)
+    let heads = if global { 3u64 } else { 1u64 }
+    let q = if layer > 0 {
+        w.vector(ink_key(w,"attn_res.attn_queries.${layer-1}","$p.attention_input.query","$p.attention_input.query"),heads*d)?
+    } else { zeros(d) }
+    let out: Vec<Vec<f32>> = []
+    let branches = ["q","k","v"]
+    let common = if layer == 0 { x.to_vec() } else { mix_states(blocks,partial,q.view_of()[0..d],d) }
+    for i in 0..3u64 {
+        if i > 0 && !global && prior.partial.is_empty() { out.push(out[0].clone()); continue }
+        let branch = branches[i]
+        let gated = if i > 0 && global {
+            let mix = mix_states(blocks,partial,q.view_of()[i*d..(i+1)*d],d)
+            controller(w,layer,branch,mix,prior,queries,d)?
+        } else { controller(w,layer,branch,common,prior,queries,d)? }
+        let key = if global { "${branch}_input_norm" } else { "attn_norm" }
+        let alt = if global { "${branch}_input_layernorm" } else { "input_layernorm" }
+        let name = ink_key(w,"$p.$key.weight","$p.$alt.weight","$p.$alt.weight")
+        out.push(norm(w,name,gated,d,s.eps,0.0)?)
+    }
+    move out
+}
+
+priv fn ink_layer(w: Weights, s: Shape, layer: u64, x: [f32], mut blocks: Vec<Vec<f32>>, prior: PriorPass, queries: [f32], pos: u64, mut mem: LayerState)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let p = "layers.$layer"
+    let qkv = ink_inputs(w,s,layer,x,blocks,prior,queries)?
+    let out = ink_attention(w,s,layer,qkv[0],qkv[1],qkv[2],pos,mut mem)?
+    let taps = w.vector(ink_key(w,"$p.attn_sconv.weight","$p.attn_sconv.conv.weight","$p.post_attention_convolution.conv1d.weight"),4*d)?
+    let y = cached_conv(out,taps,d,mut mem.attn_conv)
+    if layer%6 == 0 { blocks.push(plain_norm(x,d)) } else { residual(mut y,x) }
+    let q = w.vector(ink_key(w,"attn_res.mlp_queries.$layer","$p.mlp_input.query","$p.mlp_input.query"),d)?
+    let mix = mix_states(blocks,plain_norm(y,d),q,d)
+    let gated = controller(w,layer,"mlp",mix,prior,queries,d)?
+    let name = ink_key(w,"$p.mlp_norm.weight","$p.post_attention_layernorm.weight","$p.post_attention_layernorm.weight")
+    let expert = ink_moe(w,s,layer,norm(w,name,gated,d,s.eps,0.0)?)?
+    let mlp = w.vector(ink_key(w,"$p.mlp_sconv.weight","$p.mlp_sconv.conv.weight","$p.post_mlp_convolution.conv1d.weight"),4*d)?
+    residual(mut y,cached_conv(expert,mlp,d,mut mem.mlp_conv))
+    move y
+}
+
+pub fn ink_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let emb = if w.pack.is_empty() { embeddings(w,ink_key(w,"embed.weight","embed_tokens.weight",""),ids,d)? } else { fv_embed(w,ids)? }
+    let x = norm(w,ink_key(w,"embed_norm.weight","embed_norm.weight","embed_tokens.embed_norm.weight"),emb,d,s.eps,0.0)?
+    let queries = ink_queries(w,d)?
+    let blocks: Vec<Vec<f32>> = []
+    let empty = PriorPass {}
+    for i in 0..6u64 {
+        x = ink_layer(w,s,i,x,mut blocks,empty,queries,h.pos,mut h.layers[i])?
+        h.finish_layer(i)
+    }
+    let initial = x.clone()
+    let initial_blocks = blocks.clone()
+    let prior = PriorPass {}
+    for pass in 0..3u64 {
+        if pass != 0 {
+            // Each loop restarts at the same prefix and receives exactly two
+            // residual blocks from the previous pass, through four gates.
+            prior = PriorPass { complete: [blocks[2].clone()], partial: plain_norm(x,d) }
+            x = initial.clone()
+            blocks = initial_blocks.clone()
+        }
+        for i in 6..18u64 {
+            let slot = i+12*pass
+            x = ink_layer(w,s,i,x,mut blocks,prior,queries,h.pos,mut h.layers[slot])?
+            h.finish_layer(slot)
+        }
+    }
+    for i in 18..24u64 {
+        x = ink_layer(w,s,i,x,mut blocks,empty,queries,h.pos,mut h.layers[i+24])?
+        h.finish_layer(i+24)
+    }
+    let q = w.vector(ink_key(w,"attn_res.output_query","final_input.query","final_input.query"),d)?
+    let final_x = mix_states(blocks,plain_norm(x,d),q,d)
+    norm(w,ink_key(w,"norm.weight","norm.weight","norm.weight"),final_x,d,s.eps,0.0)?
+}
+
+test "attention residuals choose per token between completed and partial blocks" {
+    let blocks: Vec<Vec<f32>> = [[1.0,0.0,0.0,1.0]]
+    let mixed = mix_states(blocks,[0.0,1.0,1.0,0.0],[10.0,0.0],2)
+    assert mixed[0] > 0.99 && mixed[2] > 0.99
+}

@@ -1,0 +1,37 @@
+# M4 Max smoke test. Both splits use the same public example to test
+# optimization and promotion. Use distinct files for a quality evaluation.
+name: muse-gpu-16
+model: "~/models/Muse-Glimmer-1.5-30B-MLX-4bit"
+train: true
+data: reasoning.jsonl
+eval_dataset: reasoning.jsonl
+fine_tune_type: lora
+num_layers: 16
+lora_parameters:
+  rank: 16
+  scale: 20.0
+  dropout: 0.05
+batch_size: 1
+grad_accumulation_steps: 4
+grad_checkpoint: true
+mask_prompt: true
+max_seq_length: 1536
+optimizer: adamw
+optimizer_config:
+  adamw:
+    weight_decay: 0.01
+learning_rate: 2.0e-5
+lr_schedule:
+  name: cosine_decay
+  warmup: 12
+  warmup_init: 1.0e-6
+  arguments: [2.0e-5, 120, 2.0e-6]
+# 8 AdamW updates × 4 microbatches. This smoke run stops in warmup.
+# For the full 120-update schedule use iters: 120 (480 microbatches).
+iters: 8
+val_batches: 24
+steps_per_report: 1
+steps_per_eval: 4
+save_every: 30
+seed: 42
+current_date: "2026-02-28"

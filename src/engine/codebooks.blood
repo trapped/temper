@@ -1,0 +1,68 @@
+namespace grad
+
+// Spans identify the whole immutable bank so all routed experts share one
+// page mapping. Offsets select the requested matrix within that mapping.
+@derive(Copy)
+priv struct CodeMatrix {
+    data: Span, side: Span, d: u64, rows: u64, bits: u64,
+    group: u64 = 128, base: u64 = 0, index: u64 = 0, trellis: bool = false, vocab: bool = false,
+}
+
+priv fn nf_layout(w: Weights, key: str, bits: u64, d: u64, rows: u64) -> CodeMatrix fails { Problem } {
+    let group = if bits == 5 { 64u64 } else { 128u64 }
+    if bits < 3 || bits > 5 || rows%32 != 0 || d == 0 || d%group != 0 { fail bad("Invalid normal-float projection shape") }
+    CodeMatrix { data: pack_span(w,"${key}pay",rows*d*bits/8)?, side: pack_span(w,"${key}sc",rows*d/group*2)?, d,rows,bits,group }
+}
+
+@derive(Copy)
+priv struct CodeBank { data: Span, side: Span, meta: Span, d: u64, down: bool }
+
+priv fn expert_bank(w: Weights, layer: u64, down: bool) -> CodeBank fails { Problem } {
+    if w.exp_codes.len() != 65536*4 { fail bad("Invalid Fermion expert table") }
+    let name = "${layer_tag(layer)}.moe"
+    let key = if down { "dn" } else { "gu" }
+    let data = span(w.tensor("$name.${key}_pay")?)
+    let side = pack_span(w,"$name.${key}_al",128*2304*2)?
+    let meta = pack_span(w,"$name.meta",128*16)?
+    CodeBank { data,side,meta,d: if down { 1152 } else { 2304 },down }
+}
+
+priv fn bank_layout(w: Weights, bank: CodeBank, i: u64) -> CodeMatrix fails { Problem } {
+    if i >= 128 { fail bad("Invalid Fermion expert") }
+    let meta = parts(w,bank.meta)
+    let pos = 16*i+if bank.down { 4u64 } else { 0u64 }
+    let rate = le32(meta,pos).to_u64()
+    let base = le32(meta,pos+8).to_u64()
+    let size = bank.data.size
+    if rate < 4 || rate > 8 || base%4 != 0 || size > 0xffffffffu64 || base > size || 2304*bank.d/32*rate > size-base {
+        fail bad("Invalid trellis projection layout")
+    }
+    CodeMatrix { data: bank.data,side: bank.side,d: bank.d,rows: 2304,bits: rate,base,index: i,trellis: true }
+}
+
+priv fn expert_layout(w: Weights, layer: u64, i: u64, down: bool) -> CodeMatrix fails { Problem } {
+    bank_layout(w,expert_bank(w,layer,down)?,i)?
+}
+
+priv fn trellis_head(w: Weights) -> CodeMatrix fails { Problem } {
+    if w.vocab_codes.len() != 65536*4 { fail bad("Invalid vocabulary codebook") }
+    CodeMatrix { data: pack_span(w,"head.t3_pay",101696*576)?, side: pack_span(w,"head.t3_al",101696*2)?,
+                 d: 2304,rows: 101696,bits: 8,trellis: true,vocab: true }
+}
+
+priv fn code_bytes(c: CodeMatrix) -> u64 {
+    if c.trellis { c.rows*c.d/32*c.bits } else { c.data.size }
+}
+
+priv fn side_bytes(c: CodeMatrix) -> u64 {
+    if c.trellis { c.rows*2 } else { c.side.size }
+}
+
+priv fn code_data(w: Weights, c: CodeMatrix) -> [u8] from { w } {
+    parts(w,c.data)[c.base..c.base+code_bytes(c)]
+}
+
+priv fn code_scales(w: Weights, c: CodeMatrix) -> [u8] from { w } {
+    let n = side_bytes(c)
+    parts(w,c.side)[n*c.index..n*(c.index+1)]
+}

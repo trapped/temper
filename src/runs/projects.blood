@@ -1,0 +1,156 @@
+namespace grad
+
+@derive(std.Json)
+pub struct Project { name: str, runs: u64 = 0 }
+
+@derive(std.Json)
+pub struct ProjectSelection { name: str = "", source: str = "" }
+
+priv fn project_name(name: str) -> str fails { Problem } {
+    if !safe_name(name) { fail bad("Invalid project name. Use letters, numbers, dashes, underscores and dots.") }
+    name.clone()
+}
+
+priv fn workspace_projects(root: str) -> Vec<Project> needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let names: Map<str,u64> = Map.new()
+    let projects: Vec<Project> = []
+    let dir = "$root/projects"
+    if exists(dir) {
+        let entries = std.sys.Fs.list(dir) ?? fail bad("Cannot list projects")
+        for entry in entries {
+            if safe_name(entry.name) && entry.kind == .Dir { names.insert(entry.name.clone(),0) }
+        }
+    }
+    for run in list_runs(root)? {
+        let key = run.config.project
+        let n = names.get(key) ?? 0
+        names.insert(key.clone(),n+1)
+    }
+    for key in names.keys() { projects.push(Project { name: key.clone(), runs: names.get(key) ?? 0 }) }
+    projects.sort_by { a,b => a.name.cmp(b.name) }
+    move projects
+}
+
+priv fn project_exists(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    for entry in workspace_projects(root)? { if entry.name == name { return true } }
+    false
+}
+
+priv fn project_create(root: str, name: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let key = project_name(name)?
+    if project_exists(root,key)? { fail bad("Project $key already exists. Use grad projects link $key.") }
+    make_dir("$root/projects")?
+    std.sys.Fs.create_dir_mode("$root/projects/$key",0o700) ?? fail bad("Cannot create project $key")
+    Project { name: move key }
+}
+
+// The worker owns run.json. Keep a move separate so a subsequent progress
+// event cannot undo it. Preserve the plan as submitted for provenance.
+priv fn project_move(root: str, id: str, name: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let key = project_name(name)?
+    if !project_exists(root,key)? { fail bad("No project named $key") }
+    let run = resolve_run(root,id)?
+    let dir = run_dir(root,run.id)?
+    let lock = std.sys.Fs.lock_path("$dir/project") ?? fail bad("Cannot lock project assignment")
+    defer lock.release()
+    atom("$dir/project.json",std.json.encode(key))?
+    make_dir("$root/projects/${project_name(run.config.project)?}")?
+    Project { name: move key }
+}
+
+priv fn project_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? fail bad("Cannot read $path. Expected a regular file up to 64 KiB.")
+    bytes.to_str() ?? fail bad("Expected UTF-8 in $path")
+}
+
+priv fn read_selection(text: str, path: str) -> str fails { Problem } {
+    let doc = toml.parse(text) ?? fail bad("Invalid TOML in $path")
+    let table = doc.get("project") ?? return ""
+    project_name(table.get_str("name") ?? fail bad("Expected project.name in $path"))?
+}
+
+priv fn discover_project(start: str, home: str) -> ProjectSelection needs { std.sys.Fs } fails { Problem } {
+    let dir = std.sys.Fs.resolve(start) ?? fail bad("Cannot resolve project directory $start")
+    loop {
+        let meta = std.sys.Fs.stat(dir) ?? fail bad("Cannot inspect $dir")
+        if meta.kind != .Dir || (meta.mode & 2) != 0 { break }
+        let path = "$dir/grad.toml"
+        let found = std.sys.Fs.exists(path) ?? fail bad("Cannot inspect $path")
+        if found {
+            let item = std.sys.Fs.stat(path) ?? fail bad("Cannot inspect $path")
+            if item.kind == .File {
+                let name = read_selection(project_file(path)?,path)?
+                if !name.is_empty() { return ProjectSelection { name: move name, source: path.clone() } }
+            }
+        }
+        if dir == home || exists("$dir/.git") { break }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir || parent.is_empty() { break }
+        dir = move parent
+    }
+    ProjectSelection {}
+}
+
+priv fn project_selection(a: Args) -> ProjectSelection needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if a.has("project") { return ProjectSelection { name: project_name(a.opt("project"))?, source: "option" } }
+    let env = std.sys.Env.var("GRAD_PROJECT") ?? ""
+    if !env.is_empty() { return ProjectSelection { name: project_name(env)?, source: "GRAD_PROJECT" } }
+    let start = if a.has("file") { std.path.parent(expand_home(a.opt("file"))) ?? "." } else { "." }
+    discover_project(if start.is_empty() { "." } else { start },std.sys.Env.var("HOME") ?? "")?
+}
+
+priv fn set_project_link(dir: str, name: str) needs { std.sys.Fs } fails { Problem } {
+    let path = "$dir/grad.toml"
+    let key = project_name(name)?
+    let old = if exists(path) { project_file(path)? } else { "" }
+    let updated = if old.is_empty() { "[project]\nname = ${std.json.encode(key)}\n" }
+        else { toml.set_string_with(old,"project.name",key,.V1_1) ?? fail bad("Cannot update project.name in $path") }
+    if updated.len() > 65536 || read_selection(updated,path)? != key { fail bad("Invalid or oversized project selection") }
+    if (if exists(path) { project_file(path)? } else { "" }) != old { fail bad("$path changed while linking") }
+    atom(path,updated)?
+}
+
+test "project discovery respects repository boundaries and links preserve comments and adjacent TOML" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-project")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let dir = "$root/repo"
+        make_dir("$dir/.git")?
+        make_dir("$dir/nested")?
+        set_project_link(root,"outside")?
+        assert discover_project("$dir/nested","")?.name == ""
+        atom("$dir/grad.toml","# line\n[extra]\nvalue = 'a' # keep\n")?
+        set_project_link(dir,"first")?
+        assert discover_project("$dir/nested","")?.name == "first"
+        set_project_link(dir,"second")?
+        assert read_text("$dir/grad.toml")?.contains("# line\n[extra]\nvalue = 'a' # keep")
+        assert discover_project("$dir/nested","")?.name == "second"
+        std.sys.Fs.symlink("$root/grad.toml","$dir/nested/grad.toml")?
+        assert discover_project("$dir/nested","")?.name == "second"
+        assert (try set_project_link("$dir/nested","third")).is_err()
+        assert (try set_project_link(dir,"../invalid")).is_err()
+        assert read_selection(project_file("$root/grad.toml")?,"test")? == "outside"
+    }
+}
+
+test "a project move persists through another worker update and keeps the original plan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-move")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let c = Config { project: "first", model: "test/tiny-qwen3", dataset: "data", device: "cpu" }
+        let raw = r#"{"text":"hey"}"#
+        let run = create_run(root,plan_run(c,raw,"","")?,raw,"")?
+        let dir = run_dir(root,run.id)?
+        assert workspace_projects(root)?[0].runs == 1
+        let _ = project_create(root,"second")?
+        let _ = project_move(root,run.id,"second")?
+        save_run(dir,run)?
+        assert read_plan(dir)?.config.project == "first"
+        assert read_run(dir)?.config.project == "second"
+        let items = workspace_projects(root)?
+        assert items.len() == 2 && items[0].runs == 0 && items[1].runs == 1
+        assert (try project_move(root,run.id,"missing")).is_err()
+    }
+}

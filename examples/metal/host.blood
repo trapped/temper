@@ -1,0 +1,14 @@
+namespace kernels
+
+// Ordinary Blood definitions for the host. The compute compiler recognizes
+// these operations by name when it compiles kernels.blood for the GPU.
+pub fn as_float(v: u32) -> f32 { v.to_f32() }
+
+pub fn simd_argmax(x: [f32], start: u32, count: u32, lane: u32) -> u32 {
+    assert count > 0 && lane < 32
+    let best: u32 = 0
+    for i in 1u32..count {
+        if x[start+i] > x[start+best] { best = i }
+    }
+    best
+}

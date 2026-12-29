@@ -1,0 +1,78 @@
+# Validation on Apple Silicon
+
+Start in the repository root. Tests use synthetic inputs checked into `examples/` and `tests/fixtures/`. Hardware checks require local checkpoints and `jq`. They fail if the chosen prerequisites are missing. They write reports, model paths, generated tokens and sometimes full checkpoints to private temporary directories under `.build/`. Keep these out of published artifacts. Save any reports you need before `make clean`.
+
+## Core checks
+
+```sh
+make setup
+make check
+make smoke
+make doctor
+make verify-access
+make verify-remote-policy
+make audit
+```
+
+`make check` verifies that the generated Metal library matches the Blood source, checks types and runs native tests. `make smoke` trains the small decoder, renders the dashboard, exports and reloads a checkpoint and checks that a mismatched reference stops publication. `make doctor` exercises CPU, Metal, MLX and Core ML with a Neural Engine compute-plan check. `make verify-access` runs all three loopback services with synthetic data. It checks Host, Origin and fetch metadata, JSON content types, streaming, basic browser defenses, public model IDs and file permissions under a permissive shell mask. The CPU loopback policy test uses isolated client and server directories, a server-selected verifier, warm-start SFT, resumed RLVR and an adapter export.
+
+The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks the actual decoder gradients on all five families.
+
+## Real checkpoints
+
+Set the paths to compatible local checkpoints. The command-line model detector uses their metadata. The test targets below require the sizes, precision and family variants shown.
+
+```sh
+export QWEN35="$HOME/models/Qwen3.5-0.8B"
+export QWEN35_Q4="$HOME/models/Qwen3.5-0.8B-4bit"
+export MUSE="$HOME/models/Muse-Glimmer-1.5-30B-MLX-4bit"
+export INKLING="$HOME/models/Inkling-2-Mini-MLX-4bit"
+export NEUTRINO="$HOME/models/Neutrino-2"
+export QWEN4="$HOME/models/Qwen4-35B-A3B-MLX-4bit"
+export INFERRAX="$(command -v inferrax)"
+
+make verify-models
+make verify-backends
+make verify-qwen35-q4
+make verify-warm-start
+make verify-qwen4
+make verify-neutrino
+make verify-neutrino-loop
+make verify-muse-policy
+```
+
+- `verify-backends` trains two Qwen3.5 layers on all four backends. `verify-qwen35-q4` checks the pinned Q4 model digest, both prompts, cached greedy token IDs, termination and first-token logit rankings against [full-prefix Transformers results](../tests/fixtures/qwen35-forward.json). Absolute logit errors must be below 0.001 for CPU, Metal and MLX, and 0.25 for Core ML's FP16 tiles. This measures decoder agreement. A model can still produce a wrong answer.
+- `verify-qwen4` checks 42 factors each for sparse decoding and grouped expert training.
+- `verify-neutrino` tests the native Neutrino-2 checkpoint from Fermion Research, with real SFT, traffic budgets, fusion and Inferrax decoding. `verify-neutrino-loop` exercises 128 adapter factors across eight layers, including the three-pass loop. Review [the model terms](../NOTICE.md) before use.
+- `verify-warm-start` and `verify-muse-policy` test seeded rollout groups, the frozen initial KL reference, explicit base control, deterministic external verification and actual policy updates. The Qwen test moves the initial export and checks resumed parameters and optimizer progress against uninterrupted training.
+
+### Decoder derivatives
+
+`grad doctor --gradients --model PATH --device metal --num-layers 2 --json` checks both nonzero LoRA factors in each projection. For each matrix the direction is the normalized analytical gradient. The expected directional derivative is its norm. The initial centered-difference radius is `h = min(0.01, 0.002 / norm)`. Before observing the perturbed losses, Grad chooses additional radii for small predicted changes. Below `h × norm = 0.0005 × min(1, loss)` it includes 2h, and below `0.00005 × min(1, loss)` it also includes 3h and 4h. The fit weights the slope for radius jh by j².
+
+Both the first pair and the fit must be finite, positive and **within 1%** of the analytic norm. [The independent check](../tests/derivatives.jq) reconstructs the error from the reported slopes. Across two layers the five-model gate checks 30 Qwen3.5, 32 Muse, 32 Inkling, 32 Neutrino and 42 Qwen4 factors. Unit tests also perturb individual coefficients and compare CPU and GPU adjoints.
+
+### M4 Max end-to-end check
+
+Point `MUSE` at an affine 4-bit Muse-Glimmer 1.5-30B QAD checkpoint and set `INFERRAX` to the executable. Run `make verify-m4`. The test checks the actual chip, gradients and templates, times four SFT updates, verifies decreasing loss, exports an MLX adapter and fuses two layers. It compares the base, live and fused answer logits and checks both raw IDs and full generation in Inferrax. The original shard hashes must remain unchanged. The training sample is repeated to measure optimization and prefix reuse. Use a held-out split for quality comparisons.
+
+To use another Mac without installing Blood, copy [the worker bundle](remote.md), `tests/` and `examples/reasoning.jsonl` into a common directory. Run `make -f tests/verify.mk verify-m4 GRAD=./grad-macos-arm64/grad` with the same environment variables. Reserve enough disk space for the merged model.
+
+### Checking a large Q4 export
+
+For any adapter, use `grad fuse RUN --plan` to preview tensor storage. When automatic FP16 promotion would add more than 2 GiB the whole export stays at source precision. Use `--verify-against DIR` with an independent export to require byte equality of every text tensor. Auxiliary vision tensors can remain in the original checkpoint layout.
+
+The optional `verify-muse-fusion` integration gate targets the 16-layer, rank-16, scale-16 QAD variant with 128 dense projections and group size 128. It checks automatic and source precision, explicit FP16 planning, byte equality of all 1,463 text tensors and agreement between Grad and Inferrax. It requires an independently frozen case with a three-step reasoning response and final answer.
+
+```sh
+export MUSE_ADAPTER="/path/to/adapter"
+export MUSE_REFERENCE="/path/to/independent-mlx-lm-export"
+export MUSE_CASE="/path/to/local-case.json"
+make verify-muse-fusion
+```
+
+Use one JSON object with `messages` (the prompt only), `prompt_tokens`, `completion_tokens`, `prompt_ids_sha256`, `completion_ids_sha256` and `answer` (the exact visible text). Derive the two ID lists with the reference tokenizer and decoder, with high effort, date 2026-02-28 and at most 128 generated tokens. Include the final end-of-turn ID in the completion. For each list hash the compact JSON array of integers without a trailing newline. The test checks both pinned hashes, the reasoning and answer boundaries, and source and adapter checksums. The case stays local. Reports omit its messages and answer.
+
+## Measuring performance
+
+Use `grad doctor --metal-profile --model PATH --projection gate --lengths 512,1024,1535,1536 --repeats 3 --json` for a tiled Q4 comparison. It checks every output and input adjoint before timing the GPU. For training inspect `grad runs metrics RUN --json`. Compare the same input IDs, supervised spans, accumulation, caching, adapter settings and device. `metal_upload` and `metal_readback` count explicit copies, `metal_mapped` counts mapped spans, and `metal_gpu_ms` measures GPU work. Memory mapping and paging still affect wall time.

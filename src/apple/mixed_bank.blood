@@ -1,0 +1,140 @@
+namespace grad
+
+// Metal requires full pages for a no-copy buffer. A bank ending in the
+// last partial page of a shard would otherwise stage the entire bank.
+// Keep the aligned prefix mapped and stage at most its final expert.
+priv fn partial_bank(w: Weights, s: Span, experts: u64, page: u64) -> bool {
+    w.mapped && experts > 1 && s.size/experts >= page &&
+        s.start+s.size > w.files[s.file].view_of().len/page*page
+}
+
+// Project each active expert in the original or MLX checkpoint. Rows
+// of a stack are contiguous within each expert.
+// Combine the mixed-precision weights into one grouped launch whenever
+// there is enough work to use matrix tiles. A few rows take the ordinary
+// matrix-vector path, still inside the caller's single command encoder.
+priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, width: u64,
+                  x: Binding, backward: bool) -> Binding needs { Apple } fails { Problem } {
+    let count = r.starts.len()-1
+    let d = if backward { width } else { a.cols }
+    let rows = if backward { a.cols } else { width }
+    let n = r.tokens*r.top
+    if count == 0 || count*width != a.rows || x.bytes != n*d*4 || width == 0 || d == 0 ||
+       (a.expert_rows != 0 && a.expert_rows != width) || rows*n*4 > ARENA_BYTES {
+        fail bad("Invalid expert dimensions")
+    }
+    let y = b.scratch(4*rows*n)?
+    // A whole bank covers over a hundred MiB on Qwen4. Only bind
+    // it when many routes are active, keeping single-token inference
+    // on narrow expert views, especially on smaller machines.
+    let affine = a.kind == 4 && (a.group == 32 || a.group == 64 || a.group == 128) &&
+        (a.scale_kind == 2 || a.scale_kind == 3) && a.biases.size == a.scales.size &&
+        a.data.size%(4*count) == 0 && a.scales.size%(4*count) == 0 && n*2 >= count
+    if r.tokens >= 4 && (affine || a.kind == 14 || a.kind == 18) && d%4 == 0 && rows%4 == 0 &&
+       a.rows <= 0xffffffffu64/a.cols {
+        let gains = x
+        if !affine {
+            let outer = zeros(count)
+            for i in 0..count {
+                outer[i] = outer_factor(w,a,i*width)
+                if !outer[i].is_finite() || outer[i] < 0.0 { fail bad("Invalid Inkling expert scale") }
+            }
+            gains = b.upload(outer)?
+        }
+        let split = partial_bank(w,a.data,count,b.m.page) || partial_bank(w,a.scales,count,b.m.page) ||
+            (affine && partial_bank(w,a.biases,count,b.m.page))
+        let short = compact_groups(r.starts)
+        let pipe = if affine {
+            if short { if backward { b.m.affine_short_dx } else { b.m.affine_short } }
+            else { if backward { b.m.affine_bank_dx } else { b.m.affine_bank } }
+        } else if short { if backward { b.m.mixed_compact_dx } else { b.m.mixed_compact } }
+            else { if backward { b.m.mixed_dx } else { b.m.mixed } }
+        // A temporary no-copy Metal buffer can page in its entire view.
+        // On oversize models bind only consecutive nonempty experts. A hot
+        // bank that can be retained should keep a stable mapping even if
+        // the next batch sends different tokens to different experts.
+        let bank_bytes = a.data.size+a.scales.size+a.biases.size
+        let sparse = affine && w.mapped_bytes > b.m.working_set &&
+            (!b.replay || load_stats(b.m)[13]+bank_bytes > b.m.working_set/4)
+        let first: u64 = 0
+        while first < count {
+            if sparse {
+                while first < count && r.starts[first] == r.starts[first+1] { first += 1 }
+                if first == count { break }
+            }
+            let limit = if split && first < count-1 { count-1 } else { count }
+            let end = limit
+            if sparse {
+                end = first+1
+                while end < limit && r.starts[end] != r.starts[end+1] { end += 1 }
+            }
+            let size = end-first
+            if r.starts[first] != r.starts[end] {
+                let (data,scales,offsets,format) = packed_planes(mut b,w,row_span(a.data,first,size,count),
+                    row_span(a.scales,first,size,count),row_span(a.biases,first,size,count),a.kind.to_u32())?
+                let dims: [u32;5] = [d.to_u32(),rows.to_u32(),format,a.group.to_u32(),a.scale_kind.to_u32()]
+                let bias = if affine { offsets } else { float_slice(gains,first,size)? }
+                dispatch_bank(mut b,r,pipe,x,data,y,dims,[scales,bias],first,size)?
+            }
+            first = end
+        }
+    } else {
+        for i in 0..count {
+            let from = r.starts[i]
+            let to = r.starts[i+1]
+            if from == to { continue }
+            let input = route_views(x,from,to,d)?
+            let output = route_views(y,from,to,rows)?
+            let _ = encode_matrix(mut b,w,a,input,i*width,width,backward,.Some(output))?
+        }
+    }
+    y
+}
+
+priv fn expert_pair(mut b: MetalBatch, x: Binding, y: Binding, h: u64, mode: u32)
+    -> Binding needs { Apple } fails { Problem } {
+    let n = x.bytes/(4*h)
+    if n*4*h != x.bytes || y.bytes != x.bytes || mode > 2 || (mode != 2 && n%2 != 0) {
+        fail bad("Invalid expert gate and up activations")
+    }
+    let count = if mode == 2 { n*2*h } else { n*h }
+    dispatch_fields(mut b,b.m.ink_pairs,[x,y],[h.to_u32(),mode],count,1,1,3,false)?
+}
+
+priv fn stacked_experts(mut b: MetalBatch, r: RouteTable, w: Weights, layer: u64, input: Binding,
+                          down: bool, backward: bool, h: u64 = 1152, d: u64 = 2304, ink: bool = true)
+    -> Binding needs { Apple } fails { Problem } {
+    let e = expert_layout_for(w,ink,layer)
+    if down { return expert_stack(mut b,w,r,matrix(w,e.down,h)?,d,input,backward)? }
+    if !e.separate {
+        let a = matrix(w,e.gu,d)?
+        if !e.interleaved { return expert_stack(mut b,w,r,a,2*h,input,backward)? }
+        if backward {
+            let dy = expert_pair(mut b,input,input,h,1)?
+            let dx = expert_stack(mut b,w,r,a,2*h,dy,true)?
+            b.retire(dy)
+            return dx
+        }
+        let y = expert_stack(mut b,w,r,a,2*h,input,false)?
+        let z = expert_pair(mut b,y,y,h,0)?
+        b.retire(y)
+        return z
+    }
+    let left = matrix(w,"${e.prefix}.gate_proj.weight",d)?
+    let right = matrix(w,"${e.prefix}.up_proj.weight",d)?
+    if backward {
+        let gate = dispatch_fields(mut b,b.m.pair_column,[input],[h.to_u32(),0],input.bytes/8,1,1,2,false)?
+        let up = dispatch_fields(mut b,b.m.pair_column,[input],[h.to_u32(),1],input.bytes/8,1,1,2,false)?
+        let dl = expert_stack(mut b,w,r,left,h,gate,true)?
+        let dr = expert_stack(mut b,w,r,right,h,up,true)?
+        b.retire(gate)
+        b.retire(up)
+        return add_grad(mut b,dl,dr)?
+    }
+    let gate = expert_stack(mut b,w,r,left,h,input,false)?
+    let up = expert_stack(mut b,w,r,right,h,input,false)?
+    let y = expert_pair(mut b,gate,up,h,2)?
+    b.retire(gate)
+    b.retire(up)
+    y
+}

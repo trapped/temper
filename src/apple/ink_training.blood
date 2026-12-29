@@ -1,0 +1,139 @@
+namespace grad
+
+// One physical layer can be visited three times. Its factors have one
+// binding, each visit has its own decoder input and active expert set,
+// and the reverse pass follows all residual and cross-pass edges.
+priv struct InkTape {
+    device: Metal, storage: InkStorage, start: u64,
+    frozen: Vec<Binding> = [], factors: Vec<Binding> = [],
+}
+
+priv fn reserve_ink(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, record: bool)
+    -> Option<InkTape> needs { Apple } fails { Problem } {
+    let .Metal(m) = w.backend else { return .None }
+    let first = w.tuning.first
+    let n = ids.len
+    if first >= s.layers || !can_route(w,s,n,record) || s.hd != 128 || s.heads != 24 || s.kv != 8 { return .None }
+    if n > s.context { fail bad("Invalid loop model context length") }
+    let start = if first >= 18 { first+24 } else { std.num.min(first,6u64) }
+    let queries = ink_queries(w,s.hidden)?
+    if prefix.x.is_empty() { prefix = ink_prefix(w,s,ids,start,queries)? }
+    if prefix.x.len() != n*s.hidden || prefix.blocks.len() > 4 { fail bad("Invalid loop prefix checkpoint") }
+    let planes = if record { 12+2*(48-start) } else { 11u64 }
+    let bytes = factor_size(w.tuning)
+    let storage = ink_storage(m,w,s,prefix.x,queries,planes,bytes)? ?? return .None
+    let state = InkTape { device: m,storage,start }
+    for i in 0..prefix.blocks.len() {
+        let block = ink_plane(storage,if i == 3 { 7u64 } else { i+3 })
+        write_plane(block,prefix.blocks[i])?
+        state.frozen.push(block)
+    }
+    state.factors = stage_factors(w.tuning,storage.buffer,storage.queries.offset+storage.queries.bytes)?
+    let stats = load_stats(m)
+    stats[11] += bytes
+    stats[4] += storage.plane*state.frozen.len()+bytes
+    save_stats(m,stats)
+    .Some(move state)
+}
+
+priv fn ink_train_forward(state: InkTape, w: Weights, s: Shape, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let y = ink_walk(state.device,w,s,state.storage,state.start,48,state.frozen,state.factors,mut tape)?
+    tape.raw = move y.x
+    norm(w,ink_key(w,"norm.weight","norm.weight","norm.weight"),tape.raw,s.hidden,s.eps,0.0)?
+}
+
+priv fn ink_checkpoint(state: InkTape, id: u64) -> Binding {
+    ink_plane(state.storage,if id == 0 { 0u64 } else { 10+id })
+}
+
+// Each destination has a separate plane from every source. Once a sum
+// is encoded, the former destination can serve as scratch for the next
+// edge, even if another branch still needs the newly accumulated value.
+priv struct InkSums { adj: Vec<Binding> = [], seen: Vec<bool>, spare: Binding }
+
+priv fn add_edge(mut b: MetalBatch, mut sums: InkSums, id: u64, g: Binding) needs { Apple } fails { Problem } {
+    if id >= sums.adj.len() || g.bytes != sums.adj[id].bytes { fail bad("Invalid loop gradient edge") }
+    if sums.seen[id] {
+        let old = sums.adj[id]
+        sums.adj[id] = metal_add(mut b,old,g,1.0,.Some(sums.spare))?
+        sums.spare = old
+    } else {
+        let _ = metal_add(mut b,g,g,0.0,.Some(sums.adj[id]))?
+        sums.seen[id] = true
+    }
+}
+
+priv fn replay_blocks(mut b: MetalBatch, state: InkTape, ids: [u64], d: u64)
+    -> Vec<Binding> needs { Apple } fails { Problem } {
+    let blocks = state.frozen.clone()
+    for id in ids { blocks.push(encode_ink_norm(mut b,ink_checkpoint(state,id),d,0.000001)?) }
+    move blocks
+}
+
+priv fn block_edges(mut b: MetalBatch, state: InkTape, ids: [u64], grad: [Binding], d: u64, mut sums: InkSums)
+    needs { Apple } fails { Problem } {
+    if ids.len > grad.len { fail bad("Incomplete loop gradient") }
+    let offset = grad.len-ids.len
+    for i in 0..ids.len {
+        let id = ids[i]
+        let dx = encode_ink_norm_dx(mut b,ink_checkpoint(state,id),grad[offset+i],d,0.000001)?
+        add_edge(mut b,mut sums,id,dx)?
+        b.retire(dx)
+    }
+}
+
+priv fn ink_output_dx(state: InkTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut sums: InkSums)
+    needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let b = begin_metal(state.device)?
+    defer b.close()
+    let last = tape.frames.len()
+    let x = ink_checkpoint(state,last)
+    let blocks = replay_blocks(mut b,state,tape.final_blocks,d)?
+    let partial = encode_ink_norm(mut b,x,d,0.000001)?
+    let query = metal_vector(mut b,w,ink_key(w,"attn_res.output_query","final_input.query","final_input.query"),d)?
+    let dm = b.upload(norm_adjoint(w,ink_key(w,"norm.weight","norm.weight","norm.weight"),tape.raw,dy,d,s.eps,0.0)?)?
+    let db: Vec<Binding> = []
+    let dp = encode_mix_dx(mut b,blocks,partial,query,d,dm,mut db)?
+    let dx = encode_ink_norm_dx(mut b,x,dp,d,0.000001)?
+    add_edge(mut b,mut sums,last,dx)?
+    block_edges(mut b,state,tape.final_blocks,db,d,mut sums)?
+    b.finish()?
+}
+
+priv fn ink_train_reverse(state: InkTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut u: Updates)
+    needs { Apple } fails { Problem } {
+    let n = tape.frames.len()
+    if n != 48-state.start || n != tape.routes.len() || !tape.record { fail bad("Incomplete loop replay tape") }
+    let d = s.hidden
+    let store = state.storage
+    let sums = InkSums { seen: Vec.filled(n+1,false),spare: ink_plane(store,1) }
+    for i in 0..n+1 { sums.adj.push(ink_plane(store,11+n+i)) }
+    ink_output_dx(state,w,s,tape,dy,mut sums)?
+    let slot = n
+    while slot > 0 {
+        if !sums.seen[slot] { fail bad("Unconnected recurrent layer $slot") }
+        let upstream = sums.adj[slot]
+        slot -= 1
+        let b = begin_metal(state.device)?
+        defer b.close()
+        b.factors = state.factors.clone()
+        let f = tape.frames[slot]
+        let factors = FactorBatch {}
+        let blocks = replay_blocks(mut b,state,f.blocks,d)?
+        let prior: Option<InkPrior> = .None
+        if !f.prior.is_empty() {
+            let complete = encode_ink_norm(mut b,ink_checkpoint(state,f.prior[0]),d,0.000001)?
+            let partial = encode_ink_norm(mut b,ink_checkpoint(state,f.prior[1]),d,0.000001)?
+            prior = .Some(InkPrior { complete,partial,queries: store.queries })
+        }
+        let deltas = ink_layer_dx(mut b,w,s,f.layer,store,ink_checkpoint(state,f.input),blocks,prior,
+                                  tape.routes[slot],upstream,mut factors)?
+        add_edge(mut b,mut sums,f.input,deltas.input)?
+        block_edges(mut b,state,f.blocks,deltas.blocks,d,mut sums)?
+        block_edges(mut b,state,f.prior,deltas.messages,d,mut sums)?
+        b.finish()?
+        finish_factors(b,w,factors,mut u)?
+    }
+}

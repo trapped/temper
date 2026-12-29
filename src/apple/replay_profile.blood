@@ -1,0 +1,88 @@
+namespace grad
+
+// Measure one real decoder layer without loading the complete model into
+// the working set. Synthetic incoming activations and upstream derivatives
+// make this independent of tokenization and give a reproducible fingerprint.
+@derive(std.Json)
+priv struct ReplayTime {
+    tokens: u64, gpu_ms: f32, dispatches: u64, scratch_bytes: u64, overflow: u64,
+    upload: u64, readback: u64, gradient_sha256: str,
+}
+
+@derive(std.Json)
+priv struct ReplayReport {
+    model: str, layer: u64, rank: u64, scale: f32, dropout: f32,
+    repeats: u64, samples: Vec<ReplayTime> = [],
+}
+
+priv fn replay_digest(dx: [f32], u: Updates) -> str fails { Problem } {
+    let file = TensorFile {}
+    file.put("dx",[dx.len],dx)
+    for i in 0..u.states.len() {
+        let a = u.states[i].a.grad
+        let b = u.states[i].b.grad
+        let da = dot(a,a)
+        let db = dot(b,b)
+        if !da.is_finite() || !db.is_finite() || da <= 0.0 || db <= 0.0 { fail bad("Invalid replay derivative at projection $i") }
+        file.put("A.$i",[a.len()],a)
+        file.put("B.$i",[b.len()],b)
+    }
+    for value in dx { if !value.is_finite() { fail bad("Nonfinite replay output") } }
+    digest(file.finish())
+}
+
+priv fn replay_timing(m: Metal, w: Weights, s: Shape, layer: u64, n: u64, repeats: u64)
+    -> ReplayTime needs { Apple } fails { Problem } {
+    if n < 2 || n > std.num.min(1536u64,s.context) { fail bad("Use 2–1536 decoder inputs within the context window") }
+    let rng = Generator { state: 57 }
+    let x = rng.init(n*s.hidden,0.5)
+    let dy = rng.init(n*s.hidden,0.05)
+    let times: Vec<u64> = []
+    let sha = ""
+    for i in 0..repeats+1 {
+        let u = updates(w.tuning,258)
+        clear_stats(w.backend)
+        let dx = metal_muse_grad(m,w,s,layer,x,dy,mut u)?
+        let stats = load_stats(m)
+        if stats[0] != 1 || stats[2] == 0 { fail bad("Missing single-layer GPU timing") }
+        if i == 0 { sha = replay_digest(dx,u)?; continue }
+        times.push(stats[2])
+        if i == repeats {
+            if replay_digest(dx,u)? != sha { fail bad("Decoder replay changed after warmup") }
+            return ReplayTime { tokens: n,gpu_ms: profile_time(mut times),dispatches: stats[1],
+                                scratch_bytes: stats[3],overflow: stats[7],upload: stats[4],readback: stats[5],
+                                gradient_sha256: move sha }
+        }
+    }
+    fail bad("Missing replay measurements")
+}
+
+priv fn replay_profile(a: Args, mut w: Weights, s: Shape, model: str, layer: u64, repeats: u64)
+    -> u8 needs { std.sys.Stdio, Apple } fails { Problem } {
+    if !muse_eligible(s) || s.hidden > 6656 || s.inter > 19968 || s.heads > 32 || s.kv > 8 || a.has("baseline") {
+        fail bad("Use --projection replay with a Muse-Glimmer decoder and no --baseline")
+    }
+    let shape = s.clone()
+    shape.layers = layer+1
+    let c = Config { rank: 16,alpha: 320.0,dropout: 0.05,num_layers: 1 }
+    w.tuning = build_tuning(shape,c)?
+    let rng = Generator { state: 287 }
+    for i in 0..w.tuning.params.len() {
+        let size = w.tuning.params[i].b.len()
+        w.tuning.params[i].b = rng.init(size,0.005)
+    }
+    w.tuning.training = true
+    w.tuning.seed = 719
+    let m = open_metal()?
+    defer close_metal(m)
+    w.backend = .Metal(m)
+    let report = ReplayReport { model: model.clone(),layer,rank: c.rank,scale: c.alpha/c.rank.to_f32(),dropout: c.dropout,repeats }
+    for text in std.text.split(a.opt("lengths","175,512,1535"),",") {
+        let n = std.num.parse_u64(text.trim()) ?? fail bad("Use --lengths 175,512,1535")
+        let t = replay_timing(m,w,s,layer,n,repeats)?
+        if !a.has("json") { say("$n tokens   replay + backward   ${fixed(t.gpu_ms,3)} ms   ${t.scratch_bytes} bytes   ${t.overflow} overflow")? }
+        report.samples.push(move t)
+    }
+    if a.has("json") { json_out(report)? }
+    0
+}

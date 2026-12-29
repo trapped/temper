@@ -1,0 +1,12 @@
+{"prompt":"I ordered twice. Can you cancel the second one?","completion":"orders"}
+{"prompt":"My card was charged for two subscriptions.","completion":"billing"}
+{"prompt":"The app closes when I upload my profile photo.","completion":"technical"}
+{"prompt":"Can I update the delivery address?","completion":"orders"}
+{"prompt":"Where can I get a copy of the receipt?","completion":"billing"}
+{"prompt":"I cannot sign in after updating.","completion":"technical"}
+{"prompt":"When will my parcel arrive?","completion":"orders"}
+{"prompt":"What is this charge on my bank statement?","completion":"billing"}
+{"prompt":"My settings disappeared after a restart.","completion":"technical"}
+{"prompt":"How do I return my order?","completion":"orders"}
+{"prompt":"I need a VAT invoice.","completion":"billing"}
+{"prompt":"The sync button no longer works.","completion":"technical"}

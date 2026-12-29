@@ -1,0 +1,168 @@
+namespace grad
+
+// FV51MAC1 stores W R^T and consumes R x. Apply the same signed orthogonal
+// rotation to each delta row before fitting the native codebook. Existing
+// rank-32 EoRA corrections remain independent and byte-for-byte unchanged.
+priv fn rotated_delta(w: Weights, layer: u64, key: str, a: Adapter) -> Vec<f32> fails { Problem } {
+    let y = zeros(a.input*a.output)
+    for i in 0..a.output { add_delta(a,i,mut y.slice_mut(i*a.input,(i+1)*a.input)) }
+    let rotated = rotate_pack(w,layer,key,y,a.input)?
+    for value in rotated { if !value.is_finite() { fail bad("Invalid adapter at layer $layer") } }
+    move rotated
+}
+
+@inline
+priv fn nearest_nf(x: f32, codes: [f32]) -> u64 {
+    let lo: u64 = 0
+    let hi = codes.len-1
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if codes[mid]+codes[mid+1] < 2.0*x { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn fit_nf(group: [f32], codes: [f32], old: f32) -> f32 fails { Problem } {
+    if !old.is_finite() || old < 0.0 { fail bad("Invalid normal-float scale") }
+    let scale = old
+    if scale == 0.0 {
+        for v in group { scale = std.num.max(scale,v.abs()) }
+        if scale == 0.0 { return 0.0 }
+        scale /= codes[codes.len-1]
+    }
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    for v in group {
+        let c = codes[nearest_nf(v/scale,codes)]
+        sum += c*v; norm += c*c
+    }
+    let fitted = represented(sum/norm,3)
+    if !fitted.is_finite() { fail bad("Invalid fused normal-float scale") }
+    fitted
+}
+
+priv fn set_nf(mut pay: [u8], bits: u64, group: u64, lane: u64, j: u64, code: u64) {
+    let base = group*(if bits == 4 { 2048u64 } else { 1280u64 })
+    let index = base+(j/32)*512+lane*16+j%32/2
+    let shift = j%2*4
+    pay[index] |= ((code&15)<<shift).to_u8()
+    if bits == 5 {
+        let hi = base+1024+lane*8+j/8
+        pay[hi] |= ((code>>4)<<(j%8)).to_u8()
+    }
+}
+
+priv fn fuse_nf(w: Weights, layer: u64, key: str, a: Adapter, paths: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    let tag = "${layer_tag(layer)}.attn.$key"
+    let typ = if key == "o" { "o_in" } else { "attn_in" }
+    let d = a.input
+    let rows = a.output
+    let delta = rotated_delta(w,layer,typ,a)?
+    let bits = if w.tensor("$tag.pay")?.size*8 == rows*d*5 { 5u64 } else { 4u64 }
+    let group = if bits == 5 { 64u64 } else { 128u64 }
+    if rows%32 != 0 || d%group != 0 { fail bad("Invalid normal-float projection $tag") }
+    let codes: Vec<f32> = []
+    if bits == 5 { for c in NF5 { codes.push(c) } } else { for c in NF4 { codes.push(c) } }
+    let pay = pack_span(w,"$tag.pay",rows*d*bits/8)?
+    let sc = pack_span(w,"$tag.sc",rows*d/group*2)?
+    let data: Vec<u8> = Vec.filled(pay.size,0)
+    let scales: Vec<u8> = Vec.filled(sc.size,0)
+    let row = zeros(d)
+    for r in 0..rows {
+        nf_row(parts(w,pay),parts(w,sc),bits,r,mut row.slice_mut(0,d))
+        axpy(mut row.slice_mut(0,d),delta.view_of()[r*d..r*d+d],1.0)
+        for g in 0..d/group {
+            let at = (r/32)*(d/group)+g
+            let idx = (at*32+r%32)*2
+            let values = row.view_of()[g*group..(g+1)*group]
+            let scale = fit_nf(values,codes,half(parts(w,sc),idx))?
+            let word = scale.to_f16().to_bits()
+            scales[idx] = (word&255).to_u8()
+            scales[idx+1] = (word>>8).to_u8()
+            for j in 0..group {
+                let c = if scale == 0.0 { 0u64 } else { nearest_nf(values[j]/scale,codes) }
+                set_nf(mut data.slice_mut(0,pay.size),bits,at,r%32,j,c)
+            }
+        }
+    }
+    write_span(paths,pay,data)?
+    write_span(paths,sc,scales)?
+}
+
+// The 16-bit decoder states overlap within a trellis tile. For a fixed label
+// stream the least-squares optimum of the per-row multiplier is closed form.
+// Refit it in the rotated basis separately for every affected expert.
+priv fn fuse_trellis(w: Weights, layer: u64, key: str, a: Adapter, paths: Vec<str>, up: bool) needs { std.sys.Fs } fails { Problem } {
+    let tag = "${layer_tag(layer)}.moe"
+    let down = key == "dn"
+    let d = a.input
+    let rows = a.output
+    if d != (if down { 1152u64 } else { 2304u64 }) || rows != (if down { 2304u64 } else { 1152u64 }) {
+        fail bad("Invalid trellis dimensions for $tag")
+    }
+    let delta = rotated_delta(w,layer,key,a)?
+    let meta = parts(w,pack_span(w,"$tag.meta",128*16)?)
+    let pay = w.bytes(w.tensor("$tag.${key}_pay")?)
+    let alpha = pack_span(w,"$tag.${key}_al",128*2304*2)?
+    let row = zeros(d)
+    let start = if up { rows } else { 0u64 }
+    for i in 0..128u64 {
+        let pos = 16*i+if down { 4u64 } else { 0u64 }
+        let rate = le32(meta,pos).to_u64()
+        let base = le32(meta,pos+8).to_u64()
+        if rate < 4 || rate > 8 || base+2304*d/32*rate > pay.len { fail bad("Invalid trellis payload for $tag") }
+        let out = std.bytes.Bytes.with_capacity(rows*2)
+        for r in 0..rows {
+            trellis_row(pay,w.exp_codes,rate,base,start+r,1.0,mut row.slice_mut(0,d))
+            let norm = dot(row,row)
+            let coeff = half(parts(w,alpha),(i*2304+start+r)*2)
+            if norm > 0.0 { coeff += 32.0*dot(row,delta.view_of()[r*d..r*d+d])/norm }
+            if !coeff.is_finite() || coeff.abs() > 65504.0 { fail bad("Invalid trellis row scale for $tag") }
+            emit_float(mut out,coeff,3)
+        }
+        write_span(paths,row_span(alpha,i*2304+start,rows,128*2304),out.view_of())?
+    }
+}
+
+priv fn fuse_pack(w: Weights, paths: Vec<str>) -> u64 needs { std.sys.Fs } fails { Problem } {
+    let count: u64 = 0
+    for i in 0..w.tuning.targets.len() {
+        let t = w.tuning.targets[i]
+        let a = w.tuning.params[i]
+        let layer = std.num.parse_u64(std.text.split(t.name,".")[1]) ?? fail bad("Invalid layer in ${t.name}")
+        if t.name.contains(".mlp.switch_mlp.") {
+            let key = if t.name.ends_with(".down_proj") { "dn" } else { "gu" }
+            fuse_trellis(w,layer,key,a,paths,t.name.ends_with(".up_proj"))?
+            count += 128*t.input*t.output
+        } else {
+            let found = false
+            for key in ["q","k","v","o","og"] {
+                if t.name == ink_target_name(layer,key) { fuse_nf(w,layer,key,a,paths)?; found = true; break }
+            }
+            if !found { fail bad("Unsupported pack adapter ${t.name}") }
+            count += t.input*t.output
+        }
+    }
+    count
+}
+
+test "normal-float fusion reverses the transposed lane and high-bit packing" {
+    for bits in [4u64,5u64] {
+        let n = if bits == 5 { 64u64 } else { 128u64 }
+        let bytes = 32*n*bits/8
+        let pay: Vec<u8> = Vec.filled(bytes,0)
+        let sc = std.bytes.Bytes.new()
+        for lane in 0..32u64 {
+            for j in 0..n { set_nf(mut pay.slice_mut(0,bytes),bits,0,lane,j,(j+lane)%(1u64<<bits)) }
+            sc.push_u16_le(0x3c00)
+        }
+        let row = zeros(n)
+        for lane in 0..32u64 {
+            nf_row(pay,sc.view_of(),bits,lane,mut row.slice_mut(0,n))
+            for j in 0..n {
+                let idx = if bits == 5 { nearest_nf(row[j],NF5) } else { nearest_nf(row[j],NF4) }
+                assert idx == (j+lane)%(1u64<<bits)
+            }
+        }
+    }
+}

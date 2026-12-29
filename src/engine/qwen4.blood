@@ -1,0 +1,180 @@
+namespace grad
+
+// Qwen4 keeps four independent residual streams. Each block consumes the
+// learned mixture, and writes its result back using one gate per stream.
+priv struct Mixture { hidden: Vec<f32>, inject: Vec<f32> }
+
+priv fn group_norm(w: Weights, s: Shape, key: str, x: [f32]) -> Vec<f32> fails { Problem } {
+    let weights = w.vector("$key.weight",s.hc*s.hidden)?
+    let y = x.to_vec()
+    let d = s.hidden
+    for i in 0..x.len/d {
+        let start = (i%s.hc)*d
+        rms(mut y.slice_mut(i*d,(i+1)*d),weights.view_of()[start..start+d],s.eps,1.0)
+    }
+    move y
+}
+
+priv fn mix_streams(w: Weights, s: Shape, p: str, x: [f32], inject: bool) -> Mixture needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let n = x.len/size
+    let normed = group_norm(w,s,"$p.hc_norm",x)?
+    // Both branches consume the same four residual streams. Upload
+    // them once, then return the two narrow projections together.
+    let weights: Vec<f32> = []
+    let down: Vec<f32> = []
+    if inject {
+        let pair = siblings(w,["$p.input_mix_weight_down","$p.block_inject_weight"],normed,size,[s.hc_rank,s.hc])?
+        down = take_projection(mut pair)?
+        weights = take_projection(mut pair)?
+    } else {
+        down = project(w,"$p.input_mix_weight_down",normed,size,s.hc_rank)?
+    }
+    for i in 0..down.len() { down[i] = silu(down[i]/s.hc.to_f32()) }
+    let up = project(w,"$p.input_mix_weight_up",down,s.hc_rank,size)?
+    let mixed = zeros(n*d)
+    for t in 0..n {
+        for h in 0..s.hc {
+            let at = t*size+h*d
+            for j in 0..d { mixed[t*d+j] += sigmoid(up[at+j])*normed[at+j]/s.hc.to_f32() }
+        }
+    }
+    for i in 0..weights.len() { weights[i] = 2.0*sigmoid(weights[i]/s.hc.to_f32()) }
+    Mixture { hidden: move mixed, inject: move weights }
+}
+
+priv fn inject_streams(mut streams: Vec<f32>, y: [f32], weights: [f32], d: u64) {
+    let count = streams.len()/y.len
+    for i in 0..weights.len {
+        let at = i/count*d
+        axpy(mut streams.slice_mut(i*d,(i+1)*d),y[at..at+d],weights[i])
+    }
+}
+
+priv fn indices64(w: Weights, key: str, n: u64) -> Vec<u64> fails { Problem } {
+    let t = w.tensor(key)?
+    if t.size != 8*n || (t.dtype != "I64" && t.dtype != "U64") { fail bad("Expected 64-bit integer table $key") }
+    let b = w.bytes(t)
+    let values: Vec<u64> = []
+    for i in 0..n { values.push(le64(b,8*i)) }
+    move values
+}
+
+priv fn ngram_indices(tokens: [u64], mult: [u64], sizes: [u64], offsets: [u64]) -> Vec<u64> fails { Problem } {
+    // Preserve all 64 bits. Converting the multipliers through a float here
+    // selects unrelated rows even on very short prompts.
+    let eos_id: u64 = 248044
+    for m in mult { if m == 0 || m > 0x7fffffffffffffffu64/248320 { fail bad("Invalid n-gram multiplier") } }
+    for i in 0..16u64 {
+        if sizes[i] == 0 || sizes[i] > 20000000 || offsets[i] > 320000000 { fail bad("Invalid n-gram vocabulary") }
+    }
+    let prev = eos_id
+    let earlier = eos_id
+    let rows: Vec<u64> = []
+    for token in tokens {
+        if token >= 248320 { fail bad("Invalid Qwen4 token") }
+        let mix = (token*mult[0]) ^ (prev*mult[1])
+        for h in 0..16u64 {
+            if h == 8 { mix ^= earlier*mult[2] }
+            rows.push(offsets[h]+mix%sizes[h])
+        }
+        earlier = if token == eos_id { eos_id } else { prev }
+        prev = token
+    }
+    move rows
+}
+
+priv fn lexical_embedding(w: Weights, p: str, ids: [u64], mut history: History) -> Vec<f32> fails { Problem } {
+    let mult = indices64(w,"$p.layer_multipliers",3)?
+    let sizes = indices64(w,"$p.ngram_heads_vocab_sizes",16)?
+    let offs = indices64(w,"$p.ngram_heads_offsets",16)?
+    let prior = history.ids.len()
+    for id in ids { history.ids.push(id) }
+    let count = history.ids.len()
+    let all = ngram_indices(history.ids,mult,sizes,offs)?
+    let rows = all.slice(prior*16,count*16)
+    history.ids = history.ids.slice(sub(count,2),count)
+    let table = "$p.ngram_embedding"
+    if w.has("$table.weight") { return embeddings(w,"$table.weight",rows,128)? }
+    let prefix = if w.has("$table.shards.0.weight") { "$table.shards." } else { "$table.shard_" }
+    let m = matrix(w,"${prefix}0.weight",128)?
+    if m.rows == 0 { fail bad("Empty PLE shard") }
+    let out = zeros(rows.len()*128)
+    for i in 0..rows.len() {
+        let part = rows[i]/m.rows
+        let mat = matrix(w,"$prefix$part.weight",128)?
+        let row = rows[i]%m.rows
+        if row >= mat.rows { fail bad("Invalid PLE row") }
+        unpack(w,mat,row,mut out.slice_mut(i*128,(i+1)*128))
+    }
+    move out
+}
+
+priv fn lexical_residual(w: Weights, s: Shape, p: str, x: [f32], ids: [u64], mut history: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let e = lexical_embedding(w,"$p.ple_embedding",ids,mut history)?
+    let keys = group_norm(w,s,"$p.norm_key",project(w,"$p.key_proj",e,d,size)?)?
+    let queries = group_norm(w,s,"$p.norm_query",x)?
+    let v = project(w,"$p.value_proj",e,d,d)?
+    let residual = zeros(x.len)
+    for h in 0..ids.len*s.hc {
+        let at = h*d
+        let z = dot(queries.view_of()[at..at+d],keys.view_of()[at..at+d])/d.to_f32().sqrt()
+        let root = std.num.max(z.abs(),0.000001f32).sqrt()
+        let gate = sigmoid(if z > 0.0 { root } else if z < 0.0 { -root } else { 0.0 })
+        let pos = h/s.hc*d
+        for j in 0..d { residual[at+j] = gate*v[pos+j] }
+    }
+    let conv_in = group_norm(w,s,"$p.norm_conv",residual)?
+    let prior = history.lexical.len()/size
+    let frame = with_prefix(mut history.lexical,conv_in,9*size)
+    let kernel = w.vector("$p.conv1d.weight",size*4)?
+    for t in 0..ids.len {
+        for j in 0..size {
+            let sum: f32 = 0.0
+            for lag in 0..std.num.min(4u64,(prior+t)/3+1) {
+                sum += kernel[j*4+3-lag]*frame[(prior+t-lag*3)*size+j]
+            }
+            residual[t*size+j] += silu(sum)
+        }
+    }
+    move residual
+}
+
+priv fn qwen4_moe(w: Weights, s: Shape, layer: u64, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let p = "layers.$layer.mlp"
+    let logits = project(w,"$p.gate",x,d,s.experts)?
+    let banks = route(logits,[],s.experts,s.top,1.0,false)
+    if w.backend is .Metal(m) && can_route(w,s,x.len/d,false) {
+        return metal_routed(m,w,s,layer,x,banks)?
+    }
+    let projs = siblings(w,["$p.shared_expert.gate_proj","$p.shared_expert.up_proj","$p.shared_expert_gate"],x,d,[s.shared,s.shared,1])?
+    let gate = take_projection(mut projs)?
+    let up = take_projection(mut projs)?
+    gated(mut gate,up)
+    let out = project(w,"$p.shared_expert.down_proj",gate,s.shared,d)?
+    let scale = take_projection(mut projs)?
+    for t in 0..scale.len() {
+        let a = sigmoid(scale[t])
+        for j in 0..d { out[t*d+j] *= a }
+    }
+    scatter_experts(w,s,layer,x,banks,mut out)?
+    move out
+}
+
+pub fn qwen4_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    let streams = q4_embeddings(w,s,ids)?
+    for layer in 0..s.layers { q4_block(w,s,layer,mut streams,ids,mut h)? }
+    mix_streams(w,s,"hyper_connection_mixer",streams,false)?.hidden.clone()
+}
+
+test "lexical embedding hashes keep integer precision and reset history across EOS" {
+    let sizes: Vec<u64> = Vec.filled(16,10000019)
+    let offs: Vec<u64> = Vec.filled(16,0)
+    let ids = ngram_indices([248319,42,248044,248319],[23703629027209,20109078019893,805,],sizes,offs)?
+    assert ids.len() == 64 && ids[0] == ids[48] && ids[8] == ids[56]
+    assert ids[0] == ((248319u64*23703629027209) ^ (248044u64*20109078019893))%10000019
+}

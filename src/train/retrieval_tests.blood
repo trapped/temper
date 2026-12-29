@@ -1,0 +1,66 @@
+namespace grad
+
+test "InfoNCE finite differences cover decoder projections on both towers with repeated negatives and weighted subspaces" {
+    provide { Apple, std.sys.Host } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let c = Config { recipe: "embedding", rank: 3, num_layers: 2, alpha: 4.5, dataset: "fixture",
+            model: "test/tiny-qwen3", device: "cpu", batch_size: 2,
+            retrieval: Retrieval { dimensions: [12,48], temperature: 0.4 } }
+        let raw = r#"{"query":"a","positive":"xy","negatives":["ab","bc"],"weight":1.5}
+{"query":"b","positive":"ab","negatives":["bc"]}"#
+        let p = plan_run(c,raw,"","")?
+        let t = Tokenizer { family: "tiny" }
+        let truncated: u64 = 0
+        let examples = examples(t,p,raw,"",mut truncated)?
+        let batch = retrieval_batch(examples,[0,1],0,2)?
+        assert batch.documents.len() == 3 && batch.queries == 2 && batch.labels == [0,1]
+        assert retrieval_batch(examples,[1],0,2)?.documents.len() == 2
+        w.tuning = build_tuning(s,c)?
+        let r = Generator { state: 287 }
+        for i in 0..w.tuning.params.len() {
+            w.tuning.params[i].b = r.init(w.tuning.params[i].b.len(),0.05)
+        }
+        let u = updates(w.tuning,c.seed)
+        let result = Batch {}
+        retrieval_step(mut w,s,c,mut u,examples,[0,1],0,2,true,mut result)?
+        assert result.decisions == 4 && result.count == 2.5 && result.tokens == 8
+        for i in [0u64,3,7,13] {
+            let at = max_abs_index(u.states[i].b.grad)
+            let analytic = u.states[i].b.grad[at]
+            let initial = w.tuning.params[i].b[at]
+            let eps: f32 = 0.002
+            let pos = Batch {}
+            let neg = Batch {}
+            w.tuning.params[i].b[at] = initial+eps
+            retrieval_step(mut w,s,c,mut u,examples,[0,1],0,2,false,mut pos)?
+            w.tuning.params[i].b[at] = initial-eps
+            retrieval_step(mut w,s,c,mut u,examples,[0,1],0,2,false,mut neg)?
+            w.tuning.params[i].b[at] = initial
+            let numerical = (pos.loss-neg.loss)/(2.0*eps)
+            if analytic.abs() < 0.001 || (analytic-numerical).abs() > 0.01*analytic.abs() {
+                fail bad("InfoNCE projection $i analytical $analytic, numerical $numerical")
+            }
+        }
+        let _ = update_tuning(mut w.tuning,mut u,0.001,result.count,0.0,1.0)?
+        let after = Batch {}
+        retrieval_step(mut w,s,c,mut u,examples,[0,1],0,2,false,mut after)?
+        assert after.loss < result.loss
+    }
+}
+
+test "pooling and its transpose use the selected positions including one-token sequences" {
+    let v = [1.0f32,2.0f32,3.0f32,4.0f32]
+    let g: Vec<f32> = [0.25f32,1.15f32]
+    assert pooled(v,2,"last")? == [3.0f32,4.0f32]
+    assert pooled(v,2,"mean")? == [2.0f32,3.0f32]
+    for mode in ["mean","last","cls"] {
+        let p = pooled(v,2,mode)?
+        let dv = pool_gradient(g,2,mode)
+        assert (dot(g,p)-dot(dv,v)).abs() < 0.00001
+        assert pool_gradient(g,1,mode) == g
+    }
+    assert (try parse_dataset(r#"{"positive":"a","query":"q","negatives":["a"]}"#,"embedding")).is_err()
+    assert (try check_retrieval(Retrieval { dimensions: [48,64] },48)).is_err()
+}

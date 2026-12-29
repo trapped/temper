@@ -1,0 +1,148 @@
+namespace grad
+
+// MLX affine fusion follows LoRALinear's precision boundaries, including
+// the cast *before* adding the update. Never refit against the old grid.
+// Only this tile and the small low-rank factors need to be on the GPU.
+priv struct AffineTile { data: Vec<u8>, scales: Vec<u8>, biases: Vec<u8> }
+
+priv fn mlx_mergeable(m: Matrix, p: Patch, t: Tuning) -> bool {
+    std.os.macos() && (m.kind == 4 || m.kind == 8) && mlx_native(m) &&
+        !p.combined && p.a < t.params.len() && t.params[p.a].rank > 0
+}
+
+priv fn affine_bytes(arrays: u64, index: u64, dtype: i32, size: u64) -> Vec<u8> needs { Apple } fails { Problem } {
+    let part = Apple.empty()
+    defer { let _ = Apple.release(part) }
+    if Apple.array_at(mut part,arrays,index) != 0 || Apple.eval(part) != 0 ||
+        Apple.array_type(part) != dtype || Apple.byte_count(part) != size {
+        fail bad("MLX returned an invalid affine component at index $index")
+    }
+    let ptr = match dtype {
+        3 => Apple.data_u32(part)
+        9 => Apple.data_f16(part)
+        10 => Apple.data(part)
+        12 => Apple.data_bf16(part)
+        _ => fail bad("Unexpected MLX output format")
+    }
+    if ptr == 0 { fail bad("Missing MLX fusion data") }
+    let result: Vec<u8> = Vec.filled(size,0)
+    let _ = Apple.copy_bytes(mut result.slice_mut(0,size),ptr,size)
+    move result
+}
+
+priv fn affine_tile(stream: u64, m: Matrix, q: [u8], s: [u8], b: [u8], left: u64, l: Adapter,
+                    first: u64, count: u64) -> Option<AffineTile> needs { Apple } fails { Problem } {
+    let d = m.cols
+    let r = l.rank
+    let dtype = mlx_type(m.scale_kind)
+    if first+count > l.output || count == 0 || d != l.input || q.len != count*d*m.kind/8 ||
+       s.len != count*d/m.group*(if m.scale_kind == 1 { 4u64 } else { 2u64 }) || b.len != s.len {
+        fail bad("Invalid MLX affine tile dimensions")
+    }
+    let words: [i32;2] = [count.to_i32(),(d*m.kind/32).to_i32()]
+    let fields: [i32;2] = [count.to_i32(),(d/m.group).to_i32()]
+    let packed = Apple.raw_array(q,words,2,3)
+    defer { let _ = Apple.release(packed) }
+    let scales = Apple.raw_array(s,fields,2,dtype)
+    defer { let _ = Apple.release(scales) }
+    let offsets = Apple.raw_array(b,fields,2,dtype)
+    defer { let _ = Apple.release(offsets) }
+    let base = Apple.empty()
+    defer { let _ = Apple.release(base) }
+    let group = MlxInt { value: m.group.to_i32() }
+    let bits = MlxInt { value: m.kind.to_i32() }
+    provide { std.mem.Arena } {
+        let mode = std.ffi.CStr.from_str("affine") ?? fail bad("Invalid MLX affine mode")
+        if Apple.dequantize(mut base,packed,scales,offsets,group,bits,mode,0,MlxInt { value: dtype },stream) != 0 {
+            fail bad("MLX affine dequantization failed")
+        }
+    }
+
+    // Keep A and B in their exported MLX shapes until transposing them.
+    // The rank contraction runs in f32, even with BF16 or F16 base weights.
+    let rows = transpose(l.b.view_of()[first*r..(first+count)*r],r)
+    let right = Apple.array(rows,[r.to_i32(),count.to_i32()],2,10)
+    defer { let _ = Apple.release(right) }
+    let bt = Apple.empty()
+    defer { let _ = Apple.release(bt) }
+    let gain = Apple.scalar(l.gain())
+    defer { let _ = Apple.release(gain) }
+    let scaled = Apple.empty()
+    defer { let _ = Apple.release(scaled) }
+    let product = Apple.empty()
+    defer { let _ = Apple.release(product) }
+    let delta = Apple.empty()
+    defer { let _ = Apple.release(delta) }
+    let fused = Apple.empty()
+    defer { let _ = Apple.release(fused) }
+    if Apple.transpose(mut bt,right,stream) != 0 || Apple.times(mut scaled,gain,bt,stream) != 0 ||
+       Apple.product(mut product,scaled,left,stream) != 0 || Apple.as_type(mut delta,product,dtype,stream) != 0 ||
+       Apple.sum(mut fused,base,delta,stream) != 0 { fail bad("MLX LoRA fusion failed") }
+
+    // Even an untouched matrix can get different codes on a fresh grid.
+    // Do not mistake such a change for an observable low-rank update.
+    let comparison = Apple.empty()
+    defer { let _ = Apple.release(comparison) }
+    let same = false
+    if Apple.array_equal(mut comparison,base,fused,false,stream) != 0 || Apple.array_bool(mut same,comparison) != 0 {
+        fail bad("Cannot check MLX fusion delta")
+    }
+    if same { return .None }
+
+    let result = Apple.array_vector()
+    defer { let _ = Apple.release_arrays(result) }
+    provide { std.mem.Arena } {
+        let mode = std.ffi.CStr.from_str("affine") ?? fail bad("Invalid MLX affine mode")
+        if Apple.quantize(mut result,fused,group,bits,mode,0,stream) != 0 || Apple.array_count(result) != 3 {
+            fail bad("MLX affine quantization failed")
+        }
+    }
+    let tile = AffineTile { data: affine_bytes(result,0,3,q.len)?,scales: affine_bytes(result,1,dtype,s.len)?,
+                            biases: affine_bytes(result,2,dtype,b.len)? }
+    for i in 0..count*d/m.group {
+        if !scalar(tile.scales,m.scale_kind,i).is_finite() || !scalar(tile.biases,m.scale_kind,i).is_finite() {
+            fail bad("Nonfinite MLX affine parameters")
+        }
+    }
+    .Some(move tile)
+}
+
+priv fn affine_left(stream: u64, l: Adapter) -> u64 needs { Apple } fails { Problem } {
+    let values = transpose(l.a,l.input)
+    let a = Apple.array(values,[l.input.to_i32(),l.rank.to_i32()],2,10)
+    defer { let _ = Apple.release(a) }
+    let at = Apple.empty()
+    errdefer { let _ = Apple.release(at) }
+    if Apple.transpose(mut at,a,stream) != 0 { fail bad("MLX adapter transpose failed") }
+    at
+}
+
+priv fn merge_affine(w: Weights, p: Patch, m: Matrix, paths: Vec<str>, dest: Matrix)
+    -> u64 needs { Apple, std.sys.Fs } fails { Problem } {
+    let l = w.tuning.params[p.a]
+    if l.output != p.output || l.input != m.cols || l.rank*l.input != l.a.len() ||
+       l.rank*l.output != l.b.len() || m.rows != l.output*p.experts { fail bad("MLX adapter shape mismatch for ${p.key}") }
+    let stream = open_mlx()?
+    defer close_mlx(stream)
+    let at = affine_left(stream,l)?
+    defer { let _ = Apple.release(at) }
+    let start: u64 = 0
+    // Bound workspace even for stacked projections. Reapply the shared
+    // delta from its first row at every expert boundary.
+    let limit = std.num.min(512u64,std.num.max(1u64,16777216/m.cols))
+    while start < m.rows {
+        let first = start%l.output
+        let n = std.num.min(l.output-first,limit)
+        let q = parts(w,row_span(m.data,start,n,m.rows))
+        let s = parts(w,row_span(m.scales,start,n,m.rows))
+        let b = parts(w,row_span(m.biases,start,n,m.rows))
+        let updated = affine_tile(stream,m,q,s,b,at,l,first,n)?
+        if updated is .Some(tile) {
+            write_span(paths,row_span(dest.data,start,n,m.rows),tile.data)?
+            write_span(paths,row_span(dest.scales,start,n,m.rows),tile.scales)?
+            write_span(paths,row_span(dest.biases,start,n,m.rows),tile.biases)?
+        }
+        start += n
+    }
+    m.rows*m.cols
+}

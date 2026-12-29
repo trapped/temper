@@ -1,0 +1,148 @@
+namespace grad
+
+// dx = dy W. When W is packed, keep the same tiles, scale groups and row
+// views as in the forward pass. No gradient or optimizer state is allocated
+// for W itself.
+priv fn row_adjoint(w: Weights, name: str, dy: [f32], d: u64, out: u64, first: u64 = 0)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let m = matrix(w,name,d)?
+    if first > m.rows || out == 0 || out > m.rows-first || dy.len%out != 0 { fail bad("Invalid adjoint shape for $name") }
+    let n = dy.len/out
+    let dx = zeros(n*d)
+    if w.backend is .Cpu {
+        let row = zeros(d)
+        for j in 0..out {
+            unpack(w,m,first+j,mut row.slice_mut(0,d))
+            for t in 0..n { axpy(mut dx.slice_mut(t*d,(t+1)*d),row,dy[t*out+j]) }
+        }
+        return dx
+    }
+    if w.backend is .Metal(dev) {
+        if n == 0 { return dx }
+        if metal_extent(m,first,out) {
+            metal_rows(dev,w,m,dy,first,out,true,mut dx)?
+            return dx
+        }
+    }
+    let native = (w.backend is .Metal(_)) || ((w.backend is .Mlx(_)) && mlx_native(m))
+    let stride = if native { (m.data.size+m.scales.size+m.biases.size)/m.rows } else { d*4 }
+    let tile = std.num.min(out,std.num.max(1u64,16777216/std.num.max(stride,n*4)))
+    let tmp = zeros(n*d)
+    let at: u64 = 0
+    while at < out {
+        let start = first+at
+        let count = std.num.min(tile,out-at)
+        let factor = outer_factor(w,m,start)
+        if m.expert_rows > 0 { count = std.num.min(count,m.expert_rows-start%m.expert_rows) }
+        let g = zeros(n*count)
+        for t in 0..n { for k in 0..count { g[t*count+k] = dy[t*out+at+k] } }
+        if native {
+            let data = row_span(m.data,start,count,m.rows)
+            let scales = row_span(m.scales,start,count,m.rows)
+            let biases = row_span(m.biases,start,count,m.rows)
+            let dims: [u32;6] = [count.to_u32(),d.to_u32(),m.kind.to_u32(),
+                                 m.group.to_u32(),m.scale_kind.to_u32(),factor.to_bits()]
+            match w.backend {
+                .Metal(dev) => mapped_product(dev,w,g,data,dims,scales,biases,mut tmp.slice_mut(0,n*d),true)?
+                .Mlx(stream) => mlx_packed(stream,m,g,parts(w,data),count,parts(w,scales),parts(w,biases),mut tmp.slice_mut(0,n*d),true)?
+                _ => fail bad("Unsupported device")
+            }
+        } else {
+            let packed = zeros(count*d)
+            for i in 0..count { unpack(w,m,start+i,mut packed.slice_mut(i*d,(i+1)*d)) }
+            multiply(w.backend,g,transpose(packed,d),count,mut tmp.slice_mut(0,n*d))?
+        }
+        residual(mut dx,tmp)
+        at += count
+    }
+    move dx
+}
+
+priv fn project_adjoint(w: Weights, key: str, x: [f32], dy: [f32], d: u64, out: u64, mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if w.backend is .Metal(device) && w.tuning.enabled {
+        if w.tuning.index.contains(key) {
+            let i = w.tuning.index.get(key) ?? fail bad("Missing adapter $key")
+            let m = matrix(w,"$key.weight",d)?
+            if metal_extent(m,0,out) { return metal_projection_grad(device,w,m,i,out,x,dy,mut u)? }
+        }
+    }
+    let dx = row_adjoint(w,"$key.weight",dy,d,out)?
+    correct_adjoint(w,key,x,dy,mut dx,mut u)?
+    move dx
+}
+
+@inline
+priv fn silu_prime(x: f32) -> f32 {
+    let p = sigmoid(x)
+    p*(1.0+x*(1.0-p))
+}
+
+// For y = s*x/r, apply (I - xx'/(d*r²)) (s*dy)/r.
+priv fn rms_adjoint(x: [f32], dy: [f32], weights: [f32], eps: f32, bias: f32, mut dx: [f32]) {
+    let d = x.len
+    let inv: f32 = 1.0/(dot(x,x)/d.to_f32()+eps).sqrt()
+    if weights.len == 0 {
+        for j in 0..d { dx[j] = dy[j]*inv }
+    } else {
+        for j in 0..d { dx[j] = dy[j]*(weights[j]+bias)*inv }
+    }
+    let coef = -dot(dx,x)*inv*inv/d.to_f32()
+    axpy(mut dx,x,coef)
+}
+
+priv fn norm_gradient(x: [f32], dy: [f32], d: u64, weights: [f32], eps: f32, bias: f32) -> Vec<f32> {
+    let dx = zeros(x.len)
+    for t in 0..x.len/d {
+        let a = t*d
+        let start = if weights.len == 0 { 0u64 } else { a%weights.len }
+        rms_adjoint(x[a..a+d],dy[a..a+d],weights[start..start+std.num.min(d,weights.len)],eps,bias,mut dx.slice_mut(a,a+d))
+    }
+    move dx
+}
+
+priv fn norm_adjoint(w: Weights, name: str, x: [f32], dy: [f32], d: u64, eps: f32, bias: f32) -> Vec<f32> fails { Problem } {
+    norm_gradient(x,dy,d,w.vector(name,d)?,eps,bias)
+}
+
+priv struct GateGradient { gate: Vec<f32>, up: Vec<f32> }
+
+priv fn gated_adjoint(gate: [f32], up: [f32], dy: [f32], clipped: bool) -> GateGradient {
+    let dg = zeros(gate.len)
+    let du = zeros(gate.len)
+    for i in 0..gate.len {
+        if clipped {
+            let a = (gate[i]/4.0).tanh()
+            let b = (up[i]/25.0).tanh()
+            let p = sigmoid(gate[i])
+            dg[i] = dy[i]*25.0*b*p*(1.0-a*a+4.0*a*(1.0-p))
+            du[i] = dy[i]*4.0*a*p*(1.0-b*b)
+        } else {
+            dg[i] = dy[i]*silu_prime(gate[i])*up[i]
+            du[i] = dy[i]*silu(gate[i])
+        }
+    }
+    GateGradient { gate: move dg, up: move du }
+}
+
+test "packed and floating matrix adjoints satisfy the inner product identity" {
+    provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grad-adjoint")?
+        defer tmp.close() ?? ()
+        let s = tiny_shape()
+        let w = tiny_weights()?
+        defer w.close()
+        let r = Generator { state: 999 }
+        let x = r.init(3*s.hidden,0.2)
+        let dy = r.init(3*23,0.5)
+        for name in ["cpu","metal","mlx","ane"] {
+            if name != "cpu" && !std.os.macos() { continue }
+            let dev = open_backend(name,tmp.path())?
+            defer close_backend(dev)
+            w.backend = dev
+            let y = project_rows(w,"embed_tokens.weight",x,s.hidden,23,9)?
+            let dx = row_adjoint(w,"embed_tokens.weight",dy,s.hidden,23,9)?
+            assert (dot(y,dy)-dot(dx,x)).abs() < (if name == "ane" { 0.002 } else { 0.00001 })
+        }
+    }
+}

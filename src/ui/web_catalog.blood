@@ -1,0 +1,120 @@
+namespace grad
+
+priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let rows = html.Buffer.new()
+    let title = ""
+    let hint = ""
+    let cols: Vec<str> = []
+    match section {
+        3 => {
+            title = "Datasets"
+            cols = ["Dataset","Recipe","Rows","Bytes","Created"]
+            hint = "grad datasets push support train.jsonl"
+            for d in datasets(root,"")? {
+                rows.html(html"<tr><td>${d.name}@${d.version}</td><td>${d.recipe}</td><td>${digits(d.records)}</td><td>${digits(d.bytes)}</td><td>${timestamp(d.created)}</td></tr>")
+            }
+        }
+        4 => {
+            title = "Evaluations"
+            cols = ["Report","Model","Metric","Score","Gate","Created"]
+            hint = "grad eval RUN --dataset valid.jsonl --baseline base"
+            for r in list_evaluations(root,500)? {
+                let score = if r.result is .Some(v) { fixed(v.score,5) } else { "—" }
+                let gate = if r.passed { "Passed" } else { "Failed" }
+                rows.html(html"<tr><td><a href='/evals/${r.id}'>${r.name}</a><small>${r.dataset}</small></td><td>${r.model}</td><td>${r.metric}</td><td>$score</td><td>$gate</td><td>${timestamp(r.created)}</td></tr>")
+            }
+        }
+        5 => {
+            title = "Adapters"
+            cols = ["Run","Model","Tuning","Checkpoint","Archive"]
+            hint = "grad artifacts list"
+            for r in list_runs(root)? {
+                if r.artifact.is_empty() { continue }
+                let info = read_artifact(run_dir(root,r.id)?)?
+                rows.html(html"<tr><td><a href='/runs/${r.id}'>${r.config.name}</a><small>${timestamp(r.created)}</small></td><td>${r.config.model}</td><td>${mode(r.config)}</td><td>Step ${info.step}</td><td><a href='/runs/${r.id}/adapter'>Download</a></td></tr>")
+            }
+        }
+        6 => {
+            title = "Models"
+            cols = ["Checkpoint","Parameters","Local weights"]
+            for item in installed(root,false)? {
+                let state = if item.available { "Ready" } else { "Not installed" }
+                rows.html(html"<tr><td>${item.model.repo}</td><td>${item.model.params}</td><td>$state</td></tr>")
+            }
+        }
+        _ => fail bad("Unknown page")
+    }
+    let table = web_table(cols,rows.finish(),"No entries yet.",hint)
+    web_page(title,title,html"<h1>$title</h1>$table")
+}
+
+priv fn web_evaluation(r: Evaluation) -> html.Html {
+    let b = html.Buffer.new()
+    b.html(html"<h1>${r.name}</h1><p>${r.model} · ${r.dataset} · ${timestamp(r.created)}</p>")
+    if r.result is .Some(v) {
+        b.raw_trusted("<dl class='summary'>")
+        b.html(web_kpi(r.metric,fixed(v.score,5)))
+        if r.reference is .Some(ref) { b.html(web_kpi("Baseline",fixed(ref.score,5))) }
+        if r.improvement is .Some(delta) { b.html(web_kpi("Improvement",fixed(delta,5))) }
+        b.html(web_kpi("Rows",digits(v.records)))
+        b.html(web_kpi("Elapsed",duration(v.elapsed_ms)))
+        b.raw_trusted("</dl>")
+        let values = html.Buffer.new()
+        for item in v.items {
+            values.html(html"<tr><td>${item.index}</td><td>${item.id}</td><td>${fixed(item.score,5)}</td><td>${digits(item.tokens)}</td><td>${digits(item.elapsed_ms)}</td><td><pre>${item.answer}</pre></td></tr>")
+        }
+        b.html(web_table(["Row","ID","Score","Tokens","Time (ms)","Answer"],values.finish(),"No item scores recorded."))
+    }
+    web_page("Evaluations",r.name,b.finish())
+}
+
+// This app only offers GET routes on loopback. Keep the training API and
+// verifier command line out of the browser and serve no executable content.
+priv fn workspace_response(root: str, host: str, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    if (req.header("host") ?? "") != host { return http.Response.status(403) }
+    if (req.header("origin") ?? "http://$host") != "http://$host" { return http.Response.status(403) }
+    let site = req.header("sec-fetch-site") ?? "none"
+    if site != "none" && site != "same-origin" { return http.Response.status(403) }
+    let id = req.param(0) ?? ""
+    let doc = match req.route_id {
+        0 => web_runs(root,"")?
+        1 => web_runs(root,project_name(id)?)?
+        2 => {
+            check_key(id)?
+            web_run(local_snapshot(root,id)?)
+        }
+        3 | 4 | 5 | 6 => web_catalog(root,req.route_id.to_u64())?
+        7 => web_evaluation(saved_eval(root,id)?)
+        8 => {
+            let dir = run_dir(root,id)?
+            let bytes = bundle(dir)?
+            return http.Response.bytes(200,move bytes).with_content_type("application/gzip")
+                .with_header("Content-Disposition","attachment; filename=\"$id.tar.gz\"")
+        }
+        _ => return http.Response.status(404)
+    }
+    http.Response.html(200,move doc)
+}
+
+pub layer WorkspaceUI(move root: str, move host: str): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/",0)?
+        b.add(.Get,"/projects/{id}",1)?
+        b.add(.Get,"/runs/{id}",2)?
+        b.add(.Get,"/datasets",3)?
+        b.add(.Get,"/evals",4)?
+        b.add(.Get,"/artifacts",5)?
+        b.add(.Get,"/models",6)?
+        b.add(.Get,"/evals/{id}",7)?
+        b.add(.Get,"/runs/{id}/adapter",8)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = workspace_response(root,host,req) catch { Problem { message } => http.Response.text(404,move message) }
+        answer.with_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            .with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff")
+            .with_header("Referrer-Policy","no-referrer")
+    }
+}

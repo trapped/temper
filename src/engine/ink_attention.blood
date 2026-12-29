@@ -1,0 +1,205 @@
+namespace grad
+
+// Equivalent storage layouts used by the original NVFP4/MXFP8 checkpoint,
+// the MLX conversion, and the side tensors in a Fermion pack.
+pub fn ink_key(w: Weights, raw: str, mlx: str, packed: str) -> str {
+    if !w.pack.is_empty() { return "side.$packed" }
+    if w.has("message_queries") { return mlx.clone() }
+    raw.clone()
+}
+
+pub fn short_conv(x: [f32], weights: [f32], d: u64) -> Vec<f32> {
+    let history: Vec<f32> = []
+    cached_conv(x,weights,d,mut history)
+}
+
+pub fn cached_conv(x: [f32], weights: [f32], d: u64, mut history: Vec<f32>) -> Vec<f32> {
+    let n = history.len()/d
+    let frame = with_prefix(mut history,x,d*3)
+    let y = zeros(x.len)
+    let inv: f32 = 1.0/5.0f32.sqrt()
+    for t in 0..x.len/d {
+        for j in 0..d {
+            let v = x[t*d+j]
+            for i in 0..std.num.min(n+t+1,4u64) { v += weights[j*4+3-i]*frame[(n+t-i)*d+j] }
+            y[t*d+j] = v*inv
+        }
+    }
+    move y
+}
+
+priv fn kv_conv(w: Weights, s: Shape, layer: u64, which: str, states: [f32], source: [f32], mut history: Vec<f32>) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.kv*s.hd
+    let a = "layers.$layer.attn.${which}_sconv"
+    let b = "layers.$layer.self_attn.${which}_sconv"
+    let c = "layers.$layer.self_attn.${which}_proj.sconv"
+    if layer%6 != 5 {
+        let taps = w.vector(ink_key(w,"$a.weight","$b.conv.weight","$c.conv1d.weight"),d*4)?
+        return cached_conv(states,taps,d,mut history)
+    }
+    let static_w = w.vector(ink_key(w,"$a.static_w","$b.static_weight","$c.static_weight"),4*d)?
+    let name = ink_key(w,"$a.weight_proj","$b.weight_proj.weight","$c.weight_proj.weight")
+    let dynamic = project_rows(w,name,source,s.hidden,s.kv*4,0)?
+    let prior = history.len()/d
+    let frame = with_prefix(mut history,states,3*d)
+    let y = zeros(states.len)
+    // Full-attention taps are stored newest first, unlike Conv1D kernels.
+    for t in 0..states.len/d {
+        for j in 0..d {
+            let v = states[t*d+j]
+            for lag in 0..std.num.min(4u64,t+prior+1) {
+                let k = static_w[lag*d+j]+dynamic[(t*s.kv+j/s.hd)*4+lag]
+                v += k*frame[(prior+t-lag)*d+j]
+            }
+            y[t*d+j] = v/3.0
+        }
+    }
+    move y
+}
+
+priv fn ink_projection_name(w: Weights, layer: u64, key: str) -> str fails { Problem } {
+    let name = match key {
+        "q" => "wq_du"
+        "k" => "wk_dv"
+        "v" => "wv_dv"
+        "o" => "wo_ud"
+        "og" => "gate_attn"
+        "rel" => "wr_du"
+        _ => fail bad("Invalid Inkling attention projection")
+    }
+    let short = match key { "og" => "gate", "rel" => "r", _ => key.clone() }
+    ink_key(w,"layers.$layer.attn.$name","layers.$layer.self_attn.${short}_proj","")
+}
+
+priv fn ink_target_name(layer: u64, key: str) -> str {
+    let v = match key { "og" => "gate", "rel" => "r", _ => key.clone() }
+    "layers.$layer.self_attn.${v}_proj"
+}
+
+priv fn ink_proj(w: Weights, layer: u64, key: str, x: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let y = if !w.pack.is_empty() { fv_attention(w,layer,key,x,d,out)? } else {
+        let name = ink_projection_name(w,layer,key)?
+        project_rows(w,"$name.weight",x,d,out,0)?
+    }
+    correct_projection(w,ink_target_name(layer,key),x,mut y)?
+    move y
+}
+
+priv fn clip_heads(mut states: Vec<f32>, scale: [f32], limit: f32, d: u64, heads: u64, log_scale: bool, pos: u64) {
+    for h in 0..states.len()/d {
+        let a = h*d
+        if scale.len > 0 {
+            for j in 0..d { states[a+j] *= scale[(h%heads)*d+j] }
+        }
+        let v = states.view_of()[a..a+d]
+        let norm = dot(v,v).sqrt()+0.000001
+        let factor = if norm > limit { limit/norm } else { 1.0 }
+        if log_scale && pos+h/heads >= 8192 { factor *= 1.0+0.1*((pos+h/heads+1).to_f32()/8192.0).ln() }
+        if factor != 1.0 { for j in a..a+d { states[j] *= factor } }
+    }
+}
+
+pub fn ink_attention(w: Weights, s: Shape, layer: u64, qin: [f32], kin: [f32], vin: [f32], pos: u64, mut mem: LayerState) -> Vec<f32> needs { Apple } fails { Problem } {
+    let t = InkTrace {}
+    ink_attention_forward(w,s,layer,qin,kin,vin,pos,mut mem,mut t)?
+}
+
+priv struct InkTrace {
+    record: bool = false,
+    t: AttentionTrace = AttentionTrace {}, bias: BiasTerms = BiasTerms {},
+    k_proj: Vec<f32> = [], v_proj: Vec<f32> = [],
+    raw_v: Vec<f32> = [], raw_rel: Vec<f32> = [],
+    qs: Vec<f32> = [], rs: Vec<f32> = [],
+}
+
+priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin: [f32], vin: [f32], pos: u64,
+                              mut mem: LayerState, mut trace: InkTrace) -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let n = qin.len/d
+    let a = "layers.$layer.attn"
+    let b = "layers.$layer.self_attn"
+    let qd = s.heads*s.hd
+    let kv = s.kv*s.hd
+    let global = layer%6 == 5
+    let sink_name = ink_key(w,"$a.attn_sink_proj","$b.sink_proj","$b.sink_proj")
+    let inputs = if w.backend is .Metal(m) {
+        metal_ink_inputs(m,w,s,layer,qin,kin,vin,sink_name)?
+    } else {
+        let items: Vec<Vec<f32>> = []
+        items.push(ink_proj(w,layer,"q",qin,d,qd)?)
+        items.push(ink_proj(w,layer,"k",kin,d,kv)?)
+        items.push(ink_proj(w,layer,"v",vin,d,kv)?)
+        items.push(ink_proj(w,layer,"rel",qin,d,s.heads*16)?)
+        items.push(project(w,sink_name,qin,d,s.heads)?)
+        items.push(ink_proj(w,layer,"og",qin,d,qd)?)
+        move items
+    }
+    let q = take_projection(mut inputs)?
+    let kp = take_projection(mut inputs)?
+    let vp = take_projection(mut inputs)?
+    let k = kv_conv(w,s,layer,"k",kp,kin,mut mem.key_conv)?
+    let v = kv_conv(w,s,layer,"v",vp,vin,mut mem.value_conv)?
+    let rel = take_projection(mut inputs)?
+    let sink = take_projection(mut inputs)?
+    let qs = w.vector(ink_key(w,"$a.q_l2_clip.scale","$b.q_scale","$b.q_proj.norm.scale"),qd)?
+    let rs = w.vector(ink_key(w,"$a.rel_l2_clip.scale","$b.rel_scale","$b.relative_position_bias.norm.scale"),s.heads*16)?
+    let bank = w.vector(ink_key(w,"$a.rel_logits_proj.proj","$b.rel_proj","$b.relative_position_bias.proj"),16*1024)?
+    let profiles = transpose(bank,1024)
+    let empty: Vec<f32> = []
+    if trace.record {
+        trace.k_proj = move kp; trace.v_proj = move vp
+        trace.t.raw_q = q.clone(); trace.t.raw_k = k.clone()
+        trace.raw_v = v.clone(); trace.raw_rel = rel.clone()
+    }
+    clip_heads(mut q,qs,22.627417,s.hd,s.heads,global,pos)
+    clip_heads(mut rel,rs,8.0,16,s.heads,global,pos)
+    clip_heads(mut k,empty,22.627417,s.hd,s.kv,false,pos)
+    for h in 0..n*s.kv { rms(mut v.slice_mut(h*s.hd,(h+1)*s.hd),empty,s.eps,0.0) }
+    let y = zeros(n*qd)
+    let prior = mem.keys.len()/kv
+    if mem.keys.is_empty() { mem.keys = move k; mem.values = move v }
+    else { mem.keys.append_copy(k); mem.values.append_copy(v) }
+    let scores = zeros(n+prior+1)
+    let scale: f32 = 1.0/s.hd.to_f32().sqrt()
+    for t in 0..n {
+        let step = prior+t
+        let start = if global { 0u64 } else { sub(step+1,1024) }
+        let count = step-start+1
+        for h in 0..s.heads {
+            let at = (t*s.heads+h)*s.hd
+            let query = q.view_of()[at..at+s.hd]
+            let relative = rel.view_of()[(t*s.heads+h)*16..(t*s.heads+h+1)*16]
+            let base = h/(s.heads/s.kv)*s.hd
+            for j in start..step+1 {
+                let i = j*kv+base
+                let dist = step-j
+                let bias = if dist < 1024 { dot(relative,profiles.view_of()[dist*16..dist*16+16]) } else { 0.0 }
+                scores[j-start] = dot(query,mem.keys.view_of()[i..i+s.hd])*scale+bias
+            }
+            scores[count] = sink[t*s.heads+h]
+            let _ = softmax(mut scores.slice_mut(0,count+1))
+            for j in start..step+1 {
+                let i = j*kv+base
+                axpy(mut y.slice_mut(at,at+s.hd),mem.values.view_of()[i..i+s.hd],scores[j-start])
+            }
+        }
+    }
+    if trace.record {
+        trace.t.q = move q; trace.t.k = mem.keys.clone(); trace.t.v = mem.values.clone()
+        trace.t.context = y.clone()
+        trace.bias = BiasTerms { relative: move rel, profiles: move profiles, sink: move sink }
+        trace.qs = move qs; trace.rs = move rs
+    }
+    if !global { trim_kv(mut mem,1024,kv) }
+    let gate = take_projection(mut inputs)?
+    for i in 0..y.len() { y[i] *= sigmoid(gate[i]) }
+    let out = if w.backend is .Metal(m) { metal_ink_out(m,w,layer,y,qd,d)? } else { ink_proj(w,layer,"o",y,qd,d)? }
+    if trace.record { trace.t.output = move y; trace.t.gate = move gate }
+    move out
+}
+
+test "relative short convolution includes its residual and is causal" {
+    let a = short_conv([1.0,2.0,3.0],[0.0,0.0,2.0,4.0],1)
+    assert (a[0]-5.0f32.sqrt()).abs() < 0.00001
+    assert (a[1]-12.0/5.0f32.sqrt()).abs() < 0.00001
+}
