@@ -25,7 +25,8 @@ priv fn mib(bytes: u64) -> f32 { bytes.to_f32()/1048576.0 }
 priv fn metrics_dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
     let r = s.run
     let w = sub(g.cols,2)
-    display(mut g,1,0,fit("Metrics   ${clean(r.config.name)}   ·   ${clean(r.device)}   ·   step ${digits(r.step)} / ${digits(r.steps)}",w),.Strong)
+    let start = heading_start(mut g,1)
+    display(mut g,start,0,fit("Metrics   ${clean(r.config.name)}   ·   ${clean(r.device)}   ·   step ${digits(r.step)} / ${digits(r.steps)}",sub(g.cols,start+1)),.Strong)
     if g.rows < 2 { return }
     shortcuts(mut g,r,view,1)
     if g.rows < 4 { return }

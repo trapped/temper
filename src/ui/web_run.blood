@@ -40,7 +40,7 @@ priv fn web_chart(ms: [Metric], reward: bool) -> html.Html {
         }
     }
     let b = html.Buffer.new()
-    b.html(html"<div class='chart'><div class='row'><strong>$label</strong><small class='mint'>Training</small>")
+    b.html(html"<div class='chart'><div class='row'><strong>$label</strong><small class='train'>Training</small>")
     if has_eval { b.raw_trusted("<small class='val'>Validation</small>") }
     b.html(html"<small class='end'>${fixed(lo,4)} – ${fixed(hi,4)}</small></div>")
     // An interpolator cannot leave an SVG foreign-content context open.

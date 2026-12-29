@@ -1,106 +1,108 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1032" height="452" viewBox="0 0 1032 452" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="792" height="452" viewBox="0 0 792 452" role="img">
 <title>Temper · muse-gpu-16 · step 8 of 8</title>
-<rect width="1032" height="452" rx="12" fill="#10141d"/>
+<rect width="792" height="452" rx="12" fill="#121216"/>
 <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" xml:space="preserve">
-<text x="26" y="31" fill="#e5e9f1" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">Metrics</text>
-<text x="126" y="31" fill="#e5e9f1" font-weight="bold" textLength="110" lengthAdjust="spacingAndGlyphs">muse-live-8</text>
-<text x="266" y="31" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="306" y="31" fill="#e5e9f1" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">metal</text>
-<text x="386" y="31" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="426" y="31" fill="#e5e9f1" font-weight="bold" textLength="40" lengthAdjust="spacingAndGlyphs">step</text>
-<text x="476" y="31" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
-<text x="496" y="31" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">/</text>
-<text x="516" y="31" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
-<text x="26" y="51" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">LoRA</text>
-<text x="76" y="51" fill="#8e99ab" textLength="30" lengthAdjust="spacingAndGlyphs">r16</text>
-<text x="126" y="51" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="156" y="51" fill="#8e99ab" textLength="20" lengthAdjust="spacingAndGlyphs">16</text>
-<text x="186" y="51" fill="#8e99ab" textLength="60" lengthAdjust="spacingAndGlyphs">layers</text>
-<text x="266" y="51" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="296" y="51" fill="#8e99ab" textLength="50" lengthAdjust="spacingAndGlyphs">scale</text>
-<text x="356" y="51" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">20.0</text>
-<text x="426" y="51" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="466" y="51" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
-<text x="486" y="51" fill="#8e99ab" textLength="70" lengthAdjust="spacingAndGlyphs">updates</text>
-<text x="586" y="51" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="626" y="51" fill="#8e99ab" textLength="30" lengthAdjust="spacingAndGlyphs">480</text>
-<text x="666" y="51" fill="#8e99ab" textLength="60" lengthAdjust="spacingAndGlyphs">tokens</text>
-<text x="26" y="91" fill="#8e99ab" textLength="50" lengthAdjust="spacingAndGlyphs">Train</text>
-<text x="86" y="91" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">loss</text>
-<path fill="#65d3ee" d="M226 78h9v16h-9zM236 78h9v16h-9zM246 80h9v14h-9zM256 82h9v12h-9zM266 86h9v8h-9zM276 88h9v6h-9zM286 90h9v4h-9zM296 92h9v2h-9z"/>
-<text x="936" y="91" fill="#e5e9f1" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">0.26455</text>
-<text x="26" y="111" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">Eval</text>
-<text x="76" y="111" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">loss</text>
-<path fill="#ee97db" d="M226 98h9v16h-9zM236 112h9v2h-9z"/>
-<text x="936" y="111" fill="#e5e9f1" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">0.10579</text>
-<text x="26" y="131" fill="#8e99ab" textLength="80" lengthAdjust="spacingAndGlyphs">Accuracy</text>
-<path fill="#80e5a5" d="M226 132h9v2h-9zM236 132h9v2h-9zM246 132h9v2h-9zM256 132h9v2h-9zM266 128h9v6h-9zM276 124h9v10h-9zM286 124h9v10h-9zM296 118h9v16h-9z"/>
-<text x="946" y="131" fill="#e5e9f1" font-weight="bold" textLength="60" lengthAdjust="spacingAndGlyphs">93.33%</text>
-<text x="26" y="151" fill="#8e99ab" textLength="80" lengthAdjust="spacingAndGlyphs">Gradient</text>
-<text x="116" y="151" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">norm</text>
-<path fill="#ee97db" d="M226 138h9v16h-9zM236 138h9v16h-9zM246 140h9v14h-9zM256 142h9v12h-9zM266 146h9v8h-9zM276 148h9v6h-9zM286 150h9v4h-9zM296 152h9v2h-9z"/>
-<text x="926" y="151" fill="#e5e9f1" font-weight="bold" textLength="80" lengthAdjust="spacingAndGlyphs">14.37070</text>
-<text x="26" y="171" fill="#8e99ab" textLength="80" lengthAdjust="spacingAndGlyphs">Learning</text>
-<text x="116" y="171" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">rate</text>
-<path fill="#8e99ab" d="M226 172h9v2h-9zM236 170h9v4h-9zM246 168h9v6h-9zM256 166h9v8h-9zM266 164h9v10h-9zM276 162h9v12h-9zM286 160h9v14h-9zM296 158h9v16h-9z"/>
-<text x="916" y="171" fill="#e5e9f1" font-weight="bold" textLength="90" lengthAdjust="spacingAndGlyphs">1.208e-05</text>
-<text x="26" y="191" fill="#8e99ab" textLength="100" lengthAdjust="spacingAndGlyphs">Throughput</text>
-<path fill="#80e5a5" d="M226 192h9v2h-9zM236 178h9v16h-9zM246 178h9v16h-9zM256 178h9v16h-9zM266 180h9v14h-9zM276 178h9v16h-9zM286 178h9v16h-9zM296 178h9v16h-9z"/>
-<text x="936" y="191" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
-<text x="956" y="191" fill="#e5e9f1" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">tok/s</text>
-<text x="26" y="211" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">Step</text>
-<text x="76" y="211" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">time</text>
-<path fill="#65d3ee" d="M226 198h9v16h-9zM236 212h9v2h-9zM246 212h9v2h-9zM256 212h9v2h-9zM266 210h9v4h-9zM276 212h9v2h-9zM286 212h9v2h-9zM296 212h9v2h-9z"/>
-<text x="906" y="211" fill="#e5e9f1" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">7813.98</text>
-<text x="986" y="211" fill="#e5e9f1" font-weight="bold" textLength="20" lengthAdjust="spacingAndGlyphs">ms</text>
-<text x="26" y="251" fill="#e5e9f1" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">Metal</text>
-<text x="106" y="251" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="146" y="251" fill="#e5e9f1" font-weight="bold" textLength="60" lengthAdjust="spacingAndGlyphs">13,144</text>
-<text x="216" y="251" fill="#e5e9f1" font-weight="bold" textLength="100" lengthAdjust="spacingAndGlyphs">dispatches</text>
-<text x="346" y="251" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
-<text x="386" y="251" fill="#e5e9f1" font-weight="bold" textLength="20" lengthAdjust="spacingAndGlyphs">16</text>
-<text x="416" y="251" fill="#e5e9f1" font-weight="bold" textLength="110" lengthAdjust="spacingAndGlyphs">submissions</text>
-<text x="26" y="271" fill="#8e99ab" textLength="30" lengthAdjust="spacingAndGlyphs">GPU</text>
-<text x="66" y="271" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">time</text>
-<path fill="#65d3ee" d="M226 258h9v16h-9zM236 272h9v2h-9zM246 272h9v2h-9zM256 272h9v2h-9zM266 272h9v2h-9zM276 272h9v2h-9zM286 272h9v2h-9zM296 270h9v4h-9z"/>
-<text x="906" y="271" fill="#e5e9f1" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">7564.77</text>
-<text x="986" y="271" fill="#e5e9f1" font-weight="bold" textLength="20" lengthAdjust="spacingAndGlyphs">ms</text>
-<text x="26" y="291" fill="#8e99ab" textLength="70" lengthAdjust="spacingAndGlyphs">Scratch</text>
-<text x="106" y="291" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">peak</text>
-<path fill="#65d3ee" d="M226 286h9v8h-9zM236 286h9v8h-9zM246 286h9v8h-9zM256 286h9v8h-9zM266 286h9v8h-9zM276 286h9v8h-9zM286 286h9v8h-9zM296 286h9v8h-9z"/>
-<text x="916" y="291" fill="#e5e9f1" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">197.7</text>
-<text x="976" y="291" fill="#e5e9f1" font-weight="bold" textLength="30" lengthAdjust="spacingAndGlyphs">MiB</text>
-<text x="26" y="311" fill="#8e99ab" textLength="50" lengthAdjust="spacingAndGlyphs">Extra</text>
-<text x="86" y="311" fill="#8e99ab" textLength="110" lengthAdjust="spacingAndGlyphs">allocations</text>
+<rect x="21" y="16" width="70" height="20" rx="3" fill="#dc1f3a"/>
+<text x="26" y="31" fill="#ffffff" font-weight="bold" textLength="60" lengthAdjust="spacingAndGlyphs">TEMPER</text>
+<text x="106" y="31" fill="#f0eff3" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">Metrics</text>
+<text x="206" y="31" fill="#f0eff3" font-weight="bold" textLength="110" lengthAdjust="spacingAndGlyphs">muse-gpu-16</text>
+<text x="346" y="31" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="386" y="31" fill="#f0eff3" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">metal</text>
+<text x="466" y="31" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="506" y="31" fill="#f0eff3" font-weight="bold" textLength="40" lengthAdjust="spacingAndGlyphs">step</text>
+<text x="556" y="31" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
+<text x="576" y="31" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">/</text>
+<text x="596" y="31" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
+<text x="26" y="51" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">LoRA</text>
+<text x="76" y="51" fill="#9698a3" textLength="30" lengthAdjust="spacingAndGlyphs">r16</text>
+<text x="126" y="51" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="156" y="51" fill="#9698a3" textLength="20" lengthAdjust="spacingAndGlyphs">16</text>
+<text x="186" y="51" fill="#9698a3" textLength="60" lengthAdjust="spacingAndGlyphs">layers</text>
+<text x="266" y="51" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="296" y="51" fill="#9698a3" textLength="50" lengthAdjust="spacingAndGlyphs">scale</text>
+<text x="356" y="51" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">20.0</text>
+<text x="426" y="51" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="466" y="51" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
+<text x="486" y="51" fill="#9698a3" textLength="70" lengthAdjust="spacingAndGlyphs">updates</text>
+<text x="586" y="51" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="626" y="51" fill="#9698a3" textLength="30" lengthAdjust="spacingAndGlyphs">480</text>
+<text x="666" y="51" fill="#9698a3" textLength="60" lengthAdjust="spacingAndGlyphs">tokens</text>
+<text x="26" y="91" fill="#9698a3" textLength="50" lengthAdjust="spacingAndGlyphs">Train</text>
+<text x="86" y="91" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">loss</text>
+<path fill="#7dccff" d="M226 78h9v16h-9zM236 78h9v16h-9zM246 80h9v14h-9zM256 82h9v12h-9zM266 86h9v8h-9zM276 88h9v6h-9zM286 90h9v4h-9zM296 92h9v2h-9z"/>
+<text x="696" y="91" fill="#f0eff3" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">0.26455</text>
+<text x="26" y="111" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">Eval</text>
+<text x="76" y="111" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">loss</text>
+<path fill="#ff7990" d="M226 98h9v16h-9zM236 112h9v2h-9z"/>
+<text x="696" y="111" fill="#f0eff3" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">0.10579</text>
+<text x="26" y="131" fill="#9698a3" textLength="80" lengthAdjust="spacingAndGlyphs">Accuracy</text>
+<path fill="#73d6a5" d="M226 132h9v2h-9zM236 132h9v2h-9zM246 132h9v2h-9zM256 132h9v2h-9zM266 128h9v6h-9zM276 124h9v10h-9zM286 124h9v10h-9zM296 118h9v16h-9z"/>
+<text x="706" y="131" fill="#f0eff3" font-weight="bold" textLength="60" lengthAdjust="spacingAndGlyphs">93.33%</text>
+<text x="26" y="151" fill="#9698a3" textLength="80" lengthAdjust="spacingAndGlyphs">Gradient</text>
+<text x="116" y="151" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">norm</text>
+<path fill="#ff7990" d="M226 138h9v16h-9zM236 138h9v16h-9zM246 140h9v14h-9zM256 142h9v12h-9zM266 146h9v8h-9zM276 148h9v6h-9zM286 150h9v4h-9zM296 152h9v2h-9z"/>
+<text x="686" y="151" fill="#f0eff3" font-weight="bold" textLength="80" lengthAdjust="spacingAndGlyphs">14.37070</text>
+<text x="26" y="171" fill="#9698a3" textLength="80" lengthAdjust="spacingAndGlyphs">Learning</text>
+<text x="116" y="171" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">rate</text>
+<path fill="#9698a3" d="M226 172h9v2h-9zM236 170h9v4h-9zM246 168h9v6h-9zM256 166h9v8h-9zM266 164h9v10h-9zM276 162h9v12h-9zM286 160h9v14h-9zM296 158h9v16h-9z"/>
+<text x="676" y="171" fill="#f0eff3" font-weight="bold" textLength="90" lengthAdjust="spacingAndGlyphs">1.208e-05</text>
+<text x="26" y="191" fill="#9698a3" textLength="100" lengthAdjust="spacingAndGlyphs">Throughput</text>
+<path fill="#73d6a5" d="M226 192h9v2h-9zM236 178h9v16h-9zM246 178h9v16h-9zM256 178h9v16h-9zM266 182h9v12h-9zM276 180h9v14h-9zM286 180h9v14h-9zM296 182h9v12h-9z"/>
+<text x="696" y="191" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">7</text>
+<text x="716" y="191" fill="#f0eff3" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">tok/s</text>
+<text x="26" y="211" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">Step</text>
+<text x="76" y="211" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">time</text>
+<path fill="#7dccff" d="M226 198h9v16h-9zM236 212h9v2h-9zM246 212h9v2h-9zM256 212h9v2h-9zM266 210h9v4h-9zM276 212h9v2h-9zM286 212h9v2h-9zM296 210h9v4h-9z"/>
+<text x="666" y="211" fill="#f0eff3" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">8997.07</text>
+<text x="746" y="211" fill="#f0eff3" font-weight="bold" textLength="20" lengthAdjust="spacingAndGlyphs">ms</text>
+<text x="26" y="251" fill="#f0eff3" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">Metal</text>
+<text x="106" y="251" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="146" y="251" fill="#f0eff3" font-weight="bold" textLength="60" lengthAdjust="spacingAndGlyphs">13,144</text>
+<text x="216" y="251" fill="#f0eff3" font-weight="bold" textLength="100" lengthAdjust="spacingAndGlyphs">dispatches</text>
+<text x="346" y="251" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="386" y="251" fill="#f0eff3" font-weight="bold" textLength="20" lengthAdjust="spacingAndGlyphs">16</text>
+<text x="416" y="251" fill="#f0eff3" font-weight="bold" textLength="110" lengthAdjust="spacingAndGlyphs">submissions</text>
+<text x="26" y="271" fill="#9698a3" textLength="30" lengthAdjust="spacingAndGlyphs">GPU</text>
+<text x="66" y="271" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">time</text>
+<path fill="#7dccff" d="M226 258h9v16h-9zM236 272h9v2h-9zM246 272h9v2h-9zM256 272h9v2h-9zM266 272h9v2h-9zM276 270h9v4h-9zM286 264h9v10h-9zM296 262h9v12h-9z"/>
+<text x="666" y="271" fill="#f0eff3" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">8369.63</text>
+<text x="746" y="271" fill="#f0eff3" font-weight="bold" textLength="20" lengthAdjust="spacingAndGlyphs">ms</text>
+<text x="26" y="291" fill="#9698a3" textLength="70" lengthAdjust="spacingAndGlyphs">Scratch</text>
+<text x="106" y="291" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">peak</text>
+<path fill="#7dccff" d="M226 286h9v8h-9zM236 286h9v8h-9zM246 286h9v8h-9zM256 286h9v8h-9zM266 286h9v8h-9zM276 286h9v8h-9zM286 286h9v8h-9zM296 286h9v8h-9z"/>
+<text x="676" y="291" fill="#f0eff3" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">197.7</text>
+<text x="736" y="291" fill="#f0eff3" font-weight="bold" textLength="30" lengthAdjust="spacingAndGlyphs">MiB</text>
+<text x="26" y="311" fill="#9698a3" textLength="50" lengthAdjust="spacingAndGlyphs">Extra</text>
+<text x="86" y="311" fill="#9698a3" textLength="110" lengthAdjust="spacingAndGlyphs">allocations</text>
 <path fill="#facc77" d="M226 306h9v8h-9zM236 306h9v8h-9zM246 306h9v8h-9zM256 306h9v8h-9zM266 306h9v8h-9zM276 306h9v8h-9zM286 306h9v8h-9zM296 306h9v8h-9z"/>
-<text x="996" y="311" fill="#e5e9f1" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">0</text>
-<text x="26" y="331" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">Host</text>
-<text x="76" y="331" fill="#8e99ab" textLength="20" lengthAdjust="spacingAndGlyphs">to</text>
-<text x="106" y="331" fill="#8e99ab" textLength="30" lengthAdjust="spacingAndGlyphs">GPU</text>
-<path fill="#8e99ab" d="M226 318h9v16h-9zM236 332h9v2h-9zM246 332h9v2h-9zM256 332h9v2h-9zM266 332h9v2h-9zM276 332h9v2h-9zM286 332h9v2h-9zM296 332h9v2h-9z"/>
-<text x="916" y="331" fill="#e5e9f1" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">144.1</text>
-<text x="976" y="331" fill="#e5e9f1" font-weight="bold" textLength="30" lengthAdjust="spacingAndGlyphs">MiB</text>
-<text x="26" y="351" fill="#8e99ab" textLength="30" lengthAdjust="spacingAndGlyphs">GPU</text>
-<text x="66" y="351" fill="#8e99ab" textLength="20" lengthAdjust="spacingAndGlyphs">to</text>
-<text x="96" y="351" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">host</text>
-<path fill="#8e99ab" d="M226 338h9v16h-9zM236 352h9v2h-9zM246 352h9v2h-9zM256 352h9v2h-9zM266 352h9v2h-9zM276 352h9v2h-9zM286 352h9v2h-9zM296 352h9v2h-9z"/>
-<text x="916" y="351" fill="#e5e9f1" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">126.8</text>
-<text x="976" y="351" fill="#e5e9f1" font-weight="bold" textLength="30" lengthAdjust="spacingAndGlyphs">MiB</text>
-<text x="26" y="391" fill="#80e5a5" textLength="10" lengthAdjust="spacingAndGlyphs">●</text>
-<text x="46" y="391" fill="#80e5a5" textLength="40" lengthAdjust="spacingAndGlyphs">Best</text>
-<text x="96" y="391" fill="#80e5a5" textLength="100" lengthAdjust="spacingAndGlyphs">validation</text>
-<text x="206" y="391" fill="#80e5a5" textLength="40" lengthAdjust="spacingAndGlyphs">loss</text>
-<text x="256" y="391" fill="#80e5a5" textLength="70" lengthAdjust="spacingAndGlyphs">0.10579</text>
-<text x="336" y="391" fill="#80e5a5" textLength="20" lengthAdjust="spacingAndGlyphs">at</text>
-<text x="366" y="391" fill="#80e5a5" textLength="40" lengthAdjust="spacingAndGlyphs">step</text>
-<text x="416" y="391" fill="#80e5a5" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
-<text x="26" y="431" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">m</text>
-<text x="46" y="431" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">back</text>
-<text x="106" y="431" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">l</text>
-<text x="126" y="431" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">logs</text>
-<text x="186" y="431" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">?</text>
-<text x="206" y="431" fill="#8e99ab" textLength="40" lengthAdjust="spacingAndGlyphs">help</text>
-<text x="266" y="431" fill="#8e99ab" textLength="10" lengthAdjust="spacingAndGlyphs">q</text>
-<text x="286" y="431" fill="#8e99ab" textLength="50" lengthAdjust="spacingAndGlyphs">close</text>
+<text x="756" y="311" fill="#f0eff3" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">0</text>
+<text x="26" y="331" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">Host</text>
+<text x="76" y="331" fill="#9698a3" textLength="20" lengthAdjust="spacingAndGlyphs">to</text>
+<text x="106" y="331" fill="#9698a3" textLength="30" lengthAdjust="spacingAndGlyphs">GPU</text>
+<path fill="#9698a3" d="M226 318h9v16h-9zM236 332h9v2h-9zM246 332h9v2h-9zM256 332h9v2h-9zM266 332h9v2h-9zM276 332h9v2h-9zM286 332h9v2h-9zM296 332h9v2h-9z"/>
+<text x="676" y="331" fill="#f0eff3" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">144.1</text>
+<text x="736" y="331" fill="#f0eff3" font-weight="bold" textLength="30" lengthAdjust="spacingAndGlyphs">MiB</text>
+<text x="26" y="351" fill="#9698a3" textLength="30" lengthAdjust="spacingAndGlyphs">GPU</text>
+<text x="66" y="351" fill="#9698a3" textLength="20" lengthAdjust="spacingAndGlyphs">to</text>
+<text x="96" y="351" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">host</text>
+<path fill="#9698a3" d="M226 338h9v16h-9zM236 352h9v2h-9zM246 352h9v2h-9zM256 352h9v2h-9zM266 352h9v2h-9zM276 352h9v2h-9zM286 352h9v2h-9zM296 352h9v2h-9z"/>
+<text x="676" y="351" fill="#f0eff3" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">126.8</text>
+<text x="736" y="351" fill="#f0eff3" font-weight="bold" textLength="30" lengthAdjust="spacingAndGlyphs">MiB</text>
+<text x="26" y="391" fill="#73d6a5" textLength="10" lengthAdjust="spacingAndGlyphs">●</text>
+<text x="46" y="391" fill="#73d6a5" textLength="40" lengthAdjust="spacingAndGlyphs">Best</text>
+<text x="96" y="391" fill="#73d6a5" textLength="100" lengthAdjust="spacingAndGlyphs">validation</text>
+<text x="206" y="391" fill="#73d6a5" textLength="40" lengthAdjust="spacingAndGlyphs">loss</text>
+<text x="256" y="391" fill="#73d6a5" textLength="70" lengthAdjust="spacingAndGlyphs">0.10579</text>
+<text x="336" y="391" fill="#73d6a5" textLength="20" lengthAdjust="spacingAndGlyphs">at</text>
+<text x="366" y="391" fill="#73d6a5" textLength="40" lengthAdjust="spacingAndGlyphs">step</text>
+<text x="416" y="391" fill="#73d6a5" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
+<text x="26" y="431" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">m</text>
+<text x="46" y="431" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">back</text>
+<text x="106" y="431" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">l</text>
+<text x="126" y="431" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">logs</text>
+<text x="186" y="431" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">?</text>
+<text x="206" y="431" fill="#9698a3" textLength="40" lengthAdjust="spacingAndGlyphs">help</text>
+<text x="266" y="431" fill="#9698a3" textLength="10" lengthAdjust="spacingAndGlyphs">q</text>
+<text x="286" y="431" fill="#9698a3" textLength="50" lengthAdjust="spacingAndGlyphs">close</text>
 </g>
 </svg>

@@ -146,15 +146,22 @@ priv fn checkpoint_panel(mut g: terminal.Grid, s: Snapshot, y: u64, n: u64, cols
     }
 }
 
+// On narrow screens the run name and status take precedence.
+priv fn heading_start(mut g: terminal.Grid, pad: u64) -> u64 {
+    if g.cols < 50 { return pad }
+    put(mut g,pad,0,"TEMPER",.Brand)+2
+}
+
 priv fn header(mut g: terminal.Grid, s: Snapshot, view: View) {
     let r = s.run
     let c = r.config
     let w = g.cols-2
     let started = "started ${timestamp(r.created)}"
-    let left_area = sub(w,width(started)+2)
-    let name = fit(clean(c.name),std.num.max(10u64,sub(left_area,width(r.id)+2)))
-    let x = put(mut g,1,0,name,.Strong)
-    display(mut g,x+2,0,fit(clean(r.id),sub(left_area,x+1)),.Quiet)
+    let start = heading_start(mut g,1)
+    let name_end = g.cols-1-width(started)-2
+    let name = fit(clean(c.name),std.num.max(14u64,sub(name_end,start+width(r.id)+2)))
+    let x = put(mut g,start,0,name,.Strong)
+    display(mut g,x+2,0,fit(clean(r.id),sub(name_end,x+2)),.Quiet)
     flush_right(mut g,g.cols-1,0,started,.Quiet)
 
     let elapsed = "elapsed ${duration(r.elapsed_ms)}"
@@ -210,7 +217,8 @@ priv fn compact_dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
         if h >= 3 { shortcuts(mut g,r,view,0) }
         return
     }
-    display(mut g,0,0,fit("${clean(c.name)}  ${clean(r.id)}",w),.Strong)
+    let start = heading_start(mut g,0)
+    display(mut g,start,0,fit("${clean(c.name)}  ${clean(r.id)}",w-start),.Strong)
     display(mut g,0,1,fit("${clean(c.recipe)}  ·  ${clean(c.model)}  ·  ${clean(c.dataset)}",w),.Quiet)
     display(mut g,0,2,fit("$st  ${duration(r.elapsed_ms)}  ·  ${mode(c)}  ·  ${clean(r.device)}",w),progress_ink(r))
     meters(mut g,s,3,0,false)
@@ -241,7 +249,8 @@ pub fn dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
     terminal.hide_cursor(mut g)
     if g.cols == 0 || g.rows == 0 { return }
     if view.help || view.logs {
-        display(mut g,1,0,fit(if view.help { "Keyboard shortcuts" } else { "Events  ·  ${clean(s.run.config.name)}" },sub(g.cols,2)),.Strong)
+        let start = heading_start(mut g,1)
+        display(mut g,start,0,fit(if view.help { "Keyboard shortcuts" } else { "Events  ·  ${clean(s.run.config.name)}" },sub(g.cols,start+1)),.Strong)
         if view.help {
             let lines = [
                 "q    Detach and leave training running", "c    Cancel after confirmation",

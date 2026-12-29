@@ -5,6 +5,7 @@ test "local dashboard escapes data, plots both series and refreshes running jobs
     s.run.config.name = "<script>unsafe()</script>"
     s.events.push(Event { step: 0, elapsed_ms: 0, message: "</pre><script>1</script>" })
     let view = web_run(s).into_str()
+    assert view.contains(" · Temper</title>") && view.contains("</svg>Temper</strong>")
     assert view.contains("&lt;script&gt;") && !view.contains("<script>")
     assert view.contains("content='4'") && view.contains("640 · Best")
     assert view.contains("<svg viewBox=") && view.contains("</svg>") && view.contains("class='axis'")

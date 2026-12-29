@@ -1,9 +1,12 @@
 namespace temper
 
 @derive(Copy)
-pub enum Ink { Text, Quiet, Strong, Cyan, Pink, Good, Warn, Bad }
+pub enum Ink { Text, Quiet, Strong, Brand, Cyan, Pink, Good, Warn, Bad }
 
 pub fn style(ink: Ink) -> terminal.Style {
+    if ink is .Brand {
+        return terminal.Style { fg: terminal.rgb(255,255,255), bg: terminal.rgb(220,31,58), attr: terminal.ATTR_BOLD }
+    }
     let fg: terminal.Color = match ink {
         .Cyan => .Ansi { idx: 6 }
         .Pink => .Ansi { idx: 5 }

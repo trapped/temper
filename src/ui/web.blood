@@ -1,9 +1,9 @@
 namespace temper
 
 // The local workspace is rendered by the same binary as the terminal view.
-// Only static CSS is trusted. Dynamic fields use Blood's HTML interpolator.
+// Only static markup and CSS are trusted. Dynamic fields use Blood's HTML interpolator.
 priv const WORKSPACE_CSS: str = r#"
-:root{color-scheme:dark;--bg:#111417;--surface:#191d21;--line:#323941;--ink:#ebeff3;--dim:#a1adb8;--mint:#83e5bb;--accent:#87c9f8;--bad:#ffa788}
+:root{color-scheme:dark;--brand:#dc1f3a;--bg:#121216;--surface:#1b1b20;--line:#35353c;--ink:#f0eff3;--dim:#ababb6;--mint:#73d6a5;--accent:#7dccff;--rose:#ff7990;--bad:#ffa788}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
 a{color:inherit;text-decoration:none}
@@ -13,10 +13,10 @@ header{border-bottom:1px solid var(--line);background:var(--surface)}
 nav,main{width:100%;min-width:0;max-width:1160px;margin:auto;padding:0 28px}
 nav,.tabs,.row{display:flex;align-items:center;gap:22px}
 nav{min-height:64px;overflow:auto}
-nav strong{font:700 22px ui-monospace,monospace;letter-spacing:-.06em}
-nav strong b{color:var(--mint)}
+nav strong{display:flex;align-items:center;gap:8px;font-size:21px;letter-spacing:-.045em}
+nav svg{flex:none;fill:var(--brand)}
 nav a{white-space:nowrap;color:var(--dim);padding:19px 0;border-bottom:2px solid transparent}
-nav [aria-current=page]{color:var(--ink);border-color:var(--mint)}
+nav [aria-current=page]{color:var(--ink);border-color:var(--brand)}
 nav small,.end{margin-left:auto}
 main{padding-block:30px 60px}
 h1,h2,p{margin:0}
@@ -28,7 +28,7 @@ small{font-size:13px}
 .row{flex-wrap:wrap;gap:12px}
 .tabs{gap:7px;flex-wrap:wrap;margin-top:20px}
 .tabs a,.tag{font-size:13px;padding:4px 11px;background:var(--surface);border:1px solid var(--line);border-radius:16px}
-.tabs [aria-current=page]{border-color:var(--mint);color:var(--mint)}
+.tabs [aria-current=page]{border-color:var(--brand);color:var(--ink)}
 .tag{color:var(--accent);white-space:nowrap;display:inline-block}
 .succeeded,.mint{color:var(--mint)}
 .failed,.cancelled{color:var(--bad)}
@@ -51,9 +51,10 @@ progress{accent-color:var(--mint);width:100%;display:block;height:6px;margin-top
 .chart svg{display:block;width:100%;height:220px;margin:12px 0 6px}
 .chart .axis{stroke:var(--line);stroke-width:1}
 .chart polyline{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
-.chart .train{stroke:var(--mint)}
-.chart .val{stroke:var(--accent)}
-.val{color:var(--accent)}
+.chart .train{stroke:var(--accent)}
+.train{color:var(--accent)}
+.chart .val{stroke:var(--rose)}
+.val{color:var(--rose)}
 details{margin-top:20px}
 summary{cursor:pointer}
 details[open] summary{margin-bottom:12px}
@@ -61,7 +62,7 @@ details[open] summary{margin-bottom:12px}
 .empty code{display:block;margin:10px auto 0;overflow-wrap:anywhere}
 footer{border-top:1px solid var(--line);padding-top:16px;margin-top:36px;font-size:13px}
 @media(max-width:620px){main,nav{padding-inline:16px}nav{gap:16px;font-size:14px}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}dd{font-size:20px;overflow-wrap:anywhere}.chart svg{height:150px}td,th{padding:10px}nav small{display:none}}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f4f6f7;--surface:#fff;--line:#d5dde2;--ink:#17232a;--dim:#52626e;--accent:#215fa0;--mint:#05734f;--bad:#b13911}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f4f6f7;--surface:#fff;--line:#d5dde2;--ink:#17232a;--dim:#52626e;--accent:#215fa0;--rose:#bc1732;--mint:#05734f;--bad:#b13911}}
 "#
 
 priv fn web_tab(url: str, label: str, active: bool) -> html.Html {
@@ -75,7 +76,9 @@ priv fn web_page(tab: str, title: str, contents: html.Html, live: bool = false) 
     if live { b.raw_trusted("<meta http-equiv='refresh' content='4'>") }
     b.raw_trusted("<style>")
     b.raw_trusted(WORKSPACE_CSS)
-    b.raw_trusted("</style></head><body><header><nav><strong>Temper</strong>")
+    b.raw_trusted("</style></head><body><header><nav><strong>")
+    b.raw_trusted("<svg width='20' height='28' viewBox='0 0 248 347' aria-hidden='true'><path fill-rule='evenodd' d='M124 0C148 53 198 107 228 162Q248 198 248 224C248 294 194 347 124 347S0 294 0 224Q0 198 20 162C50 107 100 53 124 0ZM124 103C113 184 102 201 37 215C102 229 113 244 124 311C135 244 146 229 211 215C146 201 135 184 124 103Z'/></svg>")
+    b.raw_trusted("Temper</strong>")
     for pair in [["/","Runs"],["/datasets","Datasets"],["/evals","Evaluations"],["/artifacts","Adapters"],["/models","Models"]] {
         b.html(web_tab(pair[0],pair[1],tab == pair[1]))
     }
