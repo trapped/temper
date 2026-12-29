@@ -1094,9 +1094,60 @@ pub fn map_label_dx(x: [f32], rows: [u32], dims: [u32], index: u32) -> f32 {
     x[(row-1)*width+index%width]
 }
 
+// One lane computes the clipped surrogate and sampled reference penalty
+// for one supervised token, including dL/d(-log p). Keep the small tail
+// separate from 1, and resolve expm1(d)-d near equality before adding d.
+// The first two flags mean "use current" for the behavior and reference.
+pub fn pack_policy(rows: [f32], prior: [f32], dims: [u32], index: u32) -> [f32;8] {
+    let pos = index*4
+    let temp = float_bits(dims[4])
+    let peak = gpu_cap(rows[pos],dims)/temp
+    let target = gpu_cap(rows[pos+2],dims)/temp
+    let tail = rows[pos+3]
+    let norm = (1.0+tail).ln()
+    if tail < 0.015625 { norm = tail*(1.0-tail*(0.5-tail*(1.0/3.0-tail*0.25))) }
+    let current = target-peak-norm
+    let adv = prior[0]
+    let epsilon = prior[1]
+    let beta = prior[2]
+    let ratio = 1.0
+    if prior[4] == 0.0 { ratio = (current-prior[6+2*index]).exp() }
+    let selected = ratio
+    let gain = adv*ratio
+    let clipped: f32 = 0.0
+    if (adv > 0.0 && ratio > 1.0+epsilon) || (adv < 0.0 && ratio < 1.0-epsilon) {
+        selected = std.num.max(1.0-epsilon,std.num.min(1.0+epsilon,ratio))
+        gain = 0.0
+        clipped = 1.0
+    }
+    let kl: f32 = 0.0
+    if prior[5] == 0.0 {
+        let d = prior[7+2*index]-current
+        let delta = d.exp()-1.0
+        kl = delta-d
+        if d.abs() <= 0.5 {
+            let p: f32 = 1.0/720.0+d*(1.0/5040.0+d*(1.0/40320.0+d/362880.0))
+            kl = d*d*(0.5+d*(1.0/6.0+d*(1.0/24.0+d*(1.0/120.0+d*p))))
+            delta = d+kl
+        }
+        gain += beta*delta
+    }
+    let loss = -selected*adv+beta*kl
+    let scale = prior[3]*gain*float_bits(dims[2])/temp
+    return [scale,loss,kl,clipped,gain,current,rows[pos+1],ratio]
+}
+
+pub fn map_policy_dx(x: [f32], rows: [f32], terms: [f32], dims: [u32], index: u32) -> f32 {
+    gpu_vocab_dx(x,rows,terms[8*(index/dims[0])],dims,index)
+}
+
+pub fn map_vocab_dx(x: [f32], rows: [f32], gains: [f32], dims: [u32], index: u32) -> f32 {
+    gpu_vocab_dx(x,rows,gains[index/dims[0]],dims,index)
+}
+
 // Each coefficient already includes the upstream loss scale, logit
 // scaling and inverse temperature. The soft cap derivative remains local.
-pub fn map_vocab_dx(x: [f32], rows: [f32], gains: [f32], dims: [u32], index: u32) -> f32 {
+priv fn gpu_vocab_dx(x: [f32], rows: [f32], gain: f32, dims: [u32], index: u32) -> f32 {
     let sample = index/dims[0]
     let top = gpu_cap(rows[4*sample],dims)
     let v = gpu_cap(x[index],dims)
@@ -1108,7 +1159,7 @@ pub fn map_vocab_dx(x: [f32], rows: [f32], gains: [f32], dims: [u32], index: u32
         if as_float(index%dims[0]) == rows[4*sample+1] { p = -tail/(1.0+tail) }
         else { p = p-1.0 }
     }
-    let grad = p*gains[sample]
+    let grad = p*gain
     let cap = float_bits(dims[3])
     if cap > 0.0 {
         let u = v/cap

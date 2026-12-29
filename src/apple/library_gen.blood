@@ -4645,7 +4645,66 @@ kernel void blood_map_label_dx(
     float value = b_map_label_dx(v_x, v_rows, v_dims, pos);
     result[pos] = value;
 }
-inline float b_map_vocab_dx(device const float *v_x, device const float *v_rows, device const float *v_gains, device const uint *v_dims, uint v_index) {
+inline b_float8 b_pack_policy(device const float *v_rows, device const float *v_prior, device const uint *v_dims, uint v_index) {
+    uint v_pos = (v_index * 4u);
+    float v_temp = as_type<float>(v_dims[4u]);
+    float v_peak = (b_gpu_cap(v_rows[v_pos], v_dims) / v_temp);
+    float v_target = (b_gpu_cap(v_rows[(v_pos + 2u)], v_dims) / v_temp);
+    float v_tail = v_rows[(v_pos + 3u)];
+    float v_norm = log((1.0f + v_tail));
+    if ((v_tail < 0.015625f)) {
+        v_norm = (v_tail * (1.0f - (v_tail * (0.5f - (v_tail * ((1.0f / 3.0f) - (v_tail * 0.25f)))))));
+    }
+    float v_current = ((v_target - v_peak) - v_norm);
+    float v_adv = v_prior[0u];
+    float v_epsilon = v_prior[1u];
+    float v_beta = v_prior[2u];
+    float v_ratio = 1.0f;
+    if ((v_prior[4u] == 0.0f)) {
+        v_ratio = exp((v_current - v_prior[(6u + (2u * v_index))]));
+    }
+    float v_selected = v_ratio;
+    float v_gain = (v_adv * v_ratio);
+    float v_clipped = 0.0f;
+    if ((((v_adv > 0.0f) && (v_ratio > (1.0f + v_epsilon))) || ((v_adv < 0.0f) && (v_ratio < (1.0f - v_epsilon))))) {
+        v_selected = max((1.0f - v_epsilon), min((1.0f + v_epsilon), v_ratio));
+        v_gain = 0.0f;
+        v_clipped = 1.0f;
+    }
+    float v_kl = 0.0f;
+    if ((v_prior[5u] == 0.0f)) {
+        float v_d = (v_prior[(7u + (2u * v_index))] - v_current);
+        float v_delta = (exp(v_d) - 1.0f);
+        v_kl = (v_delta - v_d);
+        if ((fabs(v_d) <= 0.5f)) {
+            float v_p = ((1.0f / 720.0f) + (v_d * ((1.0f / 5040.0f) + (v_d * ((1.0f / 40320.0f) + (v_d / 362880.0f))))));
+            v_kl = ((v_d * v_d) * (0.5f + (v_d * ((1.0f / 6.0f) + (v_d * ((1.0f / 24.0f) + (v_d * ((1.0f / 120.0f) + (v_d * v_p)))))))));
+            v_delta = (v_d + v_kl);
+        }
+        v_gain = (v_gain + (v_beta * v_delta));
+    }
+    float v_loss = (((-v_selected) * v_adv) + (v_beta * v_kl));
+    float v_scale = (((v_prior[3u] * v_gain) * as_type<float>(v_dims[2u])) / v_temp);
+    return b_float8{float4(v_scale, v_loss, v_kl, v_clipped),float4(v_gain, v_current, v_rows[(v_pos + 1u)], v_ratio)};
+}
+kernel void blood_pack_policy(
+    device const float *v_rows [[buffer(0)]],
+    device const float *v_prior [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    b_float8 value = b_pack_policy(v_rows, v_prior, v_dims, pos);
+    uint at = (pos) * 8u;
+    result[at + 0u] = value.lo[0];
+    result[at + 1u] = value.lo[1];
+    result[at + 2u] = value.lo[2];
+    result[at + 3u] = value.lo[3];
+    result[at + 4u] = value.hi[0];
+    result[at + 5u] = value.hi[1];
+    result[at + 6u] = value.hi[2];
+    result[at + 7u] = value.hi[3];
+}
+inline float b_gpu_vocab_dx(device const float *v_x, device const float *v_rows, float v_gain, device const uint *v_dims, uint v_index) {
     uint v_sample = (v_index / v_dims[0u]);
     float v_top = b_gpu_cap(v_rows[(4u * v_sample)], v_dims);
     float v_v = b_gpu_cap(v_x[v_index], v_dims);
@@ -4659,13 +4718,29 @@ inline float b_map_vocab_dx(device const float *v_x, device const float *v_rows,
             v_p = (v_p - 1.0f);
         }
     }
-    float v_grad = (v_p * v_gains[v_sample]);
+    float v_grad = (v_p * v_gain);
     float v_cap = as_type<float>(v_dims[3u]);
     if ((v_cap > 0.0f)) {
         float v_u = (v_v / v_cap);
         v_grad = (v_grad * (1.0f - (v_u * v_u)));
     }
     return v_grad;
+}
+inline float b_map_policy_dx(device const float *v_x, device const float *v_rows, device const float *v_terms, device const uint *v_dims, uint v_index) {
+    return b_gpu_vocab_dx(v_x, v_rows, v_terms[(8u * (v_index / v_dims[0u]))], v_dims, v_index);
+}
+kernel void blood_map_policy_dx(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_rows [[buffer(1)]],
+    device const float *v_terms [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_policy_dx(v_x, v_rows, v_terms, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_vocab_dx(device const float *v_x, device const float *v_rows, device const float *v_gains, device const uint *v_dims, uint v_index) {
+    return b_gpu_vocab_dx(v_x, v_rows, v_gains[(v_index / v_dims[0u])], v_dims, v_index);
 }
 kernel void blood_map_vocab_dx(
     device const float *v_x [[buffer(0)]],
@@ -6501,4 +6576,4 @@ kernel void blood_map_route_dx(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 118
+pub const METAL_KERNEL_COUNT: u64 = 120

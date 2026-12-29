@@ -31,7 +31,7 @@ test "Metal vocabulary reduction preserves ties, tail mass and gradients across 
                 let deriv = encode_vocab_gradient(mut batch,fields,gains)?
                 batch.finish()?
                 let score = Score { tokens: 4 }
-                read_vocabulary(batch,fields,s,temp,.None,1.0,mut gains,mut score)?
+                read_vocabulary(batch,fields,s,temp,mut score)?
                 let actual = zeros(raw.len())
                 batch.download(deriv,mut actual.slice_mut(0,raw.len()))?
                 let expected = raw.clone()
@@ -56,8 +56,7 @@ test "Metal vocabulary reduction preserves ties, tail mass and gradients across 
         assert values[0] < 0.0 && values[1] > 0.0
         assert (values[0]/values[1]+1.0).abs() < 0.000001
         let score = Score { tokens: 1 }
-        let gains = zeros(1)
-        read_vocabulary(batch,tiny,s,1.0,.None,0.0,mut gains,mut score)?
+        read_vocabulary(batch,tiny,s,1.0,mut score)?
         assert (score.total_nll-0.000000002061153620314381).abs() < 0.00000000000001
     }
 }
@@ -84,7 +83,7 @@ test "SFT and policy objectives keep logits on Metal and return only compact sta
             let before = load_stats(m)
             let dx = vocab_objective(m,w,s,matrix,x,labels,[],0,1.0,policy.temperature,criterion,mut score)?
             let after = load_stats(m)
-            assert after[0]-before[0] == (if rl { 2u64 } else { 1u64 })
+            assert after[0]-before[0] == 1
             assert after[5]-before[5] == x.len()*4+5*((s.vocab+255)/256)*16
             let y = base_scores(w,s,x)?
             for i in 0..5u64 {
@@ -183,5 +182,68 @@ test "wide Q4 vocabulary groups reproduce every 32-row loss and adjoint includin
         assert vocab_count(.None,s,202) == 32 && vocab_count(.Some(.Packed),s,202) == 32
         s.vocab = ARENA_BYTES/(4*VOCAB_BATCH)+1
         assert vocab_count(.Some(head),s,202) == 32
+    }
+}
+
+test "one Metal policy submission matches both clipping branches, tiny KL, fresh policies and offset labels" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = tiny_shape()
+        s.softcap = 4.0
+        s.logit_scale = 0.63
+        s.vocab = 1027
+        let p = Policy { kl: 0.09, epsilon: 0.2, temperature: 0.76 }
+        let labels: Vec<u64> = [0,256,512,1026,1,11]
+        let rng = Generator { state: 178 }
+        let x = rng.init(s.vocab*labels.len(),3.0)
+        let n = labels.len()+5
+        let old = zeros(n)
+        let base = zeros(n)
+        let probs = zeros(n)
+        let ratios: Vec<f32> = [0.4,-0.5,0.0,0.15,0.51,-0.034]
+        let refs: Vec<f32> = [0.75,-1.02,0.00005,-0.00005,0.49,-0.35]
+        let y = x.clone()
+        for i in 0..labels.len() {
+            let at = i*s.vocab
+            probs[5+i] = -distribution(s,mut y.slice_mut(at,at+s.vocab),labels[i],p.temperature,true).nll.to_f32()
+            old[5+i] = probs[5+i]-ratios[i]
+            base[5+i] = probs[5+i]+refs[i]
+        }
+        for adv in [-0.75f32,0.0f32,1.5f32] {
+            for mode in 0..3u64 {
+                let rule = PolicyLoss { policy: p.clone(),old: if mode == 0 { old.clone() } else { [] },
+                    reference: if mode == 2 { [] } else { base.clone() },advantage: adv,same_reference: mode == 2 }
+                let before = load_stats(m)
+                let b = begin_metal(m)?
+                defer b.close()
+                let input = b.upload(x)?
+                let v = encode_vocabulary(mut b,input,s,labels,p.temperature)?
+                let (rows,terms) = encode_policy(mut b,v,rule,5,1.3,n)?
+                let dx = dispatch_fields(mut b,m.policy_dx,[input,rows,terms],v.dims,x.len(),1,1,4,false)?
+                b.finish()?
+                let score = Score { tokens: n }
+                let active = read_policy(b,v,terms,mut score)?
+                let grad = read_result(b,dx)?
+                let after = load_stats(m)
+                assert after[0]-before[0] == 1 && after[5]-before[5] == x.len()*4+labels.len()*32
+                assert active == (adv != 0.0 || mode != 2)
+                let expected = x.clone()
+                for i in 0..labels.len() {
+                    let ref = policy_term(rule,5+i,score.logprobs[i])?
+                    let term = score.terms[i]
+                    assert (score.logprobs[i]-probs[5+i]).abs() < 0.000002
+                    assert ref.clipped == term.clipped && (ref.loss-term.loss).abs() < 0.000002
+                    assert (ref.coefficient-term.coefficient).abs() < 0.000002
+                    if ref.kl == 0.0 { assert term.kl == 0.0 }
+                    else { assert (term.kl/ref.kl-1.0).abs() < 0.000004 }
+                    let at = i*s.vocab
+                    let _ = cross_entropy(s,mut expected.slice_mut(at,at+s.vocab),labels[i],
+                                          1.3/n.to_f32()*ref.coefficient,p.temperature)
+                }
+                assert max_difference(expected,grad) < 0.000003
+            }
+        }
     }
 }

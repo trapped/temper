@@ -43,7 +43,7 @@ pub struct Metal {
     dense_tile: Obj, transpose_tile: Obj, packed_tile: Obj, dx_tile: Obj,
     wide: Obj, wide_dx: Obj,
     affine_mv: Obj, affine_four: Obj, affine: Obj, affine_dx: Obj, attend: Obj, partition: Obj, attn_dx: Obj, collect: Obj,
-    swiglu: Obj, dropout: Obj, vocab_tiles: Obj, vocab_rows: Obj, vocab_dx: Obj,
+    swiglu: Obj, dropout: Obj, vocab_tiles: Obj, vocab_rows: Obj, vocab_dx: Obj, policy: Obj, policy_dx: Obj,
     norm_stats: Obj, centered_dx: Obj, head_dx: Obj, swiglu_dx: Obj, gate_dx: Obj,
     squares: Obj, centered: Obj, head_norm: Obj, gate: Obj, append_kv: Obj,
     arena: Obj, mapped: Obj, outer: Obj, combine: Obj, stats: Obj,
@@ -230,6 +230,8 @@ pub fn open_metal() -> Metal needs { Apple } fails { Problem } {
         vocab_tiles: session_kernel(device,lib,mapped,"blood_reduce_vocab_tiles")?,
         vocab_rows: session_kernel(device,lib,mapped,"blood_reduce_vocab_rows")?,
         vocab_dx: session_kernel(device,lib,mapped,"blood_map_vocab_dx")?,
+        policy: session_kernel(device,lib,mapped,"blood_pack_policy")?,
+        policy_dx: session_kernel(device,lib,mapped,"blood_map_policy_dx")?,
     }
 }
 

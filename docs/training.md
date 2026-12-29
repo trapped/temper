@@ -78,6 +78,8 @@ Suppress a recipe's output path with `--adapter-path none`. Directory publicatio
 
 ## GRPO with deterministic verification
 
+For a frozen vocabulary on Metal, one command buffer computes logits, the clipped PPO objective, the sampled KL penalty and the gradient back to the decoder. Each prediction returns eight FP32 statistics alongside its input gradient. The penalty uses a series near equal log probabilities to retain small policy changes. A fresh rollout sets the behavior ratio to exactly one.
+
 Inspect generation prompts with `grad datasets tokenize examples/rlvr.jsonl --model qwen3.5 --recipe rlvr --json`. This only renders the input. The mask is false for every token, including previous assistant turns, and `first_label` equals the prompt length. Training and evaluation require a verifier.
 
 ```sh

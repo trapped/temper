@@ -71,7 +71,7 @@ priv fn tile_likelihood(s: Shape, v: [f32], temperature: f32) -> (f64,u64) fails
 }
 
 priv fn read_vocabulary(batch: MetalBatch, v: Vocabulary, s: Shape, temperature: f32,
-                        criterion: Option<PolicyLoss>, factor: f32, mut gains: Vec<f32>, mut score: Score)
+                        mut score: Score)
     needs { Apple } fails { Problem } {
     let stats = zeros(v.tiles.bytes/4)
     batch.download(v.tiles,mut stats.slice_mut(0,stats.len()))?
@@ -79,11 +79,6 @@ priv fn read_vocabulary(batch: MetalBatch, v: Vocabulary, s: Shape, temperature:
     for i in 0..v.count {
         let (loss,id) = tile_likelihood(s,stats.view_of()[i*len..(i+1)*len],temperature)?
         if id == v.dims[5+i].to_u64() { score.correct += 1 }
-        if criterion is .Some(c) {
-            let term = policy_term(c,score.logprobs.len(),-loss.to_f32())?
-            gains[i] = factor/score.tokens.to_f32()*term.coefficient*s.logit_scale/temperature
-            score.terms.push(move term)
-        }
         score.total_nll += loss
         score.logprobs.push(-loss.to_f32())
     }
@@ -113,10 +108,51 @@ priv fn vocab_matrix(w: Weights, s: Shape) -> Option<VocabHead> fails { Problem 
     .Some(.Dense(head))
 }
 
-// For SFT, DPO and evaluation all coefficients are known before dispatch.
-// GRPO uses a second submission because the current per-token likelihood
-// sets each importance ratio. Preserve the first batch's bindings and start
-// the second cursor above them until the adjoint has consumed the logits.
+// Bind the behavior/reference for just this vocabulary batch. The current
+// log probability stays on device until the adjoint has consumed it.
+priv fn encode_policy(mut b: MetalBatch, v: Vocabulary, c: PolicyLoss, at: u64,
+                      factor: f32, tokens: u64) -> (Binding,Binding) needs { Apple } fails { Problem } {
+    let fresh = c.old.is_empty()
+    let same = c.same_reference || c.policy.kl == 0.0
+    if tokens == 0 || at+v.count > tokens || (!fresh && c.old.len() != tokens) ||
+        (!same && c.reference.len() != tokens) { fail bad("Invalid policy label range") }
+    let prior: Vec<f32> = [c.advantage,c.policy.epsilon,c.policy.kl,factor/tokens.to_f32(),
+        if fresh { 1.0 } else { 0.0 },if same { 1.0 } else { 0.0 }]
+    if !fresh || !same {
+        for i in at..at+v.count {
+            prior.push(if fresh { 0.0 } else { c.old[i] })
+            prior.push(if same { 0.0 } else { c.reference[i] })
+        }
+    }
+    let history = b.upload(prior)?
+    let rows = dispatch_fields(mut b,b.m.vocab_rows,[v.tiles],v.dims,1,v.count,4,2)?
+    let terms = dispatch_fields(mut b,b.m.policy,[rows,history],v.dims,v.count,1,8,3,false)?
+    (rows,terms)
+}
+
+// Eight floats per token, independent of vocabulary size. Read only once,
+// after the same command buffer also produced the input gradient.
+priv fn read_policy(b: MetalBatch, v: Vocabulary, terms: Binding, mut score: Score)
+    -> bool needs { Apple } fails { Problem } {
+    let data = read_result(b,terms)?
+    let active = false
+    for i in 0..v.count {
+        let j = 8*i
+        for k in j..j+8 {
+            if !data[k].is_finite() { fail bad("Unstable policy ratio. Reduce the learning rate or --policy-steps.") }
+        }
+        let current = data[j+5]
+        let winner = data[j+6]
+        if current > 0.0 || data[j+2] < 0.0 || winner < 0.0 || winner >= v.dims[0].to_f32() { fail bad("Invalid Metal policy score") }
+        if winner.to_u32() == v.dims[5+i] { score.correct += 1 }
+        if data[j] != 0.0 { active = true }
+        score.total_nll -= current.to_f64()
+        score.logprobs.push(current)
+        score.terms.push(Surrogate { loss: data[j+1],kl: data[j+2],clipped: data[j+3] != 0.0,coefficient: data[j+4] })
+    }
+    active
+}
+
 priv fn vocab_objective(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32], labels: [u64],
                         weights: [f32], at: u64, factor: f32, temperature: f32,
                         criterion: Option<PolicyLoss>, mut score: Score) -> Vec<f32> needs { Apple } fails { Problem } {
@@ -128,7 +164,15 @@ priv fn vocab_objective(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32
     let v = encode_vocabulary(mut batch,raw,s,labels,temperature)?
     let gains = zeros(labels.len)
     let out: Option<Binding> = .None
-    if factor != 0.0 && criterion is .None {
+    let policy: Option<Binding> = .None
+    if criterion is .Some(c) {
+        let (rows,terms) = encode_policy(mut batch,v,c,at,factor,score.tokens)?
+        policy = .Some(terms)
+        if factor != 0.0 {
+            let dy = dispatch_fields(mut batch,m.policy_dx,[raw,rows,terms],v.dims,raw.bytes/4,1,1,4,false)?
+            out = .Some(project_vocab(mut batch,w,s,head,dy,true)?)
+        }
+    } else if factor != 0.0 {
         let active = false
         for i in 0..labels.len {
             let scale = if weights.len == 0 { factor } else { factor*weights[at+i] }
@@ -141,22 +185,9 @@ priv fn vocab_objective(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32
         }
     }
     batch.finish()?
-    read_vocabulary(batch,v,s,temperature,criterion,factor,mut gains,mut score)?
-    if out is .Some(dx) {
-        let values = zeros(x.len)
-        batch.download(dx,mut values.slice_mut(0,x.len))?
-        return move values
-    }
-    if factor == 0.0 || criterion is .None { return [] }
-    let active = for gain in gains { if gain != 0.0 { break true } } else { false }
-    if !active { return [] }
-    let next = begin_metal(m)?
-    defer next.close()
-    next.cursor = batch.cursor
-    let dy = encode_vocab_gradient(mut next,v,gains)?
-    let dx = project_vocab(mut next,w,s,head,dy,true)?
-    next.finish()?
-    let values = zeros(x.len)
-    next.download(dx,mut values.slice_mut(0,x.len))?
-    move values
+    if policy is .Some(terms) {
+        if !read_policy(batch,v,terms,mut score)? { return [] }
+    } else { read_vocabulary(batch,v,s,temperature,mut score)? }
+    if out is .Some(dx) { return read_result(batch,dx)? }
+    []
 }
