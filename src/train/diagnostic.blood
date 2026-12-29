@@ -2,7 +2,7 @@ namespace grad
 
 // Store the actual perturbation radii and both losses. When a paired
 // forward is used, keep the direct FP32 training scores for comparison.
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct LossPair {
     h: f64, plus: f64, minus: f64, direct_plus: f64, direct_minus: f64,
 }

@@ -16,6 +16,7 @@ priv fn policy_term(criterion: PolicyLoss, i: u64, current: f32) -> Surrogate fa
     surrogate(criterion.policy,current,old,base,criterion.advantage)?
 }
 
+@derive(Copy)
 priv struct Surrogate {
     loss: f32, coefficient: f32, kl: f32, clipped: bool,
 }
@@ -152,10 +153,9 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
             policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
         }
         finish_gradient_sums(w,mut u)?
-        let active = false
-        for state in u.states {
-            if dot(state.a.grad,state.a.grad) != 0.0 || dot(state.b.grad,state.b.grad) != 0.0 { active = true; break }
-        }
+        let active = for state in u.states {
+            if dot(state.a.grad,state.a.grad) != 0.0 || dot(state.b.grad,state.b.grad) != 0.0 { break true }
+        } else { false }
         if active { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
         else { norm = 0.0 }
         batch.loss += b.loss/updates.to_f32()

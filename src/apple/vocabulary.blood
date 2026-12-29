@@ -148,8 +148,7 @@ priv fn vocab_objective(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32
         return move values
     }
     if factor == 0.0 || criterion is .None { return [] }
-    let active = false
-    for gain in gains { if gain != 0.0 { active = true; break } }
+    let active = for gain in gains { if gain != 0.0 { break true } } else { false }
     if !active { return [] }
     let next = begin_metal(m)?
     defer next.close()

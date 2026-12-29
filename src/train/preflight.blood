@@ -1,6 +1,6 @@
 namespace grad
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct TokenStats {
     records: u64 = 0, min_tokens: u64 = 0, max_tokens: u64 = 0, total_tokens: u64 = 0,
     mean_tokens: f32 = 0.0, supervised: u64 = 0, prefix_checks: u64 = 0,
@@ -70,7 +70,7 @@ priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.s
         let rows = parse_dataset(source,c.recipe,c.router)?
         for i in 0..rows.len() {
             let label = if part == 0 && i < p.records { "Train" } else { "Validation" }
-            let stats = if label == "Train" { check.train.clone() } else { check.validation.clone() }
+            let stats = if label == "Train" { check.train } else { check.validation }
             let row = rows[i]
             check_sequence(t,c,row,mut stats) catch { Problem { message } => fail bad("$label row ${i+1} — $message") }
             if c.recipe == "dpo" {
@@ -82,7 +82,7 @@ priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.s
                 stats.prefix_checks += 1
             }
             if stats.max_tokens > s.context { fail bad("$label row ${i+1} exceeds model context ${s.context}") }
-            if label == "Train" { check.train = move stats } else { check.validation = move stats }
+            if label == "Train" { check.train = stats } else { check.validation = stats }
         }
     }
     move check

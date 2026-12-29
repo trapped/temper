@@ -72,7 +72,7 @@ pub fn projects_cli(e: Endpoint, a: Args) needs {
 @derive(std.Json)
 priv struct ProjectMove { run: str, project: str }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct RunCounts {
     total: u64 = 0, queued: u64 = 0, running: u64 = 0, succeeded: u64 = 0, cancelled: u64 = 0, failed: u64 = 0,
 }
@@ -91,10 +91,10 @@ priv fn filtered_runs(e: Endpoint, a: Args, counts: bool) needs {
     }
     let runs = run_list(e)?
     if !chosen.name.is_empty() {
-        let known = false
-        for r in runs { if r.config.project == chosen.name { known = true; break } }
-        if !known {
-            for item in project_list(e)? { if item.name == chosen.name { known = true; break } }
+        let known = for r in runs {
+            if r.config.project == chosen.name { break true }
+        } else {
+            for item in project_list(e)? { if item.name == chosen.name { break true } } else { false }
         }
         if !known {
             if a.has("project") { fail bad("Unknown project ${chosen.name}") }

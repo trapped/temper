@@ -12,6 +12,7 @@ priv struct Repack {
     affine_sources: Vec<AffineSource> = [],
 }
 
+@derive(Copy)
 priv struct Region { source: Span, patch: u64 = std.u64.MAX }
 
 priv fn repack_plan(w: Weights, list: Vec<Patch>, dtype: str) -> Repack fails { Problem } {

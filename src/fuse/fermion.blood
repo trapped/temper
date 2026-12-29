@@ -135,11 +135,10 @@ priv fn fuse_pack(w: Weights, paths: Vec<str>) -> u64 needs { std.sys.Fs } fails
             fuse_trellis(w,layer,key,a,paths,t.name.ends_with(".up_proj"))?
             count += 128*t.input*t.output
         } else {
-            let found = false
-            for key in ["q","k","v","o","og"] {
-                if t.name == ink_target_name(layer,key) { fuse_nf(w,layer,key,a,paths)?; found = true; break }
-            }
-            if !found { fail bad("Unsupported pack adapter ${t.name}") }
+            let key = for key in ["q","k","v","o","og"] {
+                if t.name == ink_target_name(layer,key) { break key.clone() }
+            } else { fail bad("Unsupported pack adapter ${t.name}") }
+            fuse_nf(w,layer,key,a,paths)?
             count += t.input*t.output
         }
     }

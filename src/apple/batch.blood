@@ -31,6 +31,7 @@ priv fn float_slice(raw: Binding, first: u64, count: u64) -> Binding fails { Pro
 
 // Addresses here are aligned, read-only MAP_PRIVATE ranges, each owned by
 // this command buffer. No address escapes the descriptor or Metal session.
+@derive(Copy)
 priv struct Window { address: u64, size: u64 }
 
 pub linear struct MetalBatch {

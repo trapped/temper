@@ -70,7 +70,7 @@ check: check-kernels
 	$(MAKE) test
 
 lint:
-	$(B) lint src
+	$(B) lint src pkg/metal/src examples/metal
 
 test:
 	$(B) test --engine native

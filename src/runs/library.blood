@@ -6,13 +6,13 @@ pub struct Dataset {
     recipe: str, created: str,
 }
 
-pub fn dataset_ref(name: str) -> str fails { Problem } {
+priv fn dataset_ref(name: str) -> str {
     let pair = std.text.split_once(name,"@") ?? return name.clone()
     pair.before.clone()
 }
 
 pub fn dataset_info(root: str, ref: str) -> Dataset needs { std.sys.Fs } fails { Problem } {
-    let name = dataset_ref(ref)?
+    let name = dataset_ref(ref)
     if !safe_name(name) { fail bad("Expected a JSONL file or dataset name") }
     let dir = "$root/datasets/$name"
     let path = "$dir/latest.json"

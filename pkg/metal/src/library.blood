@@ -14,6 +14,7 @@ pub struct Kernel {
 pub struct Library { priv source: str, kernels: Vec<Kernel> }
 pub fn Library.msl(lib: Library) -> str { lib.source.clone() }
 
+@derive(Copy)
 pub struct Options {
     // For checked kernels, bind 31 uint32 element counts at buffer 30,
     // indexed by input buffer slot. Any failed read produces a NaN.

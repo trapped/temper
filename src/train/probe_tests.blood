@@ -8,7 +8,7 @@ test "the paired projection retains changes smaller than one float ULP" {
         f.put("projection.weight",[2,2],[1.0,0.0,0.0,-2.0])
         w.add(std.ReadMap.from_bytes(f.finish()))?
         let a = Adapter { input: 2, output: 2, rank: 1, alpha: 1.0, dropout: 0.0, a: [1.0,0.0], b: [0.0,0.0] }
-        let p = ProbePair { index: 0, plus: a.clone() }
+        let p = ProbePair { index: 0, plus: move a }
         let h: f64 = 0.000000001
         let x: Vec<f64> = [4.0+h,2.0+h,4.0-h,2.0-h]
         assert x[0].to_f32() == x[2].to_f32()

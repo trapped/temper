@@ -61,8 +61,7 @@ priv fn row_adjoint(w: Weights, name: str, dy: [f32], d: u64, out: u64, first: u
 priv fn project_adjoint(w: Weights, key: str, x: [f32], dy: [f32], d: u64, out: u64, mut u: Updates)
     -> Vec<f32> needs { Apple } fails { Problem } {
     if w.backend is .Metal(device) && w.tuning.enabled {
-        if w.tuning.index.contains(key) {
-            let i = w.tuning.index.get(key) ?? fail bad("Missing adapter $key")
+        if (try w.tuning.index.get(key)) is .Ok { value: i } {
             let m = matrix(w,"$key.weight",d)?
             if metal_extent(m,0,out) { return metal_projection_grad(device,w,m,i,out,x,dy,mut u)? }
         }

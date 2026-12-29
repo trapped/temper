@@ -69,8 +69,7 @@ pub fn decoder_targets(s: Shape, c: Config) -> Vec<Target> fails { Problem } {
     }
     for name in std.text.split(spec,",") {
         if name.trim().is_empty() { fail bad("Empty LoRA module selector") }
-        let found = false
-        for t in dest { if requested(name.trim(),t.name) { found = true; break } }
+        let found = for t in dest { if requested(name.trim(),t.name) { break true } } else { false }
         if !found { fail bad("No target '$name' in the selected decoder layers") }
     }
     move dest

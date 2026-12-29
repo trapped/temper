@@ -51,7 +51,7 @@ pub fn text_frame(s: Snapshot, cols: u64, rows: u64, details: bool = false) -> s
 }
 
 pub fn monitor(e: Endpoint, id: str, a: Args, stay: bool) -> Run needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
 } fails { Problem } {
     let limit = a.uint("timeout")?
     let s = snapshot(e,id)?

@@ -153,7 +153,7 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
     while !take(mut p,")") {
         if p.vars.len() >= 128 { fail err(p,"Too many parameters in '$name'") }
         let writable = take(mut p,"mut")
-        let id = ident(mut p)?
+        let param = ident(mut p)?
         expect(mut p,":")?
         let slice = take(mut p,"[")
         let kind = scalar(mut p)?
@@ -168,7 +168,7 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
         if writable && !(name.starts_with("update_") && p.vars.is_empty() && slice && kind == "f32") {
             fail err(p,"Only the first f32 slice of an update_ entry can be mutable")
         }
-        let v = Variable { name: id.clone(), kind, slice, count, fixed: true, writable }
+        let v = Variable { name: move param, kind, slice, count, fixed: true, writable }
         declare(mut p,move v)?
         if take(mut p,")") { break }
         expect(mut p,",")?

@@ -47,7 +47,7 @@ priv fn resume_chat(root: str, id: str) -> Chat needs { std.sys.Fs } fails { Pro
     fail bad("No chat $id. Run grad chat --list.")
 }
 
-priv fn conversation(e: Endpoint, a: Args) -> Chat needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+priv fn conversation(e: Endpoint, a: Args) -> Chat needs { std.sys.Fs, std.sys.Random } fails { Problem } {
     let spec = a.opt("model",a.word(1))
     if a.has("resume") {
         let c = resume_chat(e.root,a.opt("resume"))?

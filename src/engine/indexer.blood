@@ -32,6 +32,7 @@ pub fn index_tokens(w: Weights, s: Shape, p: str, x: [f32], pos: u64, mut pool: 
     move qk
 }
 
+@derive(Copy)
 priv struct Candidate { score: f32, group: u64 }
 
 pub fn sparse_indices(q: [f32], keys: [f32], visible: u64, budget: u64) -> Vec<u64> {
