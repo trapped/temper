@@ -1,0 +1,117 @@
+namespace temper
+
+// The two attention schedules use distinct frequency tables. Keep the
+// full head width as the RoPE denominator even for the partial table.
+priv fn configure_lfm3(mut s: Shape, c: std.json.Cursor) fails { Problem } {
+    let rope = c.field("rope_parameters") ?? fail bad("Missing LFM3 rope_parameters")
+    let full = rope.field("full_attention") ?? fail bad("Missing LFM3 full attention frequencies")
+    let sliding = rope.field("sliding_attention") ?? fail bad("Missing LFM3 sliding attention frequencies")
+    s.eps = decimal(c,"norm_eps",0.00001)
+    s.post_eps = s.eps
+    s.kernel = number(c,"conv_L_cache",7)
+    s.theta = decimal(full,"rope_theta",0.0)
+    s.rotary = s.hd/2
+    if !s.tied || !(c.bool_or("use_sandwich_norm",false) ?? false) || (c.bool_or("conv_bias",false) ?? true) ||
+       s.hidden != 2048 || s.inter != 7680 || s.vocab != 128000 || s.layers != 24 || s.kinds.len() != s.layers ||
+       s.heads != 16 || s.kv != 4 || s.hd != 128 || s.window != 256 || s.kernel != 7 {
+        fail bad("Expected the tied 24-layer LFM3-1.7B decoder with sandwich norms and bias-free width-7 convolutions")
+    }
+    if s.theta != 1000000.0 || decimal(full,"partial_rotary_factor",1.0) != 0.5 ||
+       decimal(sliding,"rope_theta",0.0) != 10000.0 || decimal(sliding,"partial_rotary_factor",1.0) != 1.0 ||
+       get_text(full,"rope_type") != "default" || get_text(sliding,"rope_type") != "default" {
+        fail bad("Unsupported LFM3 rotary frequencies")
+    }
+    for i in 0..s.layers {
+        let kind = if i == 0 || i%2 == 1 { "conv" } else if i%4 == 0 { "sliding_attention" } else { "full_attention" }
+        if s.kinds[i] != kind { fail bad("Expected $kind at LFM3 layer $i") }
+    }
+}
+
+priv fn lfm3_rotary(mut x: [f32], s: Shape, sliding: bool, pos: u64, inverse: bool) {
+    let half_dim = s.hd/2
+    let theta = if sliding { 10000.0f32 } else { s.theta }
+    let angles = if sliding { half_dim } else { s.rotary/2 }
+    let position = if inverse { -pos.to_f32() } else { pos.to_f32() }
+    // Zero-frequency tail pairs are identities, including in the adjoint.
+    for i in 0..angles {
+        let angle = position*(1.0f32/theta.pow((2*i).to_f32()/s.hd.to_f32()))
+        let a = x[i]
+        let b = x[i+half_dim]
+        x[i] = a*angle.cos()-b*angle.sin()
+        x[i+half_dim] = b*angle.cos()+a*angle.sin()
+    }
+}
+
+priv fn lfm3_gate(mut context: Vec<f32>, gate: [f32], h: u64) {
+    for i in 0..gate.len {
+        let p = sigmoid(gate[i])
+        for j in i*h..(i+1)*h { context[j] *= p }
+    }
+}
+
+priv struct Lfm3ShortConv {
+    raw: Vec<f32> = [], filtered: Vec<f32> = [], output: Vec<f32> = [],
+    taps: Vec<u64> = [],
+}
+
+// Token-major [B, C, x]. Each channel owns its own causal filter. Carry
+// only the last document's B*x values, also across cached chunk boundaries.
+// The reverse sweep reuses the tap counts, so it cannot cross a boundary.
+priv fn lfm3_mix(raw: [f32], kernel: [f32], d: u64, seq_idx: [u64], mut state: LayerState,
+                 mut trace: Lfm3ShortConv, record: bool) -> Vec<f32> fails { Problem } {
+    let n = raw.len/(3*d)
+    let k = kernel.len/d
+    if n == 0 || k == 0 || raw.len != 3*n*d || kernel.len != k*d || (seq_idx.len != 0 && seq_idx.len != n) {
+        fail bad("Invalid LFM3 short convolution dimensions")
+    }
+    if seq_idx.len != 0 {
+        if state.conv_document is .Some(doc) {
+            if doc != seq_idx[0] { state.input_conv = [] }
+        } else { state.input_conv = [] }
+        state.conv_document = .Some(seq_idx[n-1])
+    }
+    let prior = state.input_conv.len()/d
+    let frame = zeros((prior+n)*d)
+    for i in 0..prior*d { frame[i] = state.input_conv[i] }
+    let y = zeros(n*d)
+    if record { trace.filtered = zeros(n*d); trace.taps = Vec.filled(n,0u64) }
+    let available = prior
+    for t in 0..n {
+        if seq_idx.len != 0 && t > 0 && seq_idx[t] != seq_idx[t-1] { available = 0 }
+        available = std.num.min(k,available+1)
+        if record { trace.taps[t] = available }
+        let offset = (prior+t)*d
+        for j in 0..d {
+            let at = 3*t*d+j
+            frame[offset+j] = raw[at]*raw[at+2*d]
+            let value: f32 = 0.0
+            for lag in 0..available { value += kernel[j*k+k-1-lag]*frame[offset+j-lag*d] }
+            y[t*d+j] = raw[at+d]*value
+            if record { trace.filtered[t*d+j] = value }
+        }
+    }
+    let len = frame.len()
+    state.input_conv = frame.slice(len-std.num.min(available,k-1)*d,len)
+    move y
+}
+
+// Safetensors uses [channels,1,width] and MLX stores [channels,width,1].
+// The flattened coefficients have the same order in both layouts.
+priv fn lfm3_kernel(w: Weights, p: str, d: u64, k: u64) -> Vec<f32> fails { Problem } {
+    let name = "$p.conv.weight"
+    let t = w.tensor(name)?
+    if t.shape != [d,1,k] && t.shape != [d,k,1] { fail bad("Expected a depthwise filter at $name") }
+    w.vector(name,d*k)?
+}
+
+priv fn lfm3_conv(w: Weights, s: Shape, layer: u64, x: [f32], seq_idx: [u64], mut state: LayerState,
+                 mut trace: Lfm3ShortConv, record: bool) -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.conv"
+    let d = s.hidden
+    let raw = project(w,"$p.in_proj",x,d,3*d)?
+    let kernel = lfm3_kernel(w,p,d,s.kernel)?
+    let mixed = lfm3_mix(raw,kernel,d,seq_idx,mut state,mut trace,record)?
+    let out = project(w,"$p.out_proj",mixed,d,d)?
+    if record { trace.raw = move raw; trace.output = move mixed }
+    move out
+}

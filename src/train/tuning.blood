@@ -46,7 +46,10 @@ pub fn decoder_targets(s: Shape, c: Config) -> Vec<Target> fails { Problem } {
     let dest: Vec<Target> = []
     let ink = s.family == "inkling" || s.family == "neutrino"
     for i in s.layers-count..s.layers {
-        if !ink && s.kinds[i] == "linear_attention" {
+        if s.family == "lfm3" && s.kinds[i] == "conv" {
+            include_target(mut dest,spec,i,"conv.in_proj",d,3*d)
+            include_target(mut dest,spec,i,"conv.out_proj",d,d)
+        } else if !ink && s.kinds[i] == "linear_attention" {
             let kv = s.value_heads*s.vd
             include_target(mut dest,spec,i,"linear_attn.in_proj_qkv",d,2*s.key_heads*s.kd+kv)
             include_target(mut dest,spec,i,"linear_attn.in_proj_z",d,kv)
@@ -60,6 +63,13 @@ pub fn decoder_targets(s: Shape, c: Config) -> Vec<Target> fails { Problem } {
             include_target(mut dest,spec,i,"self_attn.v_proj",d,s.kv*s.hd)
             include_target(mut dest,spec,i,"self_attn.o_proj",qd,d)
             if s.family == "muse" || ink { include_target(mut dest,spec,i,"self_attn.gate_proj",d,qd) }
+            if s.family == "lfm3" { include_target(mut dest,spec,i,"self_attn.gate_proj",d,s.heads) }
+        }
+        if s.family == "lfm3" {
+            include_target(mut dest,spec,i,"feed_forward.w1",d,s.inter)
+            include_target(mut dest,spec,i,"feed_forward.w3",d,s.inter)
+            include_target(mut dest,spec,i,"feed_forward.w2",s.inter,d)
+            continue
         }
         if s.family == "qwen4" { include_mlp(mut dest,spec,i,"mlp.shared_expert",d,s.shared) }
         // The same adapter is applied independently to each routed expert.

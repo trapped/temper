@@ -8,7 +8,7 @@ pub fn decoder(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> needs { Apple } fai
 pub fn forward_chunk(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
     if ids.len == 0 || ids.len+h.pos > s.context { fail bad("Input length exceeds model context or is empty") }
     let x = match s.family {
-        "qwen3.5" | "muse" | "tiny" => dense_decoder(w,s,ids,mut h)?
+        "qwen3.5" | "muse" | "lfm3" | "tiny" => dense_decoder(w,s,ids,mut h)?
         "inkling" | "neutrino" => ink_decoder(w,s,ids,mut h)?
         "qwen4" => qwen4_decoder(w,s,ids,mut h)?
         _ => fail bad("Unsupported decoder ${s.family}")

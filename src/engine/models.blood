@@ -14,6 +14,7 @@ pub fn catalog() -> Vec<Model> {
     list.push(Model { id: "qwen/qwen4-35b-a3b", repo: "Qwen/Qwen4-35B-A3B", family: "qwen4", params: "35B / 3B" })
     list.push(Model { id: "thinkingmachines/inkling-2-mini", repo: "thinkingmachines/Inkling-2-Mini", family: "inkling", params: "26.4B" })
     list.push(Model { id: "fermionresearch/neutrino-2", repo: "FermionResearch/Neutrino-2", family: "neutrino", params: "26.4B" })
+    list.push(Model { id: "liquidai/lfm3-1.7b", repo: "LiquidAI/LFM3-1.7B", family: "lfm3", params: "1.7B" })
     list.push(Model { id: "test/tiny-qwen3", repo: "test/tiny-qwen3", family: "tiny", params: "tiny" })
     move list
 }
@@ -87,6 +88,7 @@ pub fn parse_shape(model: Model, raw: str) -> Shape fails { Problem } {
     let c = root.field("text_config") ?? root
     let kind = get_text(c,"model_type")
     let family = match kind {
+        "lfm3" => "lfm3"
         "qwen3_5_text" | "qwen3_5" => "qwen3.5"
         "qwen4_moe_text" | "qwen4_moe" => "qwen4"
         "muse_glimmer_text" | "muse_glimmer" => "muse"
@@ -121,6 +123,7 @@ pub fn parse_shape(model: Model, raw: str) -> Shape fails { Problem } {
         tied: c.bool_or("tie_word_embeddings",false) ?? false,
         context: number(c,"max_position_embeddings",131072),
     }
+    if family == "lfm3" { configure_lfm3(mut s,c)? }
     if s.vocab < 256 || s.vocab > 1_000_000 || s.inter == 0 || s.inter > 131072 || s.rotary%2 != 0 || s.eps <= 0.0 || s.theta <= 0.0 || s.window > 1048576 { fail bad("Invalid decoder dimensions") }
     if family == "inkling" || family == "neutrino" {
         if count != 24 || d != 2304 || hd != 128 || heads != 24 || kv != 8 || s.inter != 1152 || s.experts != 128 || s.top != 8 || s.vocab != 200058 {
@@ -133,6 +136,8 @@ pub fn parse_shape(model: Model, raw: str) -> Shape fails { Problem } {
 }
 
 test "model names resolve independently and mismatches are rejected" {
+    assert lookup("LFM3-1.7B")?.repo == "LiquidAI/LFM3-1.7B"
+    assert lookup("LiquidAI/LFM3-1.7B")?.family == "lfm3"
     assert lookup("Qwen4-35B-A3B")?.repo == "Qwen/Qwen4-35B-A3B"
     assert lookup("Inkling-2-Mini")?.family == "inkling"
     assert lookup("Muse-Glimmer-1.5-30B")?.family == "muse"

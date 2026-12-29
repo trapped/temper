@@ -1,0 +1,210 @@
+namespace temper
+
+// The last four physical layers of LFM3 at a width small enough to run
+// full-decoder perturbations on CPU without any downloaded checkpoints.
+priv fn lfm3_example() -> Shape {
+    Shape { family: "lfm3", hidden: 32, layers: 4, vocab: 259, heads: 4, kv: 2, hd: 8,
+        inter: 64, eps: 0.00001, post_eps: 0.00001, rotary: 4, window: 3, kernel: 7, tied: true,
+        kinds: ["sliding_attention","conv","full_attention","conv"] }
+}
+
+priv fn lfm3_data(s: Shape) -> std.bytes.Bytes {
+    let f = TensorFile {}
+    let r = Generator { state: 75 }
+    let d = s.hidden
+    let scale = Vec.from_fn(d,{ i => 0.75f32+i.to_f32()/64.0 })
+    random_matrix(mut f,mut r,"model.embed_tokens",s.vocab,d)
+    f.put("model.embedding_norm.weight",[d],scale)
+    for l in 0..s.layers {
+        let p = "model.layers.$l"
+        for name in ["operator_norm","post_operator_norm","ffn_norm","post_ffn_norm"] {
+            f.put("$p.$name.weight",[d],scale)
+        }
+        if s.kinds[l] == "conv" {
+            random_matrix(mut f,mut r,"$p.conv.in_proj",3*d,d)
+            random_matrix(mut f,mut r,"$p.conv.out_proj",d,d)
+            f.put("$p.conv.conv.weight",if l == 1 { [d,1,s.kernel] } else { [d,s.kernel,1] },r.init(d*s.kernel,0.5))
+        } else {
+            for name in ["q_norm","k_norm"] { f.put("$p.self_attn.$name.weight",[s.hd],scale.view_of()[0..s.hd]) }
+            random_matrix(mut f,mut r,"$p.self_attn.q_proj",s.heads*s.hd,d)
+            random_matrix(mut f,mut r,"$p.self_attn.k_proj",s.kv*s.hd,d)
+            random_matrix(mut f,mut r,"$p.self_attn.v_proj",s.kv*s.hd,d)
+            random_matrix(mut f,mut r,"$p.self_attn.gate_proj",s.heads,d)
+            random_matrix(mut f,mut r,"$p.self_attn.o_proj",d,s.heads*s.hd)
+        }
+        random_matrix(mut f,mut r,"$p.feed_forward.w1",s.inter,d)
+        random_matrix(mut f,mut r,"$p.feed_forward.w3",s.inter,d)
+        random_matrix(mut f,mut r,"$p.feed_forward.w2",d,s.inter)
+    }
+    f.finish()
+}
+
+priv fn lfm3_fixture(s: Shape) -> Weights fails { Problem } {
+    let w = Weights.empty()
+    errdefer w.close()
+    w.add(std.ReadMap.from_bytes(lfm3_data(s)))?
+    move w
+}
+
+test "LFM3 short convolution isolates adjacent documents in forward, cached decode and backward" {
+    let state = LayerState {}
+    let t = Lfm3ShortConv {}
+    let kernel: Vec<f32> = [1.0,2.0,3.0,4.0,5.0,6.0,7.0]
+    t.raw = [1.0,1.0,1.0, 1.0,1.0,2.0, 1.0,1.0,3.0, 1.0,1.0,4.0, 1.0,1.0,5.0]
+    let raw = t.raw.clone()
+    let y = lfm3_mix(raw,kernel,1,[3,3,8,3,3],mut state,mut t,true)?
+    assert y == [7.0,20.0,21.0,28.0,59.0]
+    assert t.taps == [1,2,1,1,2] && state.input_conv == [4.0,5.0]
+    let dx = lfm3_mix_adjoint(t,kernel,1,[0.0,0.0,0.0,0.0,1.0])
+    assert dx == [0.0,0.0,0.0, 0.0,0.0,0.0, 0.0,0.0,0.0, 24.0,0.0,6.0, 35.0,59.0,7.0]
+    assert lfm3_mix([1.0,1.0,6.0],kernel,1,[3],mut state,mut t,false)? == [92.0]
+    assert lfm3_mix([1.0,1.0,6.0],kernel,1,[8],mut state,mut t,false)? == [42.0]
+    assert (try lfm3_mix(raw,kernel,1,[9],mut state,mut t,false)).is_err()
+}
+
+test "LFM3 full attention uses the 128-wide RoPE stride, split at 64, with a zero frequency tail" {
+    let s = lfm3_example()
+    s.hd = 128
+    s.rotary = 64
+    let x = zeros(128)
+    x[31] = 1.0
+    x[32] = 2.0
+    x[97] = 3.0
+    lfm3_rotary(mut x.slice_mut(0,128),s,false,1000,false)
+    let angle = 1000.0f32/1000000.0f32.pow(62.0/128.0)
+    assert (x[31]-angle.cos()).abs() < 0.000001 && (x[95]-angle.sin()).abs() < 0.000001
+    assert x[32] == 2.0 && x[96] == 0.0 && x[33] == 0.0 && x[97] == 3.0
+    lfm3_rotary(mut x.slice_mut(0,128),s,false,1000,true)
+    assert (x[31]-1.0).abs() < 0.000001 && x[95].abs() < 0.000001
+    lfm3_rotary(mut x.slice_mut(0,128),s,true,1000,false)
+    assert (x[96]-2.0*10.0f32.sin()).abs() < 0.000001
+}
+
+test "LFM3 gate broadcasts one scalar per head and sums its gradient over channels" {
+    let t = AttentionTrace { gate: [0.0,2.0f32.log1p()], context: [1.0,2.0,4.0,8.0] }
+    let y = t.context.clone()
+    lfm3_gate(mut y,t.gate,2)
+    assert max_difference(y,[0.5,1.0,3.0,6.0]) < 0.000001
+    let g: Vec<f32> = [2.0,3.0,4.0,5.0]
+    let dg = lfm3_gate_adjoint(t,mut g,2)
+    assert max_difference(g,[1.0,1.5,3.0,3.75]) < 0.000001
+    assert max_difference(dg,[2.0,10.5]) < 0.000003
+}
+
+test "LFM3 analytical adjoints match both central slopes on every convolution, attention and SwiGLU factor" {
+    provide { Apple } {
+        let s = lfm3_example()
+        let w = lfm3_fixture(s)?
+        defer w.close()
+        let c = Config { model: "liquidai/lfm3-1.7b", num_layers: 4, rank: 4, alpha: 8.0 }
+        let ids: Vec<u64> = [8,2,6,15,51,177,49,81,3]
+        let report = verify_derivatives(mut w,s,c,ids)?
+        assert report.device == "cpu" && report.checks.len() == 52
+        for d in report.checks {
+            let first = (d.central_differences[0]/d.analytic.to_f64()-1.0).abs()
+            if d.relative_error > 0.01 || first > 0.01 { fail bad("${d.module}.${d.factor}: first $first fitted ${d.relative_error}") }
+        }
+        assert report.passed && report.max_relative_error <= 0.01 && report.max_first_pair_error <= 0.01
+        let seq = Sequence { ids: ids.clone(), mask: [false,false,false,false,false,false,true,true,true] }
+        check_decoder_grad(mut w,s,c,seq)?
+    }
+}
+
+test "LFM3 sandwich norms precede each residual and the tied head reads embedding_norm" {
+    provide { Apple } {
+        let s = lfm3_example()
+        let w = lfm3_fixture(s)?
+        defer w.close()
+        let d = s.hidden
+        let ids: Vec<u64> = [8,2,6,15,51,177,49,81,3,111,12]
+        let x = dense_embeddings(w,s,ids)?
+        let h = LayerState {}
+        let t = DenseTrace { record: true }
+        let y = dense_block(w,s,1,x,0,false,mut h,mut t)?
+        let p = "layers.1"
+        assert t.input == norm(w,"$p.operator_norm.weight",x,d,s.eps,0.0)?
+        let expected = x.clone()
+        residual(mut expected,norm(w,"$p.post_operator_norm.weight",t.pre_post,d,s.eps,0.0)?)
+        assert t.mid == expected
+        assert t.v == norm(w,"$p.ffn_norm.weight",expected,d,s.eps,0.0)?
+        residual(mut expected,norm(w,"$p.post_ffn_norm.weight",t.pre_out,d,s.eps,0.0)?)
+        assert y == expected
+        let cache = Prefix {}
+        let tape = Checkpoints { record: true }
+        let decoded = training_forward(w,s,ids,mut cache,mut tape)?
+        assert decoded == norm(w,"embedding_norm.weight",tape.raw,d,s.eps,0.0)?
+        let logits = base_scores(w,s,decoded)?
+        assert logits == project(w,"embed_tokens",decoded,d,s.vocab)?
+        let stream = History.create(s,true)
+        let chunk = forward_chunk(w,s,ids.view_of()[0..3],mut stream)?
+        chunk.append_copy(forward_chunk(w,s,ids.view_of()[3..10],mut stream)?)
+        chunk.append_copy(forward_chunk(w,s,ids.view_of()[10..],mut stream)?)
+        assert max_difference(decoded,chunk) < 0.00001
+        assert stream.layers[1].input_conv.len() == (s.kernel-1)*s.hidden
+    }
+}
+
+test "LFM3 SFT updates all selected modules and fusion round-trips the tied decoder" {
+    provide { std.sys.Host, Apple } {
+        let temp = std.r#test.TempDir.with_prefix("temper-lfm3")?
+        defer temp.close() ?? ()
+        let root = temp.path()
+        let s = lfm3_example()
+        atom("$root/model.safetensors",lfm3_data(s).view_of())?
+        let model = lookup("LFM3-1.7B")?
+        let session = Session { model: move model, base_path: root.clone(), shape: s.clone(), weights: load_weights(root)?,
+            shards: open_shards(), tok: Tokenizer { family: "lfm3" } }
+        defer session.close()
+        let c = Config { num_layers: 4, rank: 4, alpha: 8.0 }
+        session.weights.tuning = build_tuning(s,c)?
+        let seq = Sequence { ids: [8,2,6,15,51,177,49], mask: [false,false,false,false,true,true,true] }
+        let prefix = Prefix {}
+        let u = updates(session.weights.tuning,91)
+        let before = decoder_objective(session.weights,s,seq,mut prefix,mut u,0.0)?
+        for _ in 0..5u64 {
+            let score = decoder_objective(session.weights,s,seq,mut prefix,mut u,1.0)?
+            let _ = update_tuning(mut session.weights.tuning,mut u,0.002,score.tokens.to_f32(),0.0,1.0)?
+        }
+        let after = decoder_objective(session.weights,s,seq,mut prefix,mut u,0.0)?
+        assert after.loss < before.loss
+        for param in session.weights.tuning.params { assert dot(param.b,param.b) > 0.0 }
+        let dest = "$root/merged"
+        let plan = plan_fusion(session,dest,"source")?
+        let receipt = merge_model(session,move plan,"")?
+        assert receipt.modules.len() == 26 && receipt.parameters > 0
+        let fused = load_weights(dest)?
+        defer fused.close()
+        assert !fused.has("lm_head.weight")
+        let reference = base_scores(session.weights,s,decoder(session.weights,s,seq.ids)?)?
+        let merged = base_scores(fused,s,decoder(fused,s,seq.ids)?)?
+        assert max_difference(reference,merged) < 0.0001
+    }
+}
+
+test "LFM3 local checkpoint detection validates the hybrid schedule and all projection dimensions" {
+    provide { std.sys.MemFs } {
+        make_dir("custom-affine")?
+        let c = r#"{"model_type":"lfm3","hidden_size":2048,"num_hidden_layers":24,"vocab_size":128000,"intermediate_size":7680,
+          "num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,"norm_eps":1e-5,"use_sandwich_norm":true,
+          "conv_L_cache":7,"conv_bias":false,"tie_word_embeddings":true,"sliding_window":256,"max_position_embeddings":262144,
+          "layer_types":["conv","conv","full_attention","conv","sliding_attention","conv","full_attention","conv",
+                         "sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv",
+                         "sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv"],
+          "rope_parameters":{"full_attention":{"partial_rotary_factor":0.5,"rope_theta":1000000.0,"rope_type":"default"},
+                             "sliding_attention":{"rope_theta":10000,"rope_type":"default"}}}"#
+        atom("custom-affine/config.json",c)?
+        let model = local_model("custom-affine")?
+        assert model.family == "lfm3"
+        let s = parse_shape(model,c)?
+        assert s.tied && s.kernel == 7 && s.window == 256 && s.rotary == 64 && s.context == 262144
+        assert s.eps == 0.00001 && s.post_eps == s.eps
+        let all = decoder_targets(s,Config { num_layers: 24 })?
+        assert all.len() == 153
+        let select = decoder_targets(s,Config { num_layers: 2, target_modules: "gate_proj,conv.in_proj,feed_forward.w2" })?
+        assert select.len() == 4 && select[0].name == "layers.22.self_attn.gate_proj" && select[0].output == 16
+        assert select[1].input == 7680 && select[1].output == 2048
+        assert select[2].input == 2048 && select[2].output == 6144
+        assert (try parse_shape(model,c.replace("sliding_attention","conv"))).is_err()
+        assert (try parse_shape(model,c.replace("true","false"))).is_err()
+    }
+}
