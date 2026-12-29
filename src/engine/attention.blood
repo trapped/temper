@@ -12,12 +12,22 @@ pub fn rotary(mut x: [f32], pos: u64, width: u64, theta: f32) {
     }
 }
 
+// A local position also counts the preceding tokens in this document.
+// Documents are contiguous, so the exact mask is one interval per query.
+priv fn token_position(local: [u64], t: u64, prior: u64 = 0) -> u64 {
+    if local.len == 0 { prior+t } else { local[t] }
+}
+
+priv fn causal_start(visible: u64, window: u64, position: u64) -> u64 {
+    visible-(if window == 0 { position+1 } else { std.num.min(window,position+1) })
+}
+
 priv fn attend(s: Shape, q: [f32], k: [f32], v: [f32], window: u64) -> Vec<f32> {
     attend_cached(s,q,k,v,window,[],[])
 }
 
 priv fn attend_cached(s: Shape, q: [f32], k: [f32], v: [f32], window: u64,
-                      index: [f32], groups: [f32]) -> Vec<f32> {
+                      index: [f32], groups: [f32], local: [u64] = []) -> Vec<f32> {
     let h = s.hd
     let n = q.len/(h*s.heads)
     let out = zeros(q.len)
@@ -26,7 +36,7 @@ priv fn attend_cached(s: Shape, q: [f32], k: [f32], v: [f32], window: u64,
     let scale = s.qscale/h.to_f32().sqrt()
     for t in 0..n {
         let visible = prior+t+1
-        let start = if window == 0 { 0u64 } else { sub(visible,window) }
+        let start = causal_start(visible,window,token_position(local,t,prior))
         let sparse = index.len > 0 && visible >= 2052
         let ids: Vec<u64> = if sparse { sparse_indices(index[640*t..640*t+512],groups,visible,2048) } else { [] }
         let count = if sparse { ids.len() } else { visible-start }
@@ -55,6 +65,7 @@ pub fn attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: boo
 }
 
 priv struct AttentionTrace {
+    local_pos: Vec<u64> = [],
     record: bool = false,
     raw_q: Vec<f32> = [], raw_k: Vec<f32> = [],
     q: Vec<f32> = [], k: Vec<f32> = [], v: Vec<f32> = [],
@@ -70,6 +81,10 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     let h = s.hd
     let qd = h*s.heads
     let kd = h*s.kv
+    let local = trace.local_pos.view_of()
+    if local.len != 0 && (local.len != n || keep || pos != 0 || !mem.keys.is_empty() || (s.family == "qwen4" && n >= 2052)) {
+        fail bad("Packed attention requires independent, dense training contexts")
+    }
     let muse = s.family == "muse"
     let tiny = s.family == "tiny"
     let q = zeros(n*qd)
@@ -102,14 +117,16 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     let width = if muse && !sliding { 0u64 } else { s.rotary }
     let bias = decoder_bias(w,s)
     for i in 0..n*s.heads {
+        let position = token_position(local,i/s.heads,pos)
         rms(mut q.slice_mut(i*h,i*h+h),qnorm,s.eps,bias)
-        if lfm { lfm3_rotary(mut q.slice_mut(i*h,i*h+h),s,sliding,pos+i/s.heads,false) }
-        else { rotary(mut q.slice_mut(i*h,i*h+h),pos+i/s.heads,width,s.theta) }
+        if lfm { lfm3_rotary(mut q.slice_mut(i*h,i*h+h),s,sliding,position,false) }
+        else { rotary(mut q.slice_mut(i*h,i*h+h),position,width,s.theta) }
     }
     for i in 0..n*s.kv {
+        let position = token_position(local,i/s.kv,pos)
         rms(mut k.slice_mut(i*h,i*h+h),knorm,s.eps,bias)
-        if lfm { lfm3_rotary(mut k.slice_mut(i*h,i*h+h),s,sliding,pos+i/s.kv,false) }
-        else { rotary(mut k.slice_mut(i*h,i*h+h),pos+i/s.kv,width,s.theta) }
+        if lfm { lfm3_rotary(mut k.slice_mut(i*h,i*h+h),s,sliding,position,false) }
+        else { rotary(mut k.slice_mut(i*h,i*h+h),position,width,s.theta) }
     }
     let window = if sliding { s.window } else { 0u64 }
     let index: Vec<f32> = if s.family == "qwen4" && (keep || n+pos >= 2052) {
@@ -117,9 +134,10 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     } else { [] }
     if mem.keys.is_empty() { mem.keys = move k; mem.values = move v }
     else { mem.keys.append_copy(k); mem.values.append_copy(v) }
-    let out = if w.backend is .Metal(device) && gpu_attention_shape(s,n,pos+n,!index.is_empty()) {
-        metal_attention(device,s,q,mem.keys,mem.values,window)?
-    } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys) }
+    let out = if w.backend is .Metal(device) && gpu_attention_shape(s,n,pos+n,!index.is_empty()) &&
+       (local.len == 0 || flash_extent(s,n)) {
+        metal_attention(device,s,q,mem.keys,mem.values,window,local)?
+    } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys,local) }
     if trace.record { trace.context = out.clone() }
     if lfm { lfm3_gate(mut out,gate,h) }
     else if !tiny { for i in 0..out.len() { out[i] *= sigmoid(gate[i]) } }
@@ -162,6 +180,7 @@ pub fn delta_net(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: LayerState
 }
 
 priv struct DeltaTrace {
+    local_pos: Vec<u64> = [],
     record: bool = false,
     a: Vec<f32> = [], b: Vec<f32> = [], z: Vec<f32> = [],
     conv: Vec<f32> = [], mixed: Vec<f32> = [],
@@ -191,13 +210,18 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     let log_a = w.vector("$p.A_log",vh)?
     let weights = w.vector("$p.norm.weight",vd)?
     let prior = mem.input_conv.len()/m
-    let frame = with_prefix(mut mem.input_conv,raw,(s.kernel-1)*m)
+    let local = trace.local_pos.view_of()
+    if local.len != 0 && (local.len != n || prior != 0 || !mem.recurrent.is_empty()) {
+        fail bad("Packed DeltaNet requires a fresh training context")
+    }
+    let frame = if local.len == 0 { with_prefix(mut mem.input_conv,raw,(s.kernel-1)*m) } else { move raw }
     let mixed = zeros(n*m)
     if trace.record { trace.conv = zeros(n*m); trace.unscaled = zeros(n*vv) }
     for t in 0..n {
+        let taps = std.num.min(token_position(local,t,prior)+1,s.kernel)
         for j in 0..m {
             let sum: f32 = 0.0
-            for lag in 0..std.num.min(prior+t+1,s.kernel) {
+            for lag in 0..taps {
                 let tap = s.kernel-1-lag
                 let wi = if transposed { tap*m+j } else { j*s.kernel+tap }
                 sum += kernel[wi]*frame[(prior+t-lag)*m+j]
@@ -216,6 +240,9 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     for h in 0..vh {
         let key = h/(vh/kh)
         for t in 0..n {
+            if local.len != 0 && local[t] == 0 {
+                for j in h*kd*vd..(h+1)*kd*vd { mem.recurrent[j] = 0.0 }
+            }
             let qi = t*m+key*kd
             let ki = qi+kk
             let vi = t*m+2*kk+h*vd
