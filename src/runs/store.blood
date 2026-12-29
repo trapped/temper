@@ -122,6 +122,10 @@ pub fn create_run(root: str, p: Plan, raw: str, validation: str) -> Run needs { 
         steps: p.steps, per_epoch: p.per_epoch, microbatches: p.microbatches, records: p.records, eval_records: p.eval_records,
         parent: p.resume_from.clone(), adapter_from: p.adapter_from.clone(), reference_sha256: snapshot.reference_sha256.clone(),
     }
+    if p.config.recipe == "distill" {
+        let (teacher,_) = teacher_location(root,p)?
+        run.config.teacher = teacher.id.clone()
+    }
     event(dir,run,"Run created")?
     save_run(dir,run)?
     move run

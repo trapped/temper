@@ -27,6 +27,7 @@ priv fn training_reverse(w: Weights, s: Shape, ids: [u64], prefix: Prefix, tape:
 priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefix, mut u: Updates,
                          factor: f32, weights: [f32] = [], temperature: f32 = 1.0,
                          criterion: Option<PolicyLoss> = .None) -> Score needs { Apple } fails { Problem } {
+    if seq.ids.len() < 2 || seq.mask.len() != seq.ids.len() { fail bad("Invalid training mask") }
     let n = seq.ids.len()-1
     let ids = seq.ids.view_of()[0..n]
     let labeled: Vec<u64> = []
@@ -35,7 +36,8 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
     if criterion is .Some(c) {
         if !seq.classes.is_empty() || weights.len != 0 || (!c.old.is_empty() && c.old.len() != labeled.len()) ||
            (c.same_reference && (!c.reference.is_empty() || !c.old.is_empty())) ||
-           (c.policy.kl > 0.0 && !c.same_reference && c.reference.len() != labeled.len()) { fail bad("Invalid policy loss dimensions") }
+           (c.distill && (c.same_reference || !c.old.is_empty())) ||
+           ((c.distill || c.policy.kl > 0.0) && !c.same_reference && c.reference.len() != labeled.len()) { fail bad("Invalid policy loss dimensions") }
     }
     let tape = Checkpoints { record: factor != 0.0 }
     let resident = reserve_tape(w,s,n,tape.record)?
@@ -65,7 +67,9 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
         if w.backend is .Metal(m) && head is .Some(matrix) {
             let targets: Vec<u64> = []
             for t in 0..count { targets.push(seq.ids[labeled[at+t]+1]) }
-            let dx = vocab_objective(m,w,s,matrix,x,targets,weights,at,factor,temperature,bound,mut score)?
+            let dx = if bound is .Some(c) && c.distill {
+                distill_vocab(m,w,s,matrix,x,targets,at,factor,temperature,c.reference,mut score)?
+            } else { vocab_objective(m,w,s,matrix,x,targets,weights,at,factor,temperature,bound,mut score)? }
             if !dx.is_empty() {
                 active = true
                 for t in 0..count {
@@ -125,6 +129,40 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
         else { training_reverse(w,s,ids,prefix,tape,dh,mut u)? }
     }
     move score
+}
+
+// Keep the full vocabulary resident. The host needs only the reduced
+// likelihoods for the f64 KL calculation. The second encoder continues
+// after the first cursor, preserving the logits and tile reductions until
+// their adjoint finishes. The decoder and its vocabulary run forward once.
+priv fn distill_vocab(m: Metal, w: Weights, s: Shape, head: VocabHead, x: [f32], labels: [u64],
+                      at: u64, factor: f32, temperature: f32, reference: [f32], mut score: Score)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    b.replay = true
+    let input = b.upload(x)?
+    let raw = project_vocab(mut b,w,s,head,input,false)?
+    let v = encode_vocabulary(mut b,raw,s,labels,temperature)?
+    b.finish()?
+    read_vocabulary(b,v,s,temperature,mut score)?
+    let gains = zeros(labels.len)
+    let active = false
+    for i in 0..labels.len {
+        let term = reverse_kl(score.logprobs[at+i],reference[at+i])?
+        gains[i] = factor/score.tokens.to_f32()*term.coefficient*s.logit_scale/temperature
+        if gains[i] != 0.0 { active = true }
+        score.terms.push(term)
+    }
+    if !active { return [] }
+    let grad = begin_metal(m)?
+    defer grad.close()
+    grad.replay = true
+    grad.cursor = b.cursor
+    let dy = encode_vocab_gradient(mut grad,v,gains)?
+    let dx = project_vocab(mut grad,w,s,head,dy,true)?
+    grad.finish()?
+    read_result(grad,dx)?
 }
 
 // A frozen margin selects DPO. SimPO compares mean response log
@@ -221,5 +259,47 @@ test "SimPO uses only the two live forwards during evaluation and never populate
         assert update_tuning(mut w.tuning,mut u,0.001,train.count,0.0,1.0)? > 0.0
         cfg.mask_prompt = false
         assert (try validate_config(cfg)).is_err()
+    }
+}
+
+test "distillation uses only completion log ratios across vocabulary tiles on CPU and Metal" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        s.softcap = 3.0
+        s.logit_scale = 0.62
+        let p = Policy { temperature: 0.83 }
+        w.tuning = build_tuning(s,Config { rank: 4, num_layers: 2, alpha: 9.0 })?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Pick",std.text.repeat("abc",22)),128,false)?
+        for metal_device in [false,true] {
+            if metal_device && !std.os.macos() { continue }
+            let device = if metal_device { Backend.Metal(open_metal()?) } else { Backend.Cpu }
+            defer close_backend(device)
+            w.backend = device
+            let a = updates(w.tuning,577)
+            let b = updates(w.tuning,577)
+            let cache = Prefix {}
+            let student = decoder_objective(w,s,seq,mut cache,mut a,0.0,[],p.temperature)?
+            assert student.tokens == 67 && student.tokens < seq.ids.len()-1
+            let ref = student.logprobs.clone()
+            let weights = zeros(student.tokens)
+            for i in 0..student.tokens {
+                ref[i] += if i%2 == 0 { 0.15 } else { -0.17 }
+                weights[i] = ref[i]-student.logprobs[i]
+            }
+            let _ = decoder_objective(w,s,seq,mut cache,mut a,1.3/student.tokens.to_f32(),weights,p.temperature)?
+            let loss = PolicyLoss { policy: p.clone(),old: [],reference: move ref,advantage: 0.0,distill: true }
+            let score = decoder_objective(w,s,seq,mut cache,mut b,1.3,[],p.temperature,.Some(move loss))?
+            assert score.logprobs == student.logprobs && score.terms.len() == student.tokens && has_gradient(b)
+            for i in 0..student.tokens {
+                assert score.terms[i].coefficient == weights[i] && score.terms[i].kl > 0.0
+            }
+            for i in 0..a.states.len() {
+                assert a.states[i].a.grad == b.states[i].a.grad && a.states[i].b.grad == b.states[i].b.grad
+            }
+        }
     }
 }

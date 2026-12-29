@@ -6,6 +6,7 @@ pub struct Config {
     model: str = "qwen/qwen3.5-0.8b",
     dataset: str = "",
     recipe: str = "sft",
+    teacher: str = "",
     device: str = "auto",
     epochs: u64 = 1,
     batch_size: u64 = 1,
@@ -80,10 +81,12 @@ priv fn validate_text(c: Config) fails { Problem } {
 
 pub fn validate_config(c: Config) fails { Problem } {
     if !safe_name(c.name) || !safe_name(c.project) { fail bad("Use a short name with letters, digits, dot, dash or underscore") }
-    if reinforcement(c.recipe) { validate_policy(c)? }
+    if !c.teacher.is_empty() && c.recipe != "distill" { fail bad("--teacher requires --recipe distill") }
+    if c.recipe == "distill" { validate_distillation(c)? }
+    else if reinforcement(c.recipe) { validate_policy(c)? }
     else if c.recipe == "router" { check_routing(c.router,false)? }
     else if c.recipe == "embedding" { check_retrieval(c.retrieval,1000000)? }
-    else if c.recipe != "sft" && !preference_recipe(c.recipe) && c.recipe != "decision" && c.recipe != "cpt" { fail bad("Expected recipe sft, cpt, decision, dpo, simpo, embedding, router, grpo or rlvr") }
+    else if c.recipe != "sft" && !preference_recipe(c.recipe) && c.recipe != "decision" && c.recipe != "cpt" { fail bad("Expected recipe sft, cpt, decision, dpo, simpo, distill, embedding, router, grpo or rlvr") }
     if c.dataset.is_empty() || c.dataset.len() > 4096 { fail bad("Pass --dataset FILE or --dataset NAME") }
     if c.batch_size < 1 || c.batch_size > 4096 || c.epochs < 1 || (c.epochs > 10000 && c.iters == 0) { fail bad("Use 1–4096 records per batch and 1–10000 epochs") }
     if c.accumulation == 0 || c.accumulation > 4096 || c.iters > 10000000 || c.report_every == 0 ||

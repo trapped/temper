@@ -163,6 +163,7 @@ pub fn with_training_file(a: Args) -> Args needs { std.sys.Fs, std.sys.Env } fai
             result.put(key,value)?
         }
     }
+    if result.has("teacher") { resolve_teacher(mut result,if a.has("teacher") { "" } else { file })? }
     if result.has("dataset") && result.pos.len() == 2 { fail bad("Pass the dataset only once") }
     let path = result.opt("dataset",a.word(1))
     if !path.is_empty() {

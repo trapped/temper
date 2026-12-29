@@ -8,9 +8,11 @@ priv struct Rollout {
 
 priv struct PolicyLoss {
     policy: Policy, old: Vec<f32>, reference: Vec<f32>, advantage: f32, same_reference: bool = false,
+    distill: bool = false,
 }
 
 priv fn policy_term(criterion: PolicyLoss, i: u64, current: f32) -> Surrogate fails { Problem } {
+    if criterion.distill { return reverse_kl(current,criterion.reference[i])? }
     let old = if criterion.old.is_empty() { current } else { criterion.old[i] }
     let base = if criterion.same_reference || criterion.policy.kl == 0.0 { current } else { criterion.reference[i] }
     clipped_term(criterion.policy,current,old,base,criterion.advantage,criterion.policy.epsilon)?
@@ -19,6 +21,20 @@ priv fn policy_term(criterion: PolicyLoss, i: u64, current: f32) -> Surrogate fa
 @derive(Copy)
 priv struct Surrogate {
     loss: f32, coefficient: f32, kl: f32, clipped: bool,
+}
+
+// z = log teacher - log student. Under student draws, expm1(z)-z
+// estimates KL(student || teacher) without cancellation near equality.
+// Differentiating the sampling probability as well as this integrand gives
+// dL/d(-log student) = expm1(z) - (expm1(z)-z) = z. Keep z directly to
+// avoid subtracting two large exponentials for unlikely student tokens.
+priv fn reverse_kl(current: f32, teacher: f32) -> Surrogate fails { Problem } {
+    let z = teacher.to_f64()-current.to_f64()
+    let kl = std.num.max(0.0f64,z.expm1()-z).to_f32()
+    if !kl.is_finite() || !z.is_finite() || current > 0.0 || teacher > 0.0 {
+        fail bad("Nonfinite or invalid distillation KL")
+    }
+    Surrogate { loss: kl,kl,coefficient: z.to_f32(),clipped: false }
 }
 
 // Only the upper bound can bind for positive advantage and only the
@@ -140,6 +156,13 @@ priv fn policy_gradient(mut w: Weights, s: Shape, policy: Policy, mut u: Updates
     }
 }
 
+priv fn has_gradient(u: Updates) -> bool {
+    for state in u.states {
+        if dot(state.a.grad,state.a.grad) != 0.0 || dot(state.b.grad,state.b.grad) != 0.0 { return true }
+    }
+    false
+}
+
 priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, lr: f32,
                           mut rollouts: Vec<Rollout>, mut batch: Batch) -> f32 needs { Apple } fails { Problem } {
     let remaining = c.cache_mib*1048576
@@ -185,10 +208,7 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
             policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
         }
         finish_gradient_sums(w,mut u)?
-        let active = for state in u.states {
-            if dot(state.a.grad,state.a.grad) != 0.0 || dot(state.b.grad,state.b.grad) != 0.0 { break true }
-        } else { false }
-        if active { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
+        if has_gradient(u) { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
         else { norm = 0.0 }
         batch.loss += b.loss/updates.to_f32()
         if inner == 0 { batch.kl_before_update = b.kl }
@@ -436,4 +456,21 @@ test "only active prompts enter replay and unequal responses share a single weig
         for i in 0..4u64 { assert rows[i].old.is_empty() && rows[i].reference.is_empty() }
         assert rows[4].old.len() == 4 && rows[5].old.len() == 2
     }
+}
+
+test "distillation reverse KL includes the derivative of the student sampling probability" {
+    let p = 0.25f32
+    let q = 0.6f32
+    let pos = reverse_kl(p.ln(),q.ln())?
+    let neg = reverse_kl((1.0-p).ln(),(1.0-q).ln())?
+    let exact = p*(p/q).ln()+(1.0-p)*((1.0-p)/(1.0-q)).ln()
+    assert (p*pos.kl+(1.0-p)*neg.kl-exact).abs() < 0.000001
+    // Enumerate the two draws so the central difference is noiseless.
+    let h = 0.001f32
+    let hi = (p+h)*((p+h)/q).ln()+(1.0-p-h)*((1.0-p-h)/(1.0-q)).ln()
+    let lo = (p-h)*((p-h)/q).ln()+(1.0-p+h)*((1.0-p+h)/(1.0-q)).ln()
+    let slope = (hi-lo)/(2.0*h)
+    assert (neg.coefficient-pos.coefficient-slope).abs() < 0.0001
+    assert reverse_kl(-1.0,-1.0)?.loss == 0.0 && reverse_kl(-1.0,-1.00000012)?.loss > 0.0
+    assert (try reverse_kl(-1000.0,-0.1)).is_err()
 }

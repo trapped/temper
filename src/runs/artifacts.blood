@@ -90,7 +90,7 @@ pub fn restore_checkpoint(root: str, p: Plan, mut run: Run, mut l: Tuning, mut o
     defer w.close()
     restore_tuning(mut l,w)?
     restore_updates(mut o,l,w,cp)?
-    if reinforcement(p.config.recipe) {
+    if on_policy(p.config.recipe) {
         o.policy_updates = if cp.policy_updates == std.u64.MAX { o.step*p.config.policy.updates } else { cp.policy_updates }
     }
     run.step = cp.step

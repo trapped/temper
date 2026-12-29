@@ -22,9 +22,9 @@ priv fn nbytes(f: Prefix) -> u64 {
 
 priv fn preference_recipe(recipe: str) -> bool { recipe == "dpo" || recipe == "simpo" }
 
-// SimPO and DPO consume identical preference pairs.
+// Reuse existing record validation for preferences and unlabeled prompts.
 priv fn record_recipe(recipe: str) -> str {
-    if recipe == "simpo" { "dpo" } else { recipe.clone() }
+    if recipe == "simpo" { "dpo" } else if recipe == "distill" { "rlvr" } else { recipe.clone() }
 }
 
 priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated: u64) -> Vec<Example> fails { Problem } {
@@ -39,7 +39,7 @@ priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated
                 out.push(retrieval_example(t,row,c)?)
                 continue
             }
-            if reinforcement(c.recipe) {
+            if on_policy(c.recipe) {
                 let seq = policy_prompt(t,row,c.thinking,c.max_length)?
                 if seq.ids.len()+c.policy.max_new_tokens > c.max_length {
                     fail bad("Policy prompt plus --max-new-tokens exceeds --max-length. Increase context or reduce completion length.")
@@ -142,6 +142,41 @@ priv fn cancelled(dir: str, mut run: Run) needs { std.sys.Fs } fails { Problem }
     phase(dir,mut run,"Cancelled")?
 }
 
+// Paths in local plans are resolved by the CLI. A network job can
+// choose only a model ID and a location controlled by the operator.
+priv fn teacher_location(root: str, p: Plan) -> (Model,str) needs { std.sys.Fs } fails { Problem } {
+    let name = p.config.teacher
+    if !p.serial && name.starts_with("/") { return (local_model(name)?,name.clone()) }
+    let m = lookup(name)?
+    if m.family == "tiny" { return (move m,"") }
+    let file = "$root/models/${model_key(m)}.json"
+    let path = if exists(file) { std.json.decode<str>(read_text(file)?) ?? fail bad("Malformed model location") }
+        else if m.id == p.model.id { p.base_path.clone() }
+        else { fail bad("Register the teacher checkpoint for ${m.id} before distillation") }
+    if !weights_ready(m,path) { fail bad("Teacher weights unavailable for ${m.id}") }
+    (move m,move path)
+}
+
+priv fn teacher_stats(device: Backend, mut metric: Metric) needs { Apple } {
+    if device is .Metal(m) {
+        let v = load_stats(m)
+        metric.metal_submissions += v[0]
+        metric.metal_dispatches += v[1]
+        metric.metal_gpu_ms += v[2].to_f32()/1e6
+        metric.metal_peak_scratch += v[3]
+        metric.metal_upload += v[4]
+        metric.metal_readback += v[5]
+        metric.metal_mapped += v[6]
+        metric.metal_overflow += v[7]
+        metric.metal_cached += v[8]
+        metric.metal_peak_kv += v[9]
+        metric.metal_peak_checkpoints += v[10]
+        metric.metal_factor_upload += v[11]
+        metric.metal_factor_readback += v[12]
+        metric.metal_retained += v[13]
+    }
+}
+
 priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
     let c = p.config
@@ -175,8 +210,31 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     let val = read_text("$dir/eval.jsonl")?
     if digest(raw) != p.sha256 || digest(val) != p.eval_sha256 { fail bad("Input snapshot checksum mismatch") }
     let t = training_tokenizer(p,s)?
+    let distill = c.recipe == "distill"
+    let (model,path) = if distill { teacher_location(root,p)? } else { (p.model.clone(),"") }
+    let target = if distill { read_shape(model,path)? } else { s.clone() }
+    if distill {
+        phase(dir,mut run,"Loading frozen teacher ${model.id}")?
+        check_teacher(t,s,path,target)?
+    }
+    // Metal caches bindings by tensor name. The teacher and the student
+    // must use separate sessions even when they share an architecture.
+    let teacher_shards = open_shards()
+    defer teacher_shards.close()
+    let teacher = if !distill { Weights.empty() } else if path.is_empty() { tiny_weights()? }
+        else { read_weights(path,mut teacher_shards,p.device == "metal")? }
+    defer teacher.close()
+    let teacher_device = if distill { open_backend(p.device,dir)? } else { Backend.Cpu }
+    defer close_backend(teacher_device)
+    teacher.backend = teacher_device
+    teacher.tuning.enabled = false
     let truncated: u64 = 0
     let data = examples(t,p,raw,val,mut truncated)?
+    if distill {
+        for ex in data {
+            if ex.choice.ids.len()+c.policy.max_new_tokens > target.context { fail bad("Prompt and completion budget exceed the teacher context") }
+        }
+    }
     if truncated > 0 { event(dir,run,"Truncated $truncated records at ${c.max_length} tokens")? }
     let remaining = c.cache_mib*1048576
     let order: Vec<u64> = []
@@ -185,7 +243,8 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     let val_end = if c.val_batches > 0 { std.num.min(p.records+c.val_batches*c.batch_size,data.len()) } else { data.len() }
     while run.step < p.steps {
         clear_stats(w.backend)
-        let policy = reinforcement(c.recipe)
+        clear_stats(teacher.backend)
+        let policy = on_policy(c.recipe)
         let hashes: Vec<str> = []
         let legacy = p.microbatches == 0
         let tick = std.sys.Clock.now()
@@ -223,7 +282,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
                 return cancelled(dir,mut run)?
             }
             if policy {
-                norm = policy_step(mut w,s,t,p,data,order.view_of()[first..last],dir,mut o,lr,mut batch,mut hashes) catch { Problem { message } => {
+                norm = policy_step(mut w,s,teacher,target,t,p,data,order.view_of()[first..last],dir,mut o,lr,mut batch,mut hashes) catch { Problem { message } => {
                     if message == "Cancelled" && exists("$dir/cancel") {
                         o.rng.state = previous_rng
                         run.elapsed_ms = elapsed(start)
@@ -277,12 +336,18 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
         }
         metric.step_ms = dt.to_f32()/1e6
         step_stats(w.backend,mut metric)
+        if distill {
+            teacher_stats(teacher.backend,mut metric)
+            metric.accuracy = batch.correct.to_f32()/batch.tokens.to_f32()
+        }
         if policy {
             metric.active = batch.active
             metric.skipped_tied = batch.skipped_tied
-            metric.reward = batch.reward/batch.reward_weight
-            run.reward = metric.reward
-            metric.reward_std = batch.reward_std/batch.reward_weight
+            if !distill {
+                metric.reward = batch.reward/batch.reward_weight
+                run.reward = metric.reward
+                metric.reward_std = batch.reward_std/batch.reward_weight
+            }
             metric.kl = batch.kl/batch.count
             metric.kl_before_update = batch.kl_before_update/batch.count
             metric.clip_fraction = batch.clip_fraction/batch.count
@@ -299,10 +364,10 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             let evaluation = Batch {}
             if policy {
                 pin_factors(w.backend,s,mut w.tuning)?
-                evaluate_policy(w,s,t,p,data,val_end,dir,mut evaluation) catch { Problem { message } => {
+                evaluate_policy(w,s,teacher,target,t,p,data,val_end,dir,mut evaluation) catch { Problem { message } => {
                     if message != "Cancelled" || !exists("$dir/cancel") { fail bad(move message) }
                 } }
-                if evaluation.count > 0.0 { metric.eval_reward = evaluation.reward/evaluation.count }
+                if !distill && evaluation.count > 0.0 { metric.eval_reward = evaluation.reward/evaluation.count }
             } else if c.recipe == "embedding" {
                 let pos = p.records
                 while pos < val_end && !exists("$dir/cancel") {
@@ -321,14 +386,15 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             if !exists("$dir/cancel") {
                 metric.eval_loss = evaluation.loss/evaluation.count
                 metric.eval_tokens = evaluation.tokens
-                if evaluation.decisions > 0 { metric.eval_accuracy = evaluation.correct.to_f32()/evaluation.decisions.to_f32() }
-                let detail = if policy { "reward ${fixed(metric.eval_reward,4)}" }
+                let decisions = if distill { evaluation.tokens } else { evaluation.decisions }
+                if decisions > 0 { metric.eval_accuracy = evaluation.correct.to_f32()/decisions.to_f32() }
+                let detail = if reinforcement(c.recipe) { "reward ${fixed(metric.eval_reward,4)}" }
                     else { "loss ${fixed(metric.eval_loss,4)}  ·  accuracy ${fixed(metric.eval_accuracy,3)}" }
                 run.elapsed_ms = elapsed(start)
                 event(dir,run,"Eval at step ${run.step}  ·  $detail")?
                 run.eval_loss = metric.eval_loss
                 run.eval_reward = metric.eval_reward
-                let better = if policy { run.eval_reward > run.best_reward } else { run.eval_loss < run.best_loss }
+                let better = if reinforcement(c.recipe) { run.eval_reward > run.best_reward } else { run.eval_loss < run.best_loss }
                 if run.best_step == 0 || better {
                     run.best_reward = metric.eval_reward
                     run.best_step = run.step

@@ -130,7 +130,7 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
 }
 
 pub const ROUTER_KEYS: str = "rubric candidates fallback max-quality-drop score-range pricing"
-pub const TRAIN_KEYS: str = "model dataset name project recipe device epochs iters accumulation val-batches report-every adapter-path warmup-init min-lr schedule-steps batch-size max-steps max-length learning-rate warmup-steps schedule rank lora-alpha lora-scale lora-dropout num-layers target-modules grad-checkpoint beta seed weight-decay max-grad-norm eval-split eval-every save-every cache-mib thinking reasoning-effort current-date mask-prompt no-mask-prompt lora dense model-dir eval-dataset adapter-from verifier verifier-args verifier-timeout group-size rollout-batch-size max-new-tokens temperature clip-epsilon grpo-beta kl-ref policy-steps pool query-prefix doc-prefix matryoshka-dims $ROUTER_KEYS"
+pub const TRAIN_KEYS: str = "model teacher dataset name project recipe device epochs iters accumulation val-batches report-every adapter-path warmup-init min-lr schedule-steps batch-size max-steps max-length learning-rate warmup-steps schedule rank lora-alpha lora-scale lora-dropout num-layers target-modules grad-checkpoint beta seed weight-decay max-grad-norm eval-split eval-every save-every cache-mib thinking reasoning-effort current-date mask-prompt no-mask-prompt lora dense model-dir eval-dataset adapter-from verifier verifier-args verifier-timeout group-size rollout-batch-size max-new-tokens temperature clip-epsilon grpo-beta kl-ref policy-steps pool query-prefix doc-prefix matryoshka-dims $ROUTER_KEYS"
 
 pub fn on_off(value: str) -> bool fails { Problem } {
     match lower(value) {
@@ -201,7 +201,18 @@ pub fn training_config(a: Args) -> Config fails { Problem } {
             if a.has(key) { fail bad("--$key requires --recipe embedding") }
         }
     }
-    if reinforcement(c.recipe) {
+    if a.has("teacher") {
+        if c.recipe != "distill" { fail bad("--teacher requires --recipe distill") }
+        c.teacher = a.opt("teacher")
+    }
+    if c.recipe == "distill" {
+        for key in ["verifier","verifier-args","verifier-timeout","clip-epsilon","grpo-beta","kl-ref","policy-steps","beta"] {
+            if a.has(key) { fail bad("--$key does not apply to a frozen teacher") }
+        }
+        c.policy = Policy { group_size: a.uint("group-size",1)?, rollout_batch_size: a.uint("rollout-batch-size",4)?,
+                            max_new_tokens: a.uint("max-new-tokens",c.policy.max_new_tokens)?,
+                            temperature: a.real("temperature",c.policy.temperature)?, updates: 1,kl: 1.0 }
+    } else if reinforcement(c.recipe) {
         c.policy.verifier = verifier_argv(a)?
         c.policy.group_size = a.uint("group-size",c.policy.group_size)?
         c.policy.rollout_batch_size = a.uint("rollout-batch-size",4)?

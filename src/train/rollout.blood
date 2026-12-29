@@ -156,6 +156,7 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
     let p = c.policy
     let first = dest.len()
     let base = History.create(s,true)
+    if ex.choice.ids.len() >= s.context { fail bad("Policy prompt fills the model context") }
     let budget = std.num.min(p.max_new_tokens,s.context-ex.choice.ids.len())
     if budget == 0 { fail bad("No room for a policy response in the model context") }
     let bytes = 4*s.hidden*(ex.choice.ids.len()+budget-1)*p.group_size
@@ -172,12 +173,16 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
         let generated = answers[i]
         let seq = ex.choice.clone()
         add_ids(mut seq,generated,true)
-        let (raw,ids_sha256) = verifier_request(t,ex,generated,c.thinking)
-        let score = external_reward(plan.verifier_argv,p.timeout,raw)?
-        let reward = shaped_reward(score,generated.len(),stop_token(t,generated[generated.len()-1]))
+        let (reward,ids_sha256) = if c.recipe == "distill" {
+            (0.0f32,digest(std.json.encode(generated)))
+        } else {
+            let (raw,hash) = verifier_request(t,ex,generated,c.thinking)
+            let score = external_reward(plan.verifier_argv,p.timeout,raw)?
+            if score > 0.0 { batch.correct += 1 }
+            (shaped_reward(score,generated.len(),stop_token(t,generated[generated.len()-1])),move hash)
+        }
         batch.tokens += generated.len()
         batch.decisions += 1
-        if score > 0.0 { batch.correct += 1 }
         let prefix = Prefix {}
         if base.capture {
             let count = (seq.ids.len()-1)*s.hidden
@@ -186,6 +191,7 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
         }
         dest.push(Rollout { seq: move seq, reward, weight: ex.weight, prefix: move prefix, ids_sha256: move ids_sha256 })
     }
+    if c.recipe == "distill" { batch.active += 1; return }
     let (mean,sigma) = normalize_rewards(mut dest,first)
     // Check the final reward, including the cap penalty. Release captured
     // prefixes immediately so the next prompt can use the space.
@@ -210,7 +216,44 @@ test "a capped rollout receives a smooth bounded penalty and the last stop token
     assert shaped_reward(0.0,32,false) < 0.0 && shaped_reward(-1.0,32,true) == -1.0
 }
 
-priv fn policy_step(mut w: Weights, s: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, indices: [u64], dir: str,
+// The teacher has its own decoder and never sees the student's cached
+// prefix or optimizer. Score the same sampled positions at the same
+// temperature. Only one student update may consume a set of draws.
+priv fn distill_responses(w: Weights, s: Shape, teacher: Weights, target: Shape, p: Policy,
+                          mut draws: Vec<Rollout>, mut u: Updates, train: bool, mut b: Batch)
+    needs { Apple } fails { Problem } {
+    let frozen = updates(teacher.tuning,0)
+    for i in 0..draws.len() {
+        let prefix = Prefix {}
+        let ref = decoder_objective(teacher,target,draws[i].seq,mut prefix,mut frozen,0.0,[],p.temperature)?
+        let mass = draws[i].weight*ref.tokens.to_f32()
+        let rule = PolicyLoss { policy: p.clone(),old: [],reference: move ref.logprobs,advantage: 0.0,distill: true }
+        let factor = if train { mass } else { 0.0 }
+        let seq = draws[i].seq.clone()
+        let score = decoder_objective(w,s,seq,mut draws[i].prefix,mut u,factor,[],p.temperature,.Some(move rule))?
+        for term in score.terms { b.loss += term.kl*draws[i].weight }
+        b.correct += score.correct
+        b.count += mass
+    }
+    b.kl = b.loss
+    b.kl_before_update = b.loss
+}
+
+priv fn distill_update(mut w: Weights, s: Shape, teacher: Weights, target: Shape, c: Config,
+                       mut draws: Vec<Rollout>, mut u: Updates, lr: f32, mut b: Batch)
+    -> f32 needs { Apple } fails { Problem } {
+    begin_gradient_sums(w,s,mut u)?
+    distill_responses(w,s,teacher,target,c.policy,mut draws,mut u,true,mut b)?
+    finish_gradient_sums(w,mut u)?
+    let outer = u.step
+    u.step = u.policy_updates
+    let norm = if has_gradient(u) { update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? } else { 0.0 }
+    u.policy_updates = u.step
+    u.step = outer+1
+    norm
+}
+
+priv fn policy_step(mut w: Weights, s: Shape, teacher: Weights, target: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, indices: [u64], dir: str,
                     mut u: Updates, lr: f32, mut b: Batch, mut hashes: Vec<str>) -> f32 needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
     w.tuning.training = false
     pin_factors(w.backend,s,mut w.tuning)?
@@ -218,17 +261,23 @@ priv fn policy_step(mut w: Weights, s: Shape, t: Tokenizer, p: Plan, data: Vec<E
     let remaining = p.config.cache_mib*1048576
     for i in indices { rollout_group(w,s,t,p,data[i],dir,mut u.rng,mut candidates,mut b,mut remaining)? }
     for r in candidates { hashes.push(r.ids_sha256.clone()) }
+    if p.config.recipe == "distill" { return distill_update(mut w,s,teacher,target,p.config,mut candidates,mut u,lr,mut b)? }
     optimize_rollouts(mut w,s,p.config,mut u,lr,mut candidates,mut b)?
 }
 
-priv fn evaluate_policy(w: Weights, s: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, last: u64, dir: str,
+priv fn evaluate_policy(w: Weights, s: Shape, teacher: Weights, target: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, last: u64, dir: str,
                         mut b: Batch) needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
     let rng = Generator { state: p.config.seed ^ 0x517cc1b727220a95 }
     for i in p.records..last {
         let group: Vec<Rollout> = []
         let remaining: u64 = 0
         rollout_group(w,s,t,p,data[i],dir,mut rng,mut group,mut b,mut remaining)?
+        if p.config.recipe == "distill" {
+            let unused = updates(Tuning {},0)
+            distill_responses(w,s,teacher,target,p.config.policy,mut group,mut unused,false,mut b)?
+        }
     }
+    if p.config.recipe == "distill" { return }
     // A monotonically decreasing, nonnegative score lets the checkpoint
     // selector maximize signed mean reward with the existing loss schema.
     let mean = b.reward/b.count
@@ -256,4 +305,57 @@ test "remote jobs cannot supply a verifier path or arguments" {
     assert (try authorize_policy(c,["operator-command"])).is_err()
     c.policy.verifier = ["client-command"]
     assert (try authorize_policy(c,["operator-command"])).is_err()
+}
+
+priv fn on_policy(recipe: str) -> bool { reinforcement(recipe) || recipe == "distill" }
+
+priv fn validate_distillation(c: Config) fails { Problem } {
+    if c.teacher.trim().is_empty() || c.teacher.len() > 4096 || c.teacher.contains("\0") {
+        fail bad("Distillation requires --teacher MODEL_OR_DIR")
+    }
+    let p = c.policy
+    if !p.verifier.is_empty() { fail bad("Distillation scores completions with the teacher") }
+    if p.group_size == 0 || p.group_size > 64 || p.rollout_batch_size > 4 {
+        fail bad("Use 1–64 student completions and at most four parallel answers per Metal batch")
+    }
+    if p.max_new_tokens == 0 || p.max_new_tokens >= c.max_length || p.max_new_tokens > 4096 {
+        fail bad("Reserve prompt space by setting --max-new-tokens below --max-length")
+    }
+    if !p.temperature.is_finite() || p.temperature < 0.01 || p.temperature > 10.0 { fail bad("Expected --temperature in [0.01,10]") }
+    if c.dropout != 0.0 || !c.mask_prompt { fail bad("Distillation needs masked prompts and zero LoRA dropout") }
+    if c.accumulation != 1 { fail bad("Use --batch-size for multiple distillation prompts") }
+}
+
+test "distillation samples the live student, freezes the teacher and skips equal-policy AdamW steps" {
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-distill")?
+        defer tmp.close() ?? ()
+        let raw = r#"{"prompt":"Count"}"#
+        let c = Config { recipe: "distill", dataset: "rows",model: "test/tiny-qwen3",teacher: "test/tiny-qwen3",
+                         policy: Policy { group_size: 2,rollout_batch_size: 2,max_new_tokens: 4,temperature: 0.9 } }
+        let p = plan_run(c,raw,"","")?
+        let w = tiny_weights()?
+        defer w.close()
+        let teacher = tiny_weights()?
+        defer teacher.close()
+        teacher.tuning.enabled = false
+        let s = tiny_shape()
+        let t = Tokenizer { family: "tiny" }
+        w.tuning = build_tuning(s,c)?
+        let u = updates(w.tuning,c.seed)
+        let truncated: u64 = 0
+        let data = examples(t,p,raw,"",mut truncated)?
+        let hashes: Vec<str> = []
+        let before = digest(tuning_state(w.tuning,u).view_of())
+        let tie = Batch {}
+        assert policy_step(mut w,s,teacher,s,t,p,data,[0],tmp.path(),mut u,0.001,mut tie,mut hashes)? == 0.0
+        assert u.step == 1 && u.policy_updates == 0 && tie.loss == 0.0 && tie.count == tie.tokens.to_f32()
+        assert digest(tuning_state(w.tuning,u).view_of()) == before && hashes.len() == 2
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let b = Batch {}
+        let norm = policy_step(mut w,s,teacher,s,t,p,data,[0],tmp.path(),mut u,0.001,mut b,mut hashes)?
+        assert norm > 0.0 && b.kl > 0.0 && b.loss == b.kl && b.active == 1 && b.count == b.tokens.to_f32()
+        assert u.step == 2 && u.policy_updates == 1 && hashes.len() == 4 && teacher.tuning.params.is_empty()
+    }
 }

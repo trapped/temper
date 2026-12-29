@@ -28,7 +28,7 @@ priv fn check_sequence(t: Tokenizer, c: Config, row: Record, mut stats: TokenSta
         if seq.classes.len() != c.router.candidates.len() || !seq.mask[n-1] { fail bad("Missing router target") }
         stats.supervised += 1
         stats.prefix_checks += 1
-    } else if reinforcement(c.recipe) {
+    } else if on_policy(c.recipe) {
         n = policy_prompt(t,row,c.thinking,c.max_length)?.ids.len()
         if n+c.policy.max_new_tokens > c.max_length { fail bad("Prompt and completion budget exceed ${c.max_length} tokens") }
     } else {
@@ -114,4 +114,95 @@ test "system and reasoning fields survive flattened policy and SFT rows" {
     assert r.messages.len() == 2 && r.messages[0].role == "system" && r.messages[0].content == "s"
     let s = parse_dataset(r#"{"prompt":"q","system":"s","completion":"a","reasoning_content":"r"}"#,"sft")?[0]
     assert s.messages.len() == 3 && s.messages[2].reasoning_content == "r"
+}
+
+// Compare the effective tokenizer, so different JSON formatting and both
+// supported representations of BPE merges are interchangeable.
+priv fn matching_tokens(a: Tokenizer, b: Tokenizer) -> bool {
+    if a.bytes != b.bytes || a.pieces != b.pieces || a.special.len() != b.special.len() ||
+       a.whole.len() != b.whole.len() || a.pairs.len() != b.pairs.len() { return false }
+    for key in a.special.keys() { if (a.special.get(key) ?? return false) != (b.special.get(key) ?? return false) { return false } }
+    for key in a.whole.keys() { if (a.whole.get(key) ?? return false) != (b.whole.get(key) ?? return false) { return false } }
+    for key in a.pairs.keys() {
+        let x = a.pairs.get(key) ?? return false
+        let y = b.pairs.get(key) ?? return false
+        if x.id != y.id || x.rank != y.rank { return false }
+    }
+    true
+}
+
+priv fn check_teacher(t: Tokenizer, s: Shape, dir: str, target: Shape) needs { std.sys.Fs } fails { Problem } {
+    if s.vocab != target.vocab || !matching_tokens(t,tokenizer(dir,target)?) {
+        fail bad("Student and teacher must share the same token IDs, BPE merges and special tokens")
+    }
+}
+
+// Directory arguments are resolved only on the submitting Mac. A remote
+// request can select a catalog model but cannot name a path on the worker.
+priv fn resolve_teacher(mut a: Args, file: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if a.opt("recipe") != "distill" { fail bad("--teacher requires --recipe distill") }
+    let e = endpoint(a)?
+    let name = a.opt("teacher")
+    if !e.remote.is_empty() {
+        a.values.insert("teacher",lookup(name)?.id.clone())
+        return
+    }
+    let path = recipe_path(name,file)
+    let (model,dir) = if checkpoint_path(path)? is .Some(explicit) {
+        (local_model(explicit)?,explicit.clone())
+    } else {
+        let m = lookup(name)?
+        let location = model_path(e.root,m)?
+        (move m,move location)
+    }
+    if !weights_ready(model,dir) { fail bad("Teacher weights unavailable for ${model.id}") }
+    if a.has("preflight") || a.has("plan") {
+        let student = a.clone()
+        localize_model(mut student)?
+        let m = lookup(student.opt("model",Config {}.model))?
+        let base = model_path(e.root,m,expand_home(student.opt("model-dir")))?
+        if weights_ready(m,base) {
+            let shape = read_shape(m,base)?
+            check_teacher(tokenizer(base,shape)?,shape,dir,read_shape(model,dir)?)?
+        }
+    }
+    a.values.insert("teacher",if dir.is_empty() { model.id.clone() } else { dir.clone() })
+}
+
+test "distillation accepts a local YAML teacher or CLI override and remote jobs only use model names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-teacher")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        make_dir("$root/frozen")?
+        atom("$root/frozen/config.json",r#"{"model_type":"temper_test_qwen3"}"#)?
+        atom("$root/recipe.yaml","model: test/tiny-qwen3\nrecipe: distill\ndata: rows.jsonl\nteacher: frozen\n")?
+        let local = training_config(with_training_file(parse_args(["train","-f","$root/recipe.yaml"])?)?)?
+        assert local.teacher == (std.sys.Fs.resolve("$root/frozen") ?? "unresolved") && local.policy.group_size == 1
+        let p = plan_run(local,r#"{"prompt":"q"}"#,"","")?
+        assert preflight(p,r#"{"prompt":"q"}"#,"")?.train.records == 1
+        p.serial = true
+        assert (try teacher_location(root,p)).is_err()
+        let remote = with_training_file(parse_args(["train","-f","$root/recipe.yaml","--remote","http://127.0.0.1:18787","--teacher","tiny-qwen3"])?)?
+        assert training_config(remote)?.teacher == "test/tiny-qwen3"
+        assert (try training_config(parse_args(["train","rows","--recipe","distill"])?)).is_err()
+        assert (try training_config(parse_args(["train","rows","--teacher","tiny-qwen3"])?)).is_err()
+        assert (try training_config(parse_args(["train","rows","--recipe","distill","--teacher","tiny-qwen3","--verifier","cmd"])?)).is_err()
+    }
+}
+
+test "distillation rejects different token IDs, merge ranks or special tokens" {
+    let a = Tokenizer { family: "tiny",bytes: [1,2],pieces: [[65],[66]] }
+    a.pairs.insert(42,Merge { rank: 1,id: 2 })
+    a.special.insert("<end>",3)
+    let b = a.clone()
+    assert matching_tokens(a,b)
+    b.pairs.insert(42,Merge { rank: 2,id: 2 })
+    assert !matching_tokens(a,b)
+    b = a.clone()
+    b.special.insert("<end>",4)
+    assert !matching_tokens(a,b)
+    b = a.clone()
+    b.bytes = [2,1]
+    assert !matching_tokens(a,b)
 }
