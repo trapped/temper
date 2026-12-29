@@ -2,6 +2,71 @@ namespace temper
 
 pub const WATCH_KEYS: str = "wait detach progress-jsonl timeout no-tui"
 
+priv fn training_help() -> str {
+    r#"temper train DATA.jsonl --model MODEL [options]
+temper train -f RECIPE.yaml [options]
+
+Golden Path
+  -m, --model NAME|PATH          Catalog ID or local checkpoint
+      --recipe NAME              sft (default), cpt, decision, dpo, embedding,
+                                 router, grpo or rlvr
+      --epochs N | --iters N     Passes over the data or optimizer updates
+      --name NAME                Name the run
+      --eval-dataset FILE        Held-out data, or --eval-split FRACTION
+      --plan | --preflight       Preview settings or also verify token masks
+      --device DEVICE            auto (default), metal, mlx, ane or cpu
+
+  temper train examples/support.jsonl --model test/tiny-qwen3 --plan
+  Remove --plan to train. Use --plan --yaml to save a resolved recipe.
+
+Advanced / Compatibility Overrides
+  Inputs and output
+    -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid folder or saved data
+    -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
+    --model-dir PATH  --project NAME  --home DIR
+    --local | --remote URL  --compute local|remote
+    --wait | --detach  --timeout SECONDS  --no-tui
+    --plain | --json | --progress-jsonl  --no-color
+
+  Adapters and checkpoints
+    --lora  --rank N  --lora-alpha N | --lora-scale N  --lora-dropout P
+    --num-layers N  --target-modules all|q,k,v,o,gate,up,down
+    --grad-checkpoint (default)  --dense (dense decoder deltas)
+    --adapter-from RUN|DIR  --adapter-path DIR|none
+    --resume RUN [--step N]    Restore weights, AdamW and random state
+    LoRA scale equals alpha / rank. Layers count from the top of the decoder.
+
+  Optimizer and scheduling
+    --batch-size N  --accumulation N (also --grad-accumulation-steps)
+    --max-steps N  --learning-rate LR  --schedule constant|cosine|linear
+    --warmup-steps N  --warmup-init LR  --min-lr LR  --schedule-steps N
+    --max-grad-norm N  --weight-decay N  --seed N  --beta N  --cache-mib N
+    --eval-every N  --val-batches N  --save-every N  --report-every N
+    --steps-per-eval and --steps-per-report are MLX-LM aliases.
+    Iterations, intervals and learning rate schedules count optimizer updates.
+
+  Sequences
+    --max-length N  --mask-prompt | --no-mask-prompt  --thinking on|off
+    --reasoning-effort LEVEL  --current-date YYYY-MM-DD|none
+
+  GRPO and RLVR
+    --verifier PROGRAM  --verifier-args JSON  --verifier-timeout SECONDS
+    --group-size N  --rollout-batch-size N  --max-new-tokens N  --temperature N
+    --clip-epsilon N  --grpo-beta N  --policy-steps N  --kl-ref initial|base
+
+  Embeddings and routing
+    --pool mean|last|cls  --temp N  --matryoshka-dims N,N  --query-prefix TEXT
+    --doc-prefix TEXT  --rubric NAME  --max-quality-drop N  --candidates ID,ID
+    --fallback MODEL  --pricing JSON  --score-range LOW,HIGH"#
+}
+
+test "Golden Path help lists every canonical training option" {
+    let words = std.text.split_whitespace(training_help())
+    for name in std.text.split_whitespace("$TRAIN_KEYS $WATCH_KEYS") {
+        assert words.contains("--$name")
+    }
+}
+
 pub fn resume_opts(a: Args) -> Resume fails { Problem } {
     Resume { iters: a.uint("iters")?, step: a.uint("step")?, epochs: a.uint("epochs")?, max_steps: a.uint("max-steps")?, name: a.opt("name"), device: a.opt("device") }
 }
