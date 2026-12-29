@@ -164,11 +164,7 @@ priv fn plan_with_clock(c: Config, raw: str, validation: str, dir: str, legacy: 
         if val >= count { fail bad("Add more rows for a held-out split") }
         count -= val
     }
-    let per = (count+c.batch_size-1)/c.batch_size
-    let group = if legacy { 1u64 } else { c.accumulation }
-    let budget = if c.iters > 0 { c.iters*group } else { c.epochs*per }
-    let planned = (budget+group-1)/group
-    let steps = if c.max_steps > 0 { std.num.min(c.max_steps,planned) } else { planned }
+    let (per,group,budget,planned,steps) = training_budget(c,count,legacy)
     if steps > 10000000 || c.warmup_steps > std.num.max(planned,c.schedule_steps) { fail bad("Check total and warmup steps") }
     if c.recipe == "router" { resolve_routing(mut config.router,all,count,c.max_length)? }
     let microbatches = std.num.min(budget,steps*group)

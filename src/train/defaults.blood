@@ -1,0 +1,453 @@
+namespace temper
+
+// Only fresh submissions use these heuristics. Plans, replay YAML and
+// checkpoints carry ordinary, concrete Config values.
+@derive(Copy)
+priv struct ModelDefaults {
+    lr: f64, layers: u64, large: bool = false,
+}
+
+priv fn model_defaults(m: Model) -> ModelDefaults {
+    match m.family {
+        "tiny" => ModelDefaults { lr: 0.001, layers: 2 }
+        "lfm3" => ModelDefaults { lr: 0.00012, layers: 12 }
+        "muse" => ModelDefaults { lr: 0.00002, layers: 16, large: true }
+        "qwen4" => ModelDefaults { lr: 0.00003, layers: 8, large: true }
+        "inkling" | "neutrino" => ModelDefaults { lr: 0.00002, layers: 8, large: true }
+        _ => match m.params {
+            "0.8B" => ModelDefaults { lr: 0.0002, layers: 16 }
+            "2B" => ModelDefaults { lr: 0.0001, layers: 16 }
+            "4B" => ModelDefaults { lr: 0.00008, layers: 12 }
+            "9B" => ModelDefaults { lr: 0.00005, layers: 12 }
+            _ => ModelDefaults { lr: 0.00002, layers: 16, large: true }
+        }
+    }
+}
+
+priv fn recipe_rate(profile: ModelDefaults, recipe: str, dense: bool) -> f32 {
+    let factor = match recipe {
+        "grpo" | "rlvr" => 0.05f64
+        "dpo" | "simpo" => 0.2f64
+        "distill" | "cpt" | "embedding" => 0.5f64
+        "decision" | "router" => 0.75f64
+        _ => 1.0f64
+    }
+    (profile.lr*factor*if dense { 0.1 } else { 1.0 }).to_f32()
+}
+
+// The parser must validate generation budgets and explicit LR bounds
+// before it has access to the dataset or the checkpoint tokenizer.
+priv fn initial_defaults(a: Args, mut c: Config) fails { Problem } {
+    let m = lookup(c.model)?
+    if !a.has("max-length") && reinforcement(c.recipe) && c.policy.max_new_tokens >= c.max_length {
+        c.max_length = 8192
+    }
+    if m.family != "tiny" && !a.has("learning-rate") {
+        let rate = recipe_rate(model_defaults(m),c.recipe,c.rank == 0)
+        c.learning_rate = std.num.max(rate,std.num.max(c.warmup_init,c.min_lr))
+    }
+}
+
+// Share the planner's optimizer clock, including partial accumulation groups.
+// A legacy checkpoint still counts microbatches.
+priv fn training_budget(c: Config, count: u64, legacy: bool) -> (u64,u64,u64,u64,u64) {
+    let per = (count+c.batch_size-1)/c.batch_size
+    let group = if legacy { 1u64 } else { c.accumulation }
+    let budget = if c.iters > 0 { c.iters*group } else { c.epochs*per }
+    let planned = (budget+group-1)/group
+    let steps = if c.max_steps > 0 { std.num.min(c.max_steps,planned) } else { planned }
+    (per,group,budget,planned,steps)
+}
+
+priv fn schedule_defaults(a: Args, mut c: Config, count: u64) {
+    let (_,_,_,_,steps) = training_budget(c,count,false)
+    let horizon = if c.schedule_steps > 0 { c.schedule_steps } else { steps }
+    if !a.has("schedule") {
+        c.schedule = if horizon < 4 { "constant" } else { "cosine" }
+    }
+    if c.schedule != "constant" {
+        if !a.has("min-lr") { c.min_lr = c.learning_rate*0.1 }
+        if !a.has("warmup-steps") && horizon >= 4 {
+            c.warmup_steps = std.num.min(100u64,(horizon+9)/10)
+        }
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct Lengths {
+    rows: u64 = 0, p95_tokens: u64 = 0, max_tokens: u64 = 0,
+}
+
+// Measure what the trainer will encode, with truncation disabled. A pair
+// needs room for its longer branch. A rollout includes its completion budget.
+priv fn row_capacity(t: Tokenizer, row: Record, c: Config) -> u64 fails { Problem } {
+    if reinforcement(c.recipe) {
+        return policy_prompt(t,row,c.thinking,std.u64.MAX)?.ids.len()+c.policy.max_new_tokens
+    }
+    if c.recipe == "embedding" {
+        let ex = retrieval_example(t,row,c)?
+        let n = std.num.max(ex.choice.ids.len(),ex.other.ids.len())
+        for ids in ex.negatives { n = std.num.max(n,ids.len()) }
+        return n
+    }
+    let n = prepare(t,row,std.u64.MAX,c.thinking)?.ids.len()
+    if !row.rejected.is_empty() {
+        let other = pair_record(row.messages[0].content,row.rejected)
+        n = std.num.max(n,prepare(t,other,std.u64.MAX,c.thinking)?.ids.len())
+    }
+    n
+}
+
+priv fn measure_lengths(t: Tokenizer, c: Config, rows: Vec<Record>, count: u64, validation: str,
+    limit: u64) -> Lengths fails { Problem } {
+    let full = c.clone()
+    if c.recipe == "router" { resolve_routing(mut full.router,rows,count,limit)? }
+    full.max_length = std.u64.MAX
+    let stats = Lengths {}
+    let hist = Vec.filled(limit+1,0u64)
+    let held = if validation.is_empty() { [] } else { parse_dataset(validation,c.recipe,full.router)? }
+    for i in 0..rows.len()+held.len() {
+        let label = if i < count { "Train row ${i+1}" } else { "Validation row ${i-count+1}" }
+        let row = if i < rows.len() { rows[i] } else { held[i-rows.len()] }
+        let n = row_capacity(t,row,full) catch { Problem { message } => fail bad("$label — $message") }
+        if n > limit {
+            fail bad("$label needs $n tokens. The limit is $limit. Shorten the example or choose --max-length explicitly to allow truncation where supported.")
+        }
+        hist[n] += 1
+        stats.rows += 1
+        stats.max_tokens = std.num.max(stats.max_tokens,n)
+    }
+    let seen: u64 = 0
+    for n in 0..hist.len() {
+        seen += hist[n]
+        if seen*100 >= stats.rows*95 { stats.p95_tokens = n; break }
+    }
+    stats
+}
+
+priv fn length_default(c: Config, s: Shape, dir: str, rows: Vec<Record>, count: u64, validation: str)
+    -> (u64,Lengths) needs { std.sys.Fs } fails { Problem } {
+    let t = tokenizer(dir,s)?
+    t.mask_prompt = c.mask_prompt
+    t.reasoning_effort = c.reasoning_effort.clone()
+    t.current_date = if c.current_date == "none" { "" } else { c.current_date.clone() }
+    let limit = std.num.min(s.context,8192u64)
+    let lengths = measure_lengths(t,c,rows,count,validation,limit)?
+    // Use the maximum, never a percentile cutoff. Preserve the byte fixture's
+    // fixed 512-token default unless it would discard training data.
+    let floor = if s.family == "tiny" { 512u64 } else { 64u64 }
+    let rounded = (lengths.max_tokens+63)/64*64
+    (std.num.min(limit,std.num.max(floor,rounded)),lengths)
+}
+
+priv fn unified_memory_gib() -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/sysctl")
+    std.sys.arg(mut cmd,"-n")
+    std.sys.arg(mut cmd,"hw.memsize")
+    std.sys.timeout(mut cmd,1_000_000_000)
+    let result = std.sys.Process.run(cmd) ?? return 0
+    (std.num.parse_u64(result.stdout.trim()) ?? 0)/1073741824
+}
+
+// Hub snapshots link to blobs outside their checkpoint directory.
+priv fn checkpoint_bytes(path: str) -> u64 needs { std.sys.Fs } fails { Problem } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail bad("Cannot inspect $path")
+    if stat.kind != .File { fail bad("Expected checkpoint file at $path") }
+    stat.len
+}
+
+// Budget the actual files. A packed Neutrino and a BF16 checkpoint of
+// the same parameter count place very different demands on shared memory.
+priv fn checkpoint_mib(m: Model, dir: str) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if m.family == "tiny" { return 0 }
+    let bytes: u64 = 0
+    if m.family == "neutrino" { bytes = checkpoint_bytes("$dir/neutrino-2-mac.weights")? }
+    else if exists("$dir/model.safetensors.index.json") {
+        let index = read_text("$dir/model.safetensors.index.json")?
+        let files = std.json.Cursor.new(index).field("weight_map") ?? fail bad("Missing weight map")
+        let names: Set<str> = Set.new()
+        while (files.next_field() ?? fail bad("Invalid weight map")) is .Some(field) {
+            let name = field.value.as_str() ?? fail bad("Invalid shard name")
+            if !safe_name(name) || !name.ends_with(".safetensors") { fail bad("Invalid shard name") }
+            if names.insert(name.clone()) { bytes += checkpoint_bytes("$dir/$name")? }
+        }
+    } else { bytes = checkpoint_bytes("$dir/model.safetensors")? }
+    (bytes+1048575)/1048576
+}
+
+@derive(std.Json)
+priv struct TrainingDefaults {
+    uma_gib: u64 = 0, checkpoint_mib: u64 = 0,
+    lengths: Option<Lengths> = .None,
+    reason: str = "", sources: Map<str,str> = Map.new(),
+}
+
+// Leave at least 3 GiB or a fifth of RAM for macOS. Reserve additional
+// space for long-context replay. Capacity estimates assume a working
+// checkpoint. Explicit settings may exceed the available memory.
+priv fn memory_defaults(a: Args, mut c: Config, m: Model, info: TrainingDefaults, count: u64) -> u64 {
+    let profile = model_defaults(m)
+    let total = if info.uma_gib == 0 { 8192u64 } else { info.uma_gib*1024 }
+    let weights = if info.checkpoint_mib > 0 { info.checkpoint_mib }
+        else if profile.large { 14336u64 } else { 4096u64 }
+    let reserve = std.num.max(3072u64,total/5)
+    let replay = sub(c.max_length,1536)*if profile.large { 2u64 } else { 1u64 }
+    let free = sub(total,reserve+weights+replay)
+    if !a.has("cache-mib") {
+        c.cache_mib = std.num.min(1024u64,free/2048*64)
+    }
+    let room = sub(free,c.cache_mib)
+    if !a.has("num-layers") {
+        let depth = if room >= 13312 { 16u64 } else if room >= 8192 { 8u64 }
+            else if room >= 4096 { 4u64 } else { 2u64 }
+        c.num_layers = std.num.min(profile.layers,depth)
+    }
+    if reinforcement(c.recipe) {
+        if !a.has("rollout-batch-size") {
+            let parallel = if room >= 13312 { 4u64 } else if room >= 6144 { 2u64 } else { 1u64 }
+            c.policy.rollout_batch_size = std.num.min(parallel,c.policy.group_size)
+        }
+    } else if !a.has("accumulation") {
+        // Keep small datasets responsive. Never combine the only few
+        // examples into one update or inflate an explicit iteration count.
+        let target = if room >= 13312 { 1u64 } else if room >= 8192 { 2u64 } else { 4u64 }
+        let effective = if profile.large { 2*target } else { target }
+        let batches = (count+c.batch_size-1)/c.batch_size
+        c.accumulation = std.num.max(1u64,effective/c.batch_size)
+        while c.accumulation > 1 {
+            let (_,_,_,planned,_) = training_budget(c,count,false)
+            if batches >= c.accumulation*4 && c.warmup_steps <= std.num.max(planned,c.schedule_steps) { break }
+            c.accumulation /= 2
+        }
+    }
+    room
+}
+
+// Bound automatically selected suffixes by the physical decoder and by
+// the actual selected projections, including rank-zero dense deltas.
+priv fn fit_layers(mut c: Config, s: Shape, room_mib: u64) fails { Problem } {
+    // Reserve half the headroom for replay and allow 24 bytes per trainable
+    // scalar for parameters, gradients, AdamW state and accumulation.
+    let capacity = room_mib*1048576/48
+    c.num_layers = std.num.min(c.num_layers,s.layers)
+    while c.num_layers > 1 {
+        let targets = decoder_targets(s,c)?
+        if (try parameter_count(targets,c.rank)) is .Ok(n) && n <= capacity { break }
+        c.num_layers -= 1
+    }
+}
+
+// An existing adapter fixes the suffix independently of this Mac's UMA.
+// MLX exports declare it. Other layouts need the first adapted layer.
+priv fn adapter_depth(path: str, s: Shape) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if exists("$path/adapters.safetensors") {
+        let config = read_text("$path/adapter_config.json")?
+        let n = number(std.json.Cursor.new(config),"num_layers",0)
+        if n > 0 && n <= s.layers { return n }
+    }
+    let adapter = read_external_tuning(path,s)?
+    s.layers-adapter.first
+}
+
+priv fn resolve_defaults(a: Args, mut c: Config, m: Model, raw: str, validation: str,
+    dir: str, uma: u64) -> TrainingDefaults needs { std.sys.Fs } fails { Problem } {
+    let rows = parse_dataset(raw,c.recipe,c.router)?
+    // Count only training rows for the update budget.
+    let count = rows.len()
+    if validation.is_empty() && c.eval_split > 0.0 {
+        let held = std.num.max(1u64,(count.to_f32()*c.eval_split).to_u64())
+        if held >= count { fail bad("Add more rows for a held-out split") }
+        count -= held
+    }
+    let info = TrainingDefaults { uma_gib: uma }
+    let ready = m.family == "tiny" || (!dir.is_empty() && weights_ready(m,dir))
+    if ready { info.checkpoint_mib = checkpoint_mib(m,dir)? }
+    let shape: Option<Shape> = .None
+    if ready || (!dir.is_empty() && m.family != "neutrino" && exists("$dir/config.json") &&
+        (exists("$dir/tokenizer.json") || exists("$dir/tokenizer-compat/tokenizer.json"))) {
+        let s = read_shape(m,dir)?
+        if !a.has("max-length") {
+            let (limit,stats) = length_default(c,s,dir,rows,count,validation)?
+            c.max_length = limit
+            info.lengths = .Some(stats)
+        }
+        shape = .Some(move s)
+    } else if !a.has("max-length") {
+        c.max_length = 8192
+    }
+    if m.family != "tiny" {
+        let room = memory_defaults(a,mut c,m,info,count)
+        if !a.has("num-layers") && !a.has("adapter-from") && shape is .Some(s) { fit_layers(mut c,s,room)? }
+        schedule_defaults(a,mut c,count)
+    }
+    let memory = if uma > 0 { "$uma GiB UMA" } else { "UMA unknown, conservative budget" }
+    info.reason = "${m.params} · ${c.recipe} · $memory"
+    if m.family == "tiny" { info.reason.push(" · fixed test defaults") }
+    if info.checkpoint_mib > 0 && uma > 0 && info.checkpoint_mib >= uma*1024*4/5 {
+        info.reason.push(" · little memory left after loading weights")
+    }
+    if !a.has("max-length") && info.lengths is .None { info.reason.push(" · tokenizer unavailable, 8192-token ceiling") }
+    let keys: Vec<str> = ["learning-rate","schedule","warmup-steps","min-lr","num-layers","cache-mib","accumulation",
+                "max-length","batch-size","rank",if c.iters > 0 { "iters" } else { "epochs" }]
+    if reinforcement(c.recipe) {
+        for key in ["rollout-batch-size","group-size","max-new-tokens"] { keys.push(key.clone()) }
+    }
+    for key in ["schedule-steps","warmup-init","max-steps"] { if a.has(key) { keys.push(key.clone()) } }
+    for key in keys {
+        let supplied = a.has(key) || (key == "rank" && a.has("dense"))
+        info.sources.insert(std.text.replace(key,"-","_"),if supplied { "set" } else { "auto" })
+    }
+    move info
+}
+
+test "Golden rates cover the model scales, objectives and dense updates" {
+    let previous = 1.0f64
+    for size in ["0.8","2","4","9","27"] {
+        let p = model_defaults(lookup("qwen3.5-${size}b")?)
+        assert p.lr > 0.0 && p.lr < previous
+        previous = p.lr
+    }
+    let liquid = Model { id: "lfm3", repo: "LiquidAI/LFM3-1.7B", family: "lfm3", params: "1.7B" }
+    assert model_defaults(liquid).lr == 0.00012
+    for m in catalog() {
+        if m.family == "tiny" { continue }
+        let profile = model_defaults(m)
+        let sft = recipe_rate(profile,"sft",false)
+        assert sft > 0.0 && sft < 0.001 && recipe_rate(profile,"sft",true) < sft
+        assert recipe_rate(profile,"rlvr",false) == recipe_rate(profile,"grpo",false)
+        assert recipe_rate(profile,"simpo",false) == recipe_rate(profile,"dpo",false)
+        for recipe in ["decision","router","embedding","cpt","dpo","distill","grpo"] {
+            let lr = recipe_rate(profile,recipe,false)
+            assert lr > 0.0 && lr < sft
+        }
+    }
+}
+
+test "Golden memory tiers account for checkpoint bytes, replay length, batch and rollout limits" {
+    let m = lookup("muse-glimmer-1.5-30b")?
+    let a = Args {}
+    let small = TrainingDefaults { uma_gib: 16, checkpoint_mib: 14336 }
+    let large = TrainingDefaults { uma_gib: 36, checkpoint_mib: 14336 }
+    let lo = Config { max_length: 1536 }
+    let hi = lo.clone()
+    let _ = memory_defaults(a,mut lo,m,small,194)
+    let _ = memory_defaults(a,mut hi,m,large,194)
+    assert lo.num_layers < hi.num_layers && hi.num_layers == 16
+    assert lo.cache_mib == 0 && hi.cache_mib > 0 && hi.cache_mib <= 4096
+    assert lo.accumulation > hi.accumulation && hi.accumulation >= 1
+    let long = Config { max_length: 8192 }
+    let _ = memory_defaults(a,mut long,m,large,194)
+    assert long.num_layers < hi.num_layers && long.cache_mib < hi.cache_mib
+    let p = Config { recipe: "grpo", max_length: 1024 }
+    let _ = memory_defaults(a,mut p,m,small,194)
+    assert p.policy.rollout_batch_size == 1 && p.accumulation == 1
+    let _ = memory_defaults(a,mut p,m,large,194)
+    assert p.policy.rollout_batch_size == 4 && p.accumulation == 1
+    p.policy.group_size = 2
+    let _ = memory_defaults(a,mut p,m,large,194)
+    assert p.policy.rollout_batch_size == 2
+    let weight = TrainingDefaults { uma_gib: 36, checkpoint_mib: 30000 }
+    let _ = memory_defaults(a,mut p,m,weight,194)
+    assert p.policy.rollout_batch_size == 1 && p.cache_mib == 0
+}
+
+test "Golden schedule uses updates, capped budgets and the actual schedule horizon" {
+    let a = Args {}
+    let c = Config { iters: 120, accumulation: 4, learning_rate: 0.0002 }
+    schedule_defaults(a,mut c,194)
+    assert c.warmup_steps == 12 && c.schedule == "cosine" && c.min_lr == c.learning_rate*0.1
+    c.iters = 0
+    schedule_defaults(a,mut c,194)
+    assert c.warmup_steps == 5
+    c.max_steps = 30
+    schedule_defaults(a,mut c,194)
+    assert c.warmup_steps == 3
+    c.schedule_steps = 240
+    schedule_defaults(a,mut c,194)
+    assert c.warmup_steps == 24
+    let short = Config { epochs: 1 }
+    schedule_defaults(a,mut short,2)
+    assert short.schedule == "constant" && short.warmup_steps == 0
+}
+
+test "Golden lengths include held-out outliers and reject implicit truncation" {
+    provide { std.sys.MemFs } {
+        let a = parse_args(["train","d","--model","test/tiny-qwen3"])?
+        let c = training_config(a)?
+        let m = lookup(c.model)?
+        let raw = std.text.repeat("{\"text\":\"abc\"}\n",20)
+        let before = std.json.encode(c)
+        let base = resolve_defaults(a,mut c,m,raw,"","",16)?
+        assert std.json.encode(c) == before && base.sources.get("max_length")? == "auto"
+        let long = std.text.repeat("x",700)
+        let held = "{\"text\":\"$long\"}"
+        let info = resolve_defaults(a,mut c,m,raw,held,"",36)?
+        let stats = info.lengths ?? fail bad("Missing measurements")
+        assert stats.rows == 21 && stats.p95_tokens == 4 && stats.max_tokens == 701
+        assert c.max_length == 704
+        let over = std.text.repeat("x",4096)
+        assert (try resolve_defaults(a,mut c,m,raw,"{\"text\":\"$over\"}","",16)).is_err()
+        let fixed = parse_args(["train","d","--model","test/tiny-qwen3","--max-length","512"])?
+        let pinned = training_config(fixed)?
+        let explicit = resolve_defaults(fixed,mut pinned,m,raw,held,"",16)?
+        assert pinned.max_length == 512 && explicit.sources.get("max_length")? == "set"
+    }
+}
+
+test "Golden capacity includes rejected DPO answers, prefixed negatives and policy completions" {
+    let t = Tokenizer { family: "tiny" }
+    let long = std.text.repeat("x",600)
+    let pair = pair_record("hello","yes")
+    pair.rejected = long.clone()
+    let dpo = Config { recipe: "dpo" }
+    let other = prepare(t,pair_record("hello",long),8192,false)?
+    let pref = measure_lengths(t,dpo,[pair],1,"",8192)?
+    assert pref.max_tokens == other.ids.len() && pref.max_tokens > 600
+    let embedding = Config { recipe: "embedding" }
+    embedding.retrieval.doc_prefix = "document: "
+    let docs = Record { pair: .Some(TextPair { query: "q", positive: "yes", negatives: [long] }) }
+    assert measure_lengths(t,embedding,[docs],1,"",8192)?.max_tokens == 610
+    let rl = Config { recipe: "rlvr" }
+    rl.policy.max_new_tokens = 896
+    let row = Record { messages: [Turn { role: "user", content: "q" }] }
+    let n = policy_prompt(t,row,false,8192)?.ids.len()+896
+    assert measure_lengths(t,rl,[row.clone()],1,"",8192)?.max_tokens == n
+    assert (try measure_lengths(t,rl,[row],1,"",n-1)).is_err()
+}
+
+test "Golden checkpoint sizing follows Hub symlinks and counts each shard once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-checkpoint-size")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        make_dir("$root/snapshot")?
+        atom("$root/blob",std.text.repeat("x",600000))?
+        std.sys.Fs.symlink("../blob","$root/snapshot/a.safetensors")?
+        atom("$root/snapshot/b.safetensors",std.text.repeat("y",300000))?
+        atom("$root/snapshot/model.safetensors.index.json",r#"{"weight_map":{"q":"a.safetensors","k":"a.safetensors","v":"b.safetensors"}}"#)?
+        assert checkpoint_mib(lookup("qwen3.5")?,"$root/snapshot")? == 1
+    }
+}
+
+test "Golden layer selection respects physical and trainable parameter limits" {
+    let c = Config { num_layers: 16 }
+    let s = tiny_shape()
+    fit_layers(mut c,s,16384)?
+    assert c.num_layers == s.layers
+    fit_layers(mut c,s,1)?
+    assert c.num_layers == 2
+    c.rank = 16
+    assert parameter_count(decoder_targets(s,c)?,c.rank)?*48 > 1048576
+    fit_layers(mut c,s,1)?
+    assert c.num_layers == 1 && parameter_count(decoder_targets(s,c)?,c.rank)?*48 <= 1048576
+    c.num_layers = s.layers
+    c.rank = 0
+    s.hidden = 4096
+    s.heads = 32
+    s.kv = 8
+    s.hd = 128
+    s.inter = 11008
+    assert (try parameter_count(decoder_targets(s,c)?,0)).is_err()
+    fit_layers(mut c,s,16384)?
+    assert c.num_layers == 1 && parameter_count(decoder_targets(s,c)?,0)? <= 250000000
+}
