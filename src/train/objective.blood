@@ -27,6 +27,11 @@ priv fn training_reverse(w: Weights, s: Shape, ids: [u64], prefix: Prefix, tape:
 priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefix, mut u: Updates,
                          factor: f32, weights: [f32] = [], temperature: f32 = 1.0,
                          criterion: Option<PolicyLoss> = .None) -> Score needs { Apple } fails { Problem } {
+    let packed = !seq.seq_idx.is_empty() || !seq.local_pos.is_empty()
+    if packed {
+        if criterion is .Some(_) { fail bad("Cannot pack policy objectives") }
+        validate_packing(seq,s.context)?
+    }
     let n = seq.ids.len()-1
     let ids = seq.ids.view_of()[0..n]
     let labeled: Vec<u64> = []
@@ -38,9 +43,11 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
            (c.policy.kl > 0.0 && !c.same_reference && c.reference.len() != labeled.len()) { fail bad("Invalid policy loss dimensions") }
     }
     let tape = Checkpoints { record: factor != 0.0 }
-    let resident = reserve_tape(w,s,n,tape.record)?
-    let ink = reserve_ink(w,s,ids,mut prefix,tape.record)?
-    let h = if resident is .Some(store) { resident_forward(store,w,s,ids,mut prefix,mut tape,labeled)? }
+    let blocks: Vec<DocumentTape> = []
+    let resident: Option<DecoderTape> = if packed { .None } else { reserve_tape(w,s,n,tape.record)? }
+    let ink: Option<InkTape> = if packed { .None } else { reserve_ink(w,s,ids,mut prefix,tape.record)? }
+    let h = if packed { packed_forward(w,s,seq,mut tape,mut blocks)? }
+        else if resident is .Some(store) { resident_forward(store,w,s,ids,mut prefix,mut tape,labeled)? }
         else if ink is .Some(loop_state) { ink_train_forward(loop_state,w,s,mut tape)? }
         else { training_forward(w,s,ids,mut prefix,mut tape)? }
     let compact = resident is .Some(_)
@@ -114,7 +121,8 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
     if !score.loss.is_finite() { fail bad("Nonfinite decoder loss") }
     if active {
         if resident is .None { finish_gradient_sums(w,mut u)? }
-        if resident is .Some(store) { resident_reverse(store,w,s,tape,dh,mut u,labeled)? }
+        if packed { packed_reverse(w,s,seq,tape,blocks,dh,mut u)? }
+        else if resident is .Some(store) { resident_reverse(store,w,s,tape,dh,mut u,labeled)? }
         else if ink is .Some(loop_state) { ink_train_reverse(loop_state,w,s,tape,dh,mut u)? }
         else { training_reverse(w,s,ids,prefix,tape,dh,mut u)? }
     }

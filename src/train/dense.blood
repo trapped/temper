@@ -18,15 +18,17 @@ priv struct LayerAttention {
 }
 
 priv fn layer_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool,
-                        mut state: LayerState, mut trace: LayerAttention, record: bool)
+                        mut state: LayerState, mut trace: LayerAttention, record: bool, layout: PackedLayout = PackedLayout {})
     -> Vec<f32> needs { Apple } fails { Problem } {
     if s.family == "lfm3" && s.kinds[layer] == "conv" {
-        lfm3_conv(w,s,layer,x,[],mut state,mut trace.short,record)?
+        lfm3_conv(w,s,layer,x,layout.seq_idx,mut state,mut trace.short,record)?
     } else if s.kinds[layer] == "linear_attention" {
         trace.delta.record = record
+        trace.delta.local_pos = layout.local_pos.clone()
         delta_forward(w,s,layer,x,mut state,mut trace.delta)?
     } else {
         trace.full.record = record
+        trace.full.local_pos = layout.local_pos.clone()
         full_attention(w,s,layer,x,pos,keep,mut state,mut trace.full)?
     }
 }
@@ -67,17 +69,18 @@ priv fn dense_layout(s: Shape) -> DenseLayout {
 // The same layer forward is used for inference, training and recomputation.
 // Only the reverse sweep requests a full trace, for one layer at a time.
 priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool,
-                    mut state: LayerState, mut t: DenseTrace) -> Vec<f32> needs { Apple } fails { Problem } {
+                    mut state: LayerState, mut t: DenseTrace, layout: PackedLayout = PackedLayout {})
+    -> Vec<f32> needs { Apple } fails { Problem } {
     let d = s.hidden
     let names = dense_layout(s)
-    if w.backend is .Metal(device) && muse_eligible(s) {
+    if w.backend is .Metal(device) && layout.seq_idx.is_empty() && muse_eligible(s) {
         let tile = muse_tile(w,s,layer,x.len/d,state.keys.len()/(s.kv*s.hd))
         if tile > 0 { return metal_muse(device,w,s,layer,x,pos,keep,mut state,mut t,tile)? }
     }
     let bias = decoder_bias(w,s)
     let p = "layers.$layer"
     let input = norm(w,"$p.${names.input}.weight",x,d,s.eps,bias)?
-    let a = layer_attention(w,s,layer,input,pos,keep,mut state,mut t.attention,t.record)?
+    let a = layer_attention(w,s,layer,input,pos,keep,mut state,mut t.attention,t.record,layout)?
     let y = x.to_vec()
     if !names.post.is_empty() { residual(mut y,norm(w,"$p.${names.post}.weight",a,d,s.post_eps,bias)?) }
     else { residual(mut y,a) }
@@ -104,14 +107,15 @@ priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: 
     move y
 }
 
-priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates)
+priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates,
+                       layout: PackedLayout = PackedLayout {})
     -> Vec<f32> needs { Apple } fails { Problem } {
-    if w.backend is .Metal(device) && muse_grad_fits(w,s,x.len/s.hidden) {
+    if w.backend is .Metal(device) && layout.seq_idx.is_empty() && muse_grad_fits(w,s,x.len/s.hidden) {
         return metal_muse_grad(device,w,s,layer,x,dy,mut u)?
     }
     let t = DenseTrace { record: true }
     let state = LayerState {}
-    let _ = dense_block(w,s,layer,x,0,false,mut state,mut t)?
+    let _ = dense_block(w,s,layer,x,0,false,mut state,mut t,layout)?
     let p = "layers.$layer"
     let names = dense_layout(s)
     let bias = decoder_bias(w,s)
@@ -135,6 +139,7 @@ priv struct Prefix {
 }
 
 priv struct Checkpoints {
+    layout: PackedLayout = PackedLayout {},
     record: bool = false,
     inputs: Vec<Vec<f32>> = [],
     raw: Vec<f32> = [],
@@ -146,14 +151,14 @@ priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut t
     let first = w.tuning.first
     if prefix.x.is_empty() {
         let x = dense_embeddings(w,s,ids)?
-        if w.backend is .Metal(m) && muse_eligible(s) && first > 0 {
+        if w.backend is .Metal(m) && tape.layout.seq_idx.is_empty() && muse_eligible(s) && first > 0 {
             let history = History.create(s,false)
             x = muse_chain(m,w,s,move x,mut history,first)?
         } else {
             for i in 0..first {
                 let state = LayerState {}
                 let t = DenseTrace {}
-                x = dense_block(w,s,i,x,0,false,mut state,mut t)?
+                x = dense_block(w,s,i,x,0,false,mut state,mut t,tape.layout)?
             }
         }
         prefix.x = move x
@@ -163,7 +168,7 @@ priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut t
     for i in first..s.layers {
         let state = LayerState {}
         let t = DenseTrace {}
-        let y = dense_block(w,s,i,x,0,false,mut state,mut t)?
+        let y = dense_block(w,s,i,x,0,false,mut state,mut t,tape.layout)?
         if tape.record { tape.inputs.push(move x) }
         x = move y
     }
@@ -178,6 +183,6 @@ priv fn dense_reverse(w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut u:
     let i = s.layers
     while i > w.tuning.first {
         i -= 1
-        dx = dense_backward(w,s,i,tape.inputs[i-w.tuning.first],dx,mut u)?
+        dx = dense_backward(w,s,i,tape.inputs[i-w.tuning.first],dx,mut u,tape.layout)?
     }
 }
