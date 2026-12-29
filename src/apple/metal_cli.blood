@@ -116,31 +116,65 @@ priv fn kernel_grid(k: metal.Kernel, value: str) -> Grid fails { Problem } {
     Grid { x: width, y: height, z: 1 }
 }
 
-priv fn input_bytes(c: std.json.Cursor, b: metal.Binding) -> std.bytes.Bytes fails { Problem } {
-    let v = c.field(b.name) ?? fail bad("No input array for '${b.name}'")
-    let bytes = std.bytes.Bytes.new()
-    if b.element == "f32" {
-        let values = v.decode<Vec<f32>>() ?? fail bad("Expected an f32 array for ${b.name}")
-        for x in values {
-            if !x.is_finite() { fail bad("Non-finite input") }
-            bytes.push_u32_le(x.to_bits())
-        }
-    } else if b.element == "i32" {
-        let values = v.decode<Vec<i32>>() ?? fail bad("Expected an i32 array for ${b.name}")
-        for x in values { bytes.push_u32_le(x.to_u32()) }
-    } else if b.element == "u64" {
-        let values = v.decode<Vec<u64>>() ?? fail bad("Expected a u64 array for ${b.name}")
-        for x in values { bytes.push_u64_le(x) }
-    } else {
-        let values = v.decode<Vec<u32>>() ?? fail bad("Expected an unsigned array for ${b.name}")
-        for x in values {
-            if b.element == "u8" {
-                if x > 255 { fail bad("Byte out of range") }
-                bytes.push_byte(x.to_u8())
-            } else { bytes.push_u32_le(x) }
+// A common JSON file may supply inputs for several kernels. Decode only
+// the requested arrays and require one unambiguous value for each binding.
+priv fn input_fields(inputs: str, expected: [metal.Binding], limit: u64 = 268435456)
+    -> Map<str,std.bytes.Bytes> fails { Problem } {
+    let c = std.json.Cursor.new(inputs)
+    let doc = (c.next_doc() ?? fail bad("Malformed kernel input")) ?? fail bad("Missing kernel input")
+    if !c.at_end() { fail bad("Pass exactly one kernel input object") }
+    let remaining = limit
+    let fields: Map<str,std.bytes.Bytes> = Map.new()
+    while (doc.next_field() ?? fail bad("Expected a JSON object of input arrays")) is .Some(field) {
+        let key = field.key_str() ?? fail bad("Invalid input name")
+        for b in expected {
+            if key != b.name { continue }
+            if fields.contains(key) { fail bad("Duplicate input array for '${b.name}'") }
+            let bytes = input_bytes(field.value,b,std.num.min(remaining,67108864u64))?
+            remaining -= bytes.len()
+            fields.insert(key.clone(),move bytes)
+            break
         }
     }
-    if bytes.is_empty() || bytes.len() > 67108864 { fail bad("Expected nonempty inputs of at most 64 MiB each") }
+    for b in expected {
+        if !fields.contains(b.name) { fail bad("No input array for '${b.name}'") }
+    }
+    move fields
+}
+
+priv fn element_bytes(kind: str) -> u64 fails { Problem } {
+    match kind {
+        "u8" => 1
+        "f32" | "i32" | "u32" => 4
+        "u64" => 8
+        _ => fail bad("Unsupported kernel buffer type")
+    }
+}
+
+// Decode one value at a time. Enforce the decoded byte limit before growing
+// the packed buffer, without allocating a second full-size typed vector.
+priv fn input_bytes(c: std.json.Cursor, b: metal.Binding, limit: u64) -> std.bytes.Bytes fails { Problem } {
+    let width = element_bytes(b.element)?
+    let v = c
+    let bytes = std.bytes.Bytes.new()
+    while (v.next_elem() ?? fail bad("Expected an array for ${b.name}")) is .Some(item) {
+        if bytes.len()+width > limit { fail bad("Kernel input exceeds 64 MiB per array or 256 MiB in total") }
+        if b.element == "f32" {
+            let x = item.decode<f32>() ?? fail bad("Expected an f32 array for ${b.name}")
+            if !x.is_finite() { fail bad("Non-finite input") }
+            bytes.push_u32_le(x.to_bits())
+        } else if b.element == "i32" {
+            let x = item.decode<i32>() ?? fail bad("Expected an i32 array for ${b.name}")
+            bytes.push_u32_le(x.to_u32())
+        } else if b.element == "u64" {
+            bytes.push_u64_le(item.decode<u64>() ?? fail bad("Expected a u64 array for ${b.name}"))
+        } else if b.element == "u8" {
+            bytes.push_byte(item.decode<u8>() ?? fail bad("Byte out of range"))
+        } else {
+            bytes.push_u32_le(item.decode<u32>() ?? fail bad("Expected a u32 array for ${b.name}"))
+        }
+    }
+    if bytes.is_empty() { fail bad("Expected nonempty inputs") }
     move bytes
 }
 
@@ -159,11 +193,11 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
     let buffers: Vec<Obj> = []
     defer release_buffers(buffers)
     let lengths: Vec<u32> = Vec.filled(31,0)
-    let c = std.json.Cursor.new(inputs)
+    let fields = input_fields(inputs,k.inputs)?
     let depth: u64 = 0
     let groups: u64 = 0
     for arg in k.inputs {
-        let bytes = input_bytes(c,arg)?
+        let bytes = fields.remove(arg.name) ?? fail bad("Missing packed kernel input")
         if arg.writable && bytes.len() != count*4 { fail bad("The mutable buffer length must equal --size") }
         if k.kind == "matmul" && arg.name == "dims" {
             if bytes.len() < 8 { fail bad("Expected dims [depth, output rows]") }
@@ -186,7 +220,7 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
             }
             if last != grid.y { fail bad("Group boundaries must cover all samples") }
         }
-        lengths[arg.slot] = (bytes.len()/if arg.element == "u8" { 1u64 } else if arg.element == "u64" { 8u64 } else { 4u64 }).to_u32()
+        lengths[arg.slot] = (bytes.len()/element_bytes(arg.element)?).to_u32()
         buffers.push(Apple.packed(device,bytes,bytes.len(),0) ?? fail bad("Cannot allocate ${arg.name}"))
     }
     let output = if k.kind == "update" { Apple.retain(buffers[0]) }
