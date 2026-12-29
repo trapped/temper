@@ -127,17 +127,99 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
     move score
 }
 
+// A frozen margin selects DPO. SimPO compares mean response log
+// probabilities directly, with a fixed target gap of half a nat per
+// token (gamma/beta = 0.5). Both losses use the same beta option.
+@derive(Copy)
+priv struct Preference { margin: f32, loss: f32, chosen: f32, rejected: f32 }
+
+priv fn preference_loss(a: Score, b: Score, beta: f32, base: Option<f32>) -> Preference fails { Problem } {
+    if a.tokens == 0 || b.tokens == 0 { fail bad("Both answers must have supervised tokens") }
+    let left = if base is .None { a.tokens.to_f32() } else { 1.0f32 }
+    let right = if base is .None { b.tokens.to_f32() } else { 1.0f32 }
+    let margin = beta*(b.loss/right-a.loss/left-(base ?? 0.5))
+    let weight = beta*sigmoid(-margin)
+    let loss = if margin < -20.0 { -margin } else { (-margin).exp().log1p() }
+    if !loss.is_finite() || !margin.is_finite() { fail bad("Nonfinite preference margin") }
+    Preference { loss,margin,chosen: weight/left,rejected: -weight/right }
+}
+
 priv fn compare_preferences(w: Weights, s: Shape, chosen: Sequence, rejected: Sequence, mut yes: Prefix,
                            mut no: Prefix, mut u: Updates, factor: f32, beta: f32,
-                           base_margin: f32) -> Score needs { Apple } fails { Problem } {
+                           base_margin: Option<f32>) -> Score needs { Apple } fails { Problem } {
     let a = decoder_objective(w,s,chosen,mut yes,mut u,0.0)?
     let b = decoder_objective(w,s,rejected,mut no,mut u,0.0)?
-    let margin = beta*(b.loss-a.loss-base_margin)
-    let weight = factor*beta*sigmoid(-margin)
-    if weight != 0.0 {
-        let _ = decoder_objective(w,s,chosen,mut yes,mut u,weight)?
-        let _ = decoder_objective(w,s,rejected,mut no,mut u,-weight)?
+    let pair = preference_loss(a,b,beta,base_margin)?
+    if factor != 0.0 && pair.chosen != 0.0 {
+        let _ = decoder_objective(w,s,chosen,mut yes,mut u,factor*pair.chosen)?
+        let _ = decoder_objective(w,s,rejected,mut no,mut u,factor*pair.rejected)?
     }
-    let loss = if margin < -20.0 { -margin } else { (-margin).exp().log1p() }
-    Score { loss, gain: margin, correct: if margin > 0.0 { 1 } else { 0 }, tokens: a.tokens+b.tokens }
+    Score { loss: pair.loss, gain: pair.margin, correct: if pair.margin > 0.0 { 1 } else { 0 }, tokens: a.tokens+b.tokens }
+}
+
+test "SimPO subtracts its margin after token normalization and both signed gradients match finite differences" {
+    let a = Score { tokens: 2,loss: 3.0 }
+    let b = Score { tokens: 5,loss: 11.25 }
+    let beta: f32 = 2.0
+    let pair = preference_loss(a,b,beta,.None)?
+    assert pair.margin == 0.5 && pair.chosen > 0.0 && pair.rejected < 0.0
+    let double = preference_loss(Score { tokens: 4,loss: 6.0 },b,beta,.None)?
+    assert double.margin == pair.margin && double.chosen*2.0 == pair.chosen
+    let h: f32 = 0.002
+    for side in [true,false] {
+        let hi = a.clone()
+        let lo = a.clone()
+        let plus = b.clone()
+        let minus = b.clone()
+        if side { hi.loss += h; lo.loss -= h } else { plus.loss += h; minus.loss -= h }
+        let diff = (preference_loss(hi,plus,beta,.None)?.loss-preference_loss(lo,minus,beta,.None)?.loss)/(2.0*h)
+        let expected = if side { pair.chosen } else { pair.rejected }
+        assert (diff-expected).abs() < 0.0001
+    }
+    let dpo = preference_loss(a,b,beta,.Some(8.25))?
+    assert dpo.margin == 0.0 && dpo.chosen == 1.0 && dpo.rejected == -1.0
+    assert (try preference_loss(Score {},b,beta,.None)).is_err()
+}
+
+test "SimPO uses only the two live forwards during evaluation and never populates the DPO cache" {
+    if !std.os.macos() { return }
+    provide { Apple, std.sys.MemFs } {
+        let w = tiny_weights()?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        let s = tiny_shape()
+        let cfg = Config { recipe: "simpo", model: "test/tiny-qwen3", device: "metal", dataset: "pairs", beta: 1.7 }
+        let raw = r#"{"prompt":"Say 3","chosen":"3","rejected":"I cannot say 3","weight":2}"#
+        let plan = plan_run(cfg,raw,raw,"")?
+        let stats = preflight(plan,raw,raw)?
+        assert stats.train.prefix_checks == 2 && stats.validation.prefix_checks == 2
+        let truncated: u64 = 0
+        let data = examples(Tokenizer { family: "tiny" },plan,raw,raw,mut truncated)?
+        let ex = data[0].clone()
+        assert batch_divisor(Config { recipe: "simpo",accumulation: 2 },data,[0,1])? == 4.0
+        w.tuning = build_tuning(s,cfg)?
+        let u = updates(w.tuning,33)
+        let yes = Prefix {}
+        let no = Prefix {}
+        clear_stats(w.backend)
+        let a = decoder_objective(w,s,ex.choice,mut yes,mut u,0.0)?
+        let b = decoder_objective(w,s,ex.other,mut no,mut u,0.0)?
+        let pair = preference_loss(a,b,cfg.beta,.None)?
+        let expected = load_stats(m)
+        clear_stats(w.backend)
+        let batch = Batch {}
+        let space: u64 = 1048576
+        accumulate(mut w,s,cfg,mut u,mut ex,mut batch,mut space,false)?
+        let measured = load_stats(m)
+        assert expected[0] > 0 && measured[0] == expected[0] && measured[1] == expected[1]
+        assert batch.count == 2.0 && batch.loss == 2.0*pair.loss && ex.reference is .None
+        let train = Batch {}
+        accumulate(mut w,s,cfg,mut u,mut ex,mut train,mut space,true)?
+        assert train.loss == batch.loss && w.tuning.enabled && ex.reference is .None
+        assert update_tuning(mut w.tuning,mut u,0.001,train.count,0.0,1.0)? > 0.0
+        cfg.mask_prompt = false
+        assert (try validate_config(cfg)).is_err()
+    }
 }

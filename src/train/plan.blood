@@ -83,7 +83,7 @@ pub fn validate_config(c: Config) fails { Problem } {
     if reinforcement(c.recipe) { validate_policy(c)? }
     else if c.recipe == "router" { check_routing(c.router,false)? }
     else if c.recipe == "embedding" { check_retrieval(c.retrieval,1000000)? }
-    else if c.recipe != "sft" && c.recipe != "dpo" && c.recipe != "decision" && c.recipe != "cpt" { fail bad("Expected recipe sft, cpt, decision, dpo, embedding, router, grpo or rlvr") }
+    else if c.recipe != "sft" && !preference_recipe(c.recipe) && c.recipe != "decision" && c.recipe != "cpt" { fail bad("Expected recipe sft, cpt, decision, dpo, simpo, embedding, router, grpo or rlvr") }
     if c.dataset.is_empty() || c.dataset.len() > 4096 { fail bad("Pass --dataset FILE or --dataset NAME") }
     if c.batch_size < 1 || c.batch_size > 4096 || c.epochs < 1 || (c.epochs > 10000 && c.iters == 0) { fail bad("Use 1–4096 records per batch and 1–10000 epochs") }
     if c.accumulation == 0 || c.accumulation > 4096 || c.iters > 10000000 || c.report_every == 0 ||
@@ -99,7 +99,8 @@ pub fn validate_config(c: Config) fails { Problem } {
     if !c.learning_rate.is_finite() || c.learning_rate <= 0.0 || c.learning_rate > 1.0 { fail bad("Choose a positive --learning-rate at most 1") }
     if !c.eval_split.is_finite() || c.eval_split < 0.0 || c.eval_split >= 1.0 { fail bad("Choose --eval-split in [0,1)") }
     if !c.dropout.is_finite() || c.dropout < 0.0 || c.dropout >= 1.0 { fail bad("Choose --lora-dropout in [0,1)") }
-    if c.recipe == "dpo" && c.dropout > 0.0 { fail bad("DPO requires zero adapter dropout") }
+    if preference_recipe(c.recipe) && c.dropout > 0.0 { fail bad("Preference training requires zero adapter dropout") }
+    if c.recipe == "simpo" && !c.mask_prompt { fail bad("SimPO normalizes over completion tokens only") }
     if !c.clip.is_finite() || !c.decay.is_finite() || !c.beta.is_finite() || c.clip < 0.0 || c.decay < 0.0 || c.beta <= 0.0 { fail bad("Check gradient clipping, weight decay and beta") }
     if c.cache_mib > 4096 || c.save_every == 0 || c.eval_every == 0 { fail bad("Choose positive save/eval intervals and at most 4096 MiB of feature cache") }
     if c.schedule != "cosine" && c.schedule != "constant" && c.schedule != "linear" { fail bad("Unknown learning rate schedule") }
@@ -148,7 +149,7 @@ pub fn plan_run(c: Config, raw: str, validation: str, dir: str) -> Plan needs { 
 priv fn plan_with_clock(c: Config, raw: str, validation: str, dir: str, legacy: bool) -> Plan needs { std.sys.Fs } fails { Problem } {
     validate_config(c)?
     let m = lookup(c.model)?
-    let all = parse_dataset(raw,c.recipe,c.router)?
+    let all = parse_dataset(raw,record_recipe(c.recipe),c.router)?
     let config = c.clone()
     if c.recipe == "cpt" {
         for row in all { if row.text.is_empty() { fail bad("CPT requires a text field in every row") } }
@@ -158,7 +159,7 @@ priv fn plan_with_clock(c: Config, raw: str, validation: str, dir: str, legacy: 
     if !validation.is_empty() {
         if c.eval_split > 0.0 { fail bad("Choose either --eval-split or --eval-dataset") }
         if c.recipe == "router" { resolve_routing(mut config.router,all,count,c.max_length)? }
-        val = parse_dataset(validation,c.recipe,config.router)?.len()
+        val = parse_dataset(validation,record_recipe(c.recipe),config.router)?.len()
     } else if c.eval_split > 0.0 {
         val = std.num.max(1u64,(count.to_f32()*c.eval_split).to_u64())
         if val >= count { fail bad("Add more rows for a held-out split") }

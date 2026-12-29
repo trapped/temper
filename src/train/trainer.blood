@@ -20,13 +20,20 @@ priv fn nbytes(f: Prefix) -> u64 {
     n*4
 }
 
+priv fn preference_recipe(recipe: str) -> bool { recipe == "dpo" || recipe == "simpo" }
+
+// SimPO and DPO consume identical preference pairs.
+priv fn record_recipe(recipe: str) -> str {
+    if recipe == "simpo" { "dpo" } else { recipe.clone() }
+}
+
 priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated: u64) -> Vec<Example> fails { Problem } {
     let c = p.config
     let out: Vec<Example> = []
     for part in 0..2u64 {
         let source = if part == 0 { raw } else { validation }
         if source.is_empty() { continue }
-        let rows = parse_dataset(source,c.recipe,c.router)?
+        let rows = parse_dataset(source,record_recipe(c.recipe),c.router)?
         for row in rows {
             if c.recipe == "embedding" {
                 out.push(retrieval_example(t,row,c)?)
@@ -43,7 +50,7 @@ priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated
             }
             let yes = prepare(t,row,c.max_length,c.thinking)?
             let no = Sequence {}
-            if c.recipe == "dpo" {
+            if preference_recipe(c.recipe) {
                 no = prepare(t,pair_record(row.messages[0].content,row.rejected),c.max_length,c.thinking)?
                 if no.ids == yes.ids { fail bad("Preference answers became identical after tokenization. Increase --max-length.") }
             }
@@ -63,7 +70,7 @@ priv fn batch_divisor(c: Config, data: Vec<Example>, indices: [u64]) -> f32 fail
     for i in indices {
         let ex = data[i]
         let n: u64 = 0
-        if c.recipe == "dpo" { n = 1 }
+        if preference_recipe(c.recipe) { n = 1 }
         else { for j in 1..ex.choice.mask.len() { if ex.choice.mask[j] { n += 1 } } }
         count += n.to_f32()*ex.weight
     }
@@ -79,20 +86,20 @@ priv fn accumulate(mut w: Weights, s: Shape, c: Config, mut o: Updates,
     let factor = if train { ex.weight/divisor } else { 0.0 }
     w.tuning.training = train
     if train { w.tuning.seed = o.rng.next() }
-    let res = if c.recipe == "dpo" {
-        if ex.reference is .None {
+    let res = if preference_recipe(c.recipe) {
+        if c.recipe == "dpo" && ex.reference is .None {
             w.tuning.enabled = false
             let pos = decoder_objective(w,s,ex.choice,mut ex.cached,mut o,0.0)?
             let neg = decoder_objective(w,s,ex.other,mut ex.rejected,mut o,0.0)?
             w.tuning.enabled = true
             ex.reference = .Some(neg.loss-pos.loss)
         }
-        let base = ex.reference ?? fail bad("Missing reference likelihood")
+        let base: Option<f32> = if c.recipe == "dpo" { ex.reference } else { .None }
         compare_preferences(w,s,ex.choice,ex.other,mut ex.cached,mut ex.rejected,mut o,factor,c.beta,base)?
     } else {
         decoder_objective(w,s,ex.choice,mut ex.cached,mut o,factor)?
     }
-    let decisions = if c.recipe == "dpo" { 1u64 } else { res.tokens }
+    let decisions = if preference_recipe(c.recipe) { 1u64 } else { res.tokens }
     batch.loss += res.loss*ex.weight
     batch.count += decisions.to_f32()*ex.weight
     batch.tokens += res.tokens
