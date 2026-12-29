@@ -12,12 +12,17 @@ make doctor
 make lint
 make verify-access
 make verify-remote-policy
+# With Xcode’s optional Metal component
+make verify-metallib
+make verify-aot
 make audit
 ```
 
 `make check` verifies that the generated Metal library matches the Blood source, checks types and runs native tests. `make smoke` trains the small decoder, renders the dashboard, exports and reloads a checkpoint and checks that a mismatched reference stops publication. `make doctor` exercises CPU, Metal, MLX and Core ML with a Neural Engine compute-plan check. `make verify-access` uses `curl` and `jq` to run all three loopback services with synthetic data. It checks Host, Origin and fetch metadata, JSON content types, streaming, browser isolation, public model IDs and file permissions under a permissive shell mask. It also resumes a local run through the worker and checks both download paths for portable metadata and identical adapter bytes. The CPU loopback policy test uses isolated client and server directories, a server-selected verifier, warm-start SFT, resumed RLVR and an adapter export.
 
 With Xcode’s optional Metal component, run `make verify-metallib` to build a standalone library, create all example pipelines, compare runtime and offline results and reject mismatched source, metadata and binary bytes. `make verify-aot` compares the source identity and runs strict Metal gradient checks in both the runtime and embedded training executables.
+
+After changing `src/apple/lanes.blood` or the [Metal compiler](../pkg/metal/README.md), run `make kernels` and review the generated source. For releases, `make audit` scans the index and Git history with Gitleaks. `make source` repeats the audit and archives the committed tree under `.build/temper-<revision>.tar.gz` with a SHA-256 checksum.
 
 The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks the actual decoder gradients on all five families.
 
@@ -84,6 +89,10 @@ make verify-muse-1536
 - `verify-muse-1536` extends the same public prompt and reasoning with repeated words. Preflight must find exactly 1,536 tokens and 202 supervised positions. It times one update on one microbatch followed by evaluation. The [checks](../tests/muse-sft.jq) require GPU-resident checkpoints, at most 49 submissions, less than 250 MB of transfers in each direction and no scratch overflow.
 
 The training and evaluation inputs are identical in both tests. These runs measure optimization and Metal traffic. Use a held-out split for quality comparisons. The step timer excludes evaluation, saving and startup. The wall timer covers the full training command.
+
+The metrics below come from an earlier M4 Max run of the eight-update recipe, rendered with Temper’s metrics view. The GPU and transfer counters describe the last update.
+
+![Temper on a 16-layer Muse run with eight optimizer updates, 16 Metal submissions and 197.7 MiB peak scratch memory on the final update](assets/metal.svg)
 
 ### Checking a large Q4 export
 

@@ -2,6 +2,8 @@
 
 Compile numerical Blood functions directly to Metal Shading Language. The compiler is a Blood library without host capabilities or FFI. Its output includes the generated source and a buffer layout for every entry point. The Temper executable links Metal on macOS and builds compute pipelines with `MTLDevice` at runtime.
 
+![Temper compiles Blood kernels to Metal source and bindings, then builds GPU pipelines from source or an embedded library](../../docs/assets/pipeline.svg)
+
 ```sh
 temper metal compile examples/metal/kernels.blood -o .build/demo.metal
 temper metal check examples/metal/kernels.blood --json

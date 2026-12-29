@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1064" height="242" viewBox="0 0 1064 242" role="img" aria-labelledby="name description">
+  <title id="name">Temper’s Blood to Metal compiler</title>
+  <desc id="description">The metal package translates Blood kernels into Metal source and buffer bindings. The default executable compiles source at runtime. The ahead-of-time build embeds a compiled Metal library. Both create compute pipelines on the Apple GPU.</desc>
+  <rect width="1064" height="242" fill="#121216" rx="12"/>
+  <g stroke="#dc1f3a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M176 121H319m-7-7 7 7-7 7"/>
+    <path d="M453 121h24q12 0 12-12V77q0-12 12-12h29m-7-7 7 7-7 7"/>
+    <path d="M477 121q12 0 12 12v32q0 12 12 12h29m-7-7 7 7-7 7"/>
+    <path d="M809 65h24q12 0 12 12v88q0 12-12 12h-24M845 121h36m-7-7 7 7-7 7"/>
+  </g>
+  <g fill="#dc1f3a">
+    <circle cx="176" cy="121" r="4.5"/>
+    <circle cx="453" cy="121" r="4.5"/>
+    <circle cx="845" cy="121" r="4.5"/>
+    <path transform="translate(82 61) scale(.128)" fill-rule="evenodd" d="M124 0C148 53 198 107 228 162Q248 198 248 224C248 294 194 347 124 347S0 294 0 224Q0 198 20 162C50 107 100 53 124 0ZM124 103C113 184 102 201 37 215C102 229 113 244 124 311C135 244 146 229 211 215C146 201 135 184 124 103Z"/>
+  </g>
+  <g fill="#1e1e24" stroke="#42424b">
+    <rect x="544" y="24" width="249" height="82" rx="10"/>
+    <rect x="544" y="136" width="249" height="82" rx="10"/>
+  </g>
+  <g fill="none" stroke="#ff7990" stroke-linecap="round" stroke-width="2.5">
+    <path d="M380 69h28v33h-34V75Zm1 10h19m-19 7h19m-19 7h11"/>
+    <rect x="940" y="68" width="34" height="34" rx="6"/>
+    <path d="M947 62v6m10-6v6m10-6v6m-20 34v6m10-6v6m10-6v6m-33-33h6m-6 10h6m-6 10h6m34-20h6m-6 10h6m-6 10h6M950 78h14v14h-14Z"/>
+  </g>
+  <g font-family="system-ui, -apple-system, sans-serif" text-anchor="middle" fill="#f0eff3" font-size="21" font-weight="700">
+    <text x="98" y="140">Blood</text>
+    <text x="391" y="140">MSL</text>
+    <text x="669" y="60">Runtime</text>
+    <text x="669" y="172">Ahead of time</text>
+    <text x="957" y="140">Apple GPU</text>
+    <g fill="#bebec9" font-size="16" font-weight="400">
+      <text x="98" y="165">Training kernels</text>
+      <text x="391" y="165">+ bindings</text>
+      <text x="669" y="85">Compile source on load</text>
+      <text x="669" y="197">Load embedded .metallib</text>
+      <text x="957" y="165">Compute pipelines</text>
+      <text x="247" y="106" fill="#ff7990" font-family="ui-monospace, Menlo, monospace">pkg/metal</text>
+    </g>
+  </g>
+</svg>

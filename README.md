@@ -1,124 +1,70 @@
-# Temper
+<div align="center">
 
-An independent [Blood](https://github.com/anomalyco/blood) implementation of the open-source [Grad](https://github.com/Gradiated/grad) workflow for Apple Silicon. This project has no affiliation with or endorsement from Gradiated.
+<img src="docs/assets/temper.svg" alt="Temper" width="340">
 
-Train, evaluate and serve text models locally. One Blood executable includes the trainer, terminal dashboard, inference server, local web UI and remote job server. No account, telemetry or paid service is required. Runs live in `.temper/` by default. Set `TEMPER_HOME` to share a workspace across directories.
+**Train, evaluate, and serve language models on your Mac.**
 
-> **Developer preview.** Use a trusted, single-user Mac. The local servers have no authentication. Blood 0.0.25 is pre-alpha and its TLS stack is unaudited. Read [Security and privacy](SECURITY.md) before handling data or starting a worker.
+[Get started](#get-started) · [Training](docs/training.md) · [Metal compiler](pkg/metal/README.md) · [Validation](docs/validation.md) · [Security](SECURITY.md)
 
-![A Temper training session with a loss chart, best checkpoint and event log](docs/assets/dashboard.svg)
+</div>
 
-## Install
+Temper is inspired by [Grad](https://github.com/gradiated/grad) and built in [Blood](https://github.com/anomalyco/blood) for Apple Silicon and Metal.
 
-Use an Apple Silicon Mac with the Command Line Tools, [mise](https://mise.jdx.dev) and [Homebrew](https://brew.sh). Activate mise in the shell first.
+- **Train locally.** Run decoder LoRA, continued pretraining, DPO, or GRPO with a deterministic verifier. No account or Python runtime required.
+- **Watch each update.** Track loss, validation, throughput, and GPU memory in the terminal. Resume a checkpoint or export the best adapter.
+- **Use the result.** Chat with a run, fuse it into a checkpoint, or serve an OpenAI-compatible API. The same executable can train on a second Mac.
+- **Write GPU kernels in Blood.** Compile to Metal Shading Language with `temper metal`, or embed a precompiled library in the trainer.
+
+![Temper promotes the best checkpoint at step 55 of a 90-step training run](docs/assets/dashboard.svg)
+
+## Get started
+
+On an Apple Silicon Mac, install the Command Line Tools, [Homebrew](https://brew.sh), and [mise](https://mise.jdx.dev). Activate mise in your shell and run these commands from the repository root.
 
 ```sh
 make setup
-make doctor
-make check
 make install
-temper --version
+export PATH="$HOME/.local/bin:$PATH"
+temper doctor
 ```
 
-The repository pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Setup installs it with mise, installs `mlx-c` if needed, fetches the locked Blood packages and builds `.build/temper`. The default install location is `~/.local/bin/temper`. Put that directory on `PATH` or use the build output directly. `make bundle` prepares a self-contained folder for [a second Mac](docs/remote.md).
+Setup installs the pinned Blood toolchain and MLX C, fetches locked packages, and builds `.build/temper`. With Xcode’s Metal component installed, use `make install PROGRAM=.build/temper-aot` for the [precompiled build](pkg/metal/README.md#compile-the-trainer-ahead-of-time).
 
-The application and kernel compiler are written in Blood, including tokenization, model math, analytical gradients, optimization, artifact I/O, services and generation of the Metal programs. It calls Metal, MLX C and Core ML through native bindings. Python is optional for user-supplied reward checkers. Model weights are separate and have their own licenses.
+> **Developer preview.** Use a trusted, single-user Mac. The loopback servers have no authentication. Read [Security](SECURITY.md) before starting a service or handling private data.
 
-For a standalone executable with precompiled training kernels, install Xcode’s optional Metal component and run `make aot`. Inspect `.build/temper-aot metal info` or run `make verify-aot` to compare it with the runtime build. Both executables include the [Blood to Metal compiler](pkg/metal/README.md).
+### Quickstart
 
-## Run a first job
+Train a tiny two-layer decoder offline, compare it with its starting weights, and export the selected adapter.
 
 ```sh
-temper train -f examples/quickstart.yaml --device cpu --preflight
 temper train -f examples/quickstart.yaml --device cpu
 temper runs view support-sft
 temper eval support-sft --baseline base
 temper artifacts export support-sft --format mlx -o ./support-adapter
 ```
 
-The example uses a small, randomly initialized two-layer decoder so it works offline and exercises the whole training loop. Use a pretrained checkpoint for meaningful generation. In the illustrated run the validation minimum was at step 55 of 90. The exported adapter comes from step 55. The final optimizer checkpoint is still available for resume.
+The example starts with random weights. For useful predictions, [fine-tune Qwen3.5 on support tickets](docs/training.md#classify-support-tickets). Runs live in `.temper/`. Set `TEMPER_HOME` to an absolute path to reuse a workspace across directories.
 
-Press `m` for detailed metrics, `l` for logs, `?` for help and `q` to detach. Press `c` and confirm with `y` to request cancellation. Use `temper runs view RUN --svg report.svg` to capture the same grid, or `temper ui RUN` for a local browser view. Add `--redact` to the SVG command to hide names, paths, identifiers and log text.
+## Supported models
 
-## Use real weights
+| Text model | Decoder support |
+| --- | --- |
+| Qwen3.5 · 0.8B, 2B, 4B, 9B, 27B | Dense models with Gated DeltaNet and full attention |
+| Muse-Glimmer-1.5-30B | Global and sliding attention, separate reasoning and answer turns |
+| Qwen4-35B-A3B | Linear and indexed attention, routed and shared experts |
+| Inkling-2-Mini | Loop decoder with mixed-precision and MLX-quantized experts |
+| Neutrino-2 | Native `neutrino-2-mac.weights` and tokenizer |
 
-```sh
-temper models pull qwen3.5 --quantization q4 --plan
-temper models pull qwen3.5 --quantization q4 --max-download-gb 1
-temper infer qwen3.5 "What is the capital of Italy?" --stream
-temper train examples/support.jsonl --name tickets --model qwen3.5 \
-  --device metal --rank 8 --lora-scale 2 --num-layers 2 \
-  --learning-rate 0.0006 --schedule cosine --warmup-steps 3 --epochs 12 \
-  --eval-split 0.25 --eval-every 9 --save-every 36
-temper eval tickets --metric exact --baseline base --max-tokens 8
-temper infer tickets "My card was charged twice." --max-tokens 8
-temper chat tickets
-temper fuse tickets -o ./tickets-merged
-```
-
-The ticket example learns to emit `orders`, `billing` or `technical`. On an M1 the small 4-bit checkpoint labeled all three held-out rows correctly after 108 steps. This is a pipeline example with a tiny validation set.
-
-A local checkpoint can have any directory name. Use its path as the model, register it once with `temper models add NAME PATH`, or place the canonical directory under `~/models`. Temper also checks the local Hugging Face cache. Only an explicit pull or import fetches model or dataset files.
-
-| Family | Example input | Decoder support |
-| --- | --- | --- |
-| Qwen3.5 | `Qwen3.5-0.8B` | Dense 0.8B, 2B, 4B, 9B and 27B configurations, hybrid Gated DeltaNet and full attention |
-| Muse-Glimmer | `~/models/Muse-Glimmer-1.5-30B-MLX-4bit` | 1.5-30B, global and sliding attention, recipient-aware reasoning |
-| Qwen4 | `Qwen4-35B-A3B` | Linear and indexed attention, per-layer embeddings, routed and shared experts |
-| Inkling | `Inkling-2-Mini` | Loop decoder, mixed precision and MLX-quantized experts |
-| Neutrino | `Neutrino-2` | Native `neutrino-2-mac.weights` checkpoint and tokenizer |
-
-`temper models list` shows the catalog and local availability. `--device auto` picks Metal on macOS. `--device mlx` uses the MLX GPU stream, `--device ane` uses Core ML projections with a verified Neural Engine plan, and `--device cpu` uses the host kernels. The CPU also handles control flow and operations outside the selected accelerator path. Core ML controls final placement. Large models require sufficient unified memory and disk space, particularly for optimizer checkpoints and fused weights.
-
-## Train Muse and use the result
-
-```sh
-m="$HOME/models/Muse-Glimmer-1.5-30B-MLX-4bit"
-temper datasets tokenize examples/reasoning.jsonl --model "$m" \
-  --thinking on --mask-prompt --current-date 2026-02-28 --json
-temper train -f examples/muse-sft.yaml --preflight
-temper train -f examples/muse-sft.yaml --adapter-path ./muse-adapter
-temper infer "$m" "Say hello" --adapter ./muse-adapter --max-tokens 128 --json
-temper fuse --model "$m" --adapter-path ./muse-adapter --plan
-temper fuse --model "$m" --adapter-path ./muse-adapter --save-path ./muse-merged
-```
-
-Check the projection size with `temper fuse --plan` before exporting a large adapter. If FP16 promotion would add more than 2 GiB, the default keeps the source layout. See [the Q4 verification procedure](docs/validation.md#checking-a-large-q4-export) for an independent comparison.
-
-The [16-layer example](examples/muse-sft.yaml) runs eight AdamW updates with four microbatches each, checkpointed LoRA, dropout, warmup, evaluation and automatic promotion. Temper counts `iters`, save and evaluation intervals, and the learning rate horizon in optimizer updates. It deliberately reuses a single example for both splits. For real work provide distinct training and validation files. In MLX-LM, `scale: 20` multiplies `B(A(x))` directly. With rank 16 that is equivalent to `--lora-alpha 320`. Temper applies the division by rank exactly once.
-
-![Metal metrics from the M4 Max 16-layer run](docs/assets/metal.svg)
-
-Reproduce the two dashboard examples with [the validation instructions](docs/validation.md#sixteen-layer-muse-training) and [the quickstart](examples/quickstart.yaml). The quickstart image uses a placeholder run ID and start time.
+Use `temper models list` to check local availability or pass a checkpoint directory with `--model`. Metal is the default on macOS. [Device selection](docs/usage.md#devices) also covers MLX, Core ML with the Neural Engine, and CPU.
 
 ## Guides
 
-- [Training recipes and checkpoint semantics](docs/training.md) covers SFT, continued pretraining, decisions, DPO, embedding, routing and deterministic-verifier GRPO.
-- [Local workflows](docs/usage.md) covers datasets, projects, evaluation, inference, OpenAI-compatible endpoints and export.
-- [Remote training](docs/remote.md) shows how to run the same binary behind an SSH tunnel and download an adapter.
-- [Blood to Metal](pkg/metal/README.md) documents the standalone compute compiler, checked kernels and reusable GPU bindings.
-- [Validation](docs/validation.md) explains the independent tokenization, derivative and hardware checks.
-- [Security](SECURITY.md) describes the trust boundaries for the servers, model files, kernels and verifiers.
+- [Training recipes](docs/training.md) · [MLX-LM YAML](examples/muse-sft.yaml) · [GRPO and RLVR](docs/training.md#grpo-with-deterministic-verification)
+- [Local workflows](docs/usage.md) · [Export and fusion](docs/usage.md#export-and-fuse) · [Remote training](docs/remote.md)
+- [Blood to Metal](pkg/metal/README.md) · [Tests and benchmarks](docs/validation.md) · [Security and privacy](SECURITY.md)
 
-## Development
+## License
 
-```sh
-make check         # compare generated Metal, type check and run native tests
-make smoke         # isolated train, inspect, infer, fuse and reload
-make verify-access # exercise the HTTP listeners and check output permissions
-make kernels       # regenerate after editing src/apple/lanes.blood or pkg/metal
-make lint
-make audit         # scan the Git index and history locally with Gitleaks
-make source        # audit and archive the committed source with SHA-256
-DRY_RUN=1 make prune
-```
+[MIT](LICENSE). Temper is independent of Gradiated and Anomaly. Neither organization endorses it. See the [original Grad license](docs/Gradiated-LICENSE) and [third-party notices](NOTICE.md). Model weights and datasets have separate terms.
 
-The [CLI](src/main.blood) dispatches into [training](src/train), the [decoder engine](src/engine), [Apple backends](src/apple), [run storage](src/runs), [fusion](src/fuse) and [services](src/service). The terminal UI lives in [src/ui](src/ui). The kernel compiler lives in [pkg/metal](pkg/metal).
-
-## Licensing
-
-The application is distributed under [MIT](LICENSE). See [third-party notices](NOTICE.md) for attribution and the terms covering included data and dependencies. Model weights and training datasets are separate. Check the terms of each model before downloading, using or sharing it or its derivatives.
-
-When using the optional Neutrino-2 backend, **Powered by Neutrino, Fermion Research**. Its [model license](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md) has additional use and redistribution conditions.
-
-The scope is text models and self-hosted training. Hosted accounts, billing, managed deployments, Python SDK execution, image inputs and arbitrary model plug-ins are outside this build.
+**Powered by Neutrino, Fermion Research** when using [Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md).

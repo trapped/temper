@@ -11,6 +11,23 @@ temper train examples/reasoning.jsonl --name muse --model "$m" --device metal \
 
 Remove `--preflight` to train. `--plan` checks the configuration and counts parameters when the checkpoint is present. `--preflight` also tokenizes the full training and evaluation inputs. It checks lengths, prompt boundaries and available generation space. Use this check to catch examples that would otherwise be truncated to `--max-length`.
 
+## Classify support tickets
+
+The [support dataset](../examples/support.jsonl) pairs short requests with `orders`, `billing`, or `technical`. This example starts from the 4-bit Qwen3.5-0.8B checkpoint. The first command shows the download size. The second downloads the model.
+
+```sh
+temper models pull qwen3.5 --quantization q4 --plan
+temper models pull qwen3.5 --quantization q4 --max-download-gb 1
+temper train examples/support.jsonl --name tickets --model qwen3.5 \
+  --device metal --rank 8 --lora-scale 2 --num-layers 2 \
+  --learning-rate 0.0006 --schedule cosine --warmup-steps 3 --epochs 12 \
+  --eval-split 0.25 --eval-every 9 --save-every 36
+temper eval tickets --metric exact --baseline base --max-tokens 8
+temper infer tickets "My card was charged twice." --max-tokens 8
+```
+
+The validation split has only three examples. Use it to check the workflow. For an estimate of classification quality, collect a larger held-out set. To try the trained adapter interactively, run `temper chat tickets`. See [export and fusion](usage.md#export-and-fuse) to use it elsewhere.
+
 ## Decoder updates
 
 The pretrained model is read-only. Temper trains the last `--num-layers N` physical decoder layers, two by default. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.
@@ -75,6 +92,21 @@ Suppress a recipe's output path with `--adapter-path none`. Directory publicatio
 - The best validation loss wins, or the highest validation reward for RLVR. A new best is checkpointed even between periodic saves. With no evaluation split, the final step is exported. Run metrics retain the final values. `temper artifacts get RUN` shows which step was promoted.
 - `--adapter-from RUN_OR_DIR` starts a new optimizer from compatible decoder matrices. Keep the model, rank, scale, layers and projections consistent. This is the warm-start path from SFT into policy training.
 - `temper runs resume RUN --step N --epochs E` resumes into a new run at a saved step. Omit `--step` to use the newest checkpoint. Increase the total epochs or iterations to extend a completed job. Temper checks dataset and checkpoint hashes and restores optimizer moments, pending accumulation, random state and prior validation winners. When cancellation interrupts an accumulation group, default resume includes completed microbatches of that group. Explicit `--step` selects a complete checkpoint. Jobs saved under the old microbatch clock retain it on resume.
+
+### Use a Muse adapter
+
+The [16-layer recipe](../examples/muse-sft.yaml) exercises eight AdamW updates over 32 microbatches. It uses the same example for both splits to check optimization. Use distinct files for training and evaluation when measuring quality. After the `arithmetic` run above, inspect the prompt mask and test the exported adapter before merging it.
+
+```sh
+m="$HOME/models/Muse-Glimmer-1.5-30B-MLX-4bit"
+temper datasets tokenize examples/reasoning.jsonl --model "$m" \
+  --thinking on --mask-prompt --current-date 2026-02-28 --json
+temper infer "$m" "Say hello" --adapter ./arithmetic-adapter --max-tokens 128 --json
+temper fuse arithmetic --plan
+temper fuse arithmetic -o ./muse-merged
+```
+
+If FP16 promotion would add more than 2 GiB, the default keeps the source layout. See [checking a large Q4 export](validation.md#checking-a-large-q4-export) for an independent comparison.
 
 ## GRPO with deterministic verification
 

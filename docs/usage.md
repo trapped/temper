@@ -2,6 +2,12 @@
 
 `temper` uses the directory `.temper` under the current working directory. To reuse a registry and run history across projects, set `TEMPER_HOME` to an absolute path in your shell. Keep workspaces private. They contain input snapshots, saved conversations, optimizer state and generated outputs. `--home PATH` overrides the environment for a command.
 
+## Devices
+
+Run `temper doctor` to check local backends. On macOS, `--device auto` prefers Metal. Choose `--device mlx` for the MLX GPU stream, `--device ane` for Core ML projections with a verified Neural Engine plan, or `--device cpu` for host kernels. Core ML controls final placement. The CPU also handles control flow and operations outside the selected accelerator path.
+
+The trainer, tokenizer, analytical gradients, optimizer, inference engine, services and Metal compiler are written in Blood. Temper calls Metal, MLX C and Core ML through native bindings. A verifier command can bring its own runtime. Check unified memory and disk capacity before training large models or exporting fused weights.
+
 ## Models and datasets
 
 ```sh
@@ -40,6 +46,8 @@ temper runs view support-sft --metrics
 temper runs view support-sft --width 100 --height 28 --svg ./run.svg
 temper runs view support-sft --metrics --svg ./chart.svg --redact
 ```
+
+In the monitor, press `m` for metrics, `l` for events, `?` for help or `q` to detach. Press `c` and confirm with `y` to request cancellation. The [quickstart](../examples/quickstart.yaml) screenshot uses a placeholder identifier and start time. The best validation step supplies the adapter, and the final optimizer checkpoint remains available for resume.
 
 For a chart you plan to share, `--redact` removes the run name, identifier, creation time, model, dataset, error details and event messages from the SVG. It keeps the recipe, hardware type, LoRA settings, progress, timings and metrics. Check those numbers and the file name before sharing. The option only applies to `--svg`. It leaves local records intact.
 
