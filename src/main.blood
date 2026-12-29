@@ -4,9 +4,9 @@ pub const VERSION: str = "0.1.0"
 
 pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
     if topic == "metal" {
-        say(r#"grad metal compile FILE.blood [--emit msl|metallib|bundle] [-o FILE]
-grad metal check FILE.blood [--metallib FILE.metallib] [--json]
-grad metal run FILE.blood --kernel NAME --size N|WxH --input FILE.json|JSON
+        say(r#"grad metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle] [-o FILE]
+grad metal check FILE.blood [HELPER.blood ...] [--metallib FILE.metallib] [--json]
+grad metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input FILE.json|JSON
                [--metallib FILE.metallib] [--json]
 
   compile emits Metal source by default. Offline builds require Apple's

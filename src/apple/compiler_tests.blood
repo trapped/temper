@@ -1,0 +1,18 @@
+namespace grad
+
+test "linked device functions find helpers across Blood files and execute on Metal" {
+    provide { Apple, std.sys.Host } {
+        let src = [read_text("examples/metal/filters.blood")?,read_text("examples/metal/statistics.blood")?]
+        let lib = metal.compile_sources(src,metal.Options {})?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let k = example_kernel(lib,"map_normalize")?
+        let inputs = r#"{"x":[-3,1,9],"mean":[1],"variance":[4]}"#
+        assert run_kernel(device,module,k,kernel_grid(k,"3")?,inputs)? == [-2.0,0.0,4.0]
+        assert (try run_kernel(device,module,k,kernel_grid(k,"4")?,inputs)).is_err()
+    }
+}

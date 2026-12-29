@@ -5,21 +5,30 @@ namespace grad
 pub fn metal_cli(a: Args) needs { Apple, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Problem } {
     let cmd = a.required(1,"compile, check or run")?
     if a.has("remote") { fail bad("Metal compilation and execution are local") }
-    if cmd == "compile" { a.accept(3,"output emit")? }
-    else if cmd == "check" { a.accept(3,"metallib")? }
-    else if cmd == "run" { a.accept(3,"input kernel size metallib")? }
+    if cmd == "compile" { a.accept(a.pos.len(),"output emit")? }
+    else if cmd == "check" { a.accept(a.pos.len(),"metallib")? }
+    else if cmd == "run" { a.accept(a.pos.len(),"input kernel size metallib")? }
     else { fail bad("Expected grad metal compile, check or run") }
-    let file = a.required(2,"a Blood kernel source file")?
-    let src = kernel_text(file,524288)?
+    let _ = a.required(2,"a Blood kernel source file")?
+    if a.pos.len()-2 > metal.UNIT_LIMIT { fail bad("Pass at most 64 source files") }
+    let sources: Vec<str> = []
+    let budget = metal.SOURCE_LIMIT
+    for i in 2..a.pos.len() {
+        let src = kernel_text(a.pos[i],budget)?
+        budget -= src.len()
+        sources.push(move src)
+    }
     let emit = a.opt("emit","msl")
     if emit != "msl" && emit != "bundle" && emit != "metallib" { fail bad("Use --emit msl, metallib or bundle") }
-    let lib = metal.compile_with(src,metal.Options { checked: emit != "bundle" }) catch {
-        metal.Error { line, column, message } => fail bad("$file:$line:$column  $message")
+    let lib = metal.compile_sources(sources,metal.Options { checked: emit != "bundle" }) catch {
+        metal.Error { line, column, message, unit } => fail bad("${a.pos[unit+2]}:$line:$column  $message")
     }
     if cmd == "compile" {
         let output = a.opt("output")
-        check_kernel_output(file,output)?
-        if emit == "metallib" { check_kernel_output(file,"$output.json")? }
+        for i in 2..a.pos.len() {
+            check_kernel_output(a.pos[i],output)?
+            if emit == "metallib" { check_kernel_output(a.pos[i],"$output.json")? }
+        }
         if emit == "metallib" {
             let manifest = emit_metallib(lib,output)?
             if a.has("json") { json_out(manifest)? }
@@ -68,7 +77,7 @@ pub fn metal_cli(a: Args) needs { Apple, std.sys.Fs, std.sys.Env, std.sys.Stdio,
         if a.has("json") { json_out(out)? } else { say(std.json.encode(out))? }
         return
     }
-    fail bad("No kernel '$name' in $file")
+    fail bad("No kernel '$name' in the supplied sources")
 }
 
 priv fn kernel_grid(k: metal.Kernel, value: str) -> Grid fails { Problem } {

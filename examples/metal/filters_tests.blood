@@ -1,0 +1,9 @@
+namespace kernels
+
+test "host normalization uses the same helpers as the GPU program" {
+    let x: [f32;3] = [-3.0,1.0,9.0]
+    assert map_normalize(x,[1.0],[4.0],0) == -2.0
+    assert map_normalize(x,[1.0],[4.0],1) == 0.0
+    assert map_normalize(x,[1.0],[4.0],2) == 4.0
+    assert map_normalize(x,[1.0],[0.0],2) == 0.0
+}

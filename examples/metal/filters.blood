@@ -1,0 +1,9 @@
+namespace kernels
+
+// The entry can precede its helpers. Pass filters.blood and statistics.blood
+// to the Metal compiler. This package also runs as ordinary Blood.
+pub fn map_normalize(x: [f32], mean: [f32], variance: [f32], index: u32) -> f32 {
+    centered(x[index],mean[0]) * inverse_scale(variance[0])
+}
+
+priv fn centered(x: f32, mean: f32) -> f32 { x-mean }

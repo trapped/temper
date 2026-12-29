@@ -56,7 +56,7 @@ priv fn arguments(mut p: Parser) -> Vec<Value> fails { Error } {
     move args
 }
 
-priv fn call_expr(p: Parser, name: str, args: Vec<Value>) -> Value fails { Error } {
+priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { Error } {
     let code = ""
     if name == "simd_hadamard" {
         if !p.cooperative || args.len() != 3 || args[2].code != "v_lane" || !args[0].slice || args[0].kind != "f32" {
@@ -93,8 +93,8 @@ priv fn call_expr(p: Parser, name: str, args: Vec<Value>) -> Value fails { Error
         code.push(")")
         return Value { code: move code, kind: "f32" }
     }
-    if p.functions.contains(name) {
-        let f = p.functions.get(name) ?? fail err(p,"Missing device function")
+    if (try p.functions.get(name)) is .Ok(f) {
+        p.calls.push(f.id)
         if f.params.len() != args.len() { fail err(p,"Expected ${f.params.len()} arguments for $name") }
         code = "b_$name("
         for i in 0..args.len() {
@@ -126,7 +126,7 @@ priv fn call_expr(p: Parser, name: str, args: Vec<Value>) -> Value fails { Error
             inputs = [output.clone(),output.clone()]
             if name == "std.num.min" { "min" } else { "max" }
         }
-        _ => fail err(p,"Unsupported device function '$name'. Declare pure helpers before their callers.")
+        _ => fail err(p,"Unsupported device function '$name'. Include the file defining it.")
     }
     if args.len() != inputs.len() { fail err(p,"Expected ${inputs.len()} arguments to $name") }
     code = "$callee("
@@ -222,7 +222,10 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
     if name == "std" {
         while take(mut p,".") { name.push(".${ident(mut p)?}") }
     }
-    if peek(p) == "(" { return call_expr(p,name,arguments(mut p)?)? }
+    if peek(p) == "(" {
+        let args = arguments(mut p)?
+        return call_expr(mut p,name,args)?
+    }
     let v = lookup(p,name)?
     access(mut p,v)?
 }

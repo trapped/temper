@@ -1,0 +1,61 @@
+namespace metal
+
+test "same-namespace helpers link across files with metadata in source order" {
+    let a = r#"namespace example.device
+        pub fn map_scaled(x: [f32], index: u32) -> f32 { twice(fetch(x,index)) }
+        fn twice(t: f32) -> f32 { plus(t,t) }"#
+    let b = r#"namespace example.device
+        pub fn grid_sum(x: [f32], col: u32, row: u32) -> f32 { plus(x[col],x[row]) }
+        priv fn fetch(x: [f32], i: u32) -> f32 { x[i] }
+        priv fn plus(a: f32, b: f32) -> f32 { a+b }"#
+    let lib = compile_sources([a.clone(),b.clone()],Options {})?
+    assert lib.kernels.len() == 2 && lib.kernels[0].name == "map_scaled" && lib.kernels[1].name == "grid_sum"
+    let text = lib.msl()
+    let helper = text.find("inline float b_plus")?
+    let caller = text.find("inline float b_twice")?
+    assert helper < caller && caller < text.find("inline float b_map_scaled")?
+    assert text.contains("b_fetch(v_x, n_x, v_index, fault, fuel)")
+    let alternate = compile_sources([b,a],Options { checked: false })?
+    assert alternate.kernels[0].name == "grid_sum" && alternate.kernels[1].name == "map_scaled"
+    assert !alternate.msl().contains("fuel")
+}
+
+test "link errors identify the source unit and reject effects, duplicate symbols and call cycles" {
+    let a = "namespace calc\nfn map_get(x: [f32], index: u32) -> f32 { nested(x[index]) }"
+    let good = "namespace calc\nfn nested(x: f32) -> f32 { x }"
+    for extra in [
+        "namespace other\nfn helper() -> u32 { 0 }",
+        "namespace calc\nfn nested(x: f32) -> f32 { x }",
+        "namespace calc\nfn b(x: f32) -> f32 { b(x) }",
+        "namespace calc\nfn b(x: f32) -> f32 { c(x) }\nfn c(x: f32) -> f32 { b(x) }",
+        "namespace calc\nfn bad(a: u32) -> f32 { nested(a) }",
+        "namespace calc\nfn bad() -> f32 needs { std.sys.Fs } { 0.0 }",
+        "namespace calc\nfn bad(x: f32) -> f32 { x",
+        "namespace calc\nλ",
+    ] {
+        let _ = compile_sources([a.clone(),good.clone(),extra.clone()],Options {}) catch {
+            Error { line, column, unit, message } => {
+                assert unit == 2 && line > 0 && column > 0 && !message.is_empty()
+                continue
+            }
+        }
+        assert false
+    }
+    assert (try compile_sources([],Options {})).is_err()
+    assert (try compile_sources([a.clone()],Options {})).is_err()
+    assert (try compile_sources([a,good,"namespace calc\nfn other() -> f32 { bad() }","namespace calc\nfn bad() -> f32 { other() }"],Options {})).is_err()
+}
+
+test "device stack depth remains bounded with either declaration order" {
+    let start = "fn map_first(x: [f32], index: u32) -> f32 { f0(x[index]) }\n"
+    let up = ""
+    let down = ""
+    for i in 0..64u64 {
+        let fn_text = "fn f$i(x: f32) -> f32 { f${i+1}(x) }\n"
+        up.push(fn_text)
+        down = "$fn_text$down"
+    }
+    let end = "fn f64(x: f32) -> f32 { x }"
+    assert (try compile("$start$up$end")).is_err()
+    assert (try compile("$end\n$down$start")).is_err()
+}

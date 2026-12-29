@@ -21,7 +21,7 @@ pub struct Options {
 }
 
 priv struct Variable { name: str, kind: str, slice: bool = false, fixed: bool = false }
-priv struct Signature { name: str, params: Vec<Variable>, kind: str }
+priv struct Signature { name: str, params: Vec<Variable>, kind: str, id: u64 }
 
 priv fn channels(kind: str) -> u64 {
     match kind { "quad" => 4, "oct" => 8, "block16" => 16, _ => 1 }
@@ -172,14 +172,6 @@ pub fn compile(source: str) -> Library fails { Error } {
 }
 
 pub fn compile_with(source: str, options: Options) -> Library fails { Error } {
-    let p = tokenize(source,options.checked)?
-    if take(mut p,"namespace") {
-        let _ = ident(mut p)?
-        while take(mut p,".") { let _ = ident(mut p)? }
-        let _ = take(mut p,";")
-    }
-    let out = preamble(options.checked)
-    while !peek(p).is_empty() { out.push(function(mut p)?) }
-    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, reduce_, simd_ or matmul_ entry point") }
-    Library { source: move out, kernels: move p.kernels }
+    if source.len() > SOURCE_LIMIT { fail Error { line: 1, column: 1, message: "Source exceeds 512 KiB" } }
+    compile_sources([source.clone()],options)?
 }

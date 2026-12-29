@@ -95,7 +95,7 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
     Block { code: move out, returns }
 }
 
-priv fn function(mut p: Parser) -> str fails { Error } {
+priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
     if take(mut p,"@") {
         expect(mut p,"overflow")?
         expect(mut p,"(")?
@@ -105,11 +105,15 @@ priv fn function(mut p: Parser) -> str fails { Error } {
     let _ = take(mut p,"pub") || take(mut p,"priv")
     expect(mut p,"fn")?
     let name = ident(mut p)?
+    if name == "simd_dot" || name == "simd_hadamard" || name == "simd_argmax" || name == "half" || name == "float8" || name == "float16" {
+        fail err(p,"Reserved device function '$name'")
+    }
     if p.functions.contains(name) { fail err(p,"Duplicate function '$name'") }
     expect(mut p,"(")?
     let params = ""
     p.vars.clear()
     while !take(mut p,")") {
+        if p.vars.len() >= 128 { fail err(p,"Too many parameters in '$name'") }
         let id = ident(mut p)?
         expect(mut p,":")?
         let slice = take(mut p,"[")
@@ -131,7 +135,6 @@ priv fn function(mut p: Parser) -> str fails { Error } {
         params.push("thread bool &fault, thread uint &fuel")
     }
     expect(mut p,"->")?
-    p.cooperative = name.starts_with("simd_") || name.starts_with("reduce_")
     if take(mut p,"[") {
         if name.starts_with("map_") || name.starts_with("grid_") {
             fail err(p,"Use a reduce_, simd_ or matmul_ entry point to return a vector")
@@ -143,12 +146,18 @@ priv fn function(mut p: Parser) -> str fails { Error } {
         else { expect(mut p,"4")?; p.result = "quad" }
         expect(mut p,"]")?
     } else { p.result = scalar(mut p)? }
-    let sig = Signature { name: name.clone(), params: p.vars.clone(), kind: p.result.clone() }
-    let wrapper = emit_entry(mut p,sig)?
-    let body = block(mut p,"",false)?
-    if !body.returns { fail err(p,"Expected a return on every path of '$name'") }
+    let sig = Signature { id, name: name.clone(), params: p.vars.clone(), kind: p.result.clone() }
+    let def = Definition { name: name.clone(), params: move params, body: p.at }
     p.functions.insert(name.clone(),move sig)
-    "inline ${msl_type(p.result)} b_$name($params) ${body.code}\n$wrapper"
+    expect(mut p,"{")?
+    let depth: u64 = 1
+    while depth > 0 {
+        if take(mut p,"{") { depth += 1 }
+        else if take(mut p,"}") { depth -= 1 }
+        else if peek(p).is_empty() { fail err(p,"Missing closing brace for '$name'") }
+        else { p.at += 1 }
+    }
+    move def
 }
 
 priv fn is_assignment(word: str) -> bool {

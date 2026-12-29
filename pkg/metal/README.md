@@ -20,6 +20,19 @@ grad metal run examples/metal/kernels.blood --kernel matmul_dense --size 2x2 \
 
 To use the compiler separately, add `Dep { name: "metal", source: .Path { path: "pkg/metal" } }` to a Blood package. Call `metal.compile(source)?`, get the generated code with `library.msl()` and inspect `library.kernels`. A `metal.Error` carries the source line, column and diagnostic.
 
+## Reuse helpers across files
+
+Pass every source file explicitly, in any order. Functions can call helpers defined later. The compiler collects all signatures, checks each body, rejects recursive cycles and emits Metal functions in dependency order. Binding metadata retains source order. The files must share a namespace. No imports trigger filesystem access.
+
+```sh
+grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+  --kernel map_normalize --size 3 \
+  --input '{"x":[-3,1,9],"mean":[1],"variance":[4]}'
+# [-2,0,4]
+```
+
+In Blood, call `metal.compile_sources(sources,metal.Options {})?` with a slice of source strings. Errors carry the zero-based file index (`unit`) and one-based line and column. The combined input limit is 512 KiB, at most 64 files, 2,048 functions and 64 calls deep.
+
 ## Build a Metal library ahead of time
 
 With Xcode's optional Metal component installed, the same source can be compiled to an [Apple Metal IR library](https://developer.apple.com/documentation/metal/metal-libraries). Runtime compilation remains the default. A prebuilt library lets a consumer skip parsing MSL at launch. Metal still builds pipelines for the GPU.
@@ -40,7 +53,7 @@ The offline compiler uses `xcrun metal` with Metal 3.2 and safe floating point m
 
 ## Entry points
 
-Write scalar helpers first. All entry points take one or more immutable input slices followed by the exact index parameters below. They return `f32` unless the table specifies a vector. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
+All entry points take one or more immutable input slices followed by the exact index parameters below. They return `f32` unless the table specifies a vector. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
 
 | Prefix | Last parameters, all `u32` | Dispatch and result |
 | --- | --- | --- |
@@ -154,6 +167,6 @@ grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2
 ## Language and limits
 
 - Supported scalar operations include `u32` and `u64` arithmetic and bitwise operators, `f32` math, booleans, comparisons, explicit conversions, `std.num.min` and `std.num.max`. Byte slices can be read as `u8`. Use `0.0` for float literals and `0` for unsigned indices. Unsigned arithmetic wraps on the GPU. Use `@overflow(wrap)` on CPU functions that rely on wraparound. Array indices stay `u32`. The trainer uses 64-bit counters for deterministic dropout during checkpoint replay. Floating point contraction and reduction order can change low bits.
-- Use `let`, assignments, `if`/`else`, `while`, `for i in lo..hi`, explicit returns and final expressions. The compiler checks types, name resolution and return paths. It accepts pure functions declared earlier in the file. Heap objects, services, generics, recursion, arbitrary imports, mutable buffers and general Blood programs are outside this subset.
+- Use `let`, assignments, `if`/`else`, `while`, `for i in lo..hi`, explicit returns and final expressions. The compiler checks types, name resolution and return paths. Pure helpers can be defined anywhere in the supplied files. Heap objects, services, generics, recursion, arbitrary imports, mutable buffers and general Blood programs are outside this subset.
 - The [trainer kernels](../../src/apple/lanes.blood) use target-specific scalar conversions defined for CPU use in [intrinsics.blood](../../src/apple/intrinsics.blood). `make kernels` regenerates their embedded MSL. `make check-kernels` detects a stale bundle. Bundle generation uses `metal.compile_with` with checks disabled for trusted kernels whose inputs are sized by the host. Normal compilation, checking and execution always enable the guards.
 - This package is a source compiler. Apple's Metal runtime finishes compilation on the target device. The standalone Xcode Metal toolchain is optional. Only run trusted local code. Kernel execution is absent from both HTTP servers.

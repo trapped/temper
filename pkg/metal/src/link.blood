@@ -1,0 +1,98 @@
+namespace metal
+
+pub const SOURCE_LIMIT: u64 = 524288
+pub const UNIT_LIMIT: u64 = 64
+
+priv struct Definition {
+    name: str, params: str, body: u64, calls: Vec<u64> = [], code: str = "",
+}
+
+priv fn namespace_name(mut p: Parser) -> str fails { Error } {
+    if !take(mut p,"namespace") { return "" }
+    let ns = ident(mut p)?
+    while take(mut p,".") { ns.push(".${ident(mut p)?}") }
+    let _ = take(mut p,";")
+    move ns
+}
+
+// At this point every signature is available. Record direct calls as we
+// check the body. Kernel metadata stays in source order for host bindings.
+priv fn lower_function(mut p: Parser, mut def: Definition) fails { Error } {
+    p.at = def.body
+    let sig = (p.functions.get(def.name) ?? fail err(p,"Missing device signature")).clone()
+    p.vars = sig.params.clone()
+    p.result = sig.kind.clone()
+    p.cooperative = def.name.starts_with("simd_") || def.name.starts_with("reduce_")
+    p.calls.clear()
+    let wrapper = emit_entry(mut p,sig)?
+    let body = block(mut p,"",false)?
+    if !body.returns { fail err(p,"Expected a return on every path of '${def.name}'") }
+    def.code = "inline ${msl_type(p.result)} b_${def.name}(${def.params}) ${body.code}\n$wrapper"
+    def.calls = p.calls.clone()
+}
+
+priv fn link_error(p: Parser, def: Definition, message: str) -> Error {
+    let t = p.stream[def.body]
+    Error { line: t.line, column: t.column, unit: t.unit, message: message.clone() }
+}
+
+priv struct Assembly {
+    active: Vec<bool>, height: Vec<u64>, code: str,
+}
+
+// Definitions precede uses in the emitted Metal library. The height check
+// also applies to previously visited callees, regardless of declaration order.
+priv fn link_function(p: Parser, defs: [Definition], mut out: Assembly, id: u64, depth: u64) fails { Error } {
+    let def = defs[id]
+    if out.active[id] { fail link_error(p,def,"Recursive device call involving '${def.name}'") }
+    if depth >= 64 || depth+out.height[id] > 64 { fail link_error(p,def,"Device call chain exceeds 64 functions") }
+    if out.height[id] != 0 { return }
+    out.active[id] = true
+    let height: u64 = 1
+    for target in def.calls {
+        link_function(p,defs,mut out,target,depth+1)?
+        height = std.num.max(height,out.height[target]+1)
+    }
+    out.code.push(def.code)
+    out.active[id] = false
+    out.height[id] = height
+}
+
+/// Link an explicit list of Blood sources in the same namespace. The
+/// compiler never opens a file or resolves a path from within kernel code.
+/// Error.unit is the zero-based index of the source containing the error.
+pub fn compile_sources(sources: [str], options: Options) -> Library fails { Error } {
+    if sources.is_empty() || sources.len() > UNIT_LIMIT {
+        fail Error { line: 1, column: 1, message: "Expected 1–64 source files" }
+    }
+    let p = Parser { checked: options.checked }
+    let ns = ""
+    let total: u64 = 0
+    let defs: Vec<Definition> = []
+    for unit in 0..sources.len() {
+        let s = sources[unit]
+        if s.len() > SOURCE_LIMIT-total {
+            fail Error { unit, line: 1, column: 1, message: "Combined source exceeds 512 KiB" }
+        }
+        total += s.len()
+        p.at = p.stream.len()
+        tokenize(mut p,s,unit)?
+        let scope = namespace_name(mut p)?
+        if unit == 0 { ns = scope.clone() }
+        else if scope != ns {
+            fail Error { unit, line: 1, column: 1, message: "All Metal sources must have the same namespace" }
+        }
+        while !peek(p).is_empty() {
+            if defs.len() >= 2048 { fail err(p,"Too many device functions") }
+            let d = declaration(mut p,defs.len())?
+            defs.push(move d)
+        }
+    }
+    for i in 0..defs.len() { lower_function(mut p,mut defs[i])? }
+    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, reduce_, simd_ or matmul_ entry point") }
+    let out = Assembly {
+        active: Vec.filled(defs.len(),false), height: Vec.filled(defs.len(),0), code: preamble(options.checked),
+    }
+    for i in 0..defs.len() { link_function(p,defs,mut out,i,0)? }
+    Library { source: move out.code, kernels: move p.kernels }
+}
