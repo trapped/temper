@@ -9,6 +9,7 @@ make setup
 make check
 make smoke
 make doctor
+make lint
 make verify-access
 make verify-remote-policy
 make audit
@@ -47,6 +48,12 @@ make verify-muse-policy
 - `verify-qwen4` checks 42 factors each for sparse decoding and grouped expert training.
 - `verify-neutrino` tests the native Neutrino-2 checkpoint from Fermion Research, with real SFT, traffic budgets, fusion and Inferrax decoding. `verify-neutrino-loop` exercises 128 adapter factors across eight layers, including the three-pass loop. Review [the model terms](../NOTICE.md) before use.
 - `verify-warm-start` and `verify-muse-policy` test seeded rollout groups, the frozen initial KL reference, explicit base control, deterministic external verification and actual policy updates. The Qwen test moves the initial export and checks resumed parameters and optimizer progress against uninterrupted training.
+
+### Parallel policy sampling
+
+The [Metal rollout test](../src/apple/muse_tests.blood) uses a fixed seed and compares seven continuations at batch widths 1, 2, 3 and 4. It checks every generated token and the final random generator state. Some continuations stop on the first token. The last batch can be shorter than the others. The [sampling tests](../src/apple/sampling_tests.blood) also compare bounded sampling with the full vocabulary and exercise prompt lengths on either side of the 512-token chunk boundary.
+
+On real weights, `make verify-muse-policy` trains a 16-layer seed adapter, then starts two groups of four answers from those exact weights. Only the KL reference changes. The [policy checks](../tests/muse-policy.jq) require identical token hashes and rewards, zero initial KL for the warm-start reference, positive initial KL for the base reference and distinct updated weights after two policy updates.
 
 ### Decoder derivatives
 

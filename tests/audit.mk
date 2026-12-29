@@ -8,6 +8,9 @@ audit:
 	git diff --quiet && test -z "$$(git ls-files --others --exclude-standard)" || { echo "Review unstaged and untracked files before auditing the index"; exit 1; }; \
 	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/grad-audit.XXXXXXXX"); \
 	trap 'rm -rf "$$tmp"' EXIT; \
+	git ls-files --stage >"$$tmp/index-modes"; \
+	awk '$$1 != "100644" && $$1 != "100755" {exit 1}' "$$tmp/index-modes" || { echo "Review links or submodules before publication"; exit 1; }; \
+	rm "$$tmp/index-modes"; \
 	mkdir "$$tmp/index"; \
 	git checkout-index --all --prefix="$$tmp/index/"; \
 	test -z "$$(find "$$tmp/index" -type l -print -quit)" || { echo "Review symlinks before publication"; exit 1; }; \
@@ -34,3 +37,23 @@ audit:
 	scan dir "$$tmp"; \
 	scan git --log-opts=--all .; \
 	echo "Checked the Git index and reachable blobs, commits, tags and refs. Review personal information manually."
+
+# Package the audited commit without copying any part of the working directory.
+.PHONY: source
+source: audit
+	@set -eu; umask 077; export GIT_NO_REPLACE_OBJECTS=1; \
+	rev=$$(git rev-parse --verify HEAD); \
+	git diff --cached --quiet "$$rev" -- || { echo "Commit the reviewed index before packaging"; exit 1; }; \
+	name="grad.blood-$$(git rev-parse --short=12 "$$rev").tar.gz"; \
+	test ! -L .build || { echo "Refusing to write through a .build symlink"; exit 1; }; \
+	mkdir -p .build; tmp=$$(mktemp -d .build/source.XXXXXXXX); trap 'rm -rf "$$tmp"' EXIT; \
+	git archive --format=tar.gz --prefix=grad.blood/ -o "$$tmp/$$name" "$$rev"; \
+	(cd "$$tmp" && shasum -a 256 "$$name" >"$$name.sha256"); \
+	for f in "$$name" "$$name.sha256"; do \
+	  test ! -L ".build/$$f" || { echo "Refusing to replace release symlink"; exit 1; }; \
+	  if test -e ".build/$$f"; then \
+	    test -f ".build/$$f" && cmp "$$tmp/$$f" ".build/$$f" || { echo "Move the existing release aside first"; exit 1; }; \
+	  else ln "$$tmp/$$f" ".build/$$f"; fi; \
+	done; \
+	(cd .build && shasum -a 256 -c "$$name.sha256"); \
+	echo "Source archive in .build/$$name"

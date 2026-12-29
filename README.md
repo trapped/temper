@@ -107,6 +107,7 @@ make verify-access # exercise the HTTP listeners and check output permissions
 make kernels       # regenerate after editing src/apple/lanes.blood or pkg/metal
 make lint
 make audit         # scan the Git index and history locally with Gitleaks
+make source        # audit and archive the committed source with SHA-256
 DRY_RUN=1 make prune
 ```
 
