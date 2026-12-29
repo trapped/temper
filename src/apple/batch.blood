@@ -6,7 +6,7 @@ namespace temper
 priv const ARENA_BYTES: u64 = 134217728
 priv const STAGING_LIMIT: u64 = 805306368
 priv const PROT_READ: i32 = 1
-priv const MAP_PRIVATE: i32 = 2
+priv const MAP_SHARED: i32 = 1
 
 // Scale the activation budget with the GPU working set. Retain the small
 // four-slab footprint on entry-level Macs. The largest configuration uses
@@ -29,7 +29,7 @@ priv fn float_slice(raw: Binding, first: u64, count: u64) -> Binding fails { Pro
     Binding { buffer: raw.buffer, offset: raw.offset+4*first, bytes: 4*count }
 }
 
-// Addresses here are aligned, read-only MAP_PRIVATE ranges, each owned by
+// Addresses here are aligned, read-only MAP_SHARED ranges, each owned by
 // this command buffer. No address escapes the descriptor or Metal session.
 @derive(Copy)
 priv struct Window { address: u64, size: u64 }
@@ -44,6 +44,7 @@ pub linear struct MetalBatch {
     // Only checkpoint replay has a matching backward pass in this encoder.
     keep_rank: bool = false, saved_rank: Vec<LowRank> = [],
     loans: Option<Obj> = .None, windows: Vec<Window> = [], replay: bool = false,
+    frozen_banks: bool = false,
     cursor: u64 = 0, extra: Vec<Obj> = [], spare: Vec<Binding> = [], closed: bool = false,
     // Only serial layer replay with an external destination can release
     // all temporary GPU outputs before committing the command buffer.
@@ -213,7 +214,12 @@ pub fn MetalBatch.pages(mut batch: MetalBatch, w: Weights, s: Span) -> Binding n
             // the same pages. Give those ranges a bounded share of the GPU
             // working set and stream the other layers through short views.
             let large = w.mapped_bytes > m.working_set && w.descriptors.len() == w.files.len()
-            let retain = large && batch.replay && load_stats(m)[13]+(end-start) <= m.working_set/4
+            // The lexical table inflates Qwen4's mapped size by many GiB,
+            // but only a few of its rows are read per example. Keep the
+            // first decoder banks warm while reserving the last fifth
+            // of the existing replay allowance for the suffix and head.
+            let budget = if batch.replay { m.working_set/4 } else if batch.frozen_banks { m.working_set/5 } else { 0u64 }
+            let retain = large && budget > 0 && load_stats(m)[13]+(end-start) <= budget
             let windowed = large && !retain
             let cache = if windowed { page_cache(mut batch) } else { m.mapped }
             if windowed && Apple.cached(cache,key) is .Some(b) {
@@ -223,7 +229,7 @@ pub fn MetalBatch.pages(mut batch: MetalBatch, w: Weights, s: Span) -> Binding n
             if windowed {
                 let fd = w.descriptors[s.file]
                 let size = end-start
-                let address = Apple.map_file(0,size,PROT_READ,MAP_PRIVATE,fd,start)
+                let address = Apple.map_file(0,size,PROT_READ,MAP_SHARED,fd,start)
                 if address == 0xffffffffffffffffu64 { fail bad("Cannot map checkpoint range") }
                 loan = Apple.page_window(m.device,address,size,0,0)
                 batch.windows.push(Window { address,size })

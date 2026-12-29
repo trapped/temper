@@ -122,6 +122,7 @@ priv fn qwen_chain(store: DecoderTape, w: Weights, s: Shape, start: u64, end: u6
         defer b.close()
         b.recycle_layers = true
         b.replay = !frozen
+        b.frozen_banks = frozen
         if !frozen { b.factors = store.factors.clone() }
         if i == 0 && seed.len > 0 {
             let input = b.upload(seed)?

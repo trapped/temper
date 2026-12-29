@@ -346,6 +346,12 @@ test "the oversized model replay cache survives step resets and stays within a q
         let loan = 65536+m.page
         m.working_set = 4*loan
         assert m.working_set < w.mapped_bytes
+        // A frozen bank cannot consume pages reserved for the suffix.
+        let prefix = begin_metal(m)?
+        defer prefix.close()
+        prefix.frozen_banks = true
+        let _ = prefix.pages(w,left.data)?
+        assert prefix.windows.len() == 1 && load_stats(m)[13] == 0
         for i in 0..3u64 {
             clear_stats(.Metal(m))
             let batch = begin_metal(m)?
