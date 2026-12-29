@@ -81,6 +81,14 @@ priv fn encode_experts_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x
     let n = x.bytes/(4*s.hidden)
     if dy.bytes != x.bytes || logits.bytes != n*s.experts*4 { fail bad("Invalid router replay dimensions") }
     let r = route_table(mut b,banks,n,s.top)?
+    routed_pull(mut b,r,w,s,layer,x,dy,logits,mut factors)?
+}
+
+priv fn routed_pull(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64, x: Binding, dy: Binding,
+                    logits: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let n = r.tokens
+    if dy.bytes != x.bytes || x.bytes != n*s.hidden*4 || r.top != s.top || route_count(r) != s.experts ||
+       logits.bytes != n*s.experts*4 { fail bad("Invalid resident expert replay") }
     let (dx,scores) = encode_routed_dx(mut b,r,w,s,layer,x,dy,mut factors)?
     let dims: [u32;3] = [s.experts.to_u32(),s.top.to_u32(),if s.family == "qwen4" { 0 } else { 1 }]
     let raw = dispatch_fields(mut b,b.m.route_dx,[scores,r.table,r.order,logits],dims,n*s.experts,1,1,5,false)?

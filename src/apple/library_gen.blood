@@ -47,6 +47,25 @@ inline uint cooperative_argmax(device const float *x, uint a, uint n, uint lane)
     uint best = simd_min(peak == high ? index : 0xffffffffu);
     return best < n ? best : 0u;
 }
+inline int blood_metal_to_int(float v) {
+    if (isnan(v)) return 0;
+    if (v >= 2147483648.0f) return 2147483647;
+    if (v <= -2147483648.0f) return (-2147483647-1);
+    return int(v);
+}
+inline uint blood_metal_to_uint(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 4294967296.0f) return 0xffffffffu;
+    return uint(v);
+}
+inline int blood_metal_div(int a, int b) {
+    if (!b || (a == (-2147483647-1) && b == -1)) { return 0; }
+    return a / b;
+}
+inline int blood_metal_rem(int a, int b) {
+    if (!b || (a == (-2147483647-1) && b == -1)) { return 0; }
+    return a % b;
+}
 inline float b_reduce_dot(device const float *v_x, device const float *v_w, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
     uint v_width = v_dims[0u];
     uint v_i = v_lane;
@@ -8628,6 +8647,222 @@ kernel void blood_map_orthogonal(
     float value = b_map_orthogonal(v_x, v_q, v_dims, pos);
     result[pos] = value;
 }
+inline b_float16 b_pack_route_picks(device const float *v_logits, device const float *v_bias, device const uint *v_dims, uint v_index) {
+    uint v_count = v_dims[0u];
+    uint v_ids[8]; { uint fill = 0u; for (uint j = 0; j < 8u; ++j) v_ids[j] = fill; }
+    float v_rank[8]; { float fill = 0.0f; for (uint j = 0; j < 8u; ++j) v_rank[j] = fill; }
+    float v_value[8]; { float fill = 0.0f; for (uint j = 0; j < 8u; ++j) v_value[j] = fill; }
+    for (uint v_e = 0u, end_e = v_count; v_e < end_e; ++v_e) {
+        float v_v = v_logits[((v_index * v_count) + v_e)];
+        float v_score = v_v;
+        if ((v_dims[2u] == 1u)) {
+            v_v = (1.0f / (1.0f + exp((-v_v))));
+            v_score = (v_v + v_bias[v_e]);
+        }
+        uint v_j = v_e;
+        if ((v_j > 8u)) {
+            v_j = 8u;
+        }
+        while (((v_j > 0u) && (v_score > v_rank[(v_j - 1u)]))) {
+            if ((v_j < 8u)) {
+                { uint pos = v_j; v_rank[pos] = v_rank[(v_j - 1u)]; }
+                { uint pos = v_j; v_value[pos] = v_value[(v_j - 1u)]; }
+                { uint pos = v_j; v_ids[pos] = v_ids[(v_j - 1u)]; }
+            }
+            v_j = (v_j - 1u);
+        }
+        if ((v_j < 8u)) {
+            { uint pos = v_j; v_rank[pos] = v_score; }
+            { uint pos = v_j; v_value[pos] = v_v; }
+            { uint pos = v_j; v_ids[pos] = v_e; }
+        }
+    }
+    float v_sum = 0.0f;
+    if ((v_dims[2u] == 1u)) {
+        v_sum = 1.0e-20f;
+    }
+    float v_peak = v_value[0u];
+    for (uint v_i = 0u, end_i = 8u; v_i < end_i; ++v_i) {
+        if ((v_dims[2u] == 0u)) {
+            { uint pos = v_i; v_value[pos] = exp((v_value[v_i] - v_peak)); }
+        }
+        v_sum = (v_sum + v_value[v_i]);
+    }
+    float v_gain = (1.0f / v_sum);
+    if ((v_dims[2u] == 1u)) {
+        v_gain = (v_gain * 8.0f);
+    }
+    for (uint v_i = 1u, end_i = 8u; v_i < end_i; ++v_i) {
+        uint v_e = v_ids[v_i];
+        float v_v = v_value[v_i];
+        uint v_j = v_i;
+        while (((v_j > 0u) && (v_ids[(v_j - 1u)] > v_e))) {
+            { uint pos = v_j; v_ids[pos] = v_ids[(v_j - 1u)]; }
+            { uint pos = v_j; v_value[pos] = v_value[(v_j - 1u)]; }
+            v_j = (v_j - 1u);
+        }
+        { uint pos = v_j; v_ids[pos] = v_e; }
+        { uint pos = v_j; v_value[pos] = v_v; }
+    }
+    return b_float16{float4(as_type<float>(v_ids[0u]), as_type<float>(v_ids[1u]), as_type<float>(v_ids[2u]), as_type<float>(v_ids[3u])),float4(as_type<float>(v_ids[4u]), as_type<float>(v_ids[5u]), as_type<float>(v_ids[6u]), as_type<float>(v_ids[7u])),float4((v_value[0u] * v_gain), (v_value[1u] * v_gain), (v_value[2u] * v_gain), (v_value[3u] * v_gain)),float4((v_value[4u] * v_gain), (v_value[5u] * v_gain), (v_value[6u] * v_gain), (v_value[7u] * v_gain))};
+}
+kernel void blood_pack_route_picks(
+    device const float *v_logits [[buffer(0)]],
+    device const float *v_bias [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    b_float16 value = b_pack_route_picks(v_logits, v_bias, v_dims, pos);
+    uint at = (pos) * 16u;
+    result[at + 0u] = value.c0[0];
+    result[at + 1u] = value.c0[1];
+    result[at + 2u] = value.c0[2];
+    result[at + 3u] = value.c0[3];
+    result[at + 4u] = value.c1[0];
+    result[at + 5u] = value.c1[1];
+    result[at + 6u] = value.c1[2];
+    result[at + 7u] = value.c1[3];
+    result[at + 8u] = value.c2[0];
+    result[at + 9u] = value.c2[1];
+    result[at + 10u] = value.c2[2];
+    result[at + 11u] = value.c2[3];
+    result[at + 12u] = value.c3[0];
+    result[at + 13u] = value.c3[1];
+    result[at + 14u] = value.c3[2];
+    result[at + 15u] = value.c3[3];
+}
+inline float b_reduce_route_counts(device const uint *v_picks, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_t = ((32u * v_sample) + v_lane);
+    if ((v_t < v_dims[1u])) {
+        for (uint v_j = 0u, end_j = 8u; v_j < end_j; ++v_j) {
+            if ((v_picks[((v_t * 16u) + v_j)] == v_row)) {
+                return 1.0f;
+            }
+        }
+    }
+    return 0.0f;
+}
+kernel void blood_reduce_route_counts(
+    device const uint *v_picks [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_route_counts(v_picks, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_map_route_prefix(device const float *v_counts, device const uint *v_dims, uint v_index) {
+    uint v_i = (v_index % v_dims[0u]);
+    uint v_total = 0u;
+    while ((v_i <= v_index)) {
+        v_total = (v_total + blood_metal_to_uint(v_counts[v_i]));
+        v_i = (v_i + v_dims[0u]);
+    }
+    return as_type<float>(v_total);
+}
+kernel void blood_map_route_prefix(
+    device const float *v_counts [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_route_prefix(v_counts, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_route_bounds(device const uint *v_prefix, device const uint *v_dims, uint v_index) {
+    uint v_base = (((v_dims[1u] - 1u) / 32u) * v_dims[0u]);
+    uint v_total = 0u;
+    for (uint v_i = 0u, end_i = v_index; v_i < end_i; ++v_i) {
+        v_total = (v_total + v_prefix[(v_base + v_i)]);
+    }
+    return as_type<float>(v_total);
+}
+kernel void blood_map_route_bounds(
+    device const uint *v_prefix [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_route_bounds(v_prefix, v_dims, pos);
+    result[pos] = value;
+}
+inline float4 b_pack_route_rows(device const uint *v_picks, device const uint *v_prefix, device const uint *v_bounds, device const uint *v_dims, uint v_index) {
+    uint v_e = 0u;
+    uint v_end = v_dims[0u];
+    while (((v_e + 1u) < v_end)) {
+        uint v_mid = ((v_e + v_end) / 2u);
+        if ((v_bounds[v_mid] <= v_index)) {
+            v_e = v_mid;
+        } else {
+            v_end = v_mid;
+        }
+    }
+    uint v_local = (v_index - v_bounds[v_e]);
+    uint v_block = 0u;
+    v_end = ((v_dims[1u] + 31u) / 32u);
+    while ((v_block < v_end)) {
+        uint v_mid = ((v_block + v_end) / 2u);
+        if ((v_prefix[((v_mid * v_dims[0u]) + v_e)] <= v_local)) {
+            v_block = (v_mid + 1u);
+        } else {
+            v_end = v_mid;
+        }
+    }
+    uint v_seen = 0u;
+    if ((v_block > 0u)) {
+        v_seen = v_prefix[(((v_block - 1u) * v_dims[0u]) + v_e)];
+    }
+    uint v_t = (v_block * 32u);
+    while (((v_t < v_dims[1u]) && (v_t < ((v_block + 1u) * 32u)))) {
+        for (uint v_j = 0u, end_j = 8u; v_j < end_j; ++v_j) {
+            if ((v_picks[((v_t * 16u) + v_j)] == v_e)) {
+                if ((v_seen == v_local)) {
+                    return float4(as_type<float>(v_t), as_type<float>(v_local), as_type<float>(v_e), as_type<float>(v_picks[(((v_t * 16u) + 8u) + v_j)]));
+                }
+                v_seen = (v_seen + 1u);
+            }
+        }
+        v_t = (v_t + 1u);
+    }
+    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+kernel void blood_pack_route_rows(
+    device const uint *v_picks [[buffer(0)]],
+    device const uint *v_prefix [[buffer(1)]],
+    device const uint *v_bounds [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float4 value = b_pack_route_rows(v_picks, v_prefix, v_bounds, v_dims, pos);
+    uint at = (pos) * 4u;
+    result[at + 0u] = value[0];
+    result[at + 1u] = value[1];
+    result[at + 2u] = value[2];
+    result[at + 3u] = value[3];
+}
+inline float b_map_route_order(device const uint *v_picks, device const uint *v_routes, device const uint *v_bounds, uint v_index) {
+    uint v_t = (v_index / 8u);
+    uint v_e = v_picks[((v_t * 16u) + (v_index % 8u))];
+    uint v_lo = v_bounds[v_e];
+    uint v_hi = v_bounds[(v_e + 1u)];
+    while ((v_lo < v_hi)) {
+        uint v_mid = ((v_lo + v_hi) / 2u);
+        if ((v_routes[(v_mid * 4u)] < v_t)) {
+            v_lo = (v_mid + 1u);
+        } else {
+            v_hi = v_mid;
+        }
+    }
+    return as_type<float>(v_lo);
+}
+kernel void blood_map_route_order(
+    device const uint *v_picks [[buffer(0)]],
+    device const uint *v_routes [[buffer(1)]],
+    device const uint *v_bounds [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_route_order(v_picks, v_routes, v_bounds, pos);
+    result[pos] = value;
+}
 inline float b_map_route_gather(device const float *v_x, device const uint *v_routes, device const uint *v_dims, uint v_index) {
     uint v_width = v_dims[0u];
     uint v_base = ((v_index / v_width) * 4u);
@@ -11359,4 +11594,4 @@ kernel void blood_map_route_dx(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 136
+pub const METAL_KERNEL_COUNT: u64 = 142

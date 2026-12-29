@@ -8,6 +8,32 @@ priv fn partial_bank(w: Weights, s: Span, experts: u64, page: u64) -> bool {
         s.start+s.size > w.files[s.file].view_of().len/page*page
 }
 
+// A device-selected route cannot fall back to per-expert CPU slices
+// midway through a command buffer. Check the banks before reserving a
+// resident tape so other checkpoint formats keep the scalar path.
+priv fn grouped_layout(a: Matrix, width: u64, count: u64) -> bool {
+    if count == 0 || a.cols == 0 || a.cols%4 != 0 || width%4 != 0 || a.rows != count*width ||
+       a.rows > 0xffffffffu64/a.cols || (a.expert_rows != 0 && a.expert_rows != width) { return false }
+    if a.kind == 14 || a.kind == 18 { return true }
+    a.kind == 4 && (a.group == 32 || a.group == 64 || a.group == 128) &&
+        (a.scale_kind == 2 || a.scale_kind == 3) && a.biases.size == a.scales.size &&
+        a.data.size%(4*count) == 0 && a.scales.size%(4*count) == 0
+}
+
+priv fn resident_banks(w: Weights, s: Shape) -> bool fails { Problem } {
+    if !w.pack.is_empty() { return true }
+    for i in 0..s.layers {
+        let e = expert_layout_for(w,s.family != "qwen4",i)
+        if !grouped_layout(matrix(w,e.down,s.inter)?,s.hidden,s.experts) { return false }
+        if e.separate {
+            for key in ["${e.prefix}.gate_proj.weight","${e.prefix}.up_proj.weight"] {
+                if !grouped_layout(matrix(w,key,s.hidden)?,s.inter,s.experts) { return false }
+            }
+        } else if !grouped_layout(matrix(w,e.gu,s.hidden)?,2*s.inter,s.experts) { return false }
+    }
+    true
+}
+
 // Project each active expert in the original or MLX checkpoint. Rows
 // of a stack are contiguous within each expert.
 // Combine the mixed-precision weights into one grouped launch whenever
@@ -15,7 +41,8 @@ priv fn partial_bank(w: Weights, s: Span, experts: u64, page: u64) -> bool {
 // matrix-vector path, still inside the caller's single command encoder.
 priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, width: u64,
                   x: Binding, backward: bool) -> Binding needs { Apple } fails { Problem } {
-    let count = r.starts.len()-1
+    let count = route_count(r)
+    let device = r.starts.is_empty()
     let d = if backward { width } else { a.cols }
     let rows = if backward { a.cols } else { width }
     let n = r.tokens*r.top
@@ -27,11 +54,8 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
     // A whole bank covers over a hundred MiB on Qwen4. Only bind
     // it when many routes are active, keeping single-token inference
     // on narrow expert views, especially on smaller machines.
-    let affine = a.kind == 4 && (a.group == 32 || a.group == 64 || a.group == 128) &&
-        (a.scale_kind == 2 || a.scale_kind == 3) && a.biases.size == a.scales.size &&
-        a.data.size%(4*count) == 0 && a.scales.size%(4*count) == 0 && n*2 >= count
-    if r.tokens >= 4 && (affine || a.kind == 14 || a.kind == 18) && d%4 == 0 && rows%4 == 0 &&
-       a.rows <= 0xffffffffu64/a.cols {
+    let affine = a.kind == 4
+    if (device || r.tokens >= 4) && (!affine || device || n*2 >= count) && grouped_layout(a,width,count) {
         let gains = x
         if !affine {
             let outer = zeros(count)
@@ -43,7 +67,7 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
         }
         let split = partial_bank(w,a.data,count,b.m.page) || partial_bank(w,a.scales,count,b.m.page) ||
             (affine && partial_bank(w,a.biases,count,b.m.page))
-        let short = compact_groups(r.starts)
+        let short = short_routes(r)
         let pipe = if affine {
             if short { if backward { b.m.affine_short_dx } else { b.m.affine_short } }
             else { if backward { b.m.affine_bank_dx } else { b.m.affine_bank } }
@@ -54,7 +78,7 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
         // bank that can be retained should keep a stable mapping even if
         // the next batch sends different tokens to different experts.
         let bank_bytes = a.data.size+a.scales.size+a.biases.size
-        let sparse = affine && w.mapped_bytes > b.m.working_set &&
+        let sparse = !device && affine && w.mapped_bytes > b.m.working_set &&
             (!b.replay || load_stats(b.m)[13]+bank_bytes > b.m.working_set/4)
         let first: u64 = 0
         while first < count {
@@ -69,7 +93,7 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
                 while end < limit && r.starts[end] != r.starts[end+1] { end += 1 }
             }
             let size = end-first
-            if r.starts[first] != r.starts[end] {
+            if device || r.starts[first] != r.starts[end] {
                 let (data,scales,offsets,format) = packed_planes(mut b,w,row_span(a.data,first,size,count),
                     row_span(a.scales,first,size,count),row_span(a.biases,first,size,count),a.kind.to_u32())?
                 let dims: [u32;5] = [d.to_u32(),rows.to_u32(),format,a.group.to_u32(),a.scale_kind.to_u32()]
@@ -79,6 +103,7 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
             first = end
         }
     } else {
+        if device { fail bad("Missing grouped kernel for this expert format") }
         for i in 0..count {
             let from = r.starts[i]
             let to = r.starts[i+1]

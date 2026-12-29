@@ -1,8 +1,7 @@
 namespace temper
 
-// Route once on the CPU. Upload the compact selection table and one
-// activation per token. Gate/up, SwiGLU, down, scatter and their
-// adjoints all use the same expert-major order in one compute encoder.
+// Sparse decode supplies offsets from the host. A resident training pass
+// consumes the same buffers directly from the GPU selection kernels.
 priv struct RouteTable {
     starts: Vec<u64>, tokens: u64, top: u64, table: Binding, order: Binding, bounds: Binding,
 }
@@ -75,7 +74,7 @@ priv fn route_mask(mut b: MetalBatch, r: RouteTable, w: Weights, index: u64, x: 
     let l = w.tuning.params[index]
     if x.bytes != r.tokens*r.top*l.input*4 { fail bad("Invalid routed adapter input") }
     let keys = std.bytes.Bytes.new()
-    for i in 0..r.starts.len()-1 { keys.push_u64_le(mask_seed(w.tuning,index,i)) }
+    for i in 0..route_count(r) { keys.push_u64_le(mask_seed(w.tuning,index,i)) }
     let seeds = b.raw(keys)?
     let gain: f32 = 1.0/(1.0-l.dropout)
     let dims: [u32;3] = [l.input.to_u32(),l.dropout.to_bits(),gain.to_bits()]
@@ -141,10 +140,10 @@ priv fn routed_weights(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, l
     let rows = if backward { d } else { 2304u64 }
     let y = b.scratch(4*rows*r.top*r.tokens)?
     let bank = expert_bank(w,layer,down)?
-    if r.tokens >= 4 {
-        encode_bank(mut b,r,w,bank,x,y,backward,compact_groups(r.starts))?
+    if r.tokens >= 4 || r.starts.is_empty() {
+        encode_bank(mut b,r,w,bank,x,y,backward,short_routes(r))?
     } else {
-        for i in 0..r.starts.len()-1 {
+        for i in 0..route_count(r) {
             let start = r.starts[i]
             let end = r.starts[i+1]
             if start == end { continue }

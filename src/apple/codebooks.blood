@@ -70,11 +70,11 @@ priv fn encode_bank(mut b: MetalBatch, r: RouteTable, w: Weights, bank: CodeBank
     let d = if backward { 2304u64 } else { bank.d }
     let rows = if backward { bank.d } else { 2304u64 }
     let n = r.tokens*r.top
-    if r.starts.len() != 129 || r.bounds.bytes != 129*4 || x.bytes != n*d*4 || y.bytes != n*rows*4 ||
+    if (!r.starts.is_empty() && r.starts.len() != 129) || r.bounds.bytes != 129*4 || x.bytes != n*d*4 || y.bytes != n*rows*4 ||
        x.bytes/4 > 0xffffffffu64 || y.bytes/4 > 0xffffffffu64 { fail bad("Invalid grouped projection extent") }
     let selected: Option<CodeMatrix> = .None
     for i in 0..128u64 {
-        if r.starts[i] != r.starts[i+1] { selected = .Some(bank_layout(w,bank,i)?) }
+        if r.starts.is_empty() || r.starts[i] != r.starts[i+1] { selected = .Some(bank_layout(w,bank,i)?) }
     }
     let layout = selected ?? fail bad("Empty routed projection")
     let data = b.pages(w,bank.data)?
@@ -97,11 +97,11 @@ priv fn dispatch_bank(mut b: MetalBatch, r: RouteTable, pipe: Obj, x: Binding, d
     let n = r.tokens*r.top
     let d = dims[0].to_u64()
     let rows = dims[1].to_u64()
-    if r.starts.len() < 2 || r.bounds.bytes != r.starts.len()*4 || extra.len > 24 ||
+    if r.bounds.bytes < 8 || (!r.starts.is_empty() && r.bounds.bytes != r.starts.len()*4) || extra.len > 24 ||
         n == 0 || d == 0 || rows == 0 || x.bytes != n*d*4 || y.bytes != n*rows*4 ||
         x.bytes/4 > 0xffffffffu64 || y.bytes/4 > 0xffffffffu64 { fail bad("Invalid grouped contraction") }
-    let groups = if count == 0 { r.starts.len()-1 } else { count }
-    if first >= r.starts.len()-1 || groups > r.starts.len()-1-first { fail bad("Invalid expert range") }
+    let groups = if count == 0 { route_count(r) } else { count }
+    if first >= route_count(r) || groups > route_count(r)-first { fail bad("Invalid expert range") }
     let extent: [u32;3] = [dims[1],n.to_u32(),dims[0]]
     let e = b.encoder
     Apple.bind(e,pipe)

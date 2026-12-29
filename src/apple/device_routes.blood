@@ -1,0 +1,48 @@
+namespace temper
+
+// A device-built table has no host offsets. The group boundaries, token
+// permutation and expert-local dropout indices live in the same format as
+// the sparse decoder. Save all three together when replay needs the routes.
+priv fn route_bytes(s: Shape, n: u64) -> u64 { (s.experts+1+5*n*s.top)*4 }
+
+priv fn saved_routes(s: Shape, n: u64, buffer: Obj, offset: u64) -> RouteTable needs { Apple } fails { Problem } {
+    let count = n*s.top
+    if offset+route_bytes(s,n) > Apple.buffer_length(buffer) { fail bad("Insufficient Metal routing storage") }
+    let table = Binding { buffer,offset,bytes: 16*count }
+    let order = Binding { buffer,offset: offset+16*count,bytes: 4*count }
+    let bounds = Binding { buffer,offset: offset+20*count,bytes: 4*(s.experts+1) }
+    RouteTable { starts: [],tokens: n,top: s.top,table,order,bounds }
+}
+
+priv fn device_routes(mut b: MetalBatch, s: Shape, logits: Binding, bias: Option<Binding>,
+                      saved: Option<RouteTable> = .None) -> RouteTable needs { Apple } fails { Problem } {
+    let e = s.experts
+    if e < 8 || e > 256 || s.top != 8 || logits.bytes == 0 || logits.bytes%(4*e) != 0 ||
+       logits.bytes/4 > 0xffffffffu64 { fail bad("Invalid Metal top-eight router dimensions") }
+    if bias is .Some(v) && v.bytes != 4*e { fail bad("Invalid router bias") }
+    let n = logits.bytes/(4*e)
+    let blocks = (n+31)/32
+    let dims: [u32;3] = [e.to_u32(),n.to_u32(),if bias is .Some(_) { 1 } else { 0 }]
+    let picks = dispatch_fields(mut b,b.m.route_picks,[logits,bias ?? logits],dims,n,1,16,3,false)?
+    let counts = dispatch_fields(mut b,b.m.route_counts,[picks],dims,e,blocks,1,2)?
+    let prefix = dispatch_fields(mut b,b.m.route_prefix,[counts],dims,e*blocks,1,1,2,false)?
+    b.retire(counts)
+    let bounds = dispatch_fields(mut b,b.m.route_bounds,[prefix],dims,e+1,1,1,2,false,
+                                 if saved is .Some(r) { .Some(r.bounds) } else { .None })?
+    let table = dispatch_fields(mut b,b.m.route_rows,[picks,prefix,bounds],dims,n*8,1,4,4,false,
+                                if saved is .Some(r) { .Some(r.table) } else { .None })?
+    b.retire(prefix)
+    let order = dispatch_fields(mut b,b.m.route_order,[picks,table,bounds],[],n*8,1,1,3,false,
+                                if saved is .Some(r) { .Some(r.order) } else { .None })?
+    b.retire(picks)
+    RouteTable { starts: [],tokens: n,top: s.top,table,order,bounds }
+}
+
+priv fn route_count(r: RouteTable) -> u64 { r.bounds.bytes/4-1 }
+
+priv fn short_routes(r: RouteTable) -> bool {
+    if !r.starts.is_empty() { return compact_groups(r.starts) }
+    // A device route has no host histogram. Use the mean group length
+    // without waiting on the selection just to choose a tile shape.
+    r.tokens*r.top <= 12*route_count(r)
+}

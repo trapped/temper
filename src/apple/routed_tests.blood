@@ -146,3 +146,44 @@ test "compact group selection accounts for empty and highly skewed expert routes
     assert !compact_groups([0,0,72,144,216])
     assert compact_groups([0,1,3,7,15,32])
 }
+
+test "device routing preserves expert order, local dropout indices, ties and normalized weights" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 287 }
+        let s = tiny_shape()
+        s.top = 8
+        for e in [128u64,256u64] {
+            s.experts = e
+            let ink = e == 128
+            let bias: Vec<f32> = if ink { rng.init(e,0.3) } else { [] }
+            for n in [1u64,3u64,32u64,33u64,133u64,513u64] {
+                let x = rng.init(n*e,1.0)
+                for i in 0..e { x[i] = 0.0 }
+                let banks = route(x,bias,e,8,if ink { 8.0 } else { 1.0 },ink)
+                let b = begin_metal(m)?
+                defer b.close()
+                let source = b.upload(x)?
+                let selection: Option<Binding> = if ink { .Some(b.upload(bias)?) } else { .None }
+                let reference = route_table(mut b,banks,n,8)?
+                let store = b.reserve(route_bytes(s,n))?
+                let saved = saved_routes(s,n,store.buffer,store.offset)?
+                let r = device_routes(mut b,s,source,selection,.Some(saved))?
+                b.finish()?
+                let values = read_result(b,r.table)?
+                let expected = read_result(b,reference.table)?
+                for i in 0..values.len() {
+                    if i%4 == 3 { assert (values[i]-expected[i]).abs() < 0.000002 }
+                    else { assert values[i].to_bits() == expected[i].to_bits() }
+                }
+                let order = read_result(b,r.order)?
+                let ref = read_result(b,reference.order)?
+                for i in 0..order.len() { assert order[i].to_bits() == ref[i].to_bits() }
+                let bounds = read_result(b,r.bounds)?
+                for i in 0..e+1 { assert bounds[i].to_bits().to_u64() == reference.starts[i] }
+            }
+        }
+    }
+}
