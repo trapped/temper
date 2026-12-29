@@ -23,8 +23,24 @@
 *.fuse_*
 *.log
 *.jsonl
-!examples/*.jsonl
-!tests/fixtures/*.jsonl
+*.jsonl.gz
+*.ndjson
+*.ndjson.gz
+*.csv.gz
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+adapter_config.json
+model.safetensors.index.json
+tokenizer.json
+tokenizer_config.json
+generation_config.json
+# Synthetic JSONL fixtures already in Git remain tracked. Review new
+# fixtures before using git add --force on an individual file.
 /*.json
 /*.yaml
 /*.yml
@@ -54,7 +70,15 @@
 .direnv/
 .ssh/
 .aws/
+.gnupg/
+.docker/
+.kube/
+.netrc.*
+.git-credentials
+*.kdbx
+*.keystore
 *.pem
+*.pem.*
 *.p12
 *.pfx
 *.key
@@ -80,6 +104,11 @@ secrets*.json
 *.tar
 *.tar.gz
 *.zip
+*.tgz
+*.gz
+*.xz
+*.7z
+*.sqlite3-*
 *.bundle
 *.pyc
 __pycache__/
