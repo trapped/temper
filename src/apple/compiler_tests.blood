@@ -19,6 +19,8 @@ test "linked device functions find helpers across Blood files and execute on Met
         let stencil = example_kernel(lib,"map_stencil")?
         assert run_kernel(device,module,gather,kernel_grid(gather,"4")?,x)? == [3.0,3.0,12.0,12.0]
         assert run_kernel(device,module,stencil,kernel_grid(stencil,"4")?,x)? == [4.0,3.0,6.0,8.0]
+        let clip = r#"{"x":[-3,0.5,2],"offsets":[12,1,-1]}"#
+        assert execute_example(device,module,lib,"map_clipped",clip,"3")? == [1.0,0.5,-1.0]
         let readings = r#"{"x":[3,-5,0,8,2,6]}"#
         assert execute_example(device,module,lib,"map_window",readings,"2")? == [3.0,8.0]
         let axpy = r#"{"x":[1,2,3],"y":[4,5,6],"scale":[2]}"#

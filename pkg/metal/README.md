@@ -33,6 +33,18 @@ grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
 
 In Blood, call `metal.compile_sources(sources,metal.Options {})?` with a slice of source strings. Errors carry the zero-based file index (`unit`) and one-based line and column. The combined input limit is 512 KiB, at most 64 files, 2,048 functions and 64 calls deep.
 
+## Numeric helpers
+
+Helpers can have a single type parameter. The compiler specializes it for `u8`, `u32`, `i32`, `u64` or `f32` and emits only the instances reached by callers. Kernels need concrete parameter and return types so the host can allocate buffers. Use `Copy`, `Clone`, `Eq` and `Ord` bounds as needed. For example, [the clipping kernel](../../examples/metal/filters.blood) uses one helper for sample values and signed offsets.
+
+```blood
+pub fn bounded<T: std.Ord + std.Copy + std.Clone>(v: T, low: T, high: T) -> T {
+    std.num.clamp<T>(v.clone(),low.clone(),high.clone())
+}
+```
+
+The helper can be called with inferred types or an explicit argument such as `bounded<i32>(offset,0i32,last)`. Every specialization must type-check. The Metal compiler implements a numeric subset. Run `blood check` on the host package for the full trait and ownership rules.
+
 ## Build a Metal library ahead of time
 
 With Xcode's optional Metal component installed, the same source can be compiled to an [Apple Metal IR library](https://developer.apple.com/documentation/metal/metal-libraries). Runtime compilation remains the default. A prebuilt library lets a consumer skip parsing MSL at launch. Metal still builds pipelines for the GPU.
@@ -211,6 +223,6 @@ grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2
 
 - Use `i32` for signed arithmetic, offsets and ranges. `u32` and `u64` support arithmetic and bitwise operators. Slices also accept `u8`. Scalar helpers can use booleans, `f32` math, comparisons, explicit conversions, `std.num.min`, `std.num.max` and `std.num.clamp`. Use `0.0` for float literals, `0i32` for signed literals and `0` for unsigned indices. Convert signed indices to `u32` after checking or clamping them. See [the stencil and gather examples](../../examples/metal/filters.blood).
 - Checked kernels report integer overflow and invalid shifts. Annotate a function with `@overflow(wrap)` to wrap addition, subtraction, multiplication and negation and mask shift counts. Integer division by zero and `i32.MIN / -1` or its remainder still fail. Float conversions to `i32` and `u32` saturate and map NaN to zero. Floating point contraction and reduction order can change low bits.
-- A top-level `const` can hold a typed scalar literal. The compiler resolves these across the supplied files. Use `let`, assignments, `if`/`else if`/`else`, `while`, `for i in lo..hi`, `break`, `continue`, explicit returns and final expressions. Single-expression conditional branches evaluate only the chosen arm. The compiler checks types, name resolution and return paths. Pure helpers can be defined anywhere in the supplied files. Heap objects, services, generics, recursion, arbitrary imports, scattered writes and general Blood programs are outside this subset.
+- A top-level `const` can hold a typed scalar literal. The compiler resolves these across the supplied files. Use `let`, assignments, `if`/`else if`/`else`, `while`, `for i in lo..hi`, `break`, `continue`, explicit returns and final expressions. Single-expression conditional branches evaluate only the chosen arm. The compiler checks types, name resolution and return paths. Pure helpers can be defined anywhere in the supplied files. Heap objects, services, arbitrary trait implementations, recursion, implicit imports, scattered writes and general Blood programs are outside this subset.
 - The [trainer kernels](../../src/apple/lanes.blood) use target-specific scalar conversions defined for CPU use in [intrinsics.blood](../../src/apple/intrinsics.blood). `make kernels` regenerates their embedded MSL. `make check-kernels` detects a stale bundle. Bundle generation uses `metal.compile_with` with checks disabled for trusted kernels whose inputs are sized by the host. Normal compilation, checking and execution always enable the guards.
 - This package is a source compiler. Apple's Metal runtime finishes compilation on the target device. The standalone Xcode Metal toolchain is optional. Only run trusted local code. Kernel execution is absent from both HTTP servers.

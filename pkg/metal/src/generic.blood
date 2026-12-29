@@ -1,0 +1,85 @@
+namespace metal
+
+// One independent type parameter per numerical helper. Check the body
+// for every supported scalar and link only the instances actually called.
+priv fn generic_parameter(mut p: Parser, name: str) -> str fails { Error } {
+    if !take(mut p,"<") { return "" }
+    for prefix in ["map_","grid_","pack_","update_","reduce_","simd_","matmul_"] {
+        if name.starts_with(prefix) { fail err(p,"Metal entry points require concrete parameter types") }
+    }
+    let parameter = ident(mut p)?
+    if parameter.len() != 1 || parameter.byte(0) < 'A' || parameter.byte(0) > 'Z' {
+        fail err(p,"Use one uppercase letter for a device type parameter")
+    }
+    if take(mut p,":") {
+        let bounds: Set<str> = Set.new()
+        loop {
+            if take(mut p,"std") { expect(mut p,".")? }
+            let bound = ident(mut p)?
+            if bound != "Copy" && bound != "Clone" && bound != "Eq" && bound != "Ord" {
+                fail err(p,"Device helpers support Copy, Clone, Eq and Ord bounds")
+            }
+            if !bounds.insert(bound.clone()) { fail err(p,"Duplicate type bound '$bound'") }
+            if !take(mut p,"+") { break }
+        }
+    }
+    expect(mut p,">")?
+    move parameter
+}
+
+priv fn function_symbol(sig: Signature) -> str {
+    if sig.concrete.is_empty() { "b_${sig.name}" }
+    else { "g_${sig.concrete}_${sig.name}" }
+}
+
+priv fn parameter_text(sig: Signature, checked: bool) -> str {
+    let params = ""
+    for v in sig.params {
+        if !params.is_empty() { params.push(", ") }
+        params.push(arg_text(v))
+        if checked && v.slice { params.push(", uint n_${v.name}") }
+    }
+    if checked {
+        if !params.is_empty() { params.push(", ") }
+        params.push("thread bool &fault, thread uint &fuel")
+    }
+    move params
+}
+
+priv fn add_definition(mut p: Parser, mut defs: Vec<Definition>, move def: Definition) fails { Error } {
+    let template = (p.functions.get(def.name) ?? fail err(p,"Missing device declaration")).clone()
+    if template.parameter.is_empty() { defs.push(move def); return }
+    if defs.len()+5 > 2048 { fail err(p,"Too many device specializations") }
+    for kind in ["u32","i32","f32","u64","u8"] {
+        let name = "${def.name}<$kind>"
+        let sig = template.clone()
+        sig.concrete = kind.clone()
+        sig.id = defs.len()
+        let occurs = false
+        for i in 0..sig.params.len() {
+            if sig.params[i].kind == sig.parameter { sig.params[i].kind = kind.clone(); occurs = true }
+        }
+        if !occurs { fail err(p,"A device type parameter must appear in an input") }
+        if sig.kind == sig.parameter { sig.kind = kind.clone() }
+        p.functions.insert(name.clone(),move sig)
+        defs.push(Definition { name: move name, body: def.body, wrapping: def.wrapping, specialized: true })
+    }
+}
+
+priv fn specialize(p: Parser, sig: Signature, explicit: str, args: Vec<Value>) -> Signature fails { Error } {
+    if sig.parameter.is_empty() {
+        if !explicit.is_empty() { fail err(p,"'${sig.name}' is not a generic function") }
+        return sig.clone()
+    }
+    let kind = explicit.clone()
+    for i in 0..args.len() {
+        if sig.params[i].kind != sig.parameter { continue }
+        if kind.is_empty() { kind = args[i].kind.clone() }
+        if kind != args[i].kind && !(kind == "i32" && args[i].small_integer) {
+            fail err(p,"Conflicting types for ${sig.parameter} in '${sig.name}'")
+        }
+    }
+    let key = "${sig.name}<$kind>"
+    let target = p.functions.get(key) ?? fail err(p,"Unsupported device specialization '$key'")
+    target.clone()
+}

@@ -4,7 +4,8 @@ pub const SOURCE_LIMIT: u64 = 524288
 pub const UNIT_LIMIT: u64 = 64
 
 priv struct Definition {
-    name: str, params: str, body: u64, wrapping: bool, scratch: u64 = 0, calls: Vec<u64> = [], code: str = "",
+    name: str, body: u64, wrapping: bool, specialized: bool = false,
+    scratch: u64 = 0, calls: Vec<u64> = [], code: str = "",
 }
 
 priv fn namespace_name(mut p: Parser) -> str fails { Error } {
@@ -20,6 +21,9 @@ priv fn namespace_name(mut p: Parser) -> str fails { Error } {
 priv fn lower_function(mut p: Parser, mut def: Definition) fails { Error } {
     p.at = def.body
     let sig = (p.functions.get(def.name) ?? fail err(p,"Missing device signature")).clone()
+    p.parameter = sig.parameter.clone()
+    p.concrete = sig.concrete.clone()
+    if p.concrete == "i32" { p.numeric = true }
     p.vars = sig.params.clone()
     p.result = sig.kind.clone()
     p.cooperative = def.name.starts_with("simd_") || def.name.starts_with("reduce_")
@@ -29,7 +33,7 @@ priv fn lower_function(mut p: Parser, mut def: Definition) fails { Error } {
     let wrapper = emit_entry(mut p,sig)?
     let body = block(mut p,"",false)?
     if !body.returns && sig.kind != "unit" { fail err(p,"Expected a return on every path of '${def.name}'") }
-    def.code = "inline ${msl_type(p.result)} b_${def.name}(${def.params}) ${body.code}\n$wrapper"
+    def.code = "inline ${msl_type(p.result)} ${function_symbol(sig)}(${parameter_text(sig,p.checked)}) ${body.code}\n$wrapper"
     def.calls = p.calls.clone()
     def.scratch = p.scratch
 }
@@ -40,7 +44,7 @@ priv fn link_error(p: Parser, def: Definition, message: str) -> Error {
 }
 
 priv struct Assembly {
-    active: Vec<bool>, height: Vec<u64>, scratch: Vec<u64>, code: str,
+    active: Vec<bool>, height: Vec<u64>, scratch: Vec<u64>, code: str, emit: bool = true,
 }
 
 // Definitions precede uses in the emitted Metal library. The height check
@@ -60,7 +64,7 @@ priv fn link_function(p: Parser, defs: [Definition], mut out: Assembly, id: u64,
     }
     out.scratch[id] = def.scratch+scratch
     if out.scratch[id] > SCRATCH_LIMIT { fail link_error(p,def,"Per-thread arrays exceed 4096 bytes across calls") }
-    out.code.push(def.code)
+    if out.emit { out.code.push(def.code) }
     out.active[id] = false
     out.height[id] = height
 }
@@ -99,7 +103,7 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
             if (try p.constant_end.get(p.at)) is .Ok(end) { p.at = end; continue }
             if defs.len() >= 2048 { fail err(p,"Too many device functions") }
             let d = declaration(mut p,defs.len())?
-            defs.push(move d)
+            add_definition(mut p,mut defs,move d)?
         }
     }
     for i in 0..defs.len() { lower_function(mut p,mut defs[i])? }
@@ -109,6 +113,13 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
         scratch: Vec.filled(defs.len(),0), code: preamble(options.checked),
     }
     if options.checked || p.numeric { out.code.push(numeric_helpers(options.checked)) }
-    for i in 0..defs.len() { link_function(p,defs,mut out,i,0)? }
+    for i in 0..defs.len() {
+        if !defs[i].specialized { link_function(p,defs,mut out,i,0)? }
+    }
+    // Unused template instances must still satisfy the cycle and resource checks.
+    out.emit = false
+    for i in 0..defs.len() {
+        if out.height[i] == 0 { link_function(p,defs,mut out,i,0)? }
+    }
     Library { source: move out.code, kernels: move p.kernels }
 }

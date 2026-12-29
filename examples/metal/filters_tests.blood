@@ -40,3 +40,11 @@ test "short-circuit windows do not read past a partial tile" {
     assert map_window(x,0) == 3.0
     assert map_window(x,1) == 8.0
 }
+
+test "one generic helper works on integers and floats" {
+    let x: [f32;3] = [-3.0,0.5,2.0]
+    let indices: [i32;3] = [12,1,-1]
+    assert map_clipped(x,indices,0) == 1.0
+    assert map_clipped(x,indices,1) == 0.5
+    assert map_clipped(x,indices,2) == -1.0
+}

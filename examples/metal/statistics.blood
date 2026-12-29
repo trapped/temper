@@ -12,3 +12,9 @@ pub fn sum_squares(v: [f32;4]) -> f32 {
     for i in 0u32..v.len().to_u32() { sum += v[i]*v[i] }
     sum
 }
+
+pub fn bounded<T: std.Ord + std.Copy + std.Clone>(v: T, low: T, high: T) -> T {
+    std.num.clamp<T>(v.clone(),low.clone(),high.clone())
+}
+
+pub fn select_sample<T: std.Copy>(x: [T], index: u32) -> T { x[index] }

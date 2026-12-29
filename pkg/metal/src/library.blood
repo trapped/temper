@@ -21,7 +21,9 @@ pub struct Options {
 }
 
 priv struct Variable { name: str, kind: str, slice: bool = false, fixed: bool = false, count: u64 = 0, writable: bool = false }
-priv struct Signature { name: str, params: Vec<Variable>, kind: str, id: u64 }
+priv struct Signature {
+    name: str, params: Vec<Variable>, kind: str, id: u64, parameter: str = "", concrete: str = "",
+}
 
 priv fn channels(kind: str) -> u64 {
     match kind { "pair" => 2, "triple" => 3, "quad" => 4, "oct" => 8, "block16" => 16, _ => 1 }

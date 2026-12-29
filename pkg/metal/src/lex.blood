@@ -9,6 +9,7 @@ priv struct Parser {
     stream: Vec<Token> = [], at: u64 = 0, depth: u64 = 0,
     wrapping: bool = false, numeric: bool = false, scratch: u64 = 0, loops: u64 = 0,
     constants: Map<str,Value> = Map.new(), constant_end: Map<u64,u64> = Map.new(),
+    parameter: str = "", concrete: str = "",
     functions: Map<str,Signature> = Map.new(), calls: Vec<u64> = [],
     vars: Vec<Variable> = [], result: str = "", cooperative: bool = false,
     kernels: Vec<Kernel> = [], checked: bool,
@@ -82,6 +83,10 @@ priv fn ident(mut p: Parser) -> str fails { Error } {
 
 priv fn scalar(mut p: Parser) -> str fails { Error } {
     let kind = peek(p)
+    if !p.parameter.is_empty() && kind == p.parameter {
+        p.at += 1
+        return if p.concrete.is_empty() { kind.clone() } else { p.concrete.clone() }
+    }
     match kind {
         "f32" | "u32" | "u64" | "u8" | "i32" | "bool" => {
             if kind == "i32" { p.numeric = true }

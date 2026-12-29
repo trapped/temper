@@ -1,0 +1,40 @@
+namespace metal
+
+test "numeric helpers resolve inferred and explicit scalar types and keep a single instance of each" {
+    let source = r#"
+fn map_clip(x: [f32], offsets: [i32], index: u32) -> f32 {
+    let i = maximum(fetch<i32>(offsets,index),0i32)
+    let v = fetch(x,i.to_u32())
+    maximum<f32>(maximum(0.0,v),fetch(x,index))
+}
+fn maximum<T: std.Ord + std.Copy>(a: T, b: T) -> T { if a >= b { a } else { b } }
+fn fetch<V: Copy>(values: [V], i: u32) -> V { values[i] }
+"#
+    let compiled = compile(source)?
+    let msl = compiled.msl()
+    assert msl.contains("inline float g_f32_maximum") && msl.contains("inline int g_i32_maximum")
+    assert !msl.contains("g_u64_maximum") && !msl.contains("g_u8_fetch")
+    assert msl.contains("g_i32_fetch(v_offsets, n_offsets") && msl.contains("g_f32_fetch(v_x, n_x")
+    assert std.text.split(msl,"inline float g_f32_maximum(").len() == 2
+    let lean = compile_with(source,Options { checked: false })?.msl()
+    assert lean.contains("g_i32_fetch(v_offsets, v_index)") && !lean.contains("fault")
+}
+
+test "generic helpers cannot obscure recursion, incompatible arguments, unknown bounds or a generic kernel ABI" {
+    let head = "fn map_first(x: [f32], index: u32) -> f32"
+    let helper = "fn choose<T: Copy>(a: T, b: T) -> T { a }"
+    for src in [
+        "$head { choose(1u32,x[index]) } $helper",
+        "$head { choose<i32>(x[index],x[index]) } $helper",
+        "$head { choose(x,x) } $helper",
+        "$head { choose(true,false).to_f32() } $helper",
+        "$head { choose(x[index],x[index]) } fn choose<T: Copy>(a: T,b: T) -> T { choose(a,b) }",
+        "$head { plain<f32>(x[index]) } fn plain(x: f32) -> f32 { x }",
+        "$head { std.num.min<i32>(x[index],0.0) }",
+        "$head { x[index] } fn unused<T: Copy>(a: T) -> T { unused(a) }",
+        "$head { x[index] } fn bad<T: SomeTrait>(x: T) -> T { x }",
+        "$head { x[index] } fn bad<T: Copy + Copy>(x: T) -> T { x }",
+        "$head { x[index] } fn bad<T>(x: u32) -> T { x }",
+        "fn map_bad<T: Copy>(x: [T], index: u32) -> T { x[index] }",
+    ] { assert (try compile(src)).is_err() }
+}

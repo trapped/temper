@@ -64,8 +64,14 @@ priv fn arguments(mut p: Parser) -> Vec<Value> fails { Error } {
     move args
 }
 
-priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { Error } {
+priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>, explicit: str) -> Value fails { Error } {
     let code = ""
+    if !explicit.is_empty() && !p.functions.contains(name) {
+        if name != "std.num.min" && name != "std.num.max" && name != "std.num.clamp" {
+            fail err(p,"No generic device function '$name'")
+        }
+        if args.is_empty() || args[0].kind != explicit { fail err(p,"Type argument does not match '$name'") }
+    }
     if name == "simd_hadamard" {
         if !p.cooperative || args.len() != 3 || args[2].code != "v_lane" || !args[0].slice || args[0].kind != "f32" {
             fail err(p,"simd_hadamard expects (f32 slice, offset, lane) inside a simd_ entry")
@@ -101,11 +107,12 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         code.push(")")
         return Value { code: move code, kind: "f32" }
     }
-    if (try p.functions.get(name)) is .Ok(f) {
-        if f.kind == "unit" { fail err(p,"An update_ entry cannot be called from device code") }
+    if (try p.functions.get(name)) is .Ok(target) {
+        if target.kind == "unit" { fail err(p,"An update_ entry cannot be called from device code") }
+        if target.params.len() != args.len() { fail err(p,"Expected ${target.params.len()} arguments for $name") }
+        let f = specialize(p,target,explicit,args)?
         p.calls.push(f.id)
-        if f.params.len() != args.len() { fail err(p,"Expected ${f.params.len()} arguments for $name") }
-        code = "b_$name("
+        code = "${function_symbol(f)}("
         for i in 0..args.len() {
             if i > 0 { code.push(", ") }
             if (f.params[i].kind != args[i].kind && !(f.params[i].kind == "i32" && args[i].small_integer)) ||
@@ -131,7 +138,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         "half_bits" => { inputs = ["u32"]; "b_half" }
         "mul_add" => { inputs = ["f32","f32","f32"]; "fma" }
         "std.num.min" | "std.num.max" | "std.num.clamp" => {
-            if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64" && args[0].kind != "i32") { fail err(p,"Expected two numbers") }
+            if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64" && args[0].kind != "i32" && args[0].kind != "u8") { fail err(p,"Expected two numbers") }
             output = args[0].kind.clone()
             inputs = [output.clone(),output.clone()]
             if name == "std.num.clamp" { inputs.push(output.clone()); if p.checked { "grad_clamp" } else { "clamp" } }
@@ -197,6 +204,7 @@ priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
         return Value { code: "pow(${x.code}, ${args[0].code})", kind: "f32" }
     }
     if !args.is_empty() { fail err(p,"$op takes no arguments") }
+    if op == "clone" { return x.clone() }
     if op == "to_i32" && (x.kind == "f32" || x.kind == "u8" || x.kind == "u32" || x.kind == "u64" || x.kind == "i32") {
         p.numeric = true
         let code = if x.kind == "f32" { "grad_to_int(${x.code})" } else { "as_type<int>(uint(${x.code}))" }
@@ -300,9 +308,15 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
     if name == "std" {
         while take(mut p,".") { name.push(".${ident(mut p)?}") }
     }
+    let type_arg = ""
+    if peek(p) == "<" && p.at+3 < p.stream.len() && p.stream[p.at+2].word == ">" && p.stream[p.at+3].word == "(" {
+        p.at += 1
+        type_arg = scalar(mut p)?
+        expect(mut p,">")?
+    }
     if peek(p) == "(" {
         let args = arguments(mut p)?
-        return call_expr(mut p,name,args)?
+        return call_expr(mut p,name,args,type_arg)?
     }
     if (try p.constants.get(name)) is .Ok(c) { return c.clone() }
     let v = lookup(p,name)?
