@@ -174,7 +174,7 @@ priv fn metal_muse_grad(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], dy
     let b = begin_metal(m)?
     defer b.close()
     let input = b.upload(x)?
-    let angles = b.upload(muse_angles(s,0,x.len/s.hidden))?
+    let angles = b.upload(rotary_angles(s,0,x.len/s.hidden))?
     let g = b.upload(dy)?
     let factors = FactorBatch {}
     let dx = encode_muse_grad(mut b,w,s,layer,input,angles,g,mut factors)?

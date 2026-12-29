@@ -248,6 +248,41 @@ test "Qwen4 input mixing and injection share one upload of the normalized stream
                 assert max_difference(ref.hidden,actual.hidden) < 0.000002
                 assert ref.inject.len() == n*gates && actual.inject.len() == n*gates
                 if inject { assert max_difference(ref.inject,actual.inject) < 0.000002 }
+
+                w.backend = .Cpu
+                let y = rng.init(n*s.hidden,0.5)
+                let g = rng.init(n*d,0.3)
+                let dx = x.clone()
+                let dy = y.clone()
+                let dw: Vec<f32> = []
+                if inject {
+                    inject_streams(mut dx,y,ref.inject,s.hidden)
+                    let (dh,di) = injection_grad(s,g,y,ref.inject)
+                    dy = move dh; dw = move di
+                }
+                let expected = mix_adjoint(w,s,p,x,dy,ref.inject,dw)?
+                clear_stats(.Metal(m))
+                let batch = begin_metal(m)?
+                defer batch.close()
+                let input = batch.upload(x)?
+                let output = batch.upload(y)?
+                let incoming = batch.upload(g)?
+                let t = qwen_mix(mut batch,w,s,p,input,inject)?
+                let value = input
+                let grad = output
+                let gate: Option<Binding> = .None
+                if inject {
+                    value = qwen_inject(mut batch,s,input,output,t)?
+                    let (dh,di) = qwen_inject_dx(mut batch,s,incoming,output,t)?
+                    grad = dh; gate = .Some(di)
+                }
+                let adj = qwen_mix_dx(mut batch,w,s,p,input,t,grad,gate)?
+                batch.finish()?
+                assert load_stats(m)[0] == 1
+                assert max_difference(ref.hidden,read_result(batch,t.hidden)?) < 0.000003
+                assert max_difference(dx,read_result(batch,value)?) < 0.000003
+                assert max_difference(dy,read_result(batch,grad)?) < 0.000003
+                assert max_difference(expected,read_result(batch,adj)?) < 0.00001
             }
         }
     }

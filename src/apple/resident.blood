@@ -48,7 +48,7 @@ priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool =
     if bytes > activation_budget(w)/2 { return .None }
     let buf = tape_buffer(m,bytes)? ?? return .None
     let angles = Binding { buffer: buf,offset: planes*plane,bytes: n*128*4 }
-    write_plane(angles,muse_angles(s,0,n))?
+    write_plane(angles,rotary_angles(s,0,n))?
     let store = MuseTape { device: m,buffer: buf,plane,planes,angles }
     if staged > 0 { store.factors = stage_factors(w.tuning,buf,angles.offset+angles.bytes)? }
     else if w.tuning.enabled { store.factors = w.tuning.resident.clone() }

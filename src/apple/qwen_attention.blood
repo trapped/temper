@@ -1,0 +1,65 @@
+namespace temper
+
+priv struct QwenFull {
+    raw_q: Binding, raw_k: Binding, q: Binding, k: Binding, v: Binding,
+    gate: Binding, context: AttentionContext, gated: Binding, value: Binding,
+}
+
+priv fn qwen_rotary(mut b: MetalBatch, s: Shape, x: Binding, angles: Binding, heads: u64, reverse: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let dims: [u32;4] = [s.hd.to_u32(),s.rotary.to_u32(),heads.to_u32(),if reverse { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.qwen_rotary,[x,angles],dims,x.bytes/4,1,1,3,false)?
+}
+
+priv fn qwen_context_dims(s: Shape, n: u64) -> [u32;7] {
+    let scale = s.qscale/s.hd.to_f32().sqrt()
+    [s.heads.to_u32(),s.kv.to_u32(),s.hd.to_u32(),0,scale.to_bits(),n.to_u32(),n.to_u32()]
+}
+
+priv fn qwen_full(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, angles: Binding)
+    -> QwenFull needs { Apple } fails { Problem } {
+    let p = "layers.$layer.self_attn"
+    let d = s.hidden
+    let h = s.hd
+    let qd = h*s.heads
+    let kd = h*s.kv
+    let n = x.bytes/(4*d)
+    let raw = encode_projection(mut b,w,"$p.q_proj",x,d,2*qd,0)?
+    let raw_k = encode_projection(mut b,w,"$p.k_proj",x,d,kd,0)?
+    let v = encode_projection(mut b,w,"$p.v_proj",x,d,kd,0)?
+    let raw_q = dispatch_fields(mut b,b.m.pair_column,[raw],[h.to_u32(),0],n*qd,1,1,2,false)?
+    let gate = dispatch_fields(mut b,b.m.pair_column,[raw],[h.to_u32(),1],n*qd,1,1,2,false)?
+    b.retire(raw)
+    let query = encode_centered(mut b,w,"$p.q_norm.weight",raw_q,h,s.eps,.None)?
+    let key = encode_centered(mut b,w,"$p.k_norm.weight",raw_k,h,s.eps,.None)?
+    let q = qwen_rotary(mut b,s,query,angles,s.heads,false)?
+    let k = qwen_rotary(mut b,s,key,angles,s.kv,false)?
+    b.retire(query); b.retire(key)
+    let context = encode_context(mut b,s,q,k,v,qwen_context_dims(s,n))?
+    let gated = dispatch_fields(mut b,b.m.gate,[context.value,gate],[],qd*n,1,1,2,false)?
+    let value = encode_projection(mut b,w,"$p.o_proj",gated,qd,d,0)?
+    QwenFull { raw_q,raw_k,q,k,v,gate,context,gated,value }
+}
+
+priv fn qwen_full_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, angles: Binding,
+                     t: QwenFull, dy: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.$layer.self_attn"
+    let d = s.hidden
+    let h = s.hd
+    let qd = h*s.heads
+    let kd = h*s.kv
+    let n = x.bytes/(4*d)
+    let dc = encode_muse_pull(mut b,w,"$p.o_proj",t.gated,dy,qd,d,mut factors)?
+    let (g,dg) = paired_grad(mut b,b.m.gate_dx,t.context.value,t.gate,dc)?
+    b.retire(dc)
+    let grads = encode_attention_grad(mut b,s,qwen_context_dims(s,n),t.q,t.k,t.v,t.context.value,g,t.context.stats)?
+    let query = qwen_rotary(mut b,s,grads.q,angles,s.heads,true)?
+    let key = qwen_rotary(mut b,s,grads.k,angles,s.kv,true)?
+    let dq = encode_centered_dx(mut b,w,"$p.q_norm.weight",t.raw_q,query,h,s.eps,.None)?
+    let dk = encode_centered_dx(mut b,w,"$p.k_norm.weight",t.raw_k,key,h,s.eps,.None)?
+    b.retire(query); b.retire(key)
+    let both = expert_pair(mut b,dq,dg,h,2)?
+    let dx = encode_muse_pull(mut b,w,"$p.k_proj",x,dk,d,kd,mut factors)?
+    dx = encode_muse_pull(mut b,w,"$p.v_proj",x,grads.v,d,kd,mut factors,.Some(dx))?
+    encode_muse_pull(mut b,w,"$p.q_proj",x,both,d,2*qd,mut factors,.Some(dx))?
+}

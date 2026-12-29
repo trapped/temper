@@ -1,0 +1,127 @@
+namespace temper
+
+priv struct QwenMix {
+    normed: Binding, down: Binding, up: Binding, hidden: Binding, inject: Option<Binding> = .None,
+}
+
+priv fn qwen_group(mut b: MetalBatch, w: Weights, s: Shape, key: str, x: Binding, dy: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let weights = metal_vector(mut b,w,"$key.weight",s.hc*s.hidden,false,true)?
+    if dy is .Some(g) { return encode_ink_norm_dx(mut b,x,g,s.hidden,s.eps,.Some(weights))? }
+    encode_ink_norm(mut b,x,s.hidden,s.eps,.Some(weights))?
+}
+
+priv fn qwen_mix(mut b: MetalBatch, w: Weights, s: Shape, p: str, x: Binding, inject: bool)
+    -> QwenMix needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let normed = qwen_group(mut b,w,s,"$p.hc_norm",x)?
+    let down = encode_projection(mut b,w,"$p.input_mix_weight_down",normed,size,s.hc_rank,0)?
+    let gates: Option<Binding> = .None
+    if inject {
+        let raw = encode_projection(mut b,w,"$p.block_inject_weight",normed,size,s.hc,0)?
+        gates = .Some(dispatch_fields(mut b,b.m.qwen_gates,[raw],[s.hc.to_u32()],raw.bytes/4,1,1,2,false)?)
+        b.retire(raw)
+    }
+    let act = qwen_silu(mut b,down,s.hc.to_f32())?
+    let up = encode_projection(mut b,w,"$p.input_mix_weight_up",act,s.hc_rank,size,0)?
+    b.retire(act)
+    let dims: [u32;2] = [d.to_u32(),s.hc.to_u32()]
+    let hidden = dispatch_fields(mut b,b.m.qwen_mix,[normed,up],dims,x.bytes/(4*s.hc),1,1,3,false)?
+    QwenMix { normed,down,up,hidden,inject: gates }
+}
+
+priv fn qwen_inject(mut b: MetalBatch, s: Shape, x: Binding, y: Binding, t: QwenMix, dest: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let gate = t.inject ?? fail bad("Missing stream gates")
+    let dims: [u32;2] = [s.hidden.to_u32(),s.hc.to_u32()]
+    dispatch_fields(mut b,b.m.qwen_inject,[x,y,gate],dims,x.bytes/4,1,1,4,false,dest)?
+}
+
+priv fn qwen_inject_dx(mut b: MetalBatch, s: Shape, dy: Binding, y: Binding, t: QwenMix)
+    -> (Binding,Binding) needs { Apple } fails { Problem } {
+    let gate = t.inject ?? fail bad("Missing stream gates")
+    let dims: [u32;3] = [s.hidden.to_u32(),s.hc.to_u32(),0]
+    let g = dispatch_fields(mut b,b.m.qwen_inject_dx,[dy,gate],dims,y.bytes/4,1,1,3,false)?
+    let dw = dispatch_fields(mut b,b.m.qwen_inject_dw,[dy,y,gate],dims,s.hc,y.bytes/(4*s.hidden),1,2)?
+    (g,dw)
+}
+
+priv fn qwen_transpose(mut b: MetalBatch, w: Weights, key: str, g: Binding, d: u64, out: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    encode_matrix(mut b,w,matrix(w,"$key.weight",d)?,g,0,out,true)?
+}
+
+priv fn qwen_mix_dx(mut b: MetalBatch, w: Weights, s: Shape, p: str, x: Binding, t: QwenMix,
+                    dy: Binding, dw: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let dims: [u32;3] = [d.to_u32(),s.hc.to_u32(),(x.bytes/4).to_u32()]
+    let pair = dispatch_fields(mut b,b.m.qwen_mix_dx,[t.normed,t.up,dy],dims,x.bytes/2,1,1,4,false)?
+    let (dn,du) = attention_split(pair,x.bytes)
+    let da = qwen_transpose(mut b,w,"$p.input_mix_weight_up",du,s.hc_rank,size)?
+    let dd = qwen_silu(mut b,t.down,s.hc.to_f32(),.Some(da))?
+    b.retire(da)
+    let proj = qwen_transpose(mut b,w,"$p.input_mix_weight_down",dd,size,s.hc_rank)?
+    b.retire(dd)
+    let grad = metal_add(mut b,dn,proj,1.0)?
+    b.retire(pair); b.retire(proj)
+    if dw is .Some(g) {
+        let inj = qwen_transpose(mut b,w,"$p.block_inject_weight",g,size,s.hc)?
+        grad = add_grad(mut b,grad,inj)?
+    }
+    qwen_group(mut b,w,s,"$p.hc_norm",x,.Some(grad))?
+}
+
+// The lookup is fixed per example. Its keys, values, normalization,
+// stream gates and dilated convolution share the layer's command buffer.
+priv struct QwenLexical {
+    key: Binding, v: Binding, gains: Binding, y: Binding, conv: Binding, value: Binding,
+}
+
+priv fn qwen_lexical(mut b: MetalBatch, w: Weights, s: Shape, x: Binding, e: Binding)
+    -> QwenLexical needs { Apple } fails { Problem } {
+    let p = "layers.1.ple"
+    let d = s.hidden
+    let size = d*s.hc
+    let n = x.bytes/(4*size)
+    let raw = encode_projection(mut b,w,"$p.key_proj",e,d,size,0)?
+    let key = qwen_group(mut b,w,s,"$p.norm_key",raw)?
+    b.retire(raw)
+    let query = qwen_group(mut b,w,s,"$p.norm_query",x)?
+    let v = encode_projection(mut b,w,"$p.value_proj",e,d,d,0)?
+    let terms = dispatch_fields(mut b,b.m.qwen_lexical,[query,key],[d.to_u32()],2,n*s.hc,1,2)?
+    b.retire(query)
+    let gate = dispatch_fields(mut b,b.m.pair_column,[terms],[1,0],n*s.hc,1,1,2,false)?
+    let gains = dispatch_fields(mut b,b.m.pair_column,[terms],[1,1],n*s.hc,1,1,2,false)?
+    let dims: [u32;2] = [d.to_u32(),s.hc.to_u32()]
+    let y = dispatch_fields(mut b,b.m.qwen_broadcast,[v,gate],dims,n*size,1,1,3,false)?
+    let normed = qwen_group(mut b,w,s,"$p.norm_conv",y)?
+    let conv = qwen_conv(mut b,w,"$p.conv1d.weight",normed,size,3)?
+    b.retire(normed)
+    let act = qwen_silu(mut b,conv,1.0)?
+    let delta = metal_add(mut b,y,act,1.0)?
+    b.retire(act)
+    let value = metal_add(mut b,x,delta,1.0)?
+    b.retire(delta)
+    QwenLexical { key,v,gains,y,conv,value }
+}
+
+priv fn qwen_lexical_dx(mut b: MetalBatch, w: Weights, s: Shape, x: Binding, t: QwenLexical, dy: Binding)
+    -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.1.ple"
+    let d = s.hidden
+    let size = d*s.hc
+    let dd = qwen_silu(mut b,t.conv,1.0,.Some(dy))?
+    let dc = qwen_conv(mut b,w,"$p.conv1d.weight",dd,size,3,true)?
+    b.retire(dd)
+    let grad = qwen_group(mut b,w,s,"$p.norm_conv",t.y,.Some(dc))?
+    b.retire(dc)
+    let g = metal_add(mut b,grad,dy,1.0)?
+    b.retire(grad)
+    let dims: [u32;3] = [d.to_u32(),s.hc.to_u32(),1]
+    let dw = dispatch_fields(mut b,b.m.qwen_inject_dw,[g,t.v,t.gains],dims,s.hc,x.bytes/(4*size),1,2)?
+    b.retire(g)
+    let dq = dispatch_fields(mut b,b.m.qwen_broadcast,[t.key,dw],[d.to_u32(),1],x.bytes/4,1,1,3,false)?
+    qwen_group(mut b,w,s,"$p.norm_query",x,.Some(dq))?
+}

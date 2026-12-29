@@ -79,15 +79,21 @@ priv fn injection_grad(s: Shape, dy: [f32], y: [f32], weights: [f32]) -> (Vec<f3
 // query and its dilated convolutional residual still depend on the streams.
 priv fn lexical_grad(w: Weights, s: Shape, p: str, x: [f32], ids: [u64], dy: [f32])
     -> Vec<f32> needs { Apple } fails { Problem } {
-    let d = s.hidden
-    let size = d*s.hc
     let history = History.create(s,false)
     let e = lexical_embedding(w,"$p.ple_embedding",ids,mut history)?
+    lexical_query_grad(w,s,p,x,e,dy)?
+}
+
+priv fn lexical_query_grad(w: Weights, s: Shape, p: str, x: [f32], e: [f32], dy: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let size = d*s.hc
+    let n = x.len/size
     let k = group_norm(w,s,"$p.norm_key",project(w,"$p.key_proj",e,d,size)?)?
     let q = group_norm(w,s,"$p.norm_query",x)?
     let v = project(w,"$p.value_proj",e,d,d)?
     let y = zeros(x.len)
-    let gains = zeros(ids.len*s.hc)
+    let gains = zeros(n*s.hc)
     for h in 0..gains.len() {
         let at = h*d
         let z = dot(q.view_of()[at..at+d],k.view_of()[at..at+d])/d.to_f32().sqrt()
@@ -100,7 +106,7 @@ priv fn lexical_grad(w: Weights, s: Shape, p: str, x: [f32], ids: [u64], dy: [f3
     let conv = group_norm(w,s,"$p.norm_conv",y)?
     let kernel = w.vector("$p.conv1d.weight",size*4)?
     let dc = zeros(x.len)
-    for t in 0..ids.len {
+    for t in 0..n {
         let count = std.num.min(4u64,t/3+1)
         for j in 0..size {
             let sum: f32 = 0.0

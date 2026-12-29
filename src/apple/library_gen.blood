@@ -11969,7 +11969,200 @@ kernel void blood_map_delta_rates_dx(
     float value = b_map_delta_rates_dx(v_terms, v_rates, v_a, v_bias, v_log_a, v_dims, pos);
     result[pos] = value;
 }
+inline float b_map_qwen_mix(device const float *v_x, device const float *v_up, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_count = v_dims[1u];
+    uint v_base = ((((v_index / v_d) * v_count) * v_d) + (v_index % v_d));
+    float v_y = 0.0f;
+    for (uint v_i = 0u, end_i = v_count; v_i < end_i; ++v_i) {
+        uint v_j = (v_base + (v_i * v_d));
+        v_y = (v_y + ((b_gpu_logistic(v_up[v_j]) * v_x[v_j]) / float(v_count)));
+    }
+    return v_y;
+}
+kernel void blood_map_qwen_mix(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_up [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_mix(v_x, v_up, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_qwen_mix_dx(device const float *v_x, device const float *v_up, device const float *v_dy, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_count = v_dims[1u];
+    uint v_i = (v_index % v_dims[2u]);
+    float v_g = b_gpu_logistic(v_up[v_i]);
+    float v_dn = ((v_g * v_dy[(((v_i / (v_d * v_count)) * v_d) + (v_i % v_d))]) / float(v_count));
+    if ((v_index < v_dims[2u])) {
+        return v_dn;
+    }
+    return ((v_dn * (1.0f - v_g)) * v_x[v_i]);
+}
+kernel void blood_map_qwen_mix_dx(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_up [[buffer(1)]],
+    device const float *v_dy [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_mix_dx(v_x, v_up, v_dy, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_qwen_gates(device const float *v_x, device const uint *v_dims, uint v_index) {
+    return (2.0f * b_gpu_logistic((v_x[v_index] / float(v_dims[0u]))));
+}
+kernel void blood_map_qwen_gates(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_gates(v_x, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_qwen_inject(device const float *v_x, device const float *v_y, device const float *v_gate, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_i = (v_index / v_d);
+    return fma(v_y[(((v_i / v_dims[1u]) * v_d) + (v_index % v_d))], v_gate[v_i], v_x[v_index]);
+}
+kernel void blood_map_qwen_inject(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_y [[buffer(1)]],
+    device const float *v_gate [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_inject(v_x, v_y, v_gate, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_qwen_inject_dx(device const float *v_dy, device const float *v_gate, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_count = v_dims[1u];
+    uint v_base = ((v_index / v_d) * v_count);
+    float v_g = 0.0f;
+    for (uint v_i = 0u, end_i = v_count; v_i < end_i; ++v_i) {
+        v_g = fma(v_dy[(((v_base + v_i) * v_d) + (v_index % v_d))], v_gate[(v_base + v_i)], v_g);
+    }
+    return v_g;
+}
+kernel void blood_map_qwen_inject_dx(
+    device const float *v_dy [[buffer(0)]],
+    device const float *v_gate [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_inject_dx(v_dy, v_gate, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_reduce_qwen_inject_dw(device const float *v_dy, device const float *v_y, device const float *v_gate, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_d = v_dims[0u];
+    uint v_at = ((v_sample * v_dims[1u]) + v_row);
+    float v_proj = cooperative_dot(v_dy, v_y, (v_at * v_d), (v_sample * v_d), v_d, v_lane);
+    if ((v_lane != 0u)) {
+        return 0.0f;
+    }
+    float v_g = v_gate[v_at];
+    if ((v_dims[2u] == 1u)) {
+        return (v_proj * v_g);
+    }
+    return (((v_proj * v_g) * (1.0f - (v_g * 0.5f))) / float(v_dims[1u]));
+}
+kernel void blood_reduce_qwen_inject_dw(
+    device const float *v_dy [[buffer(0)]],
+    device const float *v_y [[buffer(1)]],
+    device const float *v_gate [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_qwen_inject_dw(v_dy, v_y, v_gate, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_reduce_qwen_lexical(device const float *v_q, device const float *v_k, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_d = v_dims[0u];
+    float v_z = (cooperative_dot(v_q, v_k, (v_sample * v_d), (v_sample * v_d), v_d, v_lane) / sqrt(float(v_d)));
+    if ((v_lane != 0u)) {
+        return 0.0f;
+    }
+    float v_mag = v_z;
+    if ((v_mag < 0.0f)) {
+        v_mag = (-v_mag);
+    }
+    float v_root = 0.000001f;
+    if ((v_mag > v_root)) {
+        v_root = v_mag;
+    }
+    v_root = sqrt(v_root);
+    float v_val = 0.0f;
+    if ((v_z > 0.0f)) {
+        v_val = v_root;
+    }
+    if ((v_z < 0.0f)) {
+        v_val = (-v_root);
+    }
+    float v_gate = b_gpu_logistic(v_val);
+    if ((v_row == 0u)) {
+        return v_gate;
+    }
+    if ((v_mag <= 0.000001f)) {
+        return 0.0f;
+    }
+    return ((v_gate * (1.0f - v_gate)) / ((2.0f * v_root) * sqrt(float(v_d))));
+}
+kernel void blood_reduce_qwen_lexical(
+    device const float *v_q [[buffer(0)]],
+    device const float *v_k [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_qwen_lexical(v_q, v_k, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_map_qwen_broadcast(device const float *v_x, device const float *v_gate, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_i = (v_index / v_d);
+    return (v_x[(((v_i / v_dims[1u]) * v_d) + (v_index % v_d))] * v_gate[v_i]);
+}
+kernel void blood_map_qwen_broadcast(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_gate [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_broadcast(v_x, v_gate, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_qwen_rotary(device const float *v_x, device const float *v_angles, device const uint *v_dims, uint v_index) {
+    uint v_channel = (v_index % v_dims[0u]);
+    uint v_width = v_dims[1u];
+    if ((v_channel >= v_width)) {
+        return v_x[v_index];
+    }
+    uint v_split = (v_width / 2u);
+    uint v_at = (((v_index / (v_dims[0u] * v_dims[2u])) * v_width) + (v_channel % v_split));
+    float v_sine = v_angles[(v_at + v_split)];
+    if ((v_dims[3u] != 0u)) {
+        v_sine = (-v_sine);
+    }
+    if ((v_channel < v_split)) {
+        return ((v_x[v_index] * v_angles[v_at]) - (v_x[(v_index + v_split)] * v_sine));
+    }
+    return ((v_x[v_index] * v_angles[v_at]) + (v_x[(v_index - v_split)] * v_sine));
+}
+kernel void blood_map_qwen_rotary(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_angles [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_rotary(v_x, v_angles, v_dims, pos);
+    result[pos] = value;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 156
+pub const METAL_KERNEL_COUNT: u64 = 165

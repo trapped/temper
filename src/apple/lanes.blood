@@ -2167,3 +2167,95 @@ pub fn map_delta_rates_dx(terms: [f32], rates: [f32], a: [f32], bias: [f32], log
     let h = index%dims[1]
     return -sum*log_a[h].exp()*gpu_logistic(a[index]+bias[h])
 }
+
+// A Qwen4 residual row contains hc adjacent hidden vectors. Mix only
+// along that axis. Every stream retains its own normalization scale.
+pub fn map_qwen_mix(x: [f32], up: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let count = dims[1]
+    let base = index/d*count*d+index%d
+    let y = 0.0
+    for i in 0..count {
+        let j = base+i*d
+        y += gpu_logistic(up[j])*x[j]/as_float(count)
+    }
+    y
+}
+
+pub fn map_qwen_mix_dx(x: [f32], up: [f32], dy: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let count = dims[1]
+    let i = index%dims[2]
+    let g = gpu_logistic(up[i])
+    let dn = g*dy[i/(d*count)*d+i%d]/as_float(count)
+    if index < dims[2] { return dn }
+    dn*(1.0-g)*x[i]
+}
+
+pub fn map_qwen_gates(x: [f32], dims: [u32], index: u32) -> f32 {
+    2.0*gpu_logistic(x[index]/as_float(dims[0]))
+}
+
+pub fn map_qwen_inject(x: [f32], y: [f32], gate: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let i = index/d
+    mul_add(y[i/dims[1]*d+index%d],gate[i],x[index])
+}
+
+pub fn map_qwen_inject_dx(dy: [f32], gate: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let count = dims[1]
+    let base = index/d*count
+    let g = 0.0
+    for i in 0..count { g = mul_add(dy[(base+i)*d+index%d],gate[base+i],g) }
+    g
+}
+
+pub fn reduce_qwen_inject_dw(dy: [f32], y: [f32], gate: [f32], dims: [u32],
+                             row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let at = sample*dims[1]+row
+    let proj = simd_dot(dy,y,at*d,sample*d,d,lane)
+    if lane != 0 { return 0.0 }
+    let g = gate[at]
+    if dims[2] == 1 { return proj*g }
+    proj*g*(1.0-g*0.5)/as_float(dims[1])
+}
+
+// PLE uses a signed square root with a flat interval around zero.
+// Return one gate and one query derivative per stream.
+pub fn reduce_qwen_lexical(q: [f32], k: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let z = simd_dot(q,k,sample*d,sample*d,d,lane)/as_float(d).sqrt()
+    if lane != 0 { return 0.0 }
+    let mag = z
+    if mag < 0.0 { mag = -mag }
+    let root = 0.000001
+    if mag > root { root = mag }
+    root = root.sqrt()
+    let val = 0.0
+    if z > 0.0 { val = root }
+    if z < 0.0 { val = -root }
+    let gate = gpu_logistic(val)
+    if row == 0 { return gate }
+    if mag <= 0.000001 { return 0.0 }
+    gate*(1.0-gate)/(2.0*root*as_float(d).sqrt())
+}
+
+pub fn map_qwen_broadcast(x: [f32], gate: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let i = index/d
+    x[i/dims[1]*d+index%d]*gate[i]
+}
+
+pub fn map_qwen_rotary(x: [f32], angles: [f32], dims: [u32], index: u32) -> f32 {
+    let channel = index%dims[0]
+    let width = dims[1]
+    if channel >= width { return x[index] }
+    let split = width/2
+    let at = index/(dims[0]*dims[2])*width+channel%split
+    let sine = angles[at+split]
+    if dims[3] != 0 { sine = -sine }
+    if channel < split { return x[index]*angles[at]-x[index+split]*sine }
+    x[index]*angles[at]+x[index-split]*sine
+}

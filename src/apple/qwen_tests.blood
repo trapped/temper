@@ -55,3 +55,83 @@ test "Qwen4 grouped DeltaNet replays both state axes and all five adapter pullba
         assert load_stats(m)[0] == 1
     }
 }
+
+test "Qwen4 full attention splits gates by head and differentiates the rotary prefix and FlashAttention" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen4"; s.layers = 1; s.kinds = ["full_attention"]
+        s.hd = 256; s.rotary = 64; s.theta = 10000000.0
+        let rng = Generator { state: 1692 }
+        let m = open_metal()?
+        defer close_metal(m)
+        let w = derivative_fixture(s)?
+        defer w.close()
+        w.tuning = build_tuning(s,Config { rank: 8,alpha: 5.0,num_layers: 1,dropout: 0.125,target_modules: "q,k,v,o" })?
+        assert w.tuning.params.len() == 4
+        for j in 0..w.tuning.params.len() { w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05) }
+        w.tuning.training = true
+        w.tuning.seed = 6116
+        for n in [9u64,35u64] {
+            let x = rng.init(n*s.hidden,1.3)
+            let dy = rng.init(n*s.hidden,0.07)
+            let trace = AttentionTrace { record: true }
+            let state = LayerState {}
+            let y = full_attention(w,s,0,x,0,false,mut state,mut trace)?
+            let ref = updates(w.tuning,887)
+            let grad = full_adjoint(w,s,0,x,trace,dy,mut ref)?
+            clear_stats(.Metal(m))
+            let batch = begin_metal(m)?
+            defer batch.close()
+            let input = batch.upload(x)?
+            let upstream = batch.upload(dy)?
+            let angles = batch.upload(rotary_angles(s,0,n))?
+            let t = qwen_full(mut batch,w,s,0,input,angles)?
+            let factors = FactorBatch {}
+            let actual = qwen_full_dx(mut batch,w,s,0,input,angles,t,upstream,mut factors)?
+            batch.finish()?
+            let out = max_difference(y,read_result(batch,t.value)?)
+            let err = max_difference(grad,read_result(batch,actual)?)
+            if out >= 0.00005 || err >= 0.00005 { fail bad("Qwen4 full attention forward $out dX $err") }
+            check_qwen_factors(w,ref,batch,factors)?
+            assert load_stats(m)[0] == 1
+        }
+    }
+}
+
+test "Qwen4 lexical gates differentiate the query through four dilated causal taps" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen4"; s.hc = 4
+        let n: u64 = 13
+        let d = s.hidden
+        let size = d*s.hc
+        let rng = Generator { state: 1693 }
+        let m = open_metal()?
+        defer close_metal(m)
+        let w = Weights.empty()
+        defer w.close()
+        let p = "layers.1.ple"
+        let file = TensorFile {}
+        for key in ["norm_key","norm_query","norm_conv"] { file.put("$p.$key.weight",[size],rng.init(size,0.12)) }
+        random_matrix(mut file,mut rng,"$p.key_proj",size,d)
+        random_matrix(mut file,mut rng,"$p.value_proj",d,d)
+        file.put("$p.conv1d.weight",[size,1,4],rng.init(size*4,0.4))
+        w.add(std.ReadMap.from_bytes(file.finish()))?
+        let x = rng.init(n*size,1.3)
+        let e = rng.init(n*d,0.8)
+        let dy = rng.init(n*size,0.2)
+        let ref = lexical_query_grad(w,s,p,x,e,dy)?
+        let b = begin_metal(m)?
+        defer b.close()
+        let input = b.upload(x)?
+        let lookup = b.upload(e)?
+        let grad = b.upload(dy)?
+        let t = qwen_lexical(mut b,w,s,input,lookup)?
+        let dx = qwen_lexical_dx(mut b,w,s,input,t,grad)?
+        b.finish()?
+        let err = max_difference(ref,read_result(b,dx)?)
+        if err >= 0.00001 { fail bad("PLE query derivative error $err") }
+    }
+}

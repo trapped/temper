@@ -33,14 +33,15 @@ priv fn muse_working_set(w: Weights, s: Shape, layer: u64, n: u64, prior: u64) -
     4*floats+65536
 }
 
-priv fn muse_angles(s: Shape, pos: u64, n: u64, parallel: bool = false) -> Vec<f32> {
-    let a = zeros(n*128)
-    for j in 0..64u64 {
-        let frequency = s.theta.pow(-2.0*j.to_f32()/128.0)
+priv fn rotary_angles(s: Shape, pos: u64, n: u64, parallel: bool = false) -> Vec<f32> {
+    let width = s.rotary
+    let a = zeros(n*width)
+    for j in 0..width/2 {
+        let frequency = s.theta.pow(-2.0*j.to_f32()/width.to_f32())
         for t in 0..n {
             let angle = (if parallel { pos } else { pos+t }).to_f32()*frequency
-            a[128*t+j] = angle.cos()
-            a[128*t+64+j] = angle.sin()
+            a[width*t+j] = angle.cos()
+            a[width*t+width/2+j] = angle.sin()
         }
     }
     move a
@@ -183,7 +184,7 @@ priv fn metal_muse(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], pos: u6
         let b = begin_metal(m)?
         defer b.close()
         let inputs = b.upload(x[at*d..end*d])?
-        let angles = b.upload(muse_angles(s,pos+at,step))?
+        let angles = b.upload(rotary_angles(s,pos+at,step))?
         let pass = encode_muse(mut b,w,s,layer,inputs,angles,state,at)?
         b.finish()?
         if keep || end < n { append_muse(b,s,layer,pass,mut state)? }
@@ -202,7 +203,7 @@ priv fn metal_muse(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], pos: u6
 priv fn muse_chain(m: Metal, w: Weights, s: Shape, move x: Vec<f32>, mut h: History, end: u64)
     -> Vec<f32> needs { Apple } fails { Problem } {
     let n = x.len()/s.hidden
-    let angles = muse_angles(s,h.pos,n)
+    let angles = rotary_angles(s,h.pos,n)
     let kd = s.kv*s.hd
     let layer: u64 = 0
     while layer < end {
