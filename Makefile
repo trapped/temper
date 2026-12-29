@@ -12,7 +12,7 @@ BUNDLE := .build/grad-macos-arm64
 MLX := /opt/homebrew/opt/mlx
 MLXC := /opt/homebrew/opt/mlx-c
 LEGAL := LICENSE NOTICE.md SECURITY.md
-NOTICES := docs/Gradiated-LICENSE docs/Apache-2.0-LICENSE docs/Inferrax-LICENSE
+NOTICES := docs/Gradiated-LICENSE docs/Apache-2.0-LICENSE docs/Inferrax-LICENSE docs/MLX-THIRD-PARTY-NOTICES.md
 RUNTIME_NOTICES := docs/blood/LICENSE docs/blood/THIRD-PARTY-NOTICES.md docs/blood/UNICODE-LICENSE.txt
 WORKER_FILES := grad lib/libmlxc.dylib lib/libmlx.dylib lib/libjaccl.dylib lib/mlx.metallib \
 	$(addprefix licenses/,$(LEGAL) $(NOTICES) $(RUNTIME_NOTICES)) \

@@ -14,7 +14,7 @@ scp -r .build/grad-macos-arm64 training-mac:grad-worker/
 ssh training-mac 'cd grad-worker/grad-macos-arm64 && shasum -a 256 -c SHA256SUMS'
 ```
 
-The bundle includes the program, rewritten library paths, local ad-hoc signatures, MLX libraries, the MLX Metal library and license notices. Keep `lib/` beside the binary. The worker needs compatible macOS and the model files. The Blood compiler and Homebrew are only needed on the build machine.
+The bundle includes the program, rewritten library paths, local ad-hoc signatures, MLX libraries, the MLX Metal library and license notices. Keep `lib/` and `licenses/` beside the binary. The [compiled component notices](MLX-THIRD-PARTY-NOTICES.md) cover the tested Homebrew build. Review the licenses again if you change the binaries or their dependencies. The worker needs compatible macOS and the model files. The Blood compiler and Homebrew are only needed on the build machine.
 
 Check the version printed by `sw_vers` against each deployment target in the bundle’s `requirements.txt`. For example, the tested bundle targets macOS 15.0 for the executable and 27.0 for the Homebrew MLX libraries. Both test machines ran 27.2.1. For an older worker, build with compatible libraries. The checksums cover the signed binary, shared libraries, Metal library, deployment targets and notices.
 
