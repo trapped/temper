@@ -9,7 +9,7 @@ pub struct GradientSums {
 
 priv fn begin_gradient_sums(w: Weights, s: Shape, mut u: Updates) needs { Apple } fails { Problem } {
     let .Metal(m) = w.backend else { return }
-    if !muse_eligible(s) || !w.tuning.enabled || w.tuning.params.is_empty() || w.tuning.params[0].rank == 0 { return }
+    if (!muse_eligible(s) && s.family != "qwen4") || !w.tuning.enabled || w.tuning.params.is_empty() || w.tuning.params[0].rank == 0 { return }
     if !u.sums.active.is_empty() { fail bad("Unfinished Metal gradient accumulation") }
     if u.pending > 0 { return }
     let bytes = factor_size(w.tuning)

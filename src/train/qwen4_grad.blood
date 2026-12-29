@@ -181,3 +181,77 @@ priv fn q4_reverse(w: Weights, s: Shape, ids: [u64], tape: Checkpoints, dy: [f32
         }
     }
 }
+
+// A cached prefix still represents all streams at the first adapted
+// block. The newly computed one also stays in plane zero for this replay.
+priv fn q4_resident_forward(store: DecoderTape, w: Weights, s: Shape, ids: [u64], mut prefix: Prefix,
+                            record: bool, rows: [u64]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let first = w.tuning.first
+    let fresh = prefix.x.is_empty() && first > 0
+    let uploaded: u64 = 0
+    if (fresh || first <= 1) && store.lexical is .Some(view) {
+        let h = History.create(s,false)
+        let e = lexical_embedding(w,"layers.1.ple.ple_embedding",ids,mut h)?
+        write_plane(view,e)?
+        uploaded += view.bytes
+    }
+    if fresh {
+        let seed = embeddings(w,"embed_tokens.weight",ids,s.hidden)?
+        prefix.x = qwen_chain(store,w,s,0,first,false,seed,[])?
+    } else {
+        if prefix.x.is_empty() { prefix.x = q4_embeddings(w,s,ids)? }
+        write_plane(tape_plane(store,0)?,prefix.x)?
+        uploaded += store.plane
+    }
+    let stats = load_stats(store.device)
+    stats[4] += uploaded
+    save_stats(store.device,stats)
+    qwen_chain(store,w,s,first,s.layers,record,[],rows)?
+}
+
+// The checkpoint of layer i+1 is dead after its adjoint. Reuse that
+// plane for the next gradient, never overwriting the live input or dY.
+priv fn q4_resident_reverse(store: DecoderTape, w: Weights, s: Shape, dy: [f32], mut u: Updates,
+                            rows: [u64]) needs { Apple } fails { Problem } {
+    let n = store.plane/(s.hc*s.hidden*4)
+    let top = tape_plane(store,store.planes-1)?
+    let local = u.sums.active.is_empty()
+    let sums = if local { gradient_planes(w.tuning,store.buffer,store.sums_at)? } else { GradientSums {} }
+    let limit = qwen_limit(store,w,s,true)
+    let i = s.layers
+    while i > w.tuning.first {
+        let b = begin_metal(store.device)?
+        defer b.close()
+        b.factors = store.factors.clone()
+        b.replay = true
+        b.recycle_layers = true
+        if i == s.layers {
+            let raw = tape_plane(store,store.planes-2)?
+            let t = qwen_mix(mut b,w,s,"hyper_connection_mixer",raw,false)?
+            let g = if rows.len > 0 && rows.len < n {
+                let expanded = b.scratch(n*s.hidden*4)?
+                expand_labels(mut b,dy,rows,s.hidden,expanded)?
+                expanded
+            } else {
+                if dy.len != n*s.hidden { fail bad("Invalid Qwen4 output adjoint") }
+                b.upload(dy)?
+            }
+            let grad = qwen_mix_dx(mut b,w,s,"hyper_connection_mixer",raw,t,g)?
+            let _ = dispatch_fields(mut b,b.m.scaled_copy,[grad],[1.0f32.to_bits()],grad.bytes/4,1,1,2,false,.Some(top))?
+            b.end_replay_layer()
+        }
+        let end = i
+        while i > w.tuning.first && end-i < limit && (i == end || b.extra.is_empty()) {
+            i -= 1
+            let slot = i-w.tuning.first
+            let factors = FactorBatch {}
+            qwen_layer_dx(mut b,store,w,s,i,tape_plane(store,slot)?,tape_plane(store,slot+2)?,
+                          tape_plane(store,slot+1)?,mut factors)?
+            if local { sum_factors(mut b,w.tuning,factors,mut sums)? }
+            else { sum_factors(mut b,w.tuning,factors,mut u.sums)? }
+            b.end_replay_layer()
+        }
+        b.finish()?
+    }
+    if local { read_gradient_sums(store.device,sums,mut u,true)? }
+}

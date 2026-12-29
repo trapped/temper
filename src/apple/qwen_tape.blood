@@ -1,0 +1,149 @@
+namespace temper
+
+// Qwen4's checkpoint is the four residual streams, before any learned
+// mixing. The two rolling planes also cover the frozen prefix. Beyond
+// 2051 positions the sparse indexer needs the split attention path.
+priv fn reserve_qwen(m: Metal, w: Weights, s: Shape, n: u64, record: bool)
+    -> Option<DecoderTape> needs { Apple } fails { Problem } {
+    let first = w.tuning.first
+    if n == 0 || first >= s.layers || w.tuning.params.is_empty() || (record && !w.tuning.enabled) ||
+       s.hc != 4 || s.hc_rank == 0 || s.hidden == 0 || (s.layers > 1 && s.hidden != 2048) ||
+       s.top != 8 || s.experts < s.top || s.experts > 256 || s.rotary == 0 || s.rotary%2 != 0 ||
+       s.rotary > s.hd || (s.hd != 128 && s.hd != 256) || s.kv == 0 || s.heads == 0 || s.heads%s.kv != 0 ||
+       n >= 2052 || !can_route(w,s,n,record) { return .None }
+    for kind in s.kinds {
+        if kind == "linear_attention" {
+            if s.kd != 128 || s.vd != 128 || s.kernel != 4 || s.key_heads == 0 ||
+               s.value_heads == 0 || s.value_heads%s.key_heads != 0 { return .None }
+        } else if kind != "full_attention" { return .None }
+    }
+    if n > s.context { fail bad("Invalid Qwen4 context length") }
+    let plane = n*s.hc*s.hidden*4
+    let planes = if record { s.layers-first+2 } else { 2u64 }
+    let lexical = if s.layers > 1 { n*s.hidden*4 } else { 0u64 }
+    let size = factor_size(w.tuning)
+    let staged = if w.tuning.resident.is_empty() { size } else { 0u64 }
+    let sums_at = plane*planes+n*s.rotary*4+lexical+staged
+    let bytes = sums_at+(if record { 2*size } else { 0u64 })
+    if 2*plane > ARENA_BYTES || bytes > activation_budget(w)/2 || !resident_banks(w,s)? { return .None }
+    let buf = tape_buffer(m,bytes)? ?? return .None
+    let angles = Binding { buffer: buf,offset: planes*plane,bytes: n*s.rotary*4 }
+    write_plane(angles,rotary_angles(s,0,n))?
+    let store = DecoderTape { device: m,buffer: buf,plane,planes,angles,sums_at }
+    if lexical > 0 { store.lexical = .Some(Binding { buffer: buf,offset: angles.offset+angles.bytes,bytes: lexical }) }
+    if staged > 0 { store.factors = stage_factors(w.tuning,buf,sums_at-staged)? }
+    else if w.tuning.enabled { store.factors = w.tuning.resident.clone() }
+    let stats = load_stats(m)
+    stats[4] += angles.bytes+staged
+    stats[11] += staged
+    stats[10] = std.num.max(stats[10],Apple.buffer_length(buf))
+    save_stats(m,stats)
+    .Some(move store)
+}
+
+priv struct QwenLayer {
+    x: Binding, lexical: Option<QwenLexical>, attn: QwenMix, delta: Option<QwenDelta>,
+    full: Option<QwenFull>, attention: Binding, mid: Binding, mlp: QwenMix, feed: QwenFeed,
+}
+
+priv fn qwen_layer(mut b: MetalBatch, store: DecoderTape, w: Weights, s: Shape, i: u64, input: Binding)
+    -> QwenLayer needs { Apple } fails { Problem } {
+    let p = "layers.$i"
+    let x = input
+    let lexical: Option<QwenLexical> = .None
+    if i == 1 {
+        let e = store.lexical ?? fail bad("Missing lexical embedding")
+        let t = qwen_lexical(mut b,w,s,x,e)?
+        x = t.value
+        lexical = .Some(move t)
+    }
+    let attn = qwen_mix(mut b,w,s,"$p.attn_hyper_connection",x,true)?
+    let delta: Option<QwenDelta> = .None
+    let full: Option<QwenFull> = .None
+    let attention = if s.kinds[i] == "linear_attention" {
+        let t = qwen_delta(mut b,w,s,i,attn.hidden)?
+        let value = t.value
+        delta = .Some(move t)
+        value
+    } else {
+        let t = qwen_full(mut b,w,s,i,attn.hidden,store.angles)?
+        let value = t.value
+        full = .Some(move t)
+        value
+    }
+    let mid = qwen_inject(mut b,s,x,attention,attn)?
+    let mlp = qwen_mix(mut b,w,s,"$p.mlp_hyper_connection",mid,true)?
+    let feed = qwen_feed(mut b,w,s,i,mlp.hidden)?
+    QwenLayer { x,lexical: move lexical,attn: move attn,delta: move delta,full: move full,attention,mid,
+                mlp: move mlp,feed: move feed }
+}
+
+priv fn qwen_layer_dx(mut b: MetalBatch, store: DecoderTape, w: Weights, s: Shape, i: u64, input: Binding,
+                      dy: Binding, dest: Binding, mut factors: FactorBatch) needs { Apple } fails { Problem } {
+    let p = "layers.$i"
+    let t = qwen_layer(mut b,store,w,s,i,input)?
+    let (df,dw) = qwen_inject_dx(mut b,s,dy,t.feed.value,t.mlp)?
+    let dm = routed_pull(mut b,t.feed.routes,w,s,i,t.mlp.hidden,df,t.feed.logits,mut factors,.Some(t.feed.replay))?
+    let residual = qwen_mix_dx(mut b,w,s,"$p.mlp_hyper_connection",t.mid,t.mlp,dm,.Some(dw))?
+    let dx = metal_add(mut b,dy,residual,1.0)?
+    b.retire(residual)
+    let (da,dg) = qwen_inject_dx(mut b,s,dx,t.attention,t.attn)?
+    let g = if t.delta is .Some(trace) { qwen_delta_dx(mut b,w,s,i,t.attn.hidden,trace,da,mut factors)? }
+        else if t.full is .Some(trace) { qwen_full_dx(mut b,w,s,i,t.attn.hidden,store.angles,trace,da,mut factors)? }
+        else { fail bad("Missing Qwen4 attention trace") }
+    if i == w.tuning.first { return }
+    let skip = qwen_mix_dx(mut b,w,s,"$p.attn_hyper_connection",t.x,t.attn,g,.Some(dg))?
+    if t.lexical is .Some(lex) {
+        let incoming = add_grad(mut b,dx,skip)?
+        let dl = qwen_lexical_dx(mut b,w,s,input,lex,incoming)?
+        let _ = metal_add(mut b,incoming,dl,1.0,.Some(dest))?
+    } else {
+        let _ = metal_add(mut b,dx,skip,1.0,.Some(dest))?
+    }
+}
+
+// Bound the number of views into the routed banks as well as dispatch
+// time. Commands can recycle every scratch allocation between layers.
+priv fn qwen_limit(store: DecoderTape, w: Weights, s: Shape, reverse: bool) -> u64 {
+    let n = store.plane/(4*s.hidden*s.hc)
+    let cap = if w.mapped_bytes > store.device.working_set { 6u64 } else { 16u64 }
+    let tokens = if reverse { 512u64 } else { 2048u64 }
+    std.num.max(1u64,std.num.min(cap,tokens/n))
+}
+
+priv fn qwen_chain(store: DecoderTape, w: Weights, s: Shape, start: u64, end: u64, record: bool,
+                   seed: [f32], rows: [u64]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let i = start
+    let frozen = end == w.tuning.first
+    let slot = if frozen { end%2 } else { 0u64 }
+    let limit = qwen_limit(store,w,s,false)
+    while i < end {
+        let b = begin_metal(store.device)?
+        defer b.close()
+        b.recycle_layers = true
+        b.replay = !frozen
+        if !frozen { b.factors = store.factors.clone() }
+        if i == 0 && seed.len > 0 {
+            let input = b.upload(seed)?
+            let dims: [u32;2] = [s.hidden.to_u32(),s.hc.to_u32()]
+            let _ = dispatch_fields(mut b,b.m.qwen_expand,[input],dims,store.plane/4,1,1,2,false,.Some(tape_plane(store,slot)?))?
+        }
+        let first = i
+        while i < end && i-first < limit && (i == first || b.extra.is_empty()) {
+            let input = tape_plane(store,slot)?
+            slot = if frozen || !record { 1-slot } else { slot+1 }
+            let t = qwen_layer(mut b,store,w,s,i,input)?
+            let _ = qwen_inject(mut b,s,t.mid,t.feed.value,t.mlp,.Some(tape_plane(store,slot)?))?
+            b.end_replay_layer()
+            i += 1
+        }
+        if i == end {
+            let output = tape_plane(store,slot)?
+            if !frozen { output = qwen_mix(mut b,w,s,"hyper_connection_mixer",output,false)?.hidden }
+            b.finish()?
+            return read_labels(b,output,rows,s.hidden)?
+        }
+        b.finish()?
+    }
+    fail bad("Empty Qwen4 decoder range")
+}

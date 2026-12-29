@@ -4,9 +4,9 @@ namespace temper
 // returns. No other objective can run in that serial session meanwhile.
 // Slabs used by MetalBatch can be reset between submissions without
 // touching this storage, which grows to the largest eligible example.
-priv struct MuseTape {
+priv struct DecoderTape {
     device: Metal, buffer: Obj, plane: u64, planes: u64, angles: Binding,
-    factors: Vec<Binding> = [],
+    factors: Vec<Binding> = [], lexical: Option<Binding> = .None, sums_at: u64 = 0,
 }
 
 priv fn tape_buffer(m: Metal, bytes: u64) -> Option<Obj> needs { Apple } fails { Problem } {
@@ -20,7 +20,7 @@ priv fn tape_buffer(m: Metal, bytes: u64) -> Option<Obj> needs { Apple } fails {
     .Some(b)
 }
 
-priv fn tape_plane(store: MuseTape, index: u64) -> Binding fails { Problem } {
+priv fn tape_plane(store: DecoderTape, index: u64) -> Binding fails { Problem } {
     if index >= store.planes { fail bad("Checkpoint exceeds reserved Metal memory") }
     Binding { buffer: store.buffer, offset: index*store.plane, bytes: store.plane }
 }
@@ -30,8 +30,9 @@ priv fn write_plane(view: Binding, src: [f32]) needs { Apple } fails { Problem }
     let _ = Apple.fill(Apple.contents(view.buffer)+view.offset,src,view.bytes)
 }
 
-priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false) -> Option<MuseTape> needs { Apple } fails { Problem } {
+priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false) -> Option<DecoderTape> needs { Apple } fails { Problem } {
     let .Metal(m) = w.backend else { return .None }
+    if !prefill && s.family == "qwen4" { return reserve_qwen(m,w,s,n,record)? }
     let first = w.tuning.first
     if !muse_eligible(s) || n == 0 || first >= s.layers ||
        (w.tuning.params.is_empty() && (!prefill || record)) ||
@@ -49,7 +50,7 @@ priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool =
     let buf = tape_buffer(m,bytes)? ?? return .None
     let angles = Binding { buffer: buf,offset: planes*plane,bytes: n*128*4 }
     write_plane(angles,rotary_angles(s,0,n))?
-    let store = MuseTape { device: m,buffer: buf,plane,planes,angles }
+    let store = DecoderTape { device: m,buffer: buf,plane,planes,angles }
     if staged > 0 { store.factors = stage_factors(w.tuning,buf,angles.offset+angles.bytes)? }
     else if w.tuning.enabled { store.factors = w.tuning.resident.clone() }
     let stats = load_stats(m)
@@ -111,7 +112,7 @@ priv fn expand_labels(mut b: MetalBatch, dx: [f32], rows: [u64], d: u64, dest: B
     let _ = dispatch_fields(mut b,b.m.label_dx,[src,positions],[d.to_u32()],n*d,1,1,3,false,.Some(dest))?
 }
 
-priv fn resident_chain(store: MuseTape, w: Weights, s: Shape, start: u64, end: u64,
+priv fn resident_chain(store: DecoderTape, w: Weights, s: Shape, start: u64, end: u64,
                        mut result: Vec<f32>, record: bool, prompt: Option<GroupKV> = .None,
                        position: u64 = 0, rows: [u64] = []) needs { Apple } fails { Problem } {
     let n = store.plane/(4*s.hidden)
@@ -156,8 +157,9 @@ priv fn resident_chain(store: MuseTape, w: Weights, s: Shape, start: u64, end: u
     }
 }
 
-priv fn resident_forward(store: MuseTape, w: Weights, s: Shape, ids: [u64], mut prefix: Prefix,
+priv fn resident_forward(store: DecoderTape, w: Weights, s: Shape, ids: [u64], mut prefix: Prefix,
                          mut tape: Checkpoints, rows: [u64] = []) -> Vec<f32> needs { Apple } fails { Problem } {
+    if s.family == "qwen4" { return q4_resident_forward(store,w,s,ids,mut prefix,tape.record,rows)? }
     let first = w.tuning.first
     let missing = prefix.x.is_empty() && first > 0
     if prefix.x.is_empty() { prefix.x = dense_embeddings(w,s,ids)? }
@@ -181,8 +183,9 @@ priv fn reverse_limit(w: Weights, s: Shape, n: u64) -> u64 {
     std.num.max(1u64,std.num.min(16u64,3300000000000/(width*n)))
 }
 
-priv fn resident_reverse(store: MuseTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32],
+priv fn resident_reverse(store: DecoderTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32],
                          mut u: Updates, rows: [u64] = []) needs { Apple } fails { Problem } {
+    if s.family == "qwen4" { return q4_resident_reverse(store,w,s,dy,mut u,rows)? }
     let i = s.layers
     let top = tape_plane(store,store.planes-1)?
     if tape.raw.len() != dy.len { fail bad("Decoder output adjoint shape mismatch") }

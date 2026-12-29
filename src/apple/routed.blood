@@ -163,6 +163,7 @@ priv fn expert_activation(s: Shape) -> [u32;2] {
     [s.inter.to_u32(),if s.family == "qwen4" { 0 } else { 1 }]
 }
 
+@derive(Copy)
 priv struct RoutedTrace { x: Binding, both: Binding, mid: Binding, y: Binding }
 
 priv fn routed_forward(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64, input: Binding)

@@ -12162,7 +12162,19 @@ kernel void blood_map_qwen_rotary(
     float value = b_map_qwen_rotary(v_x, v_angles, v_dims, pos);
     result[pos] = value;
 }
+inline float b_map_qwen_expand(device const float *v_x, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    return v_x[(((v_index / (v_d * v_dims[1u])) * v_d) + (v_index % v_d))];
+}
+kernel void blood_map_qwen_expand(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_expand(v_x, v_dims, pos);
+    result[pos] = value;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 165
+pub const METAL_KERNEL_COUNT: u64 = 166

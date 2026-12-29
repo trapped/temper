@@ -42,13 +42,17 @@ priv fn metal_routed_grad(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], 
 }
 
 priv fn encode_routed_dx(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64,
-                         input: Binding, upstream: Binding, mut factors: FactorBatch)
+                         input: Binding, upstream: Binding, mut factors: FactorBatch,
+                         replay: Option<QwenReplay> = .None)
     -> (Binding,Binding) needs { Apple } fails { Problem } {
     let m = b.m
     let p = "layers.$layer.mlp.switch_mlp"
     let base: Option<Binding> = .None
-    if s.family == "qwen4" { base = .Some(shared_pull(mut b,w,s,layer,input,upstream,mut factors)?) }
-    let t = routed_forward(mut b,r,w,s,layer,input)?
+    if s.family == "qwen4" {
+        let shared = if replay is .Some(v) { v.shared } else { shared_pass(mut b,w,s,layer,input)? }
+        base = .Some(shared_pull(mut b,w,s,layer,input,upstream,shared,mut factors)?)
+    }
+    let t = if replay is .Some(v) { v.routed } else { routed_forward(mut b,r,w,s,layer,input)? }
     let scores = dispatch_fields(mut b,m.route_score,[t.y,upstream,r.table],[s.hidden.to_u32()],r.tokens*r.top,1,1,2)?
     b.retire(t.y)
     let g = route_gather(mut b,r,upstream,true)?
@@ -85,11 +89,12 @@ priv fn encode_experts_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x
 }
 
 priv fn routed_pull(mut b: MetalBatch, r: RouteTable, w: Weights, s: Shape, layer: u64, x: Binding, dy: Binding,
-                    logits: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+                    logits: Binding, mut factors: FactorBatch, replay: Option<QwenReplay> = .None)
+    -> Binding needs { Apple } fails { Problem } {
     let n = r.tokens
     if dy.bytes != x.bytes || x.bytes != n*s.hidden*4 || r.top != s.top || route_count(r) != s.experts ||
        logits.bytes != n*s.experts*4 { fail bad("Invalid resident expert replay") }
-    let (dx,scores) = encode_routed_dx(mut b,r,w,s,layer,x,dy,mut factors)?
+    let (dx,scores) = encode_routed_dx(mut b,r,w,s,layer,x,dy,mut factors,replay)?
     let dims: [u32;3] = [s.experts.to_u32(),s.top.to_u32(),if s.family == "qwen4" { 0 } else { 1 }]
     let raw = dispatch_fields(mut b,b.m.route_dx,[scores,r.table,r.order,logits],dims,n*s.experts,1,1,5,false)?
     b.retire(scores)

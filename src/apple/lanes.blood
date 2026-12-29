@@ -2259,3 +2259,8 @@ pub fn map_qwen_rotary(x: [f32], angles: [f32], dims: [u32], index: u32) -> f32 
     if channel < split { return x[index]*angles[at]-x[index+split]*sine }
     x[index]*angles[at]+x[index-split]*sine
 }
+
+pub fn map_qwen_expand(x: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    x[index/(d*dims[1])*d+index%d]
+}

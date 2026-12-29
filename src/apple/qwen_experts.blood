@@ -3,6 +3,7 @@ namespace temper
 // Qwen4 adds a sigmoid-weighted shared expert to the routed branches.
 // Keep its value on the device so scatter starts from the shared branch
 // in the same order as the scalar forward and reverse passes.
+@derive(Copy)
 priv struct SharedPass {
     left: Binding, right: Binding, mid: Binding, raw: Binding, gate: Binding,
 }
@@ -27,11 +28,10 @@ priv fn shared_gate(mut b: MetalBatch, x: Binding, gate: Binding, d: u64)
 }
 
 priv fn shared_pull(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, dy: Binding,
-                    mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+                    t: SharedPass, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
     let p = "layers.$layer.mlp"
     let d = s.hidden
     let h = s.shared
-    let t = shared_pass(mut b,w,s,layer,x)?
     let dg = dispatch_fields(mut b,b.m.shared_gate_dx,[t.raw,dy,t.gate],[d.to_u32()],t.gate.bytes/4,1,1,2)?
     let g = shared_gate(mut b,dy,t.gate,d)?
     b.retire(t.raw)
@@ -65,4 +65,25 @@ priv fn qwen_expert_pull(m: Metal, w: Weights, s: Shape, layer: u64, x: [f32], d
     b.finish()?
     finish_factors(b,w,factors,mut u)?
     read_result(b,dx)?
+}
+
+// During replay the output is needed to differentiate the stream gates.
+// Consume both expert traces directly from that same forward pass.
+@derive(Copy)
+priv struct QwenReplay { shared: SharedPass, routed: RoutedTrace }
+
+priv struct QwenFeed {
+    routes: RouteTable, logits: Binding, replay: QwenReplay, value: Binding,
+}
+
+priv fn qwen_feed(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding)
+    -> QwenFeed needs { Apple } fails { Problem } {
+    let logits = encode_projection(mut b,w,"layers.$layer.mlp.gate",x,s.hidden,s.experts,0)?
+    let routes = device_routes(mut b,s,logits,.None)?
+    let shared = shared_pass(mut b,w,s,layer,x)?
+    let base = shared_gate(mut b,shared.raw,shared.gate,s.hidden)?
+    let routed = routed_forward(mut b,routes,w,s,layer,x)?
+    let value = route_scatter(mut b,routes,routed.y,true,.Some(base))?
+    b.retire(base)
+    QwenFeed { routes: move routes,logits,replay: QwenReplay { shared,routed },value }
 }

@@ -29,7 +29,7 @@ priv fn stage_factors(t: Tuning, buffer: Obj, start: u64) -> Vec<Binding> needs 
 
 priv fn pin_factors(backend: Backend, s: Shape, mut t: Tuning, reference: bool = false) needs { Apple } fails { Problem } {
     let .Metal(m) = backend else { return }
-    if !muse_eligible(s) || !t.enabled || t.params.is_empty() || t.params[0].rank == 0 { return }
+    if (!muse_eligible(s) && s.family != "qwen4") || !t.enabled || t.params.is_empty() || t.params[0].rank == 0 { return }
     let bytes = factor_size(t)
     // Reserve room for both versions beside the activations. Binding
     // individual matrices stays available on smaller devices.
