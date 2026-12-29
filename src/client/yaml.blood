@@ -1,7 +1,7 @@
-namespace grad
+namespace temper
 
 // Accept the local, text-only subset of the MLX-LM training schema in
-// addition to Grad's shorter option names. Unknown settings are errors.
+// addition to Temper's shorter option names. Unknown settings are errors.
 priv fn sequence_fields(doc: yaml.Doc, value: yaml.NodeId, key: str, mut out: Args) fails { Problem } {
     let v: Vec<str> = []
     for i in 0..doc.child_count(value) {
@@ -220,12 +220,12 @@ adapter_path: out"#
 
 test "local recipes resolve model data and warm starts relative to the file while remote jobs keep model names" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-recipe-locations")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-recipe-locations")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         make_dir("$root/checkpoint-q4")?
         make_dir("$root/prev-adapter")?
-        atom("$root/checkpoint-q4/config.json",r#"{"model_type":"grad_test_qwen3"}"#)?
+        atom("$root/checkpoint-q4/config.json",r#"{"model_type":"temper_test_qwen3"}"#)?
         atom("$root/prev-adapter/adapter_config.json","{}")?
         atom("$root/rows.jsonl","{}")?
         atom("$root/config.yaml","model: checkpoint-q4\ndata: rows.jsonl\nadapter_from: prev-adapter\n")?
@@ -244,7 +244,7 @@ test "local recipes resolve model data and warm starts relative to the file whil
 
 test "iters runs 120 AdamW updates over 480 microbatches with update-based eval, saves, warmup and cosine decay" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-yaml-clock")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-yaml-clock")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"text\":\"ab\"}\n{\"text\":\"cd\"}\n{\"text\":\"ef\"}\n"

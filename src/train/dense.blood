@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn decoder_bias(w: Weights, s: Shape) -> f32 {
     if s.family == "tiny" || (s.family == "qwen3.5" && w.folded_norm) { 0.0 } else { 1.0 }

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Chat {
@@ -44,7 +44,7 @@ priv fn save_chat(root: str, mut chat: Chat) needs { std.sys.Fs, std.sys.Clock }
 
 priv fn resume_chat(root: str, id: str) -> Chat needs { std.sys.Fs } fails { Problem } {
     for c in all_chats(root,"")? { if id == "latest" || c.id == id { return c.clone() } }
-    fail bad("No chat $id. Run grad chat --list.")
+    fail bad("No chat $id. Run temper chat --list.")
 }
 
 priv fn conversation(e: Endpoint, a: Args) -> Chat needs { std.sys.Fs, std.sys.Random } fails { Problem } {
@@ -55,7 +55,7 @@ priv fn conversation(e: Endpoint, a: Args) -> Chat needs { std.sys.Fs, std.sys.R
         if a.has("system") || a.has("adapter") { fail bad("Resume uses the original system prompt and adapter") }
         return c
     }
-    if spec.is_empty() { fail bad("Pass a model or training run, or use grad chat --resume") }
+    if spec.is_empty() { fail bad("Pass a model or training run, or use temper chat --resume") }
     let c = Chat { id: new_id("chat")?, model: spec, adapter: a.opt("adapter"), model_dir: a.opt("model-dir") }
     if a.has("system") { c.messages.push(Turn { role: "system", content: a.opt("system") }) }
     move c
@@ -75,7 +75,7 @@ pub struct ChatResponse { id: str, model: str, completion: Completion }
 pub fn chat_cli(e: Endpoint, a: Args) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, Apple, objc.BlockRuntime,
 } fails { Problem } {
-    if !e.remote.is_empty() { fail bad("Use grad serve on the model host for HTTP chat") }
+    if !e.remote.is_empty() { fail bad("Use temper serve on the model host for HTTP chat") }
     if a.has("list") {
         a.accept(1,"list search limit local")?
         let items = all_chats(e.root,a.opt("search"))?
@@ -90,14 +90,14 @@ pub fn chat_cli(e: Endpoint, a: Args) needs {
     let opts = a.clone()
     if !chat.adapter.is_empty() && !opts.has("adapter") { opts.put("adapter",chat.adapter)? }
     if !chat.model_dir.is_empty() && !opts.has("model-dir") { opts.put("model-dir",chat.model_dir)? }
-    let scratch = std.r#test.TempDir.with_prefix("grad-chat") ?? fail bad("Cannot prepare chat cache")
+    let scratch = std.r#test.TempDir.with_prefix("temper-chat") ?? fail bad("Cannot prepare chat cache")
     defer scratch.close() ?? ()
     let session = model_session(e.root,chat.model,opts,scratch.path())?
     defer session.close()
     let c = sampling(a,session.tok.family)?
     let tty = std.sys.Stdio.is_tty(0) && !a.has("prompt")
     if tty && !a.has("json") {
-        say("  grad   ${clean(chat.model)}   ·   ${device_name(session.weights.backend)}   ·   ${if a.has("ephemeral") { "ephemeral" } else { chat.id.clone() }}")?
+        say("  temper   ${clean(chat.model)}   ·   ${device_name(session.weights.backend)}   ·   ${if a.has("ephemeral") { "ephemeral" } else { chat.id.clone() }}")?
         say("  /clear  new conversation     /exit  leave")?
         for m in chat.messages { if m.role != "system" { say("  ${m.role}  ›  ${clean(m.content)}")? } }
     }
@@ -121,7 +121,7 @@ pub fn chat_cli(e: Endpoint, a: Args) needs {
         if chat.title.is_empty() { chat.title = fit(clean(prompt),64) }
         chat.messages.push(Turn { role: "user", content: move prompt })
         let ids = chat_sequence(session.tok,chat.messages,true,c.thinking)?.ids.clone()
-        if tty && !a.has("json") { std.sys.Stdio.write_out("  grad ›  ") ?? fail bad("Output closed") }
+        if tty && !a.has("json") { std.sys.Stdio.write_out("  temper ›  ") ?? fail bad("Output closed") }
         let result = if a.has("json") { generate(session,ids,c,0)? } else { print_generation(session,ids,c)? }
         chat.messages.push(Turn { role: "assistant", content: result.text.clone(), reasoning_content: result.reasoning_content.clone() })
         if !a.has("ephemeral") { save_chat(e.root,mut chat)? }

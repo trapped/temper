@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "KL reference is selectable in CLI, both YAML forms and remote JSON" {
     let a = parse_args(["train","d","--recipe","rlvr","--verifier","server","--kl-ref","base"])?

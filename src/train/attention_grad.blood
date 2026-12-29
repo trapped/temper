@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv struct QkvGrad {
     q: Vec<f32>, k: Vec<f32>, v: Vec<f32>,

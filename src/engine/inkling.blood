@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn plain_norm(x: [f32], d: u64) -> Vec<f32> {
     let v = x.to_vec()

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub struct View {
     tick: u64 = 0, logs: bool = false, help: bool = false,

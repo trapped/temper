@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Read one window of recorded iterations. Timings are measured in the
 // worker. The UI never infers device time from wall-clock progress.

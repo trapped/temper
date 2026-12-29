@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(Copy)
 priv struct InkPrior { complete: Binding, partial: Binding, queries: Binding }

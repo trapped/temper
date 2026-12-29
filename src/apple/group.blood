@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // A group shares its prompt and diverges into independent continuations.
 // Each layer owns two planes [prompt..., step0 × lanes, step1 × lanes, ...].

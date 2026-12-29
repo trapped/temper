@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn mixed_blob(mut w: Weights, name: str, kind: str, move shape: Vec<u64>, move bytes: std.bytes.Bytes) {
     let v = Tensor { file: w.files.len(),start: 0,size: bytes.len(),dtype: kind.clone(),shape: move shape }
@@ -128,7 +128,7 @@ test "Inkling NVFP4 and MXFP8 expert stacks preserve both channel layouts, scale
 test "Inkling maps the aligned prefix of a bank and stages only the final expert" {
     if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-ink-tail")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-ink-tail")?
         defer tmp.close() ?? ()
         let f = TensorFile {}
         f.put("bank.weight_scale_2",[4],[0.25,0.125,0.375,0.5])
@@ -212,7 +212,7 @@ priv fn offset_stack(dir: str, bits: u64, skip: u64) -> Weights needs { std.sys.
 
 test "Inkling byte-addressed kernels map unaligned U32 banks and scales for grouped and single-token replay" {
     provide { Apple, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-byte-banks")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-byte-banks")?
         defer tmp.close() ?? ()
         for bits in [4u64,8u64] {
             for skip in [1u64,2u64,3u64] {

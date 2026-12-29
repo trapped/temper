@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // mlx_array and mlx_stream are single-pointer structs in the MLX C ABI.
 // Shape buffers are used only during construction, which copies their data.

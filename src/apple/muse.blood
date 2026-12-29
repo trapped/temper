@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Intermediate trace bindings live for the duration of a submission.
 // A separately bound output may persist across submissions.

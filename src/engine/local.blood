@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub fn expand_home(path: str) -> str needs { std.sys.Env } {
     if path == "~" { return std.sys.Env.var("HOME") ?? "." }
@@ -12,7 +12,7 @@ priv fn local_model(dir: str) -> Model needs { std.sys.Fs } fails { Problem } {
     let root = std.json.Cursor.new(raw)
     let c = root.field("text_config") ?? root
     let kind = get_text(c,"model_type")
-    if kind == "grad_test_qwen3" { return lookup("test/tiny-qwen3")? }
+    if kind == "temper_test_qwen3" { return lookup("test/tiny-qwen3")? }
     let name = match kind {
         "muse_glimmer" | "muse_glimmer_text" => "Muse-Glimmer-1.5-30B"
         "inkling2_loop" | "inkling2_loop_text" => "Inkling-2-Mini"

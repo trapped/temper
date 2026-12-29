@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "router groups traces before splitting and never trains on a candidate answer" {
     provide { std.sys.Host } {

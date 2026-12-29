@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 priv struct HubFile { name: str, bytes: u64, hash: str }
@@ -55,7 +55,7 @@ priv fn verify_file(path: str, file: HubFile) needs { std.sys.Fs } fails { Probl
 priv fn hub_remaining(stage: str, data: SnapshotFiles) -> u64 needs { std.sys.Fs } fails { Problem } {
     if !exists(stage) { return data.bytes }
     let stat = std.sys.Fs.stat(stage) ?? fail bad("Cannot inspect $stage")
-    if stat.kind != .Dir || (read_text("$stage/.grad-revision") ?? "") != "${data.repo}@${data.revision}" {
+    if stat.kind != .Dir || (read_text("$stage/.temper-revision") ?? "") != "${data.repo}@${data.revision}" {
         fail bad("Unrecognized partial download at $stage")
     }
     let bytes = data.bytes
@@ -78,7 +78,7 @@ priv fn hub_get(data: SnapshotFiles, stage: str, plain: bool) needs {
 } fails { Problem } {
     if !exists(stage) {
         std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot create $stage")
-        atom("$stage/.grad-revision","${data.repo}@${data.revision}")?
+        atom("$stage/.temper-revision","${data.repo}@${data.revision}")?
     }
     for i in 0..data.files.len() {
         let file = data.files[i]
@@ -116,10 +116,10 @@ priv fn pull_model(e: Endpoint, a: Args) needs {
     }
     if a.has("device") { let _ = resolve_device(a.opt("device"))? }
     let data = hub_snapshot(m,lower(a.opt("quantization","auto")))?
-    let root = std.sys.Env.var("GRAD_MODELS") ?? "${std.sys.Env.var("HOME") ?? "."}/models"
+    let root = std.sys.Env.var("TEMPER_MODELS") ?? "${std.sys.Env.var("HOME") ?? "."}/models"
     let path = expand_home(a.opt("output","$root/${public_repo(data.repo)?}"))
     if path.ends_with("/") || path.is_empty() || path.contains("\0") { fail bad("Expected an output directory name") }
-    let stage = "$path.grad-download-${data.revision[0..12]}"
+    let stage = "$path.temper-download-${data.revision[0..12]}"
     let info = Download { model: m.id.clone(), path: path.clone(), snapshot: data.clone(), remaining: data.bytes }
     let cap = a.real("max-download-gb",1000.0)?
     if cap < 0.0 { fail bad("Expected a nonnegative download limit") }
@@ -133,7 +133,7 @@ priv fn pull_model(e: Endpoint, a: Args) needs {
         return
     }
     make_dir(std.path.parent(path) ?? ".")?
-    let lock = std.sys.Fs.lock_path("$path.grad-pull") ?? fail bad("Cannot acquire model download lock")
+    let lock = std.sys.Fs.lock_path("$path.temper-pull") ?? fail bad("Cannot acquire model download lock")
     defer lock.release()
     if exists(path) {
         for file in data.files { verify_file("$path/${file.name}",file)? }

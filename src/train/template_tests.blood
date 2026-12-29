@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Independent fixtures from the native Jinja templates, with default thinking
 // settings and a pinned date. The BPE fixtures retain just the byte alphabet,

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // References into the activation checkpoints, including the two earlier
 // residual states read by each message controller. A physical layer may be

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Rank the labeled document among every distinct positive and hard
 // negative. Do not retain the full query by document score matrix.

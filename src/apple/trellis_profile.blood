@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Benchmark identical segmented products. Uniform random scores give a
 // repeatable mix of short, empty and longer routes without a training set.

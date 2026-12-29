@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Q, the relative-position vector and the output gate read the same input.
 // K and V can have distinct recurrent states. Compute all five, plus the

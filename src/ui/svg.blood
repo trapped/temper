@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Export the same grid that the terminal paints. Draw the chart cells as
 // paths so a browser can display them even without a Braille font.
@@ -92,7 +92,7 @@ priv fn svg_dashboard(s: Snapshot, cols: u64, rows: u64, details: bool) -> str f
     dashboard(mut g,s,View { metrics: details })
     let w = 10*cols+32
     let h = 20*rows+32
-    let title = html.escape_text("grad.blood · ${clean(s.run.config.name)} · step ${s.run.step} of ${s.run.steps}")
+    let title = html.escape_text("Temper · ${clean(s.run.config.name)} · step ${s.run.step} of ${s.run.steps}")
     let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"0 0 $w $h\" role=\"img\">\n<title>$title</title>\n"
     out.push("<rect width=\"$w\" height=\"$h\" rx=\"12\" fill=\"#10141d\"/>\n")
     out.push("<g font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"16\" xml:space=\"preserve\">\n")

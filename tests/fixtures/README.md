@@ -31,7 +31,7 @@ The `*-words.json` fixtures include every expected token ID and the length of th
 
 ## Qwen3.5 Q4 decoding
 
-[The forward reference](qwen35-forward.json) pins the Hub revision and weight digest. Transformers 5.27.1 rendered each prompt with thinking disabled and `add_generation_prompt=true`. The reference unpacks the same four-bit tensors into FP32, reverses MLX's depthwise convolution layout and subtracts one from the pre-folded RMSNorm scales before loading the text decoder. It recomputes the full prefix at every step. The fixture records the five leading first-step IDs and logits plus the entire greedy sequence, including the stop ID where emitted. The test compares Grad's incremental decoder on all four backends.
+[The forward reference](qwen35-forward.json) pins the Hub revision and weight digest. Transformers 5.27.1 rendered each prompt with thinking disabled and `add_generation_prompt=true`. The reference unpacks the same four-bit tensors into FP32, reverses MLX's depthwise convolution layout and subtracts one from the pre-folded RMSNorm scales before loading the text decoder. It recomputes the full prefix at every step. The fixture records the five leading first-step IDs and logits plus the entire greedy sequence, including the stop ID where emitted. The test compares Temper's incremental decoder on all four backends.
 
 ## Neutrino training and fusion
 

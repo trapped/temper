@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(Copy)
 priv struct Merge { rank: u64, id: u64 }

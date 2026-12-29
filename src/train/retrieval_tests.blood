@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "InfoNCE finite differences cover decoder projections on both towers with repeated negatives and weighted subspaces" {
     provide { Apple, std.sys.Host } {

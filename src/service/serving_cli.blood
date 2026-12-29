@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn active_server(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
     let guard = std.sys.Fs.try_lock_path("$dir/active") ?? fail bad("Cannot inspect server lock")
@@ -31,7 +31,7 @@ priv fn detached_server(e: Endpoint, a: Args, spec: str, port: u64, dir: str)
         }
         std.sys.Clock.sleep(std.time.millis(75))
     }
-    fail bad("Server startup timed out. Check $dir/server.log and grad ps.")
+    fail bad("Server startup timed out. Check $dir/server.log and temper ps.")
 }
 
 pub fn serve_cli(e: Endpoint, a: Args) needs {
@@ -106,5 +106,5 @@ pub fn serving_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Stdio, std.
     }
     if list.is_empty() && cmd != "ps" { fail bad("No matching model server") }
     if a.has("json") { if cmd == "logs" { json_out(logs)? } else { json_out(list)? } }
-    else if list.is_empty() { say("No models serving. Use grad serve MODEL.")? }
+    else if list.is_empty() { say("No models serving. Use temper serve MODEL.")? }
 }

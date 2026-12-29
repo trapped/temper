@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Internal checkpoints keep A as [rank,in] and B as [out,rank]. MLX-LM
 // stores their transposes and multiplies by scale directly, without /rank.

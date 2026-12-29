@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
     let rows = html.Buffer.new()
@@ -9,7 +9,7 @@ priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, st
         3 => {
             title = "Datasets"
             cols = ["Dataset","Recipe","Rows","Bytes","Created"]
-            hint = "grad datasets push support train.jsonl"
+            hint = "temper datasets push support train.jsonl"
             for d in datasets(root,"")? {
                 rows.html(html"<tr><td>${d.name}@${d.version}</td><td>${d.recipe}</td><td>${digits(d.records)}</td><td>${digits(d.bytes)}</td><td>${timestamp(d.created)}</td></tr>")
             }
@@ -17,7 +17,7 @@ priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, st
         4 => {
             title = "Evaluations"
             cols = ["Report","Model","Metric","Score","Gate","Created"]
-            hint = "grad eval RUN --dataset valid.jsonl --baseline base"
+            hint = "temper eval RUN --dataset valid.jsonl --baseline base"
             for r in list_evaluations(root,500)? {
                 let score = if r.result is .Some(v) { fixed(v.score,5) } else { "—" }
                 let gate = if r.passed { "Passed" } else { "Failed" }
@@ -27,7 +27,7 @@ priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, st
         5 => {
             title = "Adapters"
             cols = ["Run","Model","Tuning","Checkpoint","Archive"]
-            hint = "grad artifacts list"
+            hint = "temper artifacts list"
             for r in list_runs(root)? {
                 if r.artifact.is_empty() { continue }
                 let info = read_artifact(run_dir(root,r.id)?)?

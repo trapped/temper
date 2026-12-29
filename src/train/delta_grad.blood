@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Reverse one Gated DeltaNet step. M = decay*S and S' = M + beta*k*(v-k'M).
 // The caller passes the adjoint of S' and receives the adjoint of S in place.

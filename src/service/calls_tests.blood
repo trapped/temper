@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn test_extraction(family: str) needs { std.sys.Fs } fails { Problem } {
     let path = "tests/fixtures/$family"

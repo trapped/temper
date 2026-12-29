@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // The inverse permutation is mapped with the checkpoint. Cache the
 // validated reverse lookup once for the lifetime of the decoder.

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn q4_embeddings(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> fails { Problem } {
     let d = s.hidden

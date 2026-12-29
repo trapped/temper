@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub struct Bank { tokens: Vec<u64> = [], weights: Vec<f32> = [] }
 

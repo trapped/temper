@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn max_difference(a: [f32], b: [f32]) -> f32 {
     if a.len != b.len { return std.f32.MAX }
@@ -268,7 +268,7 @@ test "masked adapter residual fuses the original rounding and releases the dropp
 test "Metal maps oversized checkpoints per submission and holds the original shard across pathname replacement" {
     if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-windows")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-windows")?
         defer tmp.close() ?? ()
         let path = "${tmp.path()}/model.safetensors"
         let rng = Generator { state: 833 }
@@ -323,7 +323,7 @@ test "Metal maps oversized checkpoints per submission and holds the original sha
 test "the oversized model replay cache survives step resets and stays within a quarter working set" {
     if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-replay-pages")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-replay-pages")?
         defer tmp.close() ?? ()
         let f = TensorFile {}
         let rng = Generator { state: 251 }

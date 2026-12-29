@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "packed weights agree between CPU and generated Metal at all seven precisions" {
     if !std.os.macos() { return }

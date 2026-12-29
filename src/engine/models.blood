@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Model {
@@ -26,13 +26,13 @@ pub fn lookup(name: str) -> Model fails { Problem } {
             return m.clone()
         }
     }
-    fail bad("Unknown model $name. Run grad models list for supported checkpoints.")
+    fail bad("Unknown model $name. Run temper models list for supported checkpoints.")
 }
 
 pub fn default_dir(model: Model) -> str needs { std.sys.Env, std.sys.Fs } {
     if model.family == "tiny" { return "" }
     let home = std.sys.Env.var("HOME") ?? "."
-    let root = std.sys.Env.var("GRAD_MODELS") ?? "$home/models"
+    let root = std.sys.Env.var("TEMPER_MODELS") ?? "$home/models"
     let p = std.text.split_once(model.repo, "/") ?? return root
     let path = "$root/${p.after}"
     if exists("$path/config.json") { return path }

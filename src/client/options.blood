@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub struct Args {
     pos: Vec<str> = [], names: Vec<str> = [], values: Map<str,str> = Map.new(),
@@ -10,7 +10,7 @@ pub fn Args.word(a: Args, i: u64, fallback: str = "") -> str { (a.pos.get(i) ?? 
 
 pub fn Args.required(a: Args, i: u64, label: str) -> str fails { Problem } {
     let v = a.word(i)
-    if v.is_empty() { fail bad("Expected $label. See grad --help.") }
+    if v.is_empty() { fail bad("Expected $label. See temper --help.") }
     move v
 }
 
@@ -30,7 +30,7 @@ pub fn Args.accept(a: Args, count: u64, keys: str) fails { Problem } {
     if a.pos.len() > count { fail bad("Unexpected argument ${a.pos[count]}") }
     let valid = std.text.split_whitespace("$keys json plain no-color help home remote")
     for key in a.names {
-        if !valid.contains(key) { fail bad("Unknown option --$key. See grad ${a.word(0)} --help.") }
+        if !valid.contains(key) { fail bad("Unknown option --$key. See temper ${a.word(0)} --help.") }
     }
 }
 

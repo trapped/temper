@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // One queue and one shared arena belong to a decoder session. A session is
 // used serially. The arena cursor resets only after the previous submission

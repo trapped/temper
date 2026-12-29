@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv struct Example {
     choice: Sequence, other: Sequence, weight: f32, negatives: Vec<Vec<u64>> = [],

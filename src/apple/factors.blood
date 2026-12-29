@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // The session has one live adapter and optionally one frozen reference.
 // A serial encoder finishes before AdamW writes any parameters. Its views

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Measure one real decoder layer without loading the complete model into
 // the working set. Synthetic incoming activations and upstream derivatives

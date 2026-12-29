@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Rotate only the configured head prefix. Text-only M-RoPE uses the same
 // position on all axes, so the usual half-split rotation applies.

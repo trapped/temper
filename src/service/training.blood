@@ -1,7 +1,7 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
-pub struct Health { service: str = "grad", version: str = VERSION }
+pub struct Health { service: str = "temper", version: str = VERSION }
 
 priv fn json_request<T: std.Json>(req: http.Request) -> T fails { Problem } {
     let raw = std.bytes.to_str(req.body_bytes()) ?? fail bad("Expected UTF-8 request")
@@ -151,7 +151,7 @@ pub fn listen_server(port: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Sign
     let options = http.ServeOptions {
         max_conns: 16, tick_ms: .Some(500), config: http.Config { max_body: 67108864, write_ms: 180000 },
     }
-    std.sys.Stdio.eprintln("grad   http://127.0.0.1:$port   Ctrl-C to stop")
+    std.sys.Stdio.eprintln("temper   http://127.0.0.1:$port   Ctrl-C to stop")
     http.serve_on_signals(listener,signals,options,{ _ => collect_workers(); .Continue }) ?? fail bad("HTTP server stopped after a transport or route error")
 }
 

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub linear struct Session {
     base_path: str, model: Model, shape: Shape, weights: Weights, shards: Shards, tok: Tokenizer,
@@ -38,11 +38,11 @@ pub fn model_session(root: str, spec: str, a: Args, scratch: str) -> Session nee
     if !weights_ready(m,dir) { fail bad("Missing model ${m.repo} at $dir") }
     let shape = read_shape(m,dir)?
     let routing: Option<Routing> = .None
-    if !dir.is_empty() && exists("$dir/grad_router.json") {
-        routing = .Some(std.json.decode<Routing>(read_text("$dir/grad_router.json")?) ?? fail bad("Invalid router settings"))
+    if !dir.is_empty() && exists("$dir/temper_router.json") {
+        routing = .Some(std.json.decode<Routing>(read_text("$dir/temper_router.json")?) ?? fail bad("Invalid router settings"))
     }
     let retrieval = Retrieval {}
-    if exists("$dir/grad_embedding.json") { retrieval = std.json.decode<Retrieval>(read_text("$dir/grad_embedding.json")?) ?? fail bad("Invalid embedding settings") }
+    if exists("$dir/temper_embedding.json") { retrieval = std.json.decode<Retrieval>(read_text("$dir/temper_embedding.json")?) ?? fail bad("Invalid embedding settings") }
     let tok = tokenizer(dir,shape)?
     let date = a.opt("current-date",utc_date())
     if date != "none" && !valid_date(date) { fail bad("Expected --current-date YYYY-MM-DD or none") }
@@ -193,7 +193,7 @@ pub fn embed_cli(e: Endpoint, a: Args) needs {
     if !e.remote.is_empty() { fail bad("Use the serving host's /v1/embeddings endpoint") }
     let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }
     let prompt = prompt_text(a)?
-    let tmp = std.r#test.TempDir.with_prefix("grad-embed") ?? fail bad("Cannot prepare embedding scratch directory")
+    let tmp = std.r#test.TempDir.with_prefix("temper-embed") ?? fail bad("Cannot prepare embedding scratch directory")
     defer tmp.close() ?? ()
     let session = model_session(e.root,spec,a,tmp.path())?
     defer session.close()
@@ -210,9 +210,9 @@ pub fn inference_cli(e: Endpoint, a: Args) needs {
 } fails { Problem } {
     a.accept(3,"model model-dir adapter device max-tokens temperature top-p top-k seed thinking reasoning-effort current-date raw token-ids top-logits prompt system local compute stream stop offline")?
     if a.has("stream") && (a.has("json") || a.has("top-logits")) { fail bad("Streaming requires text output without --top-logits") }
-    if !e.remote.is_empty() { fail bad("Use grad serve on the model host for HTTP inference") }
+    if !e.remote.is_empty() { fail bad("Use temper serve on the model host for HTTP inference") }
     let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }
-    let scratch = std.r#test.TempDir.with_prefix("grad-infer") ?? fail bad("Cannot prepare inference scratch directory")
+    let scratch = std.r#test.TempDir.with_prefix("temper-infer") ?? fail bad("Cannot prepare inference scratch directory")
     defer scratch.close() ?? ()
     let session = model_session(e.root,spec,a,scratch.path())?
     defer session.close()

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Gradients from several branches reach the same completed blocks and
 // the same two previous-pass messages. Each element owns a full scratch

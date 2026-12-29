@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Expert matrices are independent until scatter. Submit all gate/up
 // projections in one phase, then all down projections. The activation and

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Dataset {
@@ -126,7 +126,7 @@ pub fn installed(root: str, local: bool) -> Vec<Installed> needs { std.sys.Fs, s
 
 test "dataset versions persist old input and deduplicate consecutive pushes" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-data")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-data")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"text\":\"hello\"}"

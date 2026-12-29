@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // On APFS the untouched regions stay shared with the source. Never use a
 // hard link, even when every tensor in a shard is frozen.
@@ -38,7 +38,7 @@ priv fn copy_checkpoint(session: Session, stage: str) -> Vec<str> needs { Apple,
     if session.model.family == "tiny" && source.is_empty() {
         let path = "$stage/model.safetensors"
         atom(path,session.weights.files[0].view_of())?
-        atom("$stage/config.json",r#"{"model_type":"grad_test_qwen3","vocab_size":259,"hidden_size":48,"num_hidden_layers":2}"#)?
+        atom("$stage/config.json",r#"{"model_type":"temper_test_qwen3","vocab_size":259,"hidden_size":48,"num_hidden_layers":2}"#)?
         paths.push(path)
         return move paths
     }

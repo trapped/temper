@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // The host always derives the binding layout from the checked Blood source.
 // A sidecar guards against mixing builds. It is not a signature.
@@ -27,7 +27,7 @@ priv fn kernel_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { P
 }
 
 priv fn metal_manifest(lib: metal.Library, bytes: [u8]) -> MetalManifest {
-    MetalManifest { format: "grad.metallib.v1", msl_sha256: digest(lib.msl()), library_sha256: digest(bytes), kernels: lib.kernels.clone() }
+    MetalManifest { format: "temper.metallib.v1", msl_sha256: digest(lib.msl()), library_sha256: digest(bytes), kernels: lib.kernels.clone() }
 }
 
 priv fn check_ir(bytes: [u8]) fails { Problem } {
@@ -47,7 +47,7 @@ priv fn verify_metallib(lib: metal.Library, bytes: [u8], meta: str) fails { Prob
 // Use a fixed argument vector and names in a private directory. Standalone
 // kernels use safe math. The trusted trainer uses the runtime's fast mode.
 priv fn compile_offline(source: str, checked: bool) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
-    let tmp = std.r#test.TempDir.with_prefix("grad-metal") ?? fail bad("Cannot prepare the Metal build directory")
+    let tmp = std.r#test.TempDir.with_prefix("temper-metal") ?? fail bad("Cannot prepare the Metal build directory")
     defer tmp.close() ?? ()
     atom("${tmp.path()}/kernels.metal",source)?
     let cmd = std.sys.command("/usr/bin/xcrun")

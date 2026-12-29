@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 priv struct WorkspaceState { id: str, port: u64, pid: u32, url: str, running: bool = true }
@@ -77,7 +77,7 @@ priv fn workspace_cli(e: Endpoint, a: Args) needs {
     let path = if target.is_empty() { "/" } else { "/runs/${resolve_run(e.root,target)?.id}" }
     let running = active_server(dir)?
     if a.has("stop") {
-        if !target.is_empty() || a.has("no-open") { fail bad("Use grad ui --stop on its own") }
+        if !target.is_empty() || a.has("no-open") { fail bad("Use temper ui --stop on its own") }
         if running {
             let state = workspace_state(dir)?
             atom("$dir/${state.id}.stop","stop")?
@@ -91,7 +91,7 @@ priv fn workspace_cli(e: Endpoint, a: Args) needs {
         return
     }
     let state = if running { workspace_state(dir)? } else { start_workspace(e,dir,port)? }
-    if a.has("port") && state.port != port { fail bad("Dashboard is already on ${state.url}. Run grad ui --stop before changing its port.") }
+    if a.has("port") && state.port != port { fail bad("Dashboard is already on ${state.url}. Run temper ui --stop before changing its port.") }
     state.url.push(path)
     if a.has("json") { json_out(state)? } else { say(state.url)? }
     if !a.has("no-open") && !a.has("json") {

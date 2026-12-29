@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Bound the increase in resident tensor storage, not the total model size.
 // A fixed ceiling makes --plan deterministic even on a different Mac from

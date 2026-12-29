@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Normalize the initial adapter once at submission. The worker and every
 // resumed run load the same coefficients even if the caller moves or

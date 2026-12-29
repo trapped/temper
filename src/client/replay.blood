@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // JSON-quoted strings are valid YAML scalars, including paths, dates,
 // verifier arguments and prefixes with significant trailing whitespace.

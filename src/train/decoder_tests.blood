@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Select the largest actual derivative of each factor to avoid vacuous checks
 // at zeros. Central differences use separate forward calls and a fixed mask.

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "job and inference APIs accept only loopback authorities from non-browser clients" {
     for host in ["localhost","LOCALHOST:42","127.0.0.1:18787","[::1]:65535","[::1]"] {
@@ -42,7 +42,7 @@ test "worker URLs reject credentials and off-machine plaintext before any upload
 
 test "remote requests cannot inject verifier arguments, even in a supervised recipe" {
     let c = Config {}
-    let allowed: Vec<str> = ["grad","verify"]
+    let allowed: Vec<str> = ["temper","verify"]
     authorize_policy(c,allowed)?
     c.policy.verifier = ["other","--arg"]
     assert (try authorize_policy(c,allowed)).is_err()

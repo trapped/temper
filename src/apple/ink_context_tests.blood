@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn ink_attention_fixture(s: Shape, layer: u64, mut rng: Generator) -> Weights fails { Problem } {
     let d = s.hidden

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Draw from the full temperature-scaled categorical distribution. Training
 // evaluates that same normalized distribution without top-k truncation.

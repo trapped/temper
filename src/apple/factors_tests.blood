@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "Muse rollouts pin one adapter per version across groups, replay and frozen reference scoring" {
     if !std.os.macos() { return }

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Each group stores 16 labels of 4–8 bits. Low-rate groups are split across
 // 32-lane planes. Reassemble the big-endian bit stream into two 8-label words.

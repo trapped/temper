@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Contract all rows of a shared expert adapter at once. The sample number
 // for dropout stays local to the expert in both directions. Keep dA and

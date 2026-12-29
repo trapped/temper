@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Independent MLX 0.33.0 reference on M4 Max. The digest covers all packed
 // words, then all scales and biases (raw little-endian arrays). Inputs are

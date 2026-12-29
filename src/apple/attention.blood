@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // All three dispatch shapes use the binding convention in pkg/metal.
 // The extent of a cooperative launch is measured in groups of 128 floats.

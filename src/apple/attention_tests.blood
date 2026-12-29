@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "cooperative Metal attention matches CPU for GQA, causal prefixes, window edges and all three adjoints" {
     if !std.os.macos() { return }

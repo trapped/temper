@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Replay one checkpoint and consume its trace in the same serial encoder.
 // The caller retains only the decoder input, dX and the LoRA factor gradients.

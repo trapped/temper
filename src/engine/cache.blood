@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // One cache per sequence. Loop models have a distinct slot for each visit to
 // a layer, even when they share the same parameters.

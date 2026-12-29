@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Qwen4 adds a sigmoid-weighted shared expert to the routed branches.
 // Keep its value on the device so scatter starts from the shared branch

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub struct Generation {
     history: History, ids: Vec<u64>, rng: Generator, c: Sampling, inspect: u64,

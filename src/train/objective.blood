@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn head_adjoint(w: Weights, s: Shape, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
     if !w.pack.is_empty() { return fv_head_grad(w,dy)? }

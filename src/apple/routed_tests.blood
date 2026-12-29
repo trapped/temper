@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "all FV51 Walsh-Hadamard widths and their adjoints match the original CPU rotation" {
     if !std.os.macos() { return }

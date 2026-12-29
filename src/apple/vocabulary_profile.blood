@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Compare the complete frozen vocabulary objective on identical weights,
 // input activations and supervision. Every score and every entry of dX

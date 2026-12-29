@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // One physical layer can be visited three times. Its factors have one
 // binding, each visit has its own decoder input and active expert set,

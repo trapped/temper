@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Decode one row at a time and reuse it across the sequence. A bank of MoE
 // experts occupies a single tensor, with the expert index folded into row.

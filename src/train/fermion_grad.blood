@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // VJPs for the Neutrino codebooks. In the non-Metal path, decode a bounded
 // block of rows at a time and accumulate dy W. Codebooks stay immutable.

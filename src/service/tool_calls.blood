@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // These are only proposed function calls. Model output never selects a
 // program, opens a file or causes a tool to run in the serving process.

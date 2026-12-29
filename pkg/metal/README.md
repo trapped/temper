@@ -1,19 +1,19 @@
 # metal
 
-Compile numerical Blood functions directly to Metal Shading Language. The compiler is a Blood library without host capabilities or FFI. Its output includes the generated source and a buffer layout for every entry point. The Grad executable links Metal on macOS and builds compute pipelines with `MTLDevice` at runtime.
+Compile numerical Blood functions directly to Metal Shading Language. The compiler is a Blood library without host capabilities or FFI. Its output includes the generated source and a buffer layout for every entry point. The Temper executable links Metal on macOS and builds compute pipelines with `MTLDevice` at runtime.
 
 ```sh
-grad metal compile examples/metal/kernels.blood -o .build/demo.metal
-grad metal check examples/metal/kernels.blood --json
-grad metal run examples/metal/kernels.blood --kernel map_axpy --size 3 \
+temper metal compile examples/metal/kernels.blood -o .build/demo.metal
+temper metal check examples/metal/kernels.blood --json
+temper metal run examples/metal/kernels.blood --kernel map_axpy --size 3 \
   --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}'
 # [6,9,12]
 
-grad metal run examples/metal/kernels.blood --kernel reduce_product --size 2x1 \
+temper metal run examples/metal/kernels.blood --kernel reduce_product --size 2x1 \
   --input '{"x":[2,3,4],"w":[1,0,1,0,2,0],"dims":[3]}'
 # [6,6]
 
-grad metal run examples/metal/kernels.blood --kernel matmul_dense --size 2x2 \
+temper metal run examples/metal/kernels.blood --kernel matmul_dense --size 2x2 \
   --input '{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3,2]}'
 # [4,2,10,5]
 ```
@@ -25,7 +25,7 @@ To use the compiler separately, add `Dep { name: "metal", source: .Path { path: 
 Pass every source file explicitly, in any order. Functions can call helpers defined later. The compiler collects all signatures, checks each body, rejects recursive cycles and emits Metal functions in dependency order. Binding metadata retains source order. The files must share a namespace. No imports trigger filesystem access.
 
 ```sh
-grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+temper metal run examples/metal/filters.blood examples/metal/statistics.blood \
   --kernel map_normalize --size 3 \
   --input '{"x":[-3,1,9],"mean":[1],"variance":[4]}'
 # [-2,0,4]
@@ -54,26 +54,26 @@ xcodebuild -showComponent MetalToolchain
 # If missing, run xcodebuild -downloadComponent MetalToolchain
 src=examples/metal/kernels.blood
 lib=.build/demo.metallib
-grad metal compile "$src" --emit metallib -o "$lib"
-grad metal check "$src" --metallib "$lib"
-grad metal run "$src" --metallib "$lib" --kernel map_axpy --size 3 \
+temper metal compile "$src" --emit metallib -o "$lib"
+temper metal check "$src" --metallib "$lib"
+temper metal run "$src" --metallib "$lib" --kernel map_axpy --size 3 \
   --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}'
 make verify-metallib
 ```
 
-The offline compiler uses `xcrun metal` with Metal 3.2 and safe floating point math. It writes the binary and a `.metallib.json` manifest containing SHA-256 digests and binding layouts. Keep these files together. When loading a library, Grad rechecks the supplied Blood source and derives its bindings independently. It refuses to dispatch when the binary, emitted MSL or layout disagrees with the manifest. Recompile after a compiler change that affects generated code or the layout. Only load trusted code. Someone able to replace a library can also replace its manifest.
+The offline compiler uses `xcrun metal` with Metal 3.2 and safe floating point math. It writes the binary and a `.metallib.json` manifest containing SHA-256 digests and binding layouts. Keep these files together. When loading a library, Temper rechecks the supplied Blood source and derives its bindings independently. It refuses to dispatch when the binary, emitted MSL or layout disagrees with the manifest. Recompile after a compiler change that affects generated code or the layout. Only load trusted code. Someone able to replace a library can also replace its manifest.
 
 ### Compile the trainer ahead of time
 
-`make aot` builds `.build/grad-aot`. It compiles the trainer’s [Blood functions](../../src/apple/lanes.blood) to MSL, checks that the result matches the built-in source, runs Apple's compiler in fast math mode and embeds the resulting library in an isolated Blood build. The generated IR stays under `.build/`. At runtime the binary loads the embedded bytes from memory and creates the device pipelines. An incompatible library produces an error. Rebuild on the target Mac or use the standard executable.
+`make aot` builds `.build/temper-aot`. It compiles the trainer’s [Blood functions](../../src/apple/lanes.blood) to MSL, checks that the result matches the built-in source, runs Apple's compiler in fast math mode and embeds the resulting library in an isolated Blood build. The generated IR stays under `.build/`. At runtime the binary loads the embedded bytes from memory and creates the device pipelines. An incompatible library produces an error. Rebuild on the target Mac or use the standard executable.
 
 ```sh
 make verify-aot
-.build/grad metal info --json
-.build/grad-aot metal info --json
-make bundle PROGRAM=.build/grad-aot
+.build/temper metal info --json
+.build/temper-aot metal info --json
+make bundle PROGRAM=.build/temper-aot
 # To install the precompiled variant locally
-make install PROGRAM=.build/grad-aot
+make install PROGRAM=.build/temper-aot
 ```
 
 The worker needs the same macOS and MLX support as the ordinary build. The optional Xcode Metal component is needed only on the build machine. The interactive `metal check` and `metal run` commands continue to use checked kernels and their own bindings.
@@ -106,7 +106,7 @@ pub fn map_distance(a: [f32], b: [f32], index: u32) -> f32 {
 }
 ```
 
-Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats for the output and dispatch the exact grid size. An in-place kernel reuses input slot 0 for output. Checked kernels report an out-of-range access, integer overflow, excessive shift, zero integer divisor or exhausted loop budget as NaN. `grad metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
+Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats for the output and dispatch the exact grid size. An in-place kernel reuses input slot 0 for output. Checked kernels report an out-of-range access, integer overflow, excessive shift, zero integer divisor or exhausted loop budget as NaN. `temper metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
 
 ## In-place updates
 
@@ -119,7 +119,7 @@ pub fn update_axpy(mut y: [f32], x: [f32], scale: [f32], index: u32) {
 ```
 
 ```sh
-grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+temper metal run examples/metal/filters.blood examples/metal/statistics.blood \
   --kernel update_axpy --size 3 --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}'
 # [6,9,12]
 ```
@@ -143,7 +143,7 @@ pub fn pack_moments(x: [f32], index: u32) -> [f32;2] {
 For a width of 2, the output contains `[sum0, squares0, sum1, squares1, …]`. The output width is measured in floats, even for an RGB triple. The generated kernel writes three adjacent floats without Metal's `float3` padding.
 
 ```sh
-grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+temper metal run examples/metal/filters.blood examples/metal/statistics.blood \
   --kernel pack_moments --size 2 --input '{"x":[1,2,3,4,0,-1,-1,0]}'
 # [10,30,-2,2]
 ```
@@ -153,7 +153,7 @@ grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
 Use `matmul_grouped_` or `matmul_transposed_grouped_` with a third slice `groups: [u32]` and trailing coordinates `group: u32, k: u32, row: u32`. The `groups` slice contains cumulative sample offsets, starting at zero and ending at the row count of `lhs`. Equal consecutive offsets describe an empty group. Every sample uses the weights chosen by the decoder for its own group. In this example the first sample reads the first input channel and the next two read the second.
 
 ```sh
-grad metal run examples/metal/kernels.blood --kernel matmul_grouped_dense --size 1x3 \
+temper metal run examples/metal/kernels.blood --kernel matmul_grouped_dense --size 1x3 \
   --input '{"lhs":[1,2,3,4,5,6],"w":[1,0,0,1],"dims":[2,1],"groups":[0,1,3]}'
 # [1,4,6]
 ```
@@ -169,7 +169,7 @@ Blood `[f16]` inputs become Metal `half` buffers. The runner rounds JSON numbers
 For BF16 inputs use `[u16]` containing the raw upper 16 bits of each binary32 value. The [example matrix decoder](../../examples/metal/filters.blood) reconstructs the values with a shift and `std.f32.from_bits`. The example below multiplies a 2×3 activation matrix by two rows of weights. The value 16256 is the BF16 representation of 1.
 
 ```sh
-grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+temper metal run examples/metal/filters.blood examples/metal/statistics.blood \
   --kernel matmul_bfloat --size 2x2 \
   --input '{"lhs":[1,2,3,4,5,6],"w":[16256,0,16256,0,16256,0],"dims":[3,2]}'
 # [4,2,10,5]
@@ -177,12 +177,12 @@ grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
 
 ## Four simultaneous reductions
 
-A `reduce_` kernel returning `[f32;4]` issues a vector SIMD sum. Component `c` lands at `result[(4 * sample + c) * width + row]`. This lets four independent rows share one read of the same matrix coefficients. Grad uses it for four independent policy continuations when the output width is uneven.
+A `reduce_` kernel returning `[f32;4]` issues a vector SIMD sum. Component `c` lands at `result[(4 * sample + c) * width + row]`. This lets four independent rows share one read of the same matrix coefficients. Temper uses it for four independent policy continuations when the output width is uneven.
 
 A group can also reuse activations across adjacent outputs. In `reduce_4x1_`, component `c` contributes to column `4 * row + c` of sample `sample`. In `reduce_4x4_`, component `4 * c + s` contributes to column `4 * row + c` of sample `4 * sample + s`. The output is stored sample by sample with adjacent columns contiguous. The metadata gives the number of columns in `tile`, the number of samples in `tile_samples` and their product in `output_width`. Pass the number of groups to `--size`. For example, `reduce_4x4_dot` in [the example kernels](../../examples/metal/kernels.blood) takes eight rows with 32 coefficients in each input to produce an 8×8 output at `--size 2x2`.
 
 ```sh
-grad metal run examples/metal/kernels.blood --kernel reduce_four --size 2x1 \
+temper metal run examples/metal/kernels.blood --kernel reduce_four --size 2x1 \
   --input '{"x":[1,2,3,4,5,6,7,8],"w":[2,1,1,3],"dims":[2]}'
 # [4,7,10,15,16,23,22,31]
 ```
@@ -193,10 +193,10 @@ grad metal run examples/metal/kernels.blood --kernel reduce_four --size 2x1 \
 
 ## Cooperative argmax
 
-In a `simd_` or `reduce_` kernel, `simd_argmax(x, offset, count, lane)` returns a `u32` index relative to the start of the selected slice. All 32 lanes receive the first index with the maximum value. They must call the intrinsic with the same range. Checked kernels reject empty ranges, divergent offsets, out-of-bounds intervals and work beyond the loop budget. Grad uses this operation twice to reduce large vocabulary projections.
+In a `simd_` or `reduce_` kernel, `simd_argmax(x, offset, count, lane)` returns a `u32` index relative to the start of the selected slice. All 32 lanes receive the first index with the maximum value. They must call the intrinsic with the same range. Checked kernels reject empty ranges, divergent offsets, out-of-bounds intervals and work beyond the loop budget. Temper uses this operation twice to reduce large vocabulary projections.
 
 ```sh
-grad metal run examples/metal/kernels.blood --kernel reduce_argmax --size 2x1 \
+temper metal run examples/metal/kernels.blood --kernel reduce_argmax --size 2x1 \
   --input '{"x":[1,2,2,8,2,3],"dims":[3,2]}'
 # [1,0]
 ```
@@ -216,7 +216,7 @@ pub fn simd_weighted(x: [f32], y: [f32], row: u32, sample: u32, lane: u32) -> [f
 }
 ```
 
-Grad's causal attention uses this dispatch shape for the online softmax and all three activation gradients. The backward pass reconstructs the causal window for each key, which lets it accumulate gradients without atomics or a quadratic attention buffer.
+Temper's causal attention uses this dispatch shape for the online softmax and all three activation gradients. The backward pass reconstructs the causal window for each key, which lets it accumulate gradients without atomics or a quadratic attention buffer.
 
 ## Tiled products
 
@@ -235,7 +235,7 @@ The prefix `matmul_transposed_` visits consecutive output rows together for a tr
 A `matmul_` decoder can also return `[f32;4]`. The compiler asks for four consecutive coefficients at a time along `k` for standard products or `row` for transposed and outer products. The corresponding dimension must be a multiple of four. It records `coefficient_width: 4` in the binding metadata and still produces one scalar per output element. The Q4 kernels share a single scale and bias across the four decoded nibbles.
 
 ```sh
-grad metal run examples/metal/kernels.blood --kernel matmul_quad --size 2x2 \
+temper metal run examples/metal/kernels.blood --kernel matmul_quad --size 2x2 \
   --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[4,2]}'
 ```
 
@@ -250,13 +250,13 @@ For guarded two-operand matrix instructions use `f16mma_` or `bf16mma_` after th
 Returning `[f32;8]` sets `coefficient_width: 8` and expands each call into two consecutive groups of four coefficients. That axis must be a multiple of eight. For affine Q4 this shares one packed word, scale and offset across all eight outputs. The input values and accumulators stay in FP32.
 
 ```sh
-grad metal run examples/metal/kernels.blood --kernel matmul_wide_eight --size 1x1 \
+temper metal run examples/metal/kernels.blood --kernel matmul_wide_eight --size 1x1 \
   --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[8,1]}'
 # [22]
 ```
 
 ```sh
-grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2 \
+temper metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2 \
   --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[4,2]}'
 ```
 

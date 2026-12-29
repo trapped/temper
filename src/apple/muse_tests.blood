@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn muse_fixture_shape() -> Shape {
     Shape { family: "muse", hidden: 192, layers: 2, vocab: 259, heads: 4, kv: 2, hd: 128,
@@ -200,7 +200,7 @@ test "parallel Muse tokens share prompt KV on Metal and attend only to their own
 test "parallel policy sampling preserves per-answer draws after stop and with a short last batch" {
     if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-rollout")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-rollout")?
         defer tmp.close() ?? ()
         for width in [259u64,4133u64] { check_policy_width(width,tmp.path())? }
     }
@@ -273,7 +273,7 @@ test "one-shot and streaming Muse keep independent positions and reuse one KV al
 test "policy checkpoint from Metal sampling matches full causal replay and every trainable layer gradient" {
     if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-replay")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-replay")?
         defer tmp.close() ?? ()
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?

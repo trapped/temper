@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Rank zero represents a trainable dense delta. Positive ranks implement
 // W' = W + (alpha/r) B A. The frozen projection is never overwritten.

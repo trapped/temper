@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Probe { device: str, ok: bool, max_error: f32, message: str }
@@ -13,7 +13,7 @@ pub fn device_probe(name: str, path: str) -> Probe needs { std.sys.Fs, Apple, ob
 
 pub fn doctor_cli(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Apple, objc.BlockRuntime } fails { Problem } {
     if a.has("remote") { fail bad("Run doctor on the machine that will train") }
-    let dir = std.r#test.TempDir.with_prefix("grad-doctor") ?? fail bad("Cannot prepare temporary workspace")
+    let dir = std.r#test.TempDir.with_prefix("temper-doctor") ?? fail bad("Cannot prepare temporary workspace")
     defer dir.close() ?? ()
     if a.has("metal-profile") { return profile_cli(a)? }
     if a.has("gradients") { return gradient_cli(a,dir.path())? }

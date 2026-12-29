@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // MLX-LM may reorder shards, strip the vision tower and rename the decoder
 // prefix. Compare each logical text tensor after the loader normalizes names.

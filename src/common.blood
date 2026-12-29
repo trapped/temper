@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json, Show)
 pub struct Problem { message: str }

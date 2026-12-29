@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Served {
@@ -81,8 +81,8 @@ priv fn serve_loaded(session: Session, info: Served, dir: str)
     defer { std.sys.Fs.remove(stop) ?? () }
     atom("$dir/state.json",std.json.encode(info))?
     defer { std.sys.Fs.remove("$dir/state.json") ?? () }
-    std.sys.Stdio.eprintln("grad   ${clean(info.model)}   ${info.device}   ${info.url}/v1")
-    // The local state keeps the original spec for grad logs and stop.
+    std.sys.Stdio.eprintln("temper   ${clean(info.model)}   ${info.device}   ${info.url}/v1")
+    // The local state keeps the original spec for temper logs and stop.
     let served = info.clone()
     if !(try lookup(info.model)).is_ok() && !safe_name(info.model) { served.model = session.model.id.clone() }
     let events: Vec<std.sys.PollEvent> = []
@@ -118,10 +118,10 @@ priv fn server_state(dir: str) -> Served needs { std.sys.Fs } fails { Problem } 
 priv fn model_worker(e: Endpoint, a: Args, spec: str, port: u64, dir: str)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Signals, std.sys.Poll, Apple, objc.BlockRuntime } fails { Problem } {
     let guard = std.sys.Fs.try_lock_path("$dir/active") ?? fail bad("Cannot open model server lock")
-    let .Some(lock) = move guard else { fail bad("There is already a model on port $port. Use --port or grad stop.") }
+    let .Some(lock) = move guard else { fail bad("There is already a model on port $port. Use --port or temper stop.") }
     defer lock.release()
     std.sys.Fs.remove("$dir/state.json") ?? ()
-    let scratch = std.r#test.TempDir.with_prefix("grad-serve") ?? fail bad("Cannot prepare serving directory")
+    let scratch = std.r#test.TempDir.with_prefix("temper-serve") ?? fail bad("Cannot prepare serving directory")
     defer scratch.close() ?? ()
     let session = model_session(e.root,spec,a,scratch.path())?
     defer session.close()

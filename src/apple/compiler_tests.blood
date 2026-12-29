@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "linked device functions find helpers across Blood files and execute on Metal" {
     provide { Apple, std.sys.Host } {

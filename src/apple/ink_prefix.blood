@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Loop training keeps the two live states, first pass restart point,
 // completed blocks, previous pass message and current residuals outside

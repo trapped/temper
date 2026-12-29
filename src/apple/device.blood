@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(Copy)
 pub enum Backend { Cpu, Metal(Metal), Mlx(u64), Ane(Ane) }
@@ -21,7 +21,7 @@ pub fn open_backend(name: str, scratch: str) -> Backend needs { Apple, objc.Bloc
         if requested == "metal" { return .Metal(open_metal()?) }
         if requested == "mlx" { return .Mlx(open_mlx()?) }
         if requested == "ane" {
-            let a = open_ane("$scratch/grad-projection.mlmodel",16,512,512)?
+            let a = open_ane("$scratch/temper-projection.mlmodel",16,512,512)?
             if !a.ane {
                 Apple.drop_obj(a.model)
                 fail bad("Core ML did not select the Neural Engine for the projection. Choose --device metal or cpu.")
@@ -161,7 +161,7 @@ pub fn device_check(b: Backend) -> f32 needs { Apple } fails { Problem } {
 test "all available Apple matrix backends handle multi-tile tails" {
     if !std.os.macos() { return }
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("grad-backends")?
+        let dir = std.r#test.TempDir.with_prefix("temper-backends")?
         defer dir.close() ?? ()
         for name in ["metal","mlx","ane"] {
             let b = open_backend(name,dir.path())?

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Gradients of the same factor from successive answers are accumulated
 // in their original order with the same fused multiply-add as CPU axpy.

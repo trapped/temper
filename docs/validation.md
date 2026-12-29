@@ -57,7 +57,7 @@ On real weights, `make verify-muse-policy` trains a 16-layer seed adapter, then 
 
 ### Decoder derivatives
 
-`grad doctor --gradients --model PATH --device metal --num-layers 2 --json` checks both nonzero LoRA factors in each projection. For each matrix the direction is the normalized analytical gradient. The expected directional derivative is its norm. The initial centered-difference radius is `h = min(0.01, 0.002 / norm)`. Before observing the perturbed losses, Grad chooses additional radii for small predicted changes. Below `h × norm = 0.0005 × min(1, loss)` it includes 2h, and below `0.00005 × min(1, loss)` it also includes 3h and 4h. The fit weights the slope for radius jh by j².
+`temper doctor --gradients --model PATH --device metal --num-layers 2 --json` checks both nonzero LoRA factors in each projection. For each matrix the direction is the normalized analytical gradient. The expected directional derivative is its norm. The initial centered-difference radius is `h = min(0.01, 0.002 / norm)`. Before observing the perturbed losses, Temper chooses additional radii for small predicted changes. Below `h × norm = 0.0005 × min(1, loss)` it includes 2h, and below `0.00005 × min(1, loss)` it also includes 3h and 4h. The fit weights the slope for radius jh by j².
 
 Every pair records `h`, both loss values and the ordinary decoder losses. For Qwen3.5 on Metal and CPU a second numerical forward evaluates the two perturbed adapters side by side. A small change in the DeltaNet decay can disappear when two large FP32 logits round independently. The paired calculation projects the midpoint and half-difference through the frozen matrix in the same backend batch. It reconstructs both results, applies the actual displaced LoRA factors and evaluates the nonlinear operations and full-vocabulary losses in FP64 on the CPU. The analytical gradient always comes from normal training. Pairing is selected by architecture and backend before observing any measurements.
 
@@ -69,7 +69,7 @@ Both the first pair and the fit must be finite, positive and **within 1%** of th
 
 Point `MUSE` at an affine 4-bit Muse-Glimmer 1.5-30B QAD checkpoint and set `INFERRAX` to the executable. Run `make verify-m4`. The test checks the actual chip, gradients and templates, times four SFT updates, verifies decreasing loss, exports an MLX adapter and fuses two layers. It compares the base, live and fused answer logits and checks both raw IDs and full generation in Inferrax. The original shard hashes must remain unchanged. The training sample is repeated to measure optimization and prefix reuse. Use a held-out split for quality comparisons.
 
-To use another Mac without installing Blood, copy [the worker bundle](remote.md), `tests/` and `examples/reasoning.jsonl` into a common directory. Run `make -f tests/verify.mk verify-m4 GRAD=./grad-macos-arm64/grad` with the same environment variables. Reserve enough disk space for the merged model.
+To use another Mac without installing Blood, copy [the worker bundle](remote.md), `tests/` and `examples/reasoning.jsonl` into a common directory. Run `make -f tests/verify.mk verify-m4 TEMPER=./temper-macos-arm64/temper` with the same environment variables. Reserve enough disk space for the merged model.
 
 ### Sixteen-layer Muse training
 
@@ -87,9 +87,9 @@ The training and evaluation inputs are identical in both tests. These runs measu
 
 ### Checking a large Q4 export
 
-For any adapter, use `grad fuse RUN --plan` to preview tensor storage. When automatic FP16 promotion would add more than 2 GiB the whole export stays at source precision. Use `--verify-against DIR` with an independent export to require byte equality of every text tensor. Auxiliary vision tensors can remain in the original checkpoint layout.
+For any adapter, use `temper fuse RUN --plan` to preview tensor storage. When automatic FP16 promotion would add more than 2 GiB the whole export stays at source precision. Use `--verify-against DIR` with an independent export to require byte equality of every text tensor. Auxiliary vision tensors can remain in the original checkpoint layout.
 
-The optional `verify-muse-fusion` integration gate targets the 16-layer, rank-16, scale-16 QAD variant with 128 dense projections and group size 128. It checks automatic and source precision, explicit FP16 planning, byte equality of all 1,463 text tensors and agreement between Grad and Inferrax. It requires an independently frozen case with a three-step reasoning response and final answer.
+The optional `verify-muse-fusion` integration gate targets the 16-layer, rank-16, scale-16 QAD variant with 128 dense projections and group size 128. It checks automatic and source precision, explicit FP16 planning, byte equality of all 1,463 text tensors and agreement between Temper and Inferrax. It requires an independently frozen case with a three-step reasoning response and final answer.
 
 ```sh
 export MUSE_ADAPTER="/path/to/adapter"
@@ -102,4 +102,4 @@ Use one JSON object with `messages` (the prompt only), `prompt_tokens`, `complet
 
 ## Measuring performance
 
-Use `grad doctor --metal-profile --model PATH --projection gate --lengths 512,1024,1535,1536 --repeats 3 --json` for a tiled Q4 comparison. It checks every output and input adjoint before timing the GPU. For training inspect `grad runs metrics RUN --json`. Compare the same input IDs, supervised spans, accumulation, caching, adapter settings and device. `metal_upload` and `metal_readback` count explicit copies, `metal_mapped` counts mapped spans, and `metal_gpu_ms` measures GPU work. Memory mapping and paging still affect wall time.
+Use `temper doctor --metal-profile --model PATH --projection gate --lengths 512,1024,1535,1536 --repeats 3 --json` for a tiled Q4 comparison. It checks every output and input adjoint before timing the GPU. For training inspect `temper runs metrics RUN --json`. Compare the same input IDs, supervised spans, accumulation, caching, adapter settings and device. `metal_upload` and `metal_readback` count explicit copies, `metal_mapped` counts mapped spans, and `metal_gpu_ms` measures GPU work. Memory mapping and paging still affect wall time.

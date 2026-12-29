@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Samples occupy contiguous rows. Splitting the sum across four accumulators
 // avoids a serial dependency through a long dot product.

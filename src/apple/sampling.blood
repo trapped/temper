@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Bounds use the host's monotone capped-logit transform at adjacent
 // representable bin endpoints. No approximate logits are sampled. A

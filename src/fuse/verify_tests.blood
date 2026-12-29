@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // 1,029 bytes straddle both the 256-byte SIMD body and the scalar tail.
 // Reverse shard order and use different prefixes as MLX-LM does.
@@ -25,9 +25,9 @@ priv fn reference_fixture(dir: str, other: bool, flip: u64, wrong_shape: bool = 
 
 test "fusion verification matches reordered text tensors and identifies a single bad byte even in the final tail" {
     provide { std.sys.Host } {
-        let left = std.r#test.TempDir.with_prefix("grad-fusion-candidate")?
+        let left = std.r#test.TempDir.with_prefix("temper-fusion-candidate")?
         defer left.close() ?? ()
-        let right = std.r#test.TempDir.with_prefix("grad-fusion-reference")?
+        let right = std.r#test.TempDir.with_prefix("temper-fusion-reference")?
         defer right.close() ?? ()
         let a = left.path()
         let b = right.path()

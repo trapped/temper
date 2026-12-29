@@ -1,8 +1,8 @@
-namespace grad
+namespace temper
 
 test "offline evaluation reloads the promoted checkpoint, reproduces validation and gates against the frozen base" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-eval-test")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-eval-test")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"text\":\"what\"}\n{\"text\":\"what\"}\n{\"text\":\"wha\"}\n"

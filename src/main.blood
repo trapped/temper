@@ -1,13 +1,13 @@
-namespace grad
+namespace temper
 
 pub const VERSION: str = "0.1.0"
 
 pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
     if topic == "metal" {
-        say(r#"grad metal info [--json]
-grad metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle|embedded] [-o FILE]
-grad metal check FILE.blood [HELPER.blood ...] [--metallib FILE.metallib] [--json]
-grad metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input FILE.json|JSON
+        say(r#"temper metal info [--json]
+temper metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle|embedded] [-o FILE]
+temper metal check FILE.blood [HELPER.blood ...] [--metallib FILE.metallib] [--json]
+temper metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input FILE.json|JSON
                [--metallib FILE.metallib] [--json]
 
   compile emits Metal source by default. Offline builds require Apple's
@@ -19,8 +19,8 @@ grad metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input 
         return
     }
     if topic == "fuse" {
-        say(r#"grad fuse RUN -o DIR
-grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
+        say(r#"temper fuse RUN -o DIR
+temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
 
   Merge LoRA into a standalone local checkpoint. Choose a new output directory.
 
@@ -40,12 +40,12 @@ grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
         return
     }
     if topic == "train" {
-        say(r#"grad train [DATA.jsonl] [options]
+        say(r#"temper train [DATA.jsonl] [options]
 
   -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid directory or saved dataset
   -m, --model NAME|PATH              Model ID or local checkpoint
       --model-dir PATH               Local checkpoint directory
-  -f, --file TRAIN.yaml              Grad or MLX-LM config, also --config
+  -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
       --name NAME --project NAME     Name the run and group it
       --recipe sft|cpt|decision|router|dpo|embedding|grpo|rlvr
       --rubric resolved --max-quality-drop 0.02 --candidates MODEL1,MODEL2
@@ -78,43 +78,43 @@ grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
       --plan [--yaml]                Validate and print the plan
       --preflight                    Also verify all token lengths and masks
       --local                        Use this machine (default)
-      --remote URL                   Send the dataset to your grad server
+      --remote URL                   Send the dataset to your Temper server
       --wait | --detach              Watch by default or return a run ID
       --plain | --json | --progress-jsonl"#)?
         return
     }
-    say(r#"grad  ·  train and serve language models
+    say(r#"temper  ·  train and serve language models
 
-  grad metal info
-  grad metal compile|check|run FILE.blood
-  grad models list|get|add|pull|recommend
-  grad datasets inspect|validate|preview|tokenize|import|push|list|get|versions
-  grad datasets import hf OWNER/NAME --split train
-  grad train --dataset FILE --model NAME --lora --wait
-  grad eval MODEL_OR_RUN [--dataset FILE] [--metric loss|exact|retrieval|router|reward] [--baseline base]
-  grad evals list|get
-  grad projects list|create|link|current|move
-  grad runs plan|create|list|counts|get|watch|wait|view|cancel|resume|metrics|checkpoints|logs
-  grad runs get RUN --yaml             Print a reusable training recipe
-  grad runs view RUN [--metrics] [--svg FILE [--redact]]
-  grad artifacts list|get|download|export
-  grad fuse RUN -o DIR [--verify-against CHECKPOINT] | grad fuse --model PATH --adapter-path DIR --save-path DIR
-  grad fuse RUN --plan [--dtype auto|source|f16|bf16|f32]
-  grad route RUN "Prompt" [--min-confidence 0.6]
-  grad embed MODEL_OR_RUN "Text" [--input-type query|document] [--dimensions N]
-  grad infer MODEL_OR_RUN "Prompt" [--max-tokens 32] [--stream]
-  grad chat MODEL_OR_RUN [--resume ID] [--ephemeral]
-  grad ui [RUN] [--no-open | --stop] [--port 18786]
-  grad deploy MODEL_OR_RUN [--port 8000]      Start a local model server
-  grad serve MODEL_OR_RUN [--port 8000] [--detach]
-  grad ps | logs MODEL | stop MODEL
-  grad server [--port 18787] [--verifier PROGRAM --verifier-args JSON]
-  grad verify                        Score exact or numeric answers on stdin
-  grad doctor [--device NAME] [--gradients --model PATH --num-layers 2]
-  grad doctor --metal-profile --model PATH [--projection gate --lengths 512,1024,1536]
+  temper metal info
+  temper metal compile|check|run FILE.blood
+  temper models list|get|add|pull|recommend
+  temper datasets inspect|validate|preview|tokenize|import|push|list|get|versions
+  temper datasets import hf OWNER/NAME --split train
+  temper train --dataset FILE --model NAME --lora --wait
+  temper eval MODEL_OR_RUN [--dataset FILE] [--metric loss|exact|retrieval|router|reward] [--baseline base]
+  temper evals list|get
+  temper projects list|create|link|current|move
+  temper runs plan|create|list|counts|get|watch|wait|view|cancel|resume|metrics|checkpoints|logs
+  temper runs get RUN --yaml             Print a reusable training recipe
+  temper runs view RUN [--metrics] [--svg FILE [--redact]]
+  temper artifacts list|get|download|export
+  temper fuse RUN -o DIR [--verify-against CHECKPOINT] | temper fuse --model PATH --adapter-path DIR --save-path DIR
+  temper fuse RUN --plan [--dtype auto|source|f16|bf16|f32]
+  temper route RUN "Prompt" [--min-confidence 0.6]
+  temper embed MODEL_OR_RUN "Text" [--input-type query|document] [--dimensions N]
+  temper infer MODEL_OR_RUN "Prompt" [--max-tokens 32] [--stream]
+  temper chat MODEL_OR_RUN [--resume ID] [--ephemeral]
+  temper ui [RUN] [--no-open | --stop] [--port 18786]
+  temper deploy MODEL_OR_RUN [--port 8000]      Start a local model server
+  temper serve MODEL_OR_RUN [--port 8000] [--detach]
+  temper ps | logs MODEL | stop MODEL
+  temper server [--port 18787] [--verifier PROGRAM --verifier-args JSON]
+  temper verify                        Score exact or numeric answers on stdin
+  temper doctor [--device NAME] [--gradients --model PATH --num-layers 2]
+  temper doctor --metal-profile --model PATH [--projection gate --lengths 512,1024,1536]
 
-  Work locally by default. Set GRAD_HOME to change the .grad directory.
-  Use --json for scripts, --plain for logs and grad train --help for options."#)?
+  Work locally by default. Set TEMPER_HOME to change the .temper directory.
+  Use --json for scripts, --plain for logs and temper train --help for options."#)?
 }
 
 pub fn dispatch(args: Vec<str>) -> u8 needs {
@@ -124,7 +124,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     if args.len() == 3 && args[0] == "__worker" { train_worker(args[1],args[2])?; return 0 }
     let a = parse_args(args)?
     let cmd = a.word(0)
-    if a.has("version") || cmd == "version" { say("grad $VERSION")?; return 0 }
+    if a.has("version") || cmd == "version" { say("temper $VERSION")?; return 0 }
     if cmd.is_empty() || cmd == "help" || a.has("help") {
         help(if cmd == "help" { a.word(1) } else { cmd })?
         return 0
@@ -151,7 +151,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "models" => models_cli(e,a)?
         "datasets" => dataset_cli(e,a)?
         "artifacts" => artifact_cli(e,a)?
-        _ => fail bad("Unknown command $cmd. See grad --help.")
+        _ => fail bad("Unknown command $cmd. See temper --help.")
     }
     0
 }
@@ -185,7 +185,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(bad(message.clone()))}}\n") ?? ()
                 } else if args.contains("--progress-jsonl") {
                     json_event("error",bad(message.clone())) ?? ()
-                } else { std.sys.Stdio.eprintln("grad  ${clean(message)}") }
+                } else { std.sys.Stdio.eprintln("temper  ${clean(message)}") }
                 1
             }
         }

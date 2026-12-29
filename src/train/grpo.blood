@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv struct Rollout {
     seq: Sequence, reward: f32, weight: f32,

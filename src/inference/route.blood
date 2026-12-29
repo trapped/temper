@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 priv struct RouteProbability { model: str, probability: f32 }
@@ -53,7 +53,7 @@ priv fn route_cli(e: Endpoint, a: Args) needs {
     let turns: Vec<Turn> = []
     if a.has("system") { turns.push(Turn { role: "system", content: a.opt("system") }) }
     turns.push(Turn { role: "user", content: prompt_text(a)? })
-    let tmp = std.r#test.TempDir.with_prefix("grad-route") ?? fail bad("Cannot prepare routing scratch directory")
+    let tmp = std.r#test.TempDir.with_prefix("temper-route") ?? fail bad("Cannot prepare routing scratch directory")
     defer tmp.close() ?? ()
     let session = model_session(e.root,spec,a,tmp.path())?
     defer session.close()

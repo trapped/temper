@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn eval_line(report: Evaluation) -> str {
     let details = if report.result is .Some(v) {
@@ -86,7 +86,7 @@ pub fn eval_cli(e: Endpoint, a: Args) -> u8 needs {
     let named = command == "plan" || command == "run"
     if a.has("model") && !named && !command.is_empty() { fail bad("Pass a single evaluation model") }
     let spec = a.opt("model",if named { "" } else { command })
-    if spec.is_empty() { fail bad("Expected grad eval MODEL_OR_RUN --dataset FILE") }
+    if spec.is_empty() { fail bad("Expected temper eval MODEL_OR_RUN --dataset FILE") }
     if a.has("adapter") && a.has("adapter-path") { fail bad("Specify the evaluation adapter once") }
     if a.has("mask-prompt") && a.has("no-mask-prompt") { fail bad("Conflicting prompt mask options") }
     let dataset = expand_home(a.opt("dataset"))
@@ -144,7 +144,7 @@ pub fn eval_cli(e: Endpoint, a: Args) -> u8 needs {
     }
     let dest = expand_home(a.opt("output"))
     if !dest.is_empty() && exists(dest) { fail bad("Refusing to overwrite $dest") }
-    let tmp = std.r#test.TempDir.with_prefix("grad-eval") ?? fail bad("Cannot create scratch directory")
+    let tmp = std.r#test.TempDir.with_prefix("temper-eval") ?? fail bad("Cannot create scratch directory")
     defer tmp.close() ?? ()
     if a.has("adapter-path") { opts.put("adapter",report.adapter)? }
     if !report.baseline.is_empty() && report.baseline != "base" {

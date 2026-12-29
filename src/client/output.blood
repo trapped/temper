@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub fn say(line: str) needs { std.sys.Stdio } fails { Problem } {
     std.sys.Stdio.write_out("$line\n") ?? fail bad("Cannot write to stdout")
@@ -82,9 +82,9 @@ pub fn result_line(r: Run) needs { std.sys.Stdio } fails { Problem } {
     say(run_line(r))?
     if !r.artifact.is_empty() {
         say("Adapter  ${r.artifact}  ·  ${mode(r.config)}  ·  ${digits(r.tokens)} tokens in ${duration(r.elapsed_ms)}")?
-        say("grad runs view ${r.id}")?
-        say("grad artifacts download ${r.id} --output ./${r.config.name}")?
-    } else if !finished(r) { say("grad runs watch ${r.id}")? }
+        say("temper runs view ${r.id}")?
+        say("temper artifacts download ${r.id} --output ./${r.config.name}")?
+    } else if !finished(r) { say("temper runs watch ${r.id}")? }
     if !r.error.is_empty() { say(clean(r.error))? }
 }
 
@@ -122,7 +122,7 @@ pub fn wait_plain(e: Endpoint, id: str, a: Args) -> Run needs { std.sys.Stdio, s
             metrics += 1
         }
         if finished(s.run) { return s.run.clone() }
-        if limit > 0 && (std.sys.Clock.now()-start)/1000000000 >= limit { fail bad("Watch timed out. Resume with grad runs watch $id") }
+        if limit > 0 && (std.sys.Clock.now()-start)/1000000000 >= limit { fail bad("Watch timed out. Resume with temper runs watch $id") }
         std.sys.Clock.sleep(std.time.millis(if e.remote.is_empty() { 120 } else { 350 }))
     }
 }

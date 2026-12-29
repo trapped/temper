@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn merge_model(session: Session, move plan: FusionPlan, reference: str) -> Fusion needs { std.sys.Random, std.sys.Fs, Apple } fails { Problem } {
     let FusionPlan { info, list, cfg } = move plan
@@ -22,11 +22,11 @@ priv fn merge_model(session: Session, move plan: FusionPlan, reference: str) -> 
     } else { merge_shards(w,stage,paths,list,mut cfg,mut info)? }
     if info.parameters != expected { fail bad("Fused parameter count differs from the fusion plan") }
     if !reference.is_empty() { check_fusion_reference(stage,reference,mut info)? }
-    atom("$stage/grad_fusion.json",std.json.encode(info))?
+    atom("$stage/temper_fusion.json",std.json.encode(info))?
     if std.json.encode(session.retrieval) != std.json.encode(Retrieval {}) {
-        atom("$stage/grad_embedding.json",std.json.encode(session.retrieval))?
+        atom("$stage/temper_embedding.json",std.json.encode(session.retrieval))?
     }
-    if session.router is .Some(v) { atom("$stage/grad_router.json",std.json.encode(v))? }
+    if session.router is .Some(v) { atom("$stage/temper_router.json",std.json.encode(v))? }
     publish_directory(stage,dest)?
     move info
 }
@@ -38,7 +38,7 @@ pub fn fuse_cli(e: Endpoint, a: Args) needs {
     if !e.remote.is_empty() { fail bad("Run fuse beside the base checkpoint or export the remote adapter first") }
     if a.has("model") && a.pos.len() == 2 { fail bad("Specify a single base model or run") }
     let spec = a.opt("model",a.word(1))
-    if spec.is_empty() { fail bad("Expected grad fuse RUN -o DIR or grad fuse --model MODEL --adapter-path DIR --save-path DIR") }
+    if spec.is_empty() { fail bad("Expected temper fuse RUN -o DIR or temper fuse --model MODEL --adapter-path DIR --save-path DIR") }
     if a.has("output") && a.has("save-path") { fail bad("The output path was supplied twice") }
     let dest = expand_home(a.opt("output",a.opt("save-path")))
     while dest.ends_with("/") && dest.len() > 1 { dest = dest[0..dest.len()-1].clone() }
@@ -61,7 +61,7 @@ pub fn fuse_cli(e: Endpoint, a: Args) needs {
         _ => fail bad("Expected --dtype auto, source, f16, bf16 or f32")
     }
     let plan = plan_fusion(s,dest,dtype)?
-    if !plan.info.warning.is_empty() { std.sys.Stdio.eprintln("grad  ${plan.info.warning}") }
+    if !plan.info.warning.is_empty() { std.sys.Stdio.eprintln("temper  ${plan.info.warning}") }
     let info = if a.has("plan") { move plan.info } else { merge_model(s,move plan,reference)? }
     if a.has("json") { json_out(info)? }
     else if info.planned {

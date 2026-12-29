@@ -1,10 +1,10 @@
 # Training on Apple Silicon
 
-Start with `grad train --help`. For every recipe the model can be a catalog ID or a directory containing a supported text checkpoint. For a first job with a large model run `--preflight` before allocating training state.
+Start with `temper train --help`. For every recipe the model can be a catalog ID or a directory containing a supported text checkpoint. For a first job with a large model run `--preflight` before allocating training state.
 
 ```sh
 m="$HOME/models/Muse-Glimmer-1.5-30B-MLX-4bit"
-grad train examples/reasoning.jsonl --name muse --model "$m" --device metal \
+temper train examples/reasoning.jsonl --name muse --model "$m" --device metal \
   --rank 8 --lora-scale 2 --num-layers 2 --learning-rate 0.00005 \
   --grad-checkpoint --mask-prompt --current-date 2026-02-28 --epochs 4 --preflight
 ```
@@ -13,18 +13,18 @@ Remove `--preflight` to train. `--plan` checks the configuration and counts para
 
 ## Decoder updates
 
-The pretrained model is read-only. Grad trains the last `--num-layers N` physical decoder layers, two by default. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.
+The pretrained model is read-only. Temper trains the last `--num-layers N` physical decoder layers, two by default. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.
 
 - Dense attention uses query, key, value and output projections. Muse, Inkling and Neutrino also have an attention gate. The feed-forward updates cover gate, up and down projections.
 - A Qwen linear attention block has a fused QKV projection. Selecting q, k or v selects that whole projection. Selecting all includes its z, a and b projections as well as output.
-- Routed experts use one set of low-rank weights per layer and projection, shared among the selected experts. Gradients sum over dispatches and repeated loop visits. Qwen4 also trains projections in its shared expert. Grad’s `mlp.switch_mlp.*` factors are two-dimensional. MLX-LM’s per-expert `SwitchLinear` adapters have an extra expert dimension. Use `grad fuse` for a standalone checkpoint when moving a shared adapter to another runtime.
+- Routed experts use one set of low-rank weights per layer and projection, shared among the selected experts. Gradients sum over dispatches and repeated loop visits. Qwen4 also trains projections in its shared expert. Temper’s `mlp.switch_mlp.*` factors are two-dimensional. MLX-LM’s per-expert `SwitchLinear` adapters have an extra expert dimension. Use `temper fuse` for a standalone checkpoint when moving a shared adapter to another runtime.
 - The vocabulary projection stays frozen. Its input derivative propagates the language loss through the final normalization, residuals, attention and feed-forward blocks. Layer input checkpoints replace retained intermediate activations. Backward recomputes each block with its original dropout mask. Only activations **below** the first trainable layer can enter the reusable prefix cache. `--cache-mib 0` disables keeping those between examples.
 
 For rank `r` the update is `W x + (alpha / r) B A dropout(x)`. A is initialized randomly and B starts at zero. `--lora-alpha` specifies the numerator. `--lora-scale` and the MLX-LM field `lora_parameters.scale` specify the final multiplier. Pick one convention. These are identical settings.
 
 ```sh
-grad train examples/reasoning.jsonl --model "$m" --num-layers 16 --rank 16 --lora-alpha 320 --plan
-grad train examples/reasoning.jsonl --model "$m" --num-layers 16 --rank 16 --lora-scale 20 --plan
+temper train examples/reasoning.jsonl --model "$m" --num-layers 16 --rank 16 --lora-alpha 320 --plan
+temper train examples/reasoning.jsonl --model "$m" --num-layers 16 --rank 16 --lora-scale 20 --plan
 ```
 
 The exported MLX configuration stores 20 in this example. PEFT stores 320. `--dense` trains a full additive matrix on each selected projection. Both modes cap the total at 250 million trainable coefficients. Account for parameters, gradients, two AdamW moments, activation memory and checkpoints when sizing the run.
@@ -59,43 +59,43 @@ Muse combines the Meta identity, optional date, user instructions, reasoning str
 
 ```sh
 recipe=examples/muse-sft.yaml
-grad train -f "$recipe" --preflight --json
-grad train -f "$recipe" --name arithmetic --adapter-path ./arithmetic-adapter
-grad runs get arithmetic --yaml > .build/replay.yaml
-grad runs plan -f .build/replay.yaml
+temper train -f "$recipe" --preflight --json
+temper train -f "$recipe" --name arithmetic --adapter-path ./arithmetic-adapter
+temper runs get arithmetic --yaml > .build/replay.yaml
+temper runs plan -f .build/replay.yaml
 ```
 
 Suppress a recipe's output path with `--adapter-path none`. Directory publication refuses an existing destination.
 
 - `--eval-split` holds out the tail before shuffling. `--eval-dataset` supplies an independent split. The final step evaluates as well as scheduled `--eval-every` intervals. `--val-batches` can cap validation work.
-- In Grad, `--iters` counts optimizer updates. `--epochs` instead counts passes over the training split and flushes the last partial group. `--max-steps` caps updates in both modes. Accumulation can span epoch boundaries. The trainer averages independently normalized microbatch gradients and then applies global gradient clipping.
-- With `iters: 120` and `grad_accumulation_steps: 4`, Grad feeds 480 microbatches to AdamW. `steps_per_eval: 30` and `save_every: 30` act after updates 30, 60, 90 and 120. `steps_per_report` uses that same clock. Metrics include both `optimizer_step` and the cumulative `microbatch` count. GRPO uses a rollout round as its outer step and reports inner updates separately.
+- In Temper, `--iters` counts optimizer updates. `--epochs` instead counts passes over the training split and flushes the last partial group. `--max-steps` caps updates in both modes. Accumulation can span epoch boundaries. The trainer averages independently normalized microbatch gradients and then applies global gradient clipping.
+- With `iters: 120` and `grad_accumulation_steps: 4`, Temper feeds 480 microbatches to AdamW. `steps_per_eval: 30` and `save_every: 30` act after updates 30, 60, 90 and 120. `steps_per_report` uses that same clock. Metrics include both `optimizer_step` and the cumulative `microbatch` count. GRPO uses a rollout round as its outer step and reports inner updates separately.
 - Cosine `arguments: [2.0e-5, 120, 2.0e-6]` sets the peak, total update horizon **including warmup**, and minimum. With `warmup: 12` and `warmup_init: 1.0e-6` the first update uses 1e-6, update 13 uses 2e-5 and update 120 uses 2e-6. A shorter smoke run stops at its position on this schedule.
-- The YAML field names follow MLX-LM. Check the clock before transferring recipes. The [upstream trainer](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/tuner/trainer.py) counts batches in its outer loop. To reproduce a historical Grad job of eight microbatches with accumulation four, set `iters: 2` and divide the old reporting, evaluation and save intervals by four when divisible.
-- The best validation loss wins, or the highest validation reward for RLVR. A new best is checkpointed even between periodic saves. With no evaluation split, the final step is exported. Run metrics retain the final values. `grad artifacts get RUN` shows which step was promoted.
+- The YAML field names follow MLX-LM. Check the clock before transferring recipes. The [upstream trainer](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/tuner/trainer.py) counts batches in its outer loop. To reproduce a historical Temper job of eight microbatches with accumulation four, set `iters: 2` and divide the old reporting, evaluation and save intervals by four when divisible.
+- The best validation loss wins, or the highest validation reward for RLVR. A new best is checkpointed even between periodic saves. With no evaluation split, the final step is exported. Run metrics retain the final values. `temper artifacts get RUN` shows which step was promoted.
 - `--adapter-from RUN_OR_DIR` starts a new optimizer from compatible decoder matrices. Keep the model, rank, scale, layers and projections consistent. This is the warm-start path from SFT into policy training.
-- `grad runs resume RUN --step N --epochs E` resumes into a new run at a saved step. Omit `--step` to use the newest checkpoint. Increase the total epochs or iterations to extend a completed job. Grad checks dataset and checkpoint hashes and restores optimizer moments, pending accumulation, random state and prior validation winners. When cancellation interrupts an accumulation group, default resume includes completed microbatches of that group. Explicit `--step` selects a complete checkpoint. Jobs saved under the old microbatch clock retain it on resume.
+- `temper runs resume RUN --step N --epochs E` resumes into a new run at a saved step. Omit `--step` to use the newest checkpoint. Increase the total epochs or iterations to extend a completed job. Temper checks dataset and checkpoint hashes and restores optimizer moments, pending accumulation, random state and prior validation winners. When cancellation interrupts an accumulation group, default resume includes completed microbatches of that group. Explicit `--step` selects a complete checkpoint. Jobs saved under the old microbatch clock retain it on resume.
 
 ## GRPO with deterministic verification
 
 For a frozen vocabulary on Metal, one command buffer computes logits, the clipped PPO objective, the sampled KL penalty and the gradient back to the decoder. Each prediction returns eight FP32 statistics alongside its input gradient. The penalty uses a series near equal log probabilities to retain small policy changes. A fresh rollout sets the behavior ratio to exactly one.
 
-Inspect generation prompts with `grad datasets tokenize examples/rlvr.jsonl --model qwen3.5 --recipe rlvr --json`. This only renders the input. The mask is false for every token, including previous assistant turns, and `first_label` equals the prompt length. Training and evaluation require a verifier.
+Inspect generation prompts with `temper datasets tokenize examples/rlvr.jsonl --model qwen3.5 --recipe rlvr --json`. This only renders the input. The mask is false for every token, including previous assistant turns, and `first_label` equals the prompt length. Training and evaluation require a verifier.
 
 ```sh
-grad train examples/rlvr.jsonl --name arithmetic --model qwen3.5 --device metal \
+temper train examples/rlvr.jsonl --name arithmetic --model qwen3.5 --device metal \
   --recipe rlvr --group-size 4 --max-new-tokens 64 --temperature 1 \
   --num-layers 2 --rank 4 --learning-rate 0.00005 --policy-steps 2 \
-  --verifier "$(command -v grad)" --verifier-args '["verify"]'
-grad runs metrics arithmetic --json
-grad eval arithmetic --dataset examples/rlvr.jsonl --metric reward \
-  --verifier "$(command -v grad)" --verifier-args '["verify"]'
+  --verifier "$(command -v temper)" --verifier-args '["verify"]'
+temper runs metrics arithmetic --json
+temper eval arithmetic --dataset examples/rlvr.jsonl --metric reward \
+  --verifier "$(command -v temper)" --verifier-args '["verify"]'
 ```
 
-`grad verify` reads the original row's `ground_truth` and `verifier_type`. It understands `exact_int`, `exact_str`, `exact_choice` and `numeric_tol` with a numeric `tolerance` or `tolerance_or_rule` such as `abs_err <= 1e-4`. It can extract boxed answers. It does not evaluate arbitrary expressions. Try it directly.
+`temper verify` reads the original row's `ground_truth` and `verifier_type`. It understands `exact_int`, `exact_str`, `exact_choice` and `numeric_tol` with a numeric `tolerance` or `tolerance_or_rule` such as `abs_err <= 1e-4`. It can extract boxed answers. It does not evaluate arbitrary expressions. Try it directly.
 
 ```sh
-echo '{"record":{"ground_truth":"42","verifier_type":"exact_int"},"completion":"42"}' | grad verify
+echo '{"record":{"ground_truth":"42","verifier_type":"exact_int"},"completion":"42"}' | temper verify
 ```
 
 For a project-specific command pass `--verifier /usr/bin/python3 --verifier-args '["/absolute/path/check.py"]'` or `--verifier '["/absolute/path/check","--mode","strict"]'`. The executable runs once per answer without a shell. Only use trusted programs. Each receives one JSON object followed by a newline and EOF on stdin.
@@ -113,46 +113,46 @@ For a project-specific command pass `--verifier /usr/bin/python3 --verifier-args
 
 The example uses the tiny byte tokenizer. `record` is the full original row. `token_ids` includes generated structural and stop tokens. `finish_reason` is `stop` or `length`. Write a single finite number or `{"reward": 1.0}` on stdout and exit zero. The absolute reward limit is one million. The default timeout is 30 seconds. Requests are limited to 4 MiB and replies to 64 KiB. Invalid replies, failed commands and timeouts fail the run. The server operator controls the executable on remote jobs.
 
-Each prompt's advantages are centered and divided by the population standard deviation plus a small stabilizer. Grad uses the full temperature-scaled categorical distribution, a fixed behavior policy for the group, clipped importance ratios, a sampled KL penalty against the frozen model and per-answer length normalization. `--clip-epsilon` defaults to 0.2 and `--grpo-beta` to 0.02. On a zero-signal round the AdamW state stays unchanged. `policy_updates` counts actual updates. One public step covers the whole group batch.
+Each prompt's advantages are centered and divided by the population standard deviation plus a small stabilizer. Temper uses the full temperature-scaled categorical distribution, a fixed behavior policy for the group, clipped importance ratios, a sampled KL penalty against the frozen model and per-answer length normalization. `--clip-epsilon` defaults to 0.2 and `--grpo-beta` to 0.02. On a zero-signal round the AdamW state stays unchanged. `policy_updates` counts actual updates. One public step covers the whole group batch.
 
-For Muse on Metal, `--rollout-batch-size 4` shares prompt storage across four independent GPU continuations. When a group fits in one batch, Grad processes its prompt in chunks of up to 512 tokens and writes each chunk directly into the shared GPU key and value cache. Full and sliding attention use absolute positions across chunk boundaries. The same cache works for ordinary Muse generation when the prompt and requested continuations fit the device memory budget. Larger groups are split. Other decoders, or contexts outside the memory budget, sample sequentially. Widths 1 through 4 reserve identical seeded draws per answer, including slots after an early stop. Width 0 restores the older variable-length random stream. See [the sampling checks](validation.md#parallel-policy-sampling).
+For Muse on Metal, `--rollout-batch-size 4` shares prompt storage across four independent GPU continuations. When a group fits in one batch, Temper processes its prompt in chunks of up to 512 tokens and writes each chunk directly into the shared GPU key and value cache. Full and sliding attention use absolute positions across chunk boundaries. The same cache works for ordinary Muse generation when the prompt and requested continuations fit the device memory budget. Larger groups are split. Other decoders, or contexts outside the memory budget, sample sequentially. Widths 1 through 4 reserve identical seeded draws per answer, including slots after an early stop. Width 0 restores the older variable-length random stream. See [the sampling checks](validation.md#parallel-policy-sampling).
 
-For grouped Muse sampling with capped logits, Metal reports upper and lower bounds on the probability mass of each block of 256 tokens. When the bounds place a draw inside one block, Grad reads that block and checks whether the bounds determine a single token. If the result is ambiguous or the temperature is outside the supported range, Grad reads the whole row and applies the ordinary categorical sampler to the same random draw. No candidate is removed from the distribution.
+For grouped Muse sampling with capped logits, Metal reports upper and lower bounds on the probability mass of each block of 256 tokens. When the bounds place a draw inside one block, Temper reads that block and checks whether the bounds determine a single token. If the result is ambiguous or the temperature is outside the supported range, Temper reads the whole row and applies the ordinary categorical sampler to the same random draw. No candidate is removed from the distribution.
 
-When the entire prompt group fits the cache budget, Metal saves the input of Muse's first trainable layer during sampling. Each policy step reruns all trainable layers and differentiates them using these inputs. On eligible Muse batches, Metal sums each factor gradient in answer order and transfers it to AdamW once per update. The same accumulation works for supervised microbatches. Cancellation flushes partial sums into the saved optimizer state. If an example exceeds the GPU budget, Grad flushes the sums before switching to split replay. Set `--cache-mib 0` to recompute the lower layers from the complete sequence instead. Different matrix tile shapes can produce small floating-point differences. The reference and live policies share only frozen layers. When both policies have identical weights, the first likelihood pass supplies both sets of probabilities.
+When the entire prompt group fits the cache budget, Metal saves the input of Muse's first trainable layer during sampling. Each policy step reruns all trainable layers and differentiates them using these inputs. On eligible Muse batches, Metal sums each factor gradient in answer order and transfers it to AdamW once per update. The same accumulation works for supervised microbatches. Cancellation flushes partial sums into the saved optimizer state. If an example exceeds the GPU budget, Temper flushes the sums before switching to split replay. Set `--cache-mib 0` to recompute the lower layers from the complete sequence instead. Different matrix tile shapes can produce small floating-point differences. The reference and live policies share only frozen layers. When both policies have identical weights, the first likelihood pass supplies both sets of probabilities.
 
 ### Warm-starting RLVR from SFT
 
-`--kl-ref initial` is the default for new policy runs. With `--adapter-from RUN_OR_DIRECTORY`, Grad freezes the starting adapter for the entire job. Without an adapter the initial policy is the base model. Use `--kl-ref base` to regularize toward the unadapted model explicitly. YAML accepts `kl_ref: initial` at the top level or inside `policy`. The HTTP field is `config.policy.kl_ref`.
+`--kl-ref initial` is the default for new policy runs. With `--adapter-from RUN_OR_DIRECTORY`, Temper freezes the starting adapter for the entire job. Without an adapter the initial policy is the base model. Use `--kl-ref base` to regularize toward the unadapted model explicitly. YAML accepts `kl_ref: initial` at the top level or inside `policy`. The HTTP field is `config.policy.kl_ref`.
 
 ```sh
-grad train examples/reasoning.jsonl --name seed-sft --model qwen3.5 --device metal \
+temper train examples/reasoning.jsonl --name seed-sft --model qwen3.5 --device metal \
   --num-layers 2 --rank 8 --lora-scale 2 --epochs 2
-grad train examples/rlvr.jsonl --recipe rlvr --adapter-from seed-sft \
+temper train examples/rlvr.jsonl --recipe rlvr --adapter-from seed-sft \
   --model qwen3.5 --device metal --num-layers 2 --rank 8 --lora-scale 2 \
   --lora-dropout 0 --kl-ref initial --grpo-beta 0.04 --policy-steps 2 \
-  --learning-rate 0.00001 --verifier "$(command -v grad)" --verifier-args '["verify"]'
+  --learning-rate 0.00001 --verifier "$(command -v temper)" --verifier-args '["verify"]'
 ```
 
 Match the supervised model, layer selection, rank and scale. Set dropout to zero for policy training. The behavior policy is fixed for one rollout group and refreshed for the next. The KL reference stays fixed across groups, updates and resumes.
 
 - `kl_before_update` measures the sampled KL before the first inner update of the current rollout batch. It is zero at the start of a new run with `initial`. `kl` averages over all inner updates and can be positive in the first batch.
 - `rollout_sha256` in the metrics contains one checksum per sampled response in batch order. Each digest covers the verifier's compact JSON array of token IDs, including the stop token if sampled. This lets you compare the draws between a control run and a resumed or optimized run.
-- When KL is enabled, Grad snapshots a warm-start reference under `reference/` in each private run directory. Its SHA-256 appears in the run, plan and checkpoint. Resume checks the snapshot and copies it into the new run. Moving the original SFT export is safe.
+- When KL is enabled, Temper snapshots a warm-start reference under `reference/` in each private run directory. Its SHA-256 appears in the run, plan and checkpoint. Resume checks the snapshot and copies it into the new run. Moving the original SFT export is safe.
 - `--grpo-beta 0` skips the snapshot and reference pass. Resuming a run created before the option existed retains its original base reference. Start a new run from the SFT adapter to select the initial reference.
 
 ## Retrieval and routing
 
 ```sh
-grad train examples/retrieval.jsonl --recipe embedding --name search \
+temper train examples/retrieval.jsonl --recipe embedding --name search \
   --model test/tiny-qwen3 --pool mean --matryoshka-dims 24,48 --batch-size 3 --epochs 4
-grad embed search "Where is my order?" --input-type query --dimensions 24 --json
-grad eval search --metric retrieval --dataset examples/retrieval.jsonl --dimensions 24
+temper embed search "Where is my order?" --input-type query --dimensions 24 --json
+temper eval search --metric retrieval --dataset examples/retrieval.jsonl --dimensions 24
 
-grad train examples/router.jsonl --recipe router --name choose \
+temper train examples/router.jsonl --recipe router --name choose \
   --model test/tiny-qwen3 --rubric resolved --epochs 4
-grad route choose "Find an invoice" --min-confidence 0.6
-grad eval choose --metric router --dataset examples/router.jsonl --baseline base
+temper route choose "Find an invoice" --min-confidence 0.6
+temper eval choose --metric router --dataset examples/router.jsonl --baseline base
 ```
 
 Retrieval supports mean, last and first-token pooling, query and document prefixes, normalized vectors, Recall@1 and mean reciprocal rank. The routing trainer groups candidate traces by prompt before splitting, removes each candidate answer from the input and selects the cheapest candidate within `--max-quality-drop` of the highest observed quality. Provide `--candidates` and `--fallback` to pin the candidate order and fallback model. The routing decision returns a model name. The caller chooses how to invoke that model.

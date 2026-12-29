@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub const WATCH_KEYS: str = "wait detach progress-jsonl timeout no-tui"
 
@@ -44,7 +44,7 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
         if !initial.is_empty() { fail bad("For remote training, pass a run ID to --adapter-from") }
         if !prior.is_empty() { check_key(prior)? }
         if !dest.is_empty() { fail bad("Use --adapter-path none and export the remote artifact after training") }
-        if !explicit.is_empty() { fail bad("Register the model on the server with grad models add") }
+        if !explicit.is_empty() { fail bad("Register the model on the server with temper models add") }
         cfg.dataset = shared_dataset(cfg.dataset)
     }
     let data = Submission { config: move cfg, raw: move raw, validation: move validation, adapter_from: move prior, preflight: a.has("preflight") }

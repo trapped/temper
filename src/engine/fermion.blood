@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // FV51MAC1. The centroids and packing order are part of the checkpoint
 // format. See docs/Inferrax-LICENSE for the reference implementation.

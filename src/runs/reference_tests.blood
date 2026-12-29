@@ -1,8 +1,8 @@
-namespace grad
+namespace temper
 
 test "warm-start RLVR snapshots an MLX directory, restores after moves and rejects damaged references" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-warm")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-warm")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"prompt\":\"Count\",\"completion\":\"one\"}\n"

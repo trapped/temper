@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Compare identical packed weights and activations in both grid layouts.
 // Timestamps cover GPU execution of the single projection. We read all

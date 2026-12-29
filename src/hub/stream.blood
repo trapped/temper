@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Match only DNS labels under the public download domains. A redirect
 // authority cannot include a port, a query, escaped bytes or user info.

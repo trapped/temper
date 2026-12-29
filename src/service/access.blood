@@ -1,11 +1,11 @@
-namespace grad
+namespace temper
 
 // Paths in filesystem errors and legacy adapter export events belong in
 // the local run log. Keep actionable validation errors on the wire.
 priv fn shared_message(message: str) -> str {
     if message.starts_with("Saved MLX adapter to ") { return "Saved MLX adapter" }
     if message.starts_with("Missing model ") {
-        return "Missing model. Register the checkpoint on the worker with grad models add."
+        return "Missing model. Register the checkpoint on the worker with temper models add."
     }
     if message.contains("/") || message.contains("\\") || message.contains("\n") || message.contains("\r") {
         return "Check the local worker log."

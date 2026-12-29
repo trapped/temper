@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Train a cost-sensitive router on scored traces without calling any of
 // the candidate services. Labels index a fixed set of vocabulary rows.

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(Copy)
 pub struct OffsetKernels {

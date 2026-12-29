@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn project_list(e: Endpoint) -> Vec<Project> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Problem } {
     if e.remote.is_empty() { return workspace_projects(e.root)? }
@@ -11,7 +11,7 @@ priv fn select_training_project(e: Endpoint, a: Args) -> str needs { http.Client
     let items = project_list(e)?
     if items.is_empty() { return "default-project" }
     if items.len() == 1 { return items[0].name.clone() }
-    fail bad("Multiple projects. Use --project NAME or grad projects link NAME.")
+    fail bad("Multiple projects. Use --project NAME or temper projects link NAME.")
 }
 
 pub fn projects_cli(e: Endpoint, a: Args) needs {
@@ -30,7 +30,7 @@ pub fn projects_cli(e: Endpoint, a: Args) needs {
         a.accept(2,"")?
         let items = project_list(e)?
         if a.has("json") { json_out(items)?; return }
-        if items.is_empty() { say("Create a project with grad projects create NAME --link")? }
+        if items.is_empty() { say("Create a project with temper projects create NAME --link")? }
         for item in items { say("${item.name}   ${item.runs} runs")? }
         return
     }
@@ -62,7 +62,7 @@ pub fn projects_cli(e: Endpoint, a: Args) needs {
         let link = cmd == "link" || a.has("link")
         if link { set_project_link(".",name)? }
         if a.has("json") { json_out(entry)? }
-        else if link { say("$name   linked in grad.toml")? }
+        else if link { say("$name   linked in temper.toml")? }
         else { say("Created project $name")? }
         return
     }
@@ -85,7 +85,7 @@ priv fn filtered_runs(e: Endpoint, a: Args, counts: bool) needs {
     let chosen = if counts || a.has("all-projects") { ProjectSelection {} } else {
         project_selection(a) catch { Problem { message } => {
             if a.has("project") { fail bad(move message) }
-            std.sys.Stdio.eprintln("grad  ${clean(message)}")
+            std.sys.Stdio.eprintln("temper  ${clean(message)}")
             ProjectSelection {}
         } }
     }
@@ -98,7 +98,7 @@ priv fn filtered_runs(e: Endpoint, a: Args, counts: bool) needs {
         }
         if !known {
             if a.has("project") { fail bad("Unknown project ${chosen.name}") }
-            std.sys.Stdio.eprintln("grad  Unknown project ${chosen.name}. Showing all runs.")
+            std.sys.Stdio.eprintln("temper  Unknown project ${chosen.name}. Showing all runs.")
             chosen.name = ""
         }
     }
@@ -131,7 +131,7 @@ priv fn filtered_runs(e: Endpoint, a: Args, counts: bool) needs {
         else { say("${tally.total} runs   ${tally.running} running   ${tally.queued} queued   ${tally.succeeded} succeeded   ${tally.failed} failed   ${tally.cancelled} cancelled")? }
     } else if a.has("json") { json_out(shown)? }
     else {
-        if shown.is_empty() { say("No matching runs. Start with grad train --help.")? }
+        if shown.is_empty() { say("No matching runs. Start with temper train --help.")? }
         for r in shown { say(run_line(r))? }
     }
 }

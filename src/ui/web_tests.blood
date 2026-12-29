@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "local dashboard escapes data, plots both series and refreshes running jobs only" {
     let s = example_snapshot()

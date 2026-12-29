@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // BF16 round-to-nearest-even, including values exactly halfway between two
 // representable numbers. Fusion never writes Inf or NaN to a checkpoint.

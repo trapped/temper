@@ -1,17 +1,17 @@
 # Third-party notices
 
-grad.blood is an independent project. The command name and model identifiers describe the workflows and checkpoint formats it supports. No upstream endorsement is implied. Keep this file and the applicable license texts with redistributed copies.
+Temper is an independent project inspired by [Grad](https://github.com/gradiated/grad). It is built in Blood for Apple Silicon and Metal. Temper has no affiliation with or endorsement from Gradiated or Anomaly. Keep this file and the applicable license texts with redistributed copies.
 
 ## Application and references
 
 - [Grad v0.12.1](https://github.com/Gradiated/grad/tree/d1ed79b7a402d4704c9d58d58848cc02ec8f5260) by Gradiated is the reference for the CLI and training monitor. This is a separate implementation in Blood, with local workspaces and self-hosted services. Copyright © 2026 Gradiated. [Original MIT notice](docs/Gradiated-LICENSE).
 - [Blood v0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25) by Anomaly supplies the language, runtime and packages pinned in `package.lock`. `src/apple/once.blood` adapts the one-shot block support from `pkg/objc/block.blood` for Core ML callbacks. Copyright © 2026 Anomaly. [MIT notice](docs/blood/LICENSE), [third-party notices](docs/blood/THIRD-PARTY-NOTICES.md) and [Unicode license](docs/blood/UNICODE-LICENSE.txt).
 - [Inferrax](https://github.com/trapped/inferrax) by Erfan Zare Chavoshi provided a reference for Apple GPU kernels, model layouts and the native quantized decoder. Its algorithms were adapted to Blood. The separate Inferrax executable is used by optional integration checks. Copyright © 2026 Erfan Zare Chavoshi. [MIT notice](docs/Inferrax-LICENSE).
-- [Transformers](https://github.com/huggingface/transformers) by the Hugging Face team and model contributors provided architecture references and independent tokenizer and forward-pass results. Grad implements those operations in Blood. [Apache License 2.0](docs/Apache-2.0-LICENSE).
+- [Transformers](https://github.com/huggingface/transformers) by the Hugging Face team and model contributors provided architecture references and independent tokenizer and forward-pass results. Temper implements those operations in Blood. [Apache License 2.0](docs/Apache-2.0-LICENSE).
 
 ## Model protocols and test data
 
-The following sources are published under the [Apache License 2.0](docs/Apache-2.0-LICENSE). The chat renderers implement the text portions of the checkpoint templates, including required system messages and control tokens. The reduced BPE fixtures in `tests/fixtures` retain the byte alphabet, selected vocabulary entries, their merge order and required special tokens. They omit the rest of the tokenizer. The expected ID arrays describe the included example dialogues. These modifications are specific to grad.blood.
+The following sources are published under the [Apache License 2.0](docs/Apache-2.0-LICENSE). The chat renderers implement the text portions of the checkpoint templates, including required system messages and control tokens. The reduced BPE fixtures in `tests/fixtures` retain the byte alphabet, selected vocabulary entries, their merge order and required special tokens. They omit the rest of the tokenizer. The expected ID arrays describe the included example dialogues. These modifications are specific to Temper.
 
 | Source | Use |
 | --- | --- |

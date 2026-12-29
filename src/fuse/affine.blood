@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // MLX affine fusion follows LoRALinear's precision boundaries, including
 // the cast *before* adding the update. Never refit against the old grid.

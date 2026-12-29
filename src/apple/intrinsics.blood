@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // These operations have target-specific spellings in Metal.
 pub fn as_uint(v: u8) -> u32 { v.to_u32() }

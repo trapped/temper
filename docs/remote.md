@@ -4,14 +4,14 @@ Run the same executable on both machines. The client transfers the selected trai
 
 ## Prepare the worker
 
-If the host already has Grad, use that binary. Otherwise build the relocatable Apple Silicon bundle and copy the whole folder to a private directory on the worker. Use your own SSH alias in place of `training-mac`. The destination below assumes a fresh install.
+If the host already has Temper, use that binary. Otherwise build the relocatable Apple Silicon bundle and copy the whole folder to a private directory on the worker. Use your own SSH alias in place of `training-mac`. The destination below assumes a fresh install.
 
 ```sh
 make bundle
 ssh training-mac sw_vers -productVersion
-ssh training-mac 'mkdir -m 700 "$HOME/grad-worker"'
-scp -r .build/grad-macos-arm64 training-mac:grad-worker/
-ssh training-mac 'cd grad-worker/grad-macos-arm64 && shasum -a 256 -c SHA256SUMS'
+ssh training-mac 'mkdir -m 700 "$HOME/temper-worker"'
+scp -r .build/temper-macos-arm64 training-mac:temper-worker/
+ssh training-mac 'cd temper-worker/temper-macos-arm64 && shasum -a 256 -c SHA256SUMS'
 ```
 
 The bundle includes the program, rewritten library paths, local ad-hoc signatures, MLX libraries, the MLX Metal library and license notices. Keep `lib/` and `licenses/` beside the binary. The [compiled component notices](MLX-THIRD-PARTY-NOTICES.md) cover the tested Homebrew build. Review the licenses again if you change the binaries or their dependencies. The worker needs compatible macOS and the model files. The Blood compiler and Homebrew are only needed on the build machine.
@@ -21,9 +21,9 @@ Check the version printed by `sw_vers` against each deployment target in the bun
 Read [Security and privacy](../SECURITY.md) first. Use a single-user development host and keep the worker directory private. Open a terminal on the worker and keep the server running there.
 
 ```sh
-cd "$HOME/grad-worker"
-export GRAD_HOME="$PWD/state"
-g="$PWD/grad-macos-arm64/grad"
+cd "$HOME/temper-worker"
+export TEMPER_HOME="$PWD/state"
+g="$PWD/temper-macos-arm64/temper"
 "$g" doctor
 "$g" models add Muse-Glimmer-1.5-30B \
   "$HOME/models/Muse-Glimmer-1.5-30B-MLX-4bit"
@@ -44,23 +44,23 @@ In the client repository, submit a two-layer training job.
 
 ```sh
 u=http://127.0.0.1:18788
-grad models list --remote "$u"
-grad train examples/reasoning.jsonl --remote "$u" --name remote-muse \
+temper models list --remote "$u"
+temper train examples/reasoning.jsonl --remote "$u" --name remote-muse \
   --model Muse-Glimmer-1.5-30B --device metal --rank 8 --lora-scale 2 \
   --num-layers 2 --mask-prompt --current-date 2026-02-28 \
   --learning-rate 0.00005 --epochs 4 --detach
-grad runs watch remote-muse --remote "$u"
-grad runs metrics remote-muse --remote "$u" --json
-grad artifacts export remote-muse --remote "$u" --format mlx -o ./remote-adapter
+temper runs watch remote-muse --remote "$u"
+temper runs metrics remote-muse --remote "$u" --json
+temper artifacts export remote-muse --remote "$u" --format mlx -o ./remote-adapter
 ```
 
-Plain HTTP is limited to loopback. `localhost` is sent to `127.0.0.1`. The client also accepts an explicit trusted HTTPS endpoint. The built-in server only speaks HTTP on loopback. Prefer the SSH forward above. Credentials, query strings and fragments are rejected in server URLs. `--compute remote` reads `GRAD_REMOTE` when no `--remote` was supplied.
+Plain HTTP is limited to loopback. `localhost` is sent to `127.0.0.1`. The client also accepts an explicit trusted HTTPS endpoint. The built-in server only speaks HTTP on loopback. Prefer the SSH forward above. Credentials, query strings and fragments are rejected in server URLs. `--compute remote` reads `TEMPER_REMOTE` when no `--remote` was supplied.
 
 A plan or preflight with `--remote` sends the dataset too. Resolve client-side files locally and use a model ID in the request. Override a local YAML recipe with `--model Muse-Glimmer-1.5-30B --adapter-path none`. Initialize from a previous server run with `--adapter-from RUN`. For GRPO and RLVR, the worker [freezes the initial policy](training.md#warm-starting-rlvr-from-sft) for KL by default. To select the unadapted model, pass `--kl-ref base`. Export remotely trained adapters with `artifacts export` once the run finishes. Use the same base checkpoint for local inference or fusion. The client verifies downloaded safetensors against the manifest.
 
 `make verify-remote-policy` exercises SFT, both KL reference choices, resume and MLX export on a loopback server. This CPU test needs `jq` and uses the bundled test model in separate temporary client and server directories.
 
-You can detach from the TUI and reconnect. `grad runs cancel RUN --remote "$u"` requests a cooperative stop. `grad runs resume RUN --epochs 6 --remote "$u"` creates a child run from the latest saved checkpoint. A lock serializes worker training within one server workspace. Stopping the HTTP server leaves detached jobs running. To reconnect, start the same server with the same `GRAD_HOME`. Jobs, data and checkpoints are durable files on that host.
+You can detach from the TUI and reconnect. `temper runs cancel RUN --remote "$u"` requests a cooperative stop. `temper runs resume RUN --epochs 6 --remote "$u"` creates a child run from the latest saved checkpoint. A lock serializes worker training within one server workspace. Stopping the HTTP server leaves detached jobs running. To reconnect, start the same server with the same `TEMPER_HOME`. Jobs, data and checkpoints are durable files on that host.
 
 Downloads from the API and dashboard use the catalog repository ID in `adapter_config.json`. If you trained from a custom or quantized checkpoint, keep track of the exact base revision yourself and select that base when reloading or merging. The local adapter keeps its original path. HTTP responses omit the worker’s local checkpoint path and verifier arguments. Datasets appear by filename. Run names, metrics, generated evaluation text and adapter weights can still be sensitive.
 

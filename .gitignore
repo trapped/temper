@@ -1,11 +1,14 @@
 # Tool state and local experiments
 .blood/
 .build/
+.temper/
 .grad/
 .reference/
 .cache/
 .venv/
 .DS_Store
+/temper
+/temper.toml
 /grad
 /grad.toml
 /.mise.local.toml
@@ -18,6 +21,8 @@
 /outputs/
 /logs/
 /docs/receipts/
+*.temper-download-*
+*.temper-pull
 *.grad-download-*
 *.grad-pull
 *.fuse_*

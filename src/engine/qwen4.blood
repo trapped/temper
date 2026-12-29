@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Qwen4 keeps four independent residual streams. Each block consumes the
 // learned mixture, and writes its result back using one gate per stream.

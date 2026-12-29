@@ -151,7 +151,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>, explicit: str) -> 
             if args.is_empty() || args[0].kind == "bool" || channels(args[0].kind) != 1 { fail err(p,"Expected two numbers") }
             output = args[0].kind.clone()
             inputs = [output.clone(),output.clone()]
-            if name == "std.num.clamp" { inputs.push(output.clone()); if p.checked { "grad_clamp" } else { "clamp" } }
+            if name == "std.num.clamp" { inputs.push(output.clone()); if p.checked { "blood_metal_clamp" } else { "clamp" } }
             else if name == "std.num.min" { "min" } else { "max" }
         }
         _ => fail err(p,"Unsupported device function '$name'. Include the file defining it.")
@@ -225,19 +225,19 @@ priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
     }
     if op == "to_i32" && (x.kind == "f32" || x.kind == "u8" || x.kind == "u16" || x.kind == "u32" || x.kind == "u64" || x.kind == "i32") {
         p.numeric = true
-        let code = if x.kind == "f32" { "grad_to_int(${x.code})" } else { "as_type<int>(uint(${x.code}))" }
+        let code = if x.kind == "f32" { "blood_metal_to_int(${x.code})" } else { "as_type<int>(uint(${x.code}))" }
         return Value { code, kind: "i32" }
     }
     if op == "to_u32" && x.kind == "f32" {
         p.numeric = true
-        return Value { code: "grad_to_uint(${x.code})", kind: "u32" }
+        return Value { code: "blood_metal_to_uint(${x.code})", kind: "u32" }
     }
     if x.kind == "i32" {
         if op == "to_u32" { return Value { code: "uint(${x.code})", kind: "u32" } }
         if op == "to_u64" { return Value { code: "ulong(long(${x.code}))", kind: "u64" } }
         if op == "unsigned_abs" { return Value { code: "abs(${x.code})", kind: "u32" } }
         if op == "abs" {
-            let code = if p.checked { "grad_abs(${x.code}, fault)" } else { "as_type<int>(abs(${x.code}))" }
+            let code = if p.checked { "blood_metal_abs(${x.code}, fault)" } else { "as_type<int>(abs(${x.code}))" }
             return Value { code, kind: "i32" }
         }
     }
@@ -362,7 +362,7 @@ priv fn binary(p: Parser, a: Value, op: str, b: Value) -> Value fails { Error } 
     let rhs = b.code.clone()
     if kind == "u32" || kind == "u64" {
         if p.checked && !p.wrapping && (op == "+" || op == "-" || op == "*") {
-            let name = if op == "+" { "grad_add" } else if op == "-" { "grad_sub" } else { "grad_mul" }
+            let name = if op == "+" { "blood_metal_add" } else if op == "-" { "blood_metal_sub" } else { "blood_metal_mul" }
             return Value { code: "$name(${a.code}, $rhs, fault)", kind: move kind }
         }
         if p.checked && (op == "/" || op == "%") { rhs = "divisor($rhs, fault)" }

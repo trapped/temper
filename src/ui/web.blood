@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // The local workspace is rendered by the same binary as the terminal view.
 // Only static CSS is trusted. Dynamic fields use Blood's HTML interpolator.
@@ -71,18 +71,18 @@ priv fn web_tab(url: str, label: str, active: bool) -> html.Html {
 
 priv fn web_page(tab: str, title: str, contents: html.Html, live: bool = false) -> html.Html {
     let b = html.Buffer.new()
-    b.html(html"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>$title · grad.blood</title>")
+    b.html(html"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>$title · Temper</title>")
     if live { b.raw_trusted("<meta http-equiv='refresh' content='4'>") }
     b.raw_trusted("<style>")
     b.raw_trusted(WORKSPACE_CSS)
-    b.raw_trusted("</style></head><body><header><nav><strong>grad<b>.blood</b></strong>")
+    b.raw_trusted("</style></head><body><header><nav><strong>Temper</strong>")
     for pair in [["/","Runs"],["/datasets","Datasets"],["/evals","Evaluations"],["/artifacts","Adapters"],["/models","Models"]] {
         b.html(web_tab(pair[0],pair[1],tab == pair[1]))
     }
     b.raw_trusted("<small>Local workspace</small></nav></header><main>")
     b.html(contents)
     let status = if live { "Refreshing every 4 seconds" } else { "Local workspace" }
-    b.html(html"<footer>grad.blood $VERSION · $status</footer></main></body></html>")
+    b.html(html"<footer>Temper $VERSION · $status</footer></main></body></html>")
     b.finish()
 }
 
@@ -138,6 +138,6 @@ priv fn web_runs(root: str, project: str) -> html.Html needs { std.sys.Fs, std.s
     content.html(web_kpi("Completed",digits(completed)))
     content.html(web_kpi("Training tokens",quantity(tokens.to_f32())))
     content.raw_trusted("</dl>")
-    content.html(web_table(["Run","State","Model","Progress","Objective","Elapsed"],rows.finish(),"No runs in this project yet.","grad train --dataset train.jsonl --model qwen3.5 --lora"))
+    content.html(web_table(["Run","State","Model","Progress","Objective","Elapsed"],rows.finish(),"No runs in this project yet.","temper train --dataset train.jsonl --model qwen3.5 --lora"))
     web_page("Runs","Training runs",content.finish(),active > 0)
 }

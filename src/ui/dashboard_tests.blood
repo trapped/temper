@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn example_snapshot() -> Snapshot {
     let c = Config { name: "support-sft", dataset: "support-demo@1", model: "test/tiny-qwen3", epochs: 3 }
@@ -106,7 +106,7 @@ test "redacted chart titles and both grids retain measurements and remove free t
     for details in [false,true] {
         for dims in [[100u64,28u64],[58,16],[22,5]] {
             let svg = svg_dashboard(s,dims[0],dims[1],details)?
-            assert !svg.contains("sensitive") && svg.contains("grad.blood · Training run · step 640 of 1062")
+            assert !svg.contains("sensitive") && svg.contains("Temper · Training run · step 640 of 1062")
         }
     }
     let grid = text_frame(s,100,28)?

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn encode_ink_norm(mut b: MetalBatch, x: Binding, d: u64, eps: f32, scale: Option<Binding> = .None,
                         limit: f32 = 0.0, log_scale: bool = false, dest: Option<Binding> = .None)

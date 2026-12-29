@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // These host counters belong to a single serial decoder session. They
 // are never bound as a shader input. GPU timestamps come from completed

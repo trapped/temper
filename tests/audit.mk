@@ -6,7 +6,7 @@ audit:
 	test "$$(git rev-parse --is-inside-work-tree)" = true; \
 	test "$$(git rev-parse --is-shallow-repository)" = false || { echo "Audit a full clone"; exit 1; }; \
 	git diff --quiet && test -z "$$(git ls-files --others --exclude-standard)" || { echo "Review unstaged and untracked files before auditing the index"; exit 1; }; \
-	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/grad-audit.XXXXXXXX"); \
+	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/temper-audit.XXXXXXXX"); \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	git ls-files --stage >"$$tmp/index-modes"; \
 	awk '$$1 != "100644" && $$1 != "100755" {exit 1}' "$$tmp/index-modes" || { echo "Review links or submodules before publication"; exit 1; }; \
@@ -24,7 +24,7 @@ audit:
 	git -c core.quotepath=false ls-files >"$$tmp/names"; \
 	git -c core.quotepath=false log --all -m --format= --name-only >>"$$tmp/names"; \
 	if grep -q '^"' "$$tmp/names"; then echo "Review quoted filenames before publication"; exit 1; fi; \
-	if grep -Eiq '(^|/)(\.(grad|build|blood|reference|envrc|env|netrc|npmrc|pypirc|ssh|aws|direnv|gnupg|docker|kube|git-credentials|ds_store|gitleaks|gitleaksignore)([./]|$$)|(credentials|secrets).*\.json$$|(adapter_config|tokenizer|tokenizer_config|generation_config)\.json$$|id_(rsa|ed25519)|docs/receipts/)|\.(pem|pem\..*|key|p12|pfx|jks|keystore|kdbx|log|db|db-wal|db-shm|sqlite.*|ndjson|bundle|weights|safetensors|gguf|pt|pth|ckpt|npy|npz|bin|mlmodel|csv|arrow|parquet|dylib|metallib|metallib\.json|tar|tgz|gz|xz|7z|zip)$$' "$$tmp/names" || \
+	if grep -Eiq '(^|/)(\.(temper|grad|build|blood|reference|envrc|env|netrc|npmrc|pypirc|ssh|aws|direnv|gnupg|docker|kube|git-credentials|ds_store|gitleaks|gitleaksignore)([./]|$$)|(credentials|secrets).*\.json$$|(adapter_config|tokenizer|tokenizer_config|generation_config)\.json$$|id_(rsa|ed25519)|docs/receipts/)|\.(pem|pem\..*|key|p12|pfx|jks|keystore|kdbx|log|db|db-wal|db-shm|sqlite.*|ndjson|bundle|weights|safetensors|gguf|pt|pth|ckpt|npy|npz|bin|mlmodel|csv|arrow|parquet|dylib|metallib|metallib\.json|tar|tgz|gz|xz|7z|zip)$$' "$$tmp/names" || \
 	   grep -Ei '\.jsonl$$' "$$tmp/names" | grep -Evq '^(tests/fixtures|examples)/[^/]+\.jsonl$$'; then \
 	  echo "Local data, an archive or a credential filename is present in the index or history"; exit 1; \
 	fi; \
@@ -44,10 +44,10 @@ source: audit
 	@set -eu; umask 077; export GIT_NO_REPLACE_OBJECTS=1; \
 	rev=$$(git rev-parse --verify HEAD); \
 	git diff --cached --quiet "$$rev" -- || { echo "Commit the reviewed index before packaging"; exit 1; }; \
-	name="grad.blood-$$(git rev-parse --short=12 "$$rev").tar.gz"; \
+	name="temper-$$(git rev-parse --short=12 "$$rev").tar.gz"; \
 	test ! -L .build || { echo "Refusing to write through a .build symlink"; exit 1; }; \
 	mkdir -p .build; tmp=$$(mktemp -d .build/source.XXXXXXXX); trap 'rm -rf "$$tmp"' EXIT; \
-	git archive --format=tar.gz --prefix=grad.blood/ -o "$$tmp/$$name" "$$rev"; \
+	git archive --format=tar.gz --prefix=temper/ -o "$$tmp/$$name" "$$rev"; \
 	(cd "$$tmp" && shasum -a 256 "$$name" >"$$name.sha256"); \
 	for f in "$$name" "$$name.sha256"; do \
 	  test ! -L ".build/$$f" || { echo "Refusing to replace release symlink"; exit 1; }; \

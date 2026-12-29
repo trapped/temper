@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Run {
@@ -101,7 +101,7 @@ pub fn phase(dir: str, mut run: Run, title: str) needs { std.sys.Fs } fails { Pr
 }
 
 pub fn create_run(root: str, p: Plan, raw: str, validation: str) -> Run needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
-    if !p.weights_available { fail bad("Missing model ${p.model.repo} at ${p.base_path}. Use grad models pull or --model-dir.") }
+    if !p.weights_available { fail bad("Missing model ${p.model.repo} at ${p.base_path}. Use temper models pull or --model-dir.") }
     if digest(raw) != p.sha256 || digest(validation) != p.eval_sha256 { fail bad("Input changed after planning") }
     let id = new_id("run")?
     make_dir("$root/runs")?

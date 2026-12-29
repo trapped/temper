@@ -11,10 +11,10 @@ test "fixed arrays have checked dynamic accesses and concrete parameter sizes" {
     let lib = compile(source)?
     let msl = lib.msl()
     assert msl.contains("thread const float (&v_y)[3]")
-    assert msl.contains("uint pos = grad_index(v_index, 3u, fault)")
+    assert msl.contains("uint pos = blood_metal_index(v_index, 3u, fault)")
     assert msl.contains("v_v[pos] = (v_v[pos] + v_v[0u])")
     let lean = compile_with(source,Options { checked: false })?.msl()
-    assert !lean.contains("grad_index") && !lean.contains("fault")
+    assert !lean.contains("blood_metal_index") && !lean.contains("fault")
 }
 
 test "packed vector widths describe the exact number of contiguous scalar outputs" {

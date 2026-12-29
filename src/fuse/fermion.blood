@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // FV51MAC1 stores W R^T and consumes R x. Apply the same signed orthogonal
 // rotation to each delta row before fitting the native codebook. Existing

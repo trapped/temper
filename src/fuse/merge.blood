@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Two logical LoRA targets may share a physical projection. In a combined
 // MoE matrix the gate/up rows are either interleaved or stacked per expert.

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // dx = dy W. When W is packed, keep the same tiles, scale groups and row
 // views as in the forward pass. No gradient or optimizer state is allocated
@@ -126,7 +126,7 @@ priv fn gated_adjoint(gate: [f32], up: [f32], dy: [f32], clipped: bool) -> GateG
 
 test "packed and floating matrix adjoints satisfy the inner product identity" {
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-adjoint")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-adjoint")?
         defer tmp.close() ?? ()
         let s = tiny_shape()
         let w = tiny_weights()?

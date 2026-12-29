@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub fn copy_floats(ptr: u64, mut y: [f32]) needs { Apple } fails { Problem } {
     if ptr == 0 { fail bad("Accelerator returned a null result") }

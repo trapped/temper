@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct RoutingMetrics {
@@ -81,8 +81,8 @@ priv fn router_metadata(root: str, spec: str, adapter: str) -> Option<Routing>
         let run = resolve_run(root,adapter)?
         if run.config.recipe == "router" { return .Some(run.config.router.clone()) }
     }
-    if checkpoint_path(spec)? is .Some(path) && exists("$path/grad_router.json") {
-        return .Some(std.json.decode<Routing>(read_text("$path/grad_router.json")?) ?? fail bad("Invalid fused router"))
+    if checkpoint_path(spec)? is .Some(path) && exists("$path/temper_router.json") {
+        return .Some(std.json.decode<Routing>(read_text("$path/temper_router.json")?) ?? fail bad("Invalid fused router"))
     }
     .None
 }

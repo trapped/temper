@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Metal requires full pages for a no-copy buffer. A bank ending in the
 // last partial page of a shard would otherwise stage the entire bank.

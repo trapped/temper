@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn code_table(mut b: MetalBatch, w: Weights, c: CodeMatrix) -> Binding needs { Apple } fails { Problem } {
     if !c.trellis {

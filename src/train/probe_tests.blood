@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "the paired projection retains changes smaller than one float ULP" {
     provide { Apple } {

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 @derive(std.Json)
 pub struct Resume {
@@ -59,7 +59,7 @@ pub fn resume_run(root: str, id: str, changes: Resume, serial: bool = false) -> 
 }
 
 priv fn background_task(args: [str], log: str, name: str) -> u32 needs { std.sys.Env, std.sys.Process } fails { Problem } {
-    let argv = std.os.argv0_bytes() ?? fail bad("Cannot find grad executable")
+    let argv = std.os.argv0_bytes() ?? fail bad("Cannot find temper executable")
     let exe = argv.to_str() ?? fail bad("Expected UTF-8 executable path")
     let cmd = std.sys.command(exe)
     for v in args { std.sys.arg(mut cmd,v) }
@@ -97,7 +97,7 @@ pub fn start_run(root: str, move run: Run) -> Run needs { std.sys.Fs, std.sys.En
 
 test "resume reconstructs the exact adapter with shuffled mini-batches, dropout, eval and warmup" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-resume")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-resume")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"text\":\"first\"}\n{\"text\":\"second\"}\n{\"text\":\"third\"}\n{\"text\":\"last\"}\n"
@@ -127,7 +127,7 @@ test "resume reconstructs the exact adapter with shuffled mini-batches, dropout,
 
 test "cancellation is cooperative and a changed snapshot cannot reach the trainer" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-cancel")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-cancel")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"prompt\":\"a\",\"chosen\":\"yes\",\"rejected\":\"no\"}"
@@ -151,7 +151,7 @@ test "cancellation is cooperative and a changed snapshot cannot reach the traine
 
 test "a legacy mid-accumulation checkpoint preserves pending gradients, update schedule, best adapter and RNG" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-accumulate")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-accumulate")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"text\":\"hello\"}\n{\"text\":\"world!\"}\n{\"text\":\"a\"}\n{\"text\":\"b\"}\n"
@@ -186,7 +186,7 @@ test "a legacy mid-accumulation checkpoint preserves pending gradients, update s
 
 test "a cancelled first accumulation resumes its remaining microbatches and a short epoch tail exactly" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        let tmp = std.r#test.TempDir.with_prefix("grad-partial")?
+        let tmp = std.r#test.TempDir.with_prefix("temper-partial")?
         defer tmp.close() ?? ()
         let root = tmp.path()
         let raw = "{\"text\":\"hello\"}\n{\"text\":\"world!\"}\n{\"text\":\"ab\"}\n"

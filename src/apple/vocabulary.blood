@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Logits and their adjoints stay on Metal. To report accurate likelihoods
 // without a full vocabulary transfer, read just four floats per 256 logits

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // A decoder objective owns the session's checkpoint storage until it
 // returns. No other objective can run in that serial session meanwhile.

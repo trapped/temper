@@ -125,7 +125,7 @@ test "signed arithmetic guards and explicit wrapping retain their declared seman
     let lib = compile(source)?
     let msl = lib.msl()
     assert lib.kernels[0].inputs[0].element == "i32"
-    assert msl.contains("grad_narrow(long(v_n)") && msl.contains("for (int v_i")
+    assert msl.contains("blood_metal_narrow(long(v_n)") && msl.contains("for (int v_i")
     assert msl.contains("as_type<int>(uint(") && msl.contains("& 31u")
     let unchecked = compile_with(source,Options { checked: false })?.msl()
     assert !unchecked.contains("fault") && !unchecked.contains("fuel")

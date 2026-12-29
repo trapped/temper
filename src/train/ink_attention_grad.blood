@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn short_conv_grad(dy: [f32], weights: [f32], d: u64) -> Vec<f32> {
     let dx = zeros(dy.len)

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Qwen4 sparse attention ranks complete groups of four tokens. A partial
 // group is causal and sits outside the 2048-token retrieval budget.

@@ -1,7 +1,7 @@
 Package {
-    name: "grad"
+    name: "temper"
     version: "0.1.0"
-    entry: "grad.main"
+    entry: "temper.main"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     ffi: Ffi {

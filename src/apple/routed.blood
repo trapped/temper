@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Route once on the CPU. Upload the compact selection table and one
 // activation per token. Gate/up, SwiGLU, down, scatter and their

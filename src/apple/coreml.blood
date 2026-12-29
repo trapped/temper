@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // A two-input matmul, emitted directly as a Core ML NeuralNetwork spec.
 // Static tiles keep the graph reusable as weights and activations change.
@@ -24,7 +24,7 @@ pub fn coreml_graph(n: u64, d: u64, rows: u64) -> Vec<u8> {
     let mm = proto.Writer.new()
     mm.bool(2,true)
     let op = proto.Writer.new()
-    op.string(1,"grad_projection")
+    op.string(1,"temper_projection")
     op.string(2,"x")
     op.string(2,"w")
     op.string(3,"y")
@@ -114,7 +114,7 @@ pub fn ane_tile(a: Ane, x: [f32], weights: [f32], mut y: [f32]) needs { Apple } 
 test "Core ML reports placement and evaluates a dynamic product" {
     if !std.os.macos() { return }
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
-        let temp = std.r#test.TempDir.with_prefix("grad-device")?
+        let temp = std.r#test.TempDir.with_prefix("temper-device")?
         defer temp.close() ?? ()
         let a = open_ane("${temp.path()}/tile.mlmodel",16,512,512)?
         defer Apple.drop_obj(a.model)

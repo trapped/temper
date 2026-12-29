@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Equivalent to the checkpoint templates' tojson filter. Muse keeps insertion
 // order and spaces after separators. Inkling sorts declarations recursively

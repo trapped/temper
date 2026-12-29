@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // The Hub's rows endpoint serves JSON even for public Parquet-backed
 // datasets. A page may truncate individual cells. Never train on those.

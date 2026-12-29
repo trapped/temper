@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 pub fn decoder(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> needs { Apple } fails { Problem } {
     let h = History.create(s,false)
@@ -70,7 +70,7 @@ pub struct Score { total_nll: f64 = 0.0, logprobs: Vec<f32> = [], terms: Vec<Sur
 
 test "all backends lower language loss and update both low-rank factors" {
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("grad-gradients")?
+        let dir = std.r#test.TempDir.with_prefix("temper-gradients")?
         defer dir.close() ?? ()
         for name in ["cpu","metal","mlx","ane"] {
             if name != "cpu" && !std.os.macos() { continue }

@@ -20,7 +20,7 @@ select(length == 11 and all(.[]; .ok))
     and $i.sha256 != $a.sha256 and $i.sha256 != $b.sha256)
 | {platform:$platform,binary_sha256:$binary,model:$sft.config.model,checkpoint:"Qwen3.5-0.8B-4bit",
    data:"examples/rlvr.jsonl, same two arithmetic rows for SFT and RLVR. Checks policy math and checkpoint recovery.",
-   policy:($initial.config.policy | .verifier = ["grad","verify"]),learning_rate:$initial.config.learning_rate,
+   policy:($initial.config.policy | .verifier = ["temper","verify"]),learning_rate:$initial.config.learning_rate,
    initial_reference_sha256:$initial.reference_sha256,sft:($a|hashes),
    initial: {metrics:($im|metrics),artifact:($i|hashes)},base: {metrics:($bm|metrics),artifact:($b|hashes)},
    resume_from_step_2: {metrics:($rm|metrics),artifact:($r|hashes)}}

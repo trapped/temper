@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 test "Metal vocabulary reduction preserves ties, tail mass and gradients across the full Muse vocabulary" {
     if !std.os.macos() { return }

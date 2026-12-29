@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Store the actual perturbation radii and both losses. When a paired
 // forward is used, keep the direct FP32 training scores for comparison.

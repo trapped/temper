@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Equivalent storage layouts used by the original NVFP4/MXFP8 checkpoint,
 // the MLX conversion, and the side tensors in a Fermion pack.

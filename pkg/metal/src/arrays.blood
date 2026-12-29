@@ -33,7 +33,7 @@ priv fn array_index(p: Parser, i: Value, count: u64) -> str fails { Error } {
             return i.code.clone()
         }
     }
-    if p.checked { "grad_index(${i.code}, ${count}u, fault)" } else { i.code.clone() }
+    if p.checked { "blood_metal_index(${i.code}, ${count}u, fault)" } else { i.code.clone() }
 }
 
 priv fn init_array(mut p: Parser, name: str, typed: bool) -> str fails { Error } {
@@ -115,7 +115,7 @@ priv fn write_element(mut p: Parser) -> str fails { Error } {
 }
 
 priv fn array_helpers() -> str {
-    r#"inline uint grad_index(uint i, uint n, thread bool &fault) {
+    r#"inline uint blood_metal_index(uint i, uint n, thread bool &fault) {
     if (i < n) return i;
     fault = true;
     return 0u;

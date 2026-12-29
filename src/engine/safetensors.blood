@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Safetensors uses a little-endian 64-bit header length followed by padded
 // JSON. Offsets in the header are relative to the first payload byte.

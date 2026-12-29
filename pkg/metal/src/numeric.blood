@@ -3,43 +3,43 @@ namespace metal
 // Use unsigned math for wrapping i32 and widen checked signed operations.
 // MSL can optimize on the assumption that signed overflow never happens.
 priv fn numeric_helpers(checked: bool) -> str {
-    let code = r#"inline int grad_to_int(float v) {
+    let code = r#"inline int blood_metal_to_int(float v) {
     if (isnan(v)) return 0;
     if (v >= 2147483648.0f) return 2147483647;
     if (v <= -2147483648.0f) return (-2147483647-1);
     return int(v);
 }
-inline uint grad_to_uint(float v) {
+inline uint blood_metal_to_uint(float v) {
     if (!(v > 0.0f)) return 0u;
     if (v >= 4294967296.0f) return 0xffffffffu;
     return uint(v);
 }
 "#
     if checked {
-        code.push(r#"template<typename T> inline T grad_clamp(T x, T lo, T hi, thread bool &fault) {
+        code.push(r#"template<typename T> inline T blood_metal_clamp(T x, T lo, T hi, thread bool &fault) {
     if (!(lo <= hi)) { fault = true; return x; }
     return x < lo ? lo : (x > hi ? hi : x);
 }
-inline int grad_narrow(long v, thread bool &fault) {
+inline int blood_metal_narrow(long v, thread bool &fault) {
     if (v < -2147483648l || v > 2147483647l) { fault = true; return 0; }
     return int(v);
 }
-inline int grad_abs(int v, thread bool &fault) {
+inline int blood_metal_abs(int v, thread bool &fault) {
     if (v == (-2147483647-1)) { fault = true; return 0; }
     return v < 0 ? -v : v;
 }
-inline uint grad_add(uint a, uint b, thread bool &fault) { if (a+b < a) fault = true; return a+b; }
-inline ulong grad_add(ulong a, ulong b, thread bool &fault) { if (a+b < a) fault = true; return a+b; }
-inline uint grad_sub(uint a, uint b, thread bool &fault) { if (a < b) fault = true; return a-b; }
-inline ulong grad_sub(ulong a, ulong b, thread bool &fault) { if (a < b) fault = true; return a-b; }
-inline uint grad_mul(uint a, uint b, thread bool &fault) { if (ulong(a)*ulong(b) > 0xfffffffful) fault = true; return a*b; }
-inline ulong grad_mul(ulong a, ulong b, thread bool &fault) { if (b && a > (~0ul)/b) fault = true; return a*b; }
+inline uint blood_metal_add(uint a, uint b, thread bool &fault) { if (a+b < a) fault = true; return a+b; }
+inline ulong blood_metal_add(ulong a, ulong b, thread bool &fault) { if (a+b < a) fault = true; return a+b; }
+inline uint blood_metal_sub(uint a, uint b, thread bool &fault) { if (a < b) fault = true; return a-b; }
+inline ulong blood_metal_sub(ulong a, ulong b, thread bool &fault) { if (a < b) fault = true; return a-b; }
+inline uint blood_metal_mul(uint a, uint b, thread bool &fault) { if (ulong(a)*ulong(b) > 0xfffffffful) fault = true; return a*b; }
+inline ulong blood_metal_mul(ulong a, ulong b, thread bool &fault) { if (b && a > (~0ul)/b) fault = true; return a*b; }
 "#)
     }
     let params = if checked { ", thread bool &fault" } else { "" }
     let problem = if checked { "fault = true; " } else { "" }
     for op in ["/","%"] {
-        let fun = if op == "/" { "grad_div" } else { "grad_rem" }
+        let fun = if op == "/" { "blood_metal_div" } else { "blood_metal_rem" }
         code.push("inline int $fun(int a, int b$params) {\n")
         code.push("    if (!b || (a == (-2147483647-1) && b == -1)) { ${problem}return 0; }\n")
         code.push("    return a $op b;\n}\n")
@@ -65,7 +65,7 @@ priv fn signed_code(x: Value) -> str {
 priv fn negative(p: Parser, x: Value) -> Value fails { Error } {
     if x.slice || x.count > 0 || !signed_value(x) { fail err(p,"Unary minus requires f32 or i32") }
     let n = signed_code(x)
-    let code = if p.checked && !p.wrapping { "grad_narrow(-long($n), fault)" } else { "as_type<int>(0u - uint($n))" }
+    let code = if p.checked && !p.wrapping { "blood_metal_narrow(-long($n), fault)" } else { "as_type<int>(0u - uint($n))" }
     Value { code, kind: "i32" }
 }
 
@@ -76,11 +76,11 @@ priv fn signed_binary(p: Parser, lhs: Value, op: str, rhs: Value) -> Value fails
     let kind = "i32"
     let code = match op {
         "+" | "-" | "*" => {
-            if p.checked && !p.wrapping { "grad_narrow(long($a) $op long($b), fault)" }
+            if p.checked && !p.wrapping { "blood_metal_narrow(long($a) $op long($b), fault)" }
             else { "as_type<int>(uint($a) $op uint($b))" }
         }
         "/" | "%" => {
-            let handler = if op == "/" { "grad_div" } else { "grad_rem" }
+            let handler = if op == "/" { "blood_metal_div" } else { "blood_metal_rem" }
             let fault = if p.checked { ", fault" } else { "" }
             "$handler($a, $b$fault)"
         }

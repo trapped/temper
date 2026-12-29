@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Pure Blood kernels. The last three parameters of each reduce_* function
 // index an output row, input sample, and lane of its SIMD group. Every

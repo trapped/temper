@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn web_series(ms: [Metric], reward: bool, validation: bool, low: f32, high: f32) -> html.Html {
     let curve = ""
@@ -81,7 +81,7 @@ priv fn web_run(s: Snapshot) -> html.Html {
     b.html(web_chart(s.metrics,reward))
     if !r.artifact.is_empty() {
         b.html(html"<h2>Adapter</h2><p><a class='mint' href='/runs/${r.id}/adapter'>Download ${r.artifact}.tar.gz</a></p>")
-        b.html(html"<p><code>grad fuse ${r.id} -o ./fused</code></p>")
+        b.html(html"<p><code>temper fuse ${r.id} -o ./fused</code></p>")
     }
     b.raw_trusted("<h2>Recent steps</h2>")
     let rows = html.Buffer.new()
@@ -94,7 +94,7 @@ priv fn web_run(s: Snapshot) -> html.Html {
         if r.device == "metal" { rows.html(html"<td>${fixed(m.metal_gpu_ms,1)}</td><td>${m.metal_submissions}</td><td>${fixed(mib(m.metal_peak_scratch),1)}</td>") }
         rows.raw_trusted("</tr>")
     }
-    let cols: Vec<str> = ["Step","Loss","LR","Grad norm","Tok/s","Step ms"]
+    let cols: Vec<str> = ["Step","Loss","LR","Gradient norm","Tok/s","Step ms"]
     if reward { cols.push("Reward"); cols.push("KL"); cols.push("Updates") }
     if r.device == "metal" { cols.push("GPU ms"); cols.push("Submits"); cols.push("Scratch MiB") }
     b.html(web_table(cols,rows.finish(),"No metrics yet."))

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Each snapshot pins the Hub revision and file objects. 40 hex digits are
 // Git blob IDs, 64 are LFS SHA-256. Only data used by the text decoder,

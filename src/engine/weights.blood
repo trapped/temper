@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // Only tensor descriptors are resident. Safetensors shards and Fermion packs
 // stay mapped, allowing the OS to evict cold experts between tokens.

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 priv fn metal_add(mut batch: MetalBatch, base: Binding, delta: Binding, scale: f32, destination: Option<Binding> = .None)
     -> Binding needs { Apple } fails { Problem } {

@@ -1,4 +1,4 @@
-namespace grad
+namespace temper
 
 // A small low-rank update often vanishes entirely if it is rounded back to
 // a 4-bit grid. Keep frozen weights byte-identical and promote only selected
