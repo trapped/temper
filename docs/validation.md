@@ -71,6 +71,20 @@ Point `MUSE` at an affine 4-bit Muse-Glimmer 1.5-30B QAD checkpoint and set `INF
 
 To use another Mac without installing Blood, copy [the worker bundle](remote.md), `tests/` and `examples/reasoning.jsonl` into a common directory. Run `make -f tests/verify.mk verify-m4 GRAD=./grad-macos-arm64/grad` with the same environment variables. Reserve enough disk space for the merged model.
 
+### Sixteen-layer Muse training
+
+With the same M4 Max, Q4 checkpoint and environment, use the public [YAML recipe](../examples/muse-sft.yaml) to reproduce two training checks. Both use a fresh workspace and write a timing report and a redacted metrics SVG. Each run has 32,243,712 trainable parameters in the last 16 decoder layers.
+
+```sh
+make verify-muse-yaml
+make verify-muse-1536
+```
+
+- `verify-muse-yaml` runs the example as written, with the checkpoint directory supplied by `MUSE`. It requires eight optimizer updates over 32 microbatches. It checks every warmup rate, evaluation and checkpoint steps 4 and 8, best adapter promotion, and the loss decrease.
+- `verify-muse-1536` extends the same public prompt and reasoning with repeated words. Preflight must find exactly 1,536 tokens and 202 supervised positions. It times one update on one microbatch followed by evaluation. The [checks](../tests/muse-sft.jq) require GPU-resident checkpoints, at most 49 submissions, less than 250 MB of transfers in each direction and no scratch overflow.
+
+The training and evaluation inputs are identical in both tests. These runs measure optimization and Metal traffic. Use a held-out split for quality comparisons. The step timer excludes evaluation, saving and startup. The wall timer covers the full training command.
+
 ### Checking a large Q4 export
 
 For any adapter, use `grad fuse RUN --plan` to preview tensor storage. When automatic FP16 promotion would add more than 2 GiB the whole export stays at source precision. Use `--verify-against DIR` with an independent export to require byte equality of every text tensor. Auxiliary vision tensors can remain in the original checkpoint layout.

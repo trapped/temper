@@ -89,6 +89,8 @@ The [16-layer example](examples/muse-sft.yaml) runs eight AdamW updates with fou
 
 ![Metal metrics from the M4 Max 16-layer run](docs/assets/metal.svg)
 
+Reproduce the two dashboard examples with [the validation instructions](docs/validation.md#sixteen-layer-muse-training) and [the quickstart](examples/quickstart.yaml). The quickstart image uses a placeholder run ID and start time.
+
 ## Guides
 
 - [Training recipes and checkpoint semantics](docs/training.md) covers SFT, continued pretraining, decisions, DPO, embedding, routing and deterministic-verifier GRPO.

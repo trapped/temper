@@ -265,6 +265,35 @@ verify-remote-policy: $(GRAD)
 	  "$$(jq -er '.resumed_artifact.mlx_sha256' "$$dir/report.json")"; \
 	echo "Passed remote SFT, warm-start KL, resume and MLX export checks."
 
+.PHONY: verify-muse-yaml verify-muse-1536
+# Check the public 16-layer YAML on an M4 Max. The long version grows the
+# prompt and reasoning separately so preflight verifies both label boundaries.
+verify-muse-yaml verify-muse-1536: $(GRAD)
+	@set -eu; umask 077; command -v jq >/dev/null; test -d "$$MUSE"; mkdir -p .build; \
+	chip=$$(sysctl -n machdep.cpu.brand_string); test "$$chip" = 'Apple M4 Max'; \
+	dir=$$(mktemp -d "$$PWD/.build/$@.XXXXXX"); echo "Receipts in $$dir"; \
+	export GRAD_HOME="$$dir/home"; long=false; \
+	set -- -f examples/muse-sft.yaml --model "$$MUSE" --device metal --timeout 1200 --json; \
+	if test "$@" = verify-muse-1536; then \
+	  long=true; jq -c '.messages[1].content += (" test" * 1174) | .messages[2].reasoning_content += (" test" * 187)' \
+	    examples/reasoning.jsonl >"$$dir/long.jsonl"; \
+	  set -- "$$@" --iters 1 --grad-accumulation-steps 1 --eval-every 30 --thinking on \
+	    --dataset "$$dir/long.jsonl" --eval-dataset "$$dir/long.jsonl"; \
+	fi; \
+	"$$GRAD" train "$$@" --preflight >"$$dir/plan.json"; \
+	start=$$(jq -n 'now*1000|floor'); \
+	"$$GRAD" train "$$@" >"$$dir/run.json"; \
+	elapsed=$$(($$(jq -n 'now*1000|floor') - start)); \
+	id=$$(jq -er '.data | select(.status=="succeeded") | .id' "$$dir/run.json"); \
+	"$$GRAD" runs metrics "$$id" --json >"$$dir/metrics.json"; \
+	"$$GRAD" runs checkpoints "$$id" --json >"$$dir/checkpoints.json"; \
+	"$$GRAD" artifacts get "$$id" --json >"$$dir/artifact.json"; \
+	jq -se --arg platform "$$chip" --argjson elapsed "$$elapsed" --argjson long "$$long" \
+	  --arg binary "$$(shasum -a 256 "$$GRAD" | awk '{print $$1}')" -f tests/muse-sft.jq \
+	  "$$dir/plan.json" "$$dir/run.json" "$$dir/metrics.json" "$$dir/checkpoints.json" "$$dir/artifact.json" >"$$dir/report.json"; \
+	"$$GRAD" runs view "$$id" --width 100 --height 21 --metrics --redact --svg "$$dir/metrics.svg"; \
+	cat "$$dir/report.json"
+
 .PHONY: verify-muse-policy
 # Warm-start a real 16-layer policy from an exported MLX directory, then
 # choose each reference on the same draws. The verifier is an external jq
