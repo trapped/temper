@@ -103,7 +103,7 @@ pub fn validate_config(c: Config) fails { Problem } {
     if c.recipe == "simpo" && !c.mask_prompt { fail bad("SimPO normalizes over completion tokens only") }
     if !c.clip.is_finite() || !c.decay.is_finite() || !c.beta.is_finite() || c.clip < 0.0 || c.decay < 0.0 || c.beta <= 0.0 { fail bad("Check gradient clipping, weight decay and beta") }
     if c.cache_mib > 4096 || c.save_every == 0 || c.eval_every == 0 { fail bad("Choose positive save/eval intervals and at most 4096 MiB of feature cache") }
-    if c.schedule != "cosine" && c.schedule != "constant" && c.schedule != "linear" { fail bad("Unknown learning rate schedule") }
+    if c.schedule != "cosine" && c.schedule != "constant" && c.schedule != "linear" && c.schedule != "wsd" { fail bad("Unknown learning rate schedule") }
     let _ = resolve_device(c.device)?
     let _ = lookup(c.model)?
 }
@@ -208,11 +208,14 @@ pub fn learning_rate(p: Plan, step: u64) -> f32 {
         // min_lr, including when a run continues past the horizon.
         let end = if c.schedule_steps > 0 { c.schedule_steps } else { p.steps }
         let peak = if c.warmup_init >= 0.0 { c.warmup_steps+1 } else { std.num.max(1u64,c.warmup_steps) }
+        // WSD holds the peak through 80% of the update horizon. When
+        // warmup is longer, the decay still starts after the peak.
+        if c.schedule == "wsd" { peak = std.num.max(peak,end-(end+4)/5) }
         if step >= end && end > 1 { 1.0f32 }
         else { sub(step,peak).to_f32()/std.num.max(1u64,sub(end,peak)).to_f32() }
     }
     let factor = match c.schedule {
-        "cosine" => 0.5*(1.0+(progress*3.14159265).cos())
+        "cosine" | "wsd" => 0.5*(1.0+(progress*3.14159265).cos())
         "linear" => 1.0-progress
         _ => 1.0f32
     }
@@ -229,5 +232,26 @@ test "planning is offline, rounds partial batches up and holds out a tail" {
         assert p.trainable > 2456
         let encoded = std.json.encode(p)
         assert std.json.decode<Plan>(encoded)?.config.rank == 8
+    }
+}
+
+test "WSD uses optimizer updates for warmup, a stable plateau and a final cosine fifth" {
+    provide { std.sys.MemFs } {
+        let c = training_config(training_file("model: test/tiny-qwen3\ndata: example\nschedule: wsd\niters: 10\nwarmup_steps: 2\nlearning_rate: 0.01\nmin_lr: 0.002\ngrad_accumulation_steps: 3")?)?
+        let p = plan_run(c,r#"{"text":"abc"}"#,"","")?
+        assert p.steps == 10 && p.microbatches == 30
+        assert learning_rate(p,1) == 0.005
+        for i in 2..9u64 { assert learning_rate(p,i) == c.learning_rate }
+        assert (learning_rate(p,9)-0.006).abs() < 0.000001
+        assert learning_rate(p,10) == c.min_lr && learning_rate(p,25) == c.min_lr
+        p.config.schedule_steps = 20
+        p.config.warmup_init = 0.0
+        assert learning_rate(p,1) == 0.0 && learning_rate(p,2) == 0.005
+        assert learning_rate(p,3) == c.learning_rate && learning_rate(p,16) == c.learning_rate
+        assert learning_rate(p,17) > learning_rate(p,18) && learning_rate(p,18) > learning_rate(p,19)
+        assert learning_rate(p,20) == c.min_lr
+        p.config.warmup_steps = 0
+        p.config.schedule_steps = 1
+        assert learning_rate(p,1) == c.learning_rate
     }
 }
