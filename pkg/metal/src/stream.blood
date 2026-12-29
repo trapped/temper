@@ -22,13 +22,21 @@ priv fn stream_body(t: MatrixTile, call: str) -> str {
     source.push("    const uint r0 = ${t.cols} * tile.x, sr = (sg / $groups) * ${t.n*8}, st = (sg % $groups) * ${t.m*8};\n")
     let stride = (if t.transpose { t.cols } else { t.depth })+4
     let size = (if t.transpose { t.depth } else { t.cols })*stride/4
+    // The second transposed Q4 panel lets producers advance while the
+    // other SIMD groups finish reading the preceding panel. Each barrier
+    // publishes one tile and protects reuse of the other on the next step.
+    let twin = t.width == 8 && t.transpose && !t.grouped
+    let panel = size
     if !t.guard.is_empty() {
         let words = size+t.rows*(t.depth+4)/4
         size = if t.operand == "float" { std.num.max(size,(words+1)/2) } else { words }
         source.push("    threadgroup uint valid[4];\n")
     }
+    if twin { size = std.num.max(size,panel*2) }
     source.push("    threadgroup ${t.operand}4 scratch[$size];\n")
-    source.push("    threadgroup ${t.operand} *right = reinterpret_cast<threadgroup ${t.operand} *>(scratch);\n")
+    let bind = if twin { "        threadgroup ${t.operand}4 *next = scratch + ((start/${t.depth})%2)*$panel;\n" }
+        else { "        threadgroup ${t.operand}4 *next = scratch;\n" }
+    bind.push("        threadgroup ${t.operand} *right = reinterpret_cast<threadgroup ${t.operand} *>(next);\n")
     if t.grouped {
         if t.checked { source.push("    if (tile.y + 1 >= limits[4]) return;\n") }
         source.push(r#"    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
@@ -48,11 +56,21 @@ priv fn stream_body(t: MatrixTile, call: str) -> str {
     if t.checked { source.push("    uint fuel = 1048576u;\n") }
     source.push("    uint start = 0;\n")
     if !t.guard.is_empty() { source.push(narrow_prefix(t,call,stride)) }
-    source.push("    for (; start < depth; start += ${t.depth}) {\n")
+    // The full panel needs no scalar edge predicates. Use packed pairs
+    // so an odd stride or a sliced input still has valid alignment.
+    source.push("    for (; start+${t.depth} <= depth; start += ${t.depth}) {\n")
+    source.push(bind)
+    source.push(stream_weights(t,call,stride))
+    source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    source.push(stream_contraction(t,stride,false,true))
+    if !twin { source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n") }
+    source.push("    }\n    if (start < depth) {\n")
+    source.push(bind)
     source.push(stream_weights(t,call,stride))
     source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
     source.push(stream_contraction(t,stride))
-    source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+    if t.grouped { source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n") }
+    source.push("    }\n")
     source.push(stream_store(t))
     if t.grouped { source.push("    }\n") }
     source.push("}\n")
@@ -77,19 +95,19 @@ priv fn stream_weights(t: MatrixTile, call: str, stride: u64, narrow: bool = fal
             source.push(narrow_store("b16","base","v.lo",t.guard))
             source.push(narrow_store("b16","base+1","v.hi",t.guard))
         } else {
-            source.push("            scratch[base] = ${t.operand}4(v.lo);\n            scratch[base+1] = ${t.operand}4(v.hi);\n")
+            source.push("            next[base] = ${t.operand}4(v.lo);\n            next[base+1] = ${t.operand}4(v.hi);\n")
         }
     } else {
         source.push("            float4 v = k < depth && row < rows ? $call : float4(0.f);\n")
         if t.checked { source.push("            if (fault) v = float4(as_type<float>(0x7fc00000u));\n") }
         if narrow { source.push(narrow_store("b16","base","v",t.guard)) }
-        else { source.push("            scratch[base] = ${t.operand}4(v);\n") }
+        else { source.push("            next[base] = ${t.operand}4(v);\n") }
     }
     source.push("        }\n")
     move source
 }
 
-priv fn stream_contraction(t: MatrixTile, stride: u64, narrow: bool = false) -> str {
+priv fn stream_contraction(t: MatrixTile, stride: u64, narrow: bool = false, full: bool = false) -> str {
     let source = "        for (uint j = 0; j < ${t.depth}; j += 8) {\n"
     let kind = if narrow { t.guard } else { t.operand }
     let right = if narrow { "right16" } else { "right" }
@@ -101,8 +119,13 @@ priv fn stream_contraction(t: MatrixTile, stride: u64, narrow: bool = false) -> 
             source.push("            simdgroup_load(a$i, left+(st+${i*8})*$left+j, $left, ulong2(0), false);\n")
         } else {
             source.push("            simdgroup_matrix<float,8,8> a$i;\n")
-            source.push("            a$i.thread_elements()[0] = x < depth ? lhs[left$i+x] : 0.f;\n")
-            source.push("            a$i.thread_elements()[1] = x+1 < depth ? lhs[left$i+x+1] : 0.f;\n")
+            if full {
+                source.push("            float2 p$i = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left$i+x));\n")
+                source.push("            a$i.thread_elements()[0] = p$i.x; a$i.thread_elements()[1] = p$i.y;\n")
+            } else {
+                source.push("            a$i.thread_elements()[0] = x < depth ? lhs[left$i+x] : 0.f;\n")
+                source.push("            a$i.thread_elements()[1] = x+1 < depth ? lhs[left$i+x+1] : 0.f;\n")
+            }
         }
     }
     for i in 0..t.n {
@@ -155,4 +178,15 @@ test "streamed matrices use typed right panels, float accumulation and masked st
     assert msl.contains("simdgroup_matrix<float,8,8> c15") && msl.contains("if (channel+25 < rows)")
     assert msl.contains("if (fault) v = float4")
     assert (try compile(std.text.replace(source,"stream_f16","stream_bf16"))).is_err()
+}
+
+test "wide transposed word tiles alternate panels and guard odd activation tails" {
+    let source = r#"fn matmul_transposed_wide_f16mma_word(w:[f32],dims:[u32],k:u32,row:u32)->[f32;8] {
+        let i=k*dims[1]+row
+        [w[i],w[i+1],w[i+2],w[i+3],w[i+4],w[i+5],w[i+6],w[i+7]]
+    }"#
+    let msl = compile(source)?.msl()
+    assert msl.contains("threadgroup float4 scratch[544]")
+    assert msl.contains("scratch + ((start/16)%2)*272")
+    assert msl.contains("packed_float2") && msl.contains("x+1 < depth ? lhs[left3+x+1]")
 }
