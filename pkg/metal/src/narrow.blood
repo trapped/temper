@@ -1,0 +1,68 @@
+namespace metal
+
+// Keep all 32 significant and exponent bits of the original operands.
+// A panel may narrow only if every scalar is zero or an exactly
+// representable normal. Integer tests are insensitive to fast-math
+// flushing of subnormals during a speculative cast.
+priv fn representable(name: str, kind: str) -> str {
+    let mask = if kind == "half" { "0x1fffu" } else { "0xffffu" }
+    let low = if kind == "half" { "0x38800000u" } else { "0x00800000u" }
+    let high = if kind == "half" { "0x477fe000u" } else { "0x7f7f0000u" }
+    "(($name & $mask) == 0u) & (($name == 0u) | (($name >= $low) & ($name <= $high)))"
+}
+
+priv fn narrow_store(buffer: str, index: str, v: str, kind: str) -> str {
+    let ok = representable("bits",kind)
+    "            { uint4 bits = as_type<uint4>($v) & 0x7fffffffu; exact = exact && all($ok); $buffer[$index] = ${kind}4($v); }\n"
+}
+
+// The half panels alias the same scratch as the direct FP32 fallback.
+// Test a uniform scalar before staging. After the first failed panel,
+// continue from its exact K coordinate with the original float values.
+priv fn narrow_prefix(t: MatrixTile, call: str, stride: u64) -> str {
+    let kind = t.guard
+    let left = t.depth+4
+    let ok = representable("firstBits",kind)
+    let out = r#"    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+"#
+    out.push("    if ($ok) {\n")
+    out.push("    threadgroup ${kind}4 *a16 = reinterpret_cast<threadgroup ${kind}4 *>(scratch);\n")
+    out.push("    threadgroup ${kind}4 *b16 = a16 + ${left*t.rows/4};\n")
+    out.push("    for (; start < depth; start += ${t.depth}) {\n")
+    if t.checked { out.push("        uint savedFuel = fuel;\n") }
+    out.push("        bool exact = true;\n")
+    out.push("        for (uint i = tid; i < ${t.depth*t.rows/4}; i += 128) {\n")
+    out.push("            uint t = t0 + i/${t.depth/4}, j = i%${t.depth/4}, k = start + 4*j;\n")
+    out.push(r#"            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+"#)
+    out.push(narrow_store("a16","(t-t0)*${left/4}+j","value",kind))
+    out.push("        }\n")
+    out.push(stream_weights(t,call,stride,true))
+    out.push(r#"        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+"#)
+    if t.checked { out.push("            fuel = savedFuel;\n") }
+    out.push("            break;\n        }\n")
+    out.push("        threadgroup ${kind} *left = reinterpret_cast<threadgroup ${kind} *>(a16);\n")
+    out.push("        threadgroup ${kind} *right16 = reinterpret_cast<threadgroup ${kind} *>(b16);\n")
+    out.push(stream_contraction(t,stride,true))
+    out.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    }\n")
+    move out
+}
+
+test "typed MMA checks all four SIMD groups and falls back at the same reduction offset" {
+    let source = "fn matmul_wide_f16mma_read(w:[f32],dims:[u32],k:u32,row:u32)->[f32;4] { [w[k],w[k+1],w[k+2],w[k+3]] }"
+    let msl = compile(source)?.msl()
+    assert msl.contains("threadgroup float4 scratch[320]") && msl.contains("threadgroup uint valid[4]")
+    assert msl.contains("simdgroup_matrix<half,8,8> a0") && msl.contains("simdgroup_matrix<half,8,8> w3")
+    assert msl.contains("simdgroup_matrix<float,8,8> a0") && msl.contains("simdgroup_matrix<float,8,8> c15")
+    assert msl.contains("if (!(valid[0] & valid[1] & valid[2] & valid[3]))") && msl.contains("fuel = savedFuel")
+    let bf = compile(std.text.replace(source,"wide_f16mma","bf16mma"))?.msl()
+    assert bf.contains("simdgroup_matrix<bfloat,8,8> a0") && bf.contains("0xffffu")
+    assert (try compile(std.text.replace(source,"wide_f16mma","outer_f16mma"))).is_err()
+}

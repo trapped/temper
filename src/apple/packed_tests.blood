@@ -460,3 +460,51 @@ test "native FP16 and BF16 streams reproduce byte decoders at every boundary in 
         }
     }
 }
+
+test "guarded half and bfloat MMA preserve every partial, grouped and transposed result across a precision escape" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let src = ""
+        let variants = ["matmul_","matmul_transposed_","matmul_wide_","matmul_transposed_wide_",
+                        "matmul_grouped_","matmul_transposed_grouped_","matmul_grouped_compact_","matmul_transposed_grouped_compact_"]
+        for name in variants {
+            let group = if name.contains("_grouped_") { "groups:[u32],group:u32," } else { "" }
+            let at = if name.contains("_transposed_") { "k*dims[1]+row" } else { "row*dims[0]+k" }
+            for mode in ["","f16mma_","bf16mma_"] {
+                src.push("fn $name${mode}probe(w:[f32],dims:[u32],${group}k:u32,row:u32)->[f32;4] { let i=$at\n [w[i],w[i+1],w[i+2],w[i+3]] }\n")
+            }
+        }
+        let lib = metal.compile(src)?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let d: u64 = 68
+        let n: u64 = 65
+        let rows: u64 = 12
+        let w = zeros(rows*d)
+        let x = zeros(n*d)
+        for i in 0..w.len() { w[i] = ((i*11%9).to_f32()-4.0)/8.0 }
+        for i in 0..x.len() { x[i] = ((i*31%13).to_f32()-6.0)/16.0 }
+        x[0] = 32768.0
+        for phase in 0..3u64 {
+            // The first K panel is still losslessly narrow. The next one
+            // has an unsafe scalar in a different SIMD group.
+            if phase == 1 { x[d*7+43] = 65537.0; x[d*16+33] = 0.00000001 }
+            if phase == 2 { w[53] = 0.33333334; w[52*d/12] = 0.00000003 }
+            let prefix = "{\"w\":${std.json.encode(w)},\"lhs\":${std.json.encode(x)},\"dims\":[68,12]"
+            for name in variants {
+                let input = prefix.clone()
+                if name.contains("_grouped_") { input.push(",\"groups\":[0,0,9,65]") }
+                input.push("}")
+                let expected = execute_example(device,module,lib,"${name}probe",input,"12x65")?
+                for mode in ["f16mma_","bf16mma_"] {
+                    let actual = execute_example(device,module,lib,"$name${mode}probe",input,"12x65")?
+                    if actual != expected { fail bad("Precision escape in $name$mode at $phase changed a product") }
+                }
+            }
+        }
+    }
+}

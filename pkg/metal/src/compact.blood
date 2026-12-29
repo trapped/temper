@@ -1,5 +1,10 @@
 namespace metal
 
+priv fn compact_stream(call: str, transpose: bool, checked: bool, guard: str) -> str {
+    let t = MatrixTile { rows: 16,cols: 32,depth: 32,m: 2,n: 1,transpose,checked,width: 4,grouped: true,guard: guard.clone() }
+    stream_body(t,call)
+}
+
 // Short groups often have fewer than 16 samples. Spend the threadgroup
 // storage on a deeper contraction instead of a second block of samples.
 // Every lane still reaches every barrier. Reuse the left tile at the end.

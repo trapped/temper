@@ -53,7 +53,23 @@ priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
         call.push(", fault, fuel")
     }
     call.push(")")
-    if name.starts_with("matmul_grouped_compact_") || name.starts_with("matmul_transposed_grouped_compact_") {
+    let short = name.starts_with("matmul_grouped_compact_") || name.starts_with("matmul_transposed_grouped_compact_")
+    let guard = if name.contains("_f16mma_") { "half" } else if name.contains("_bf16mma_") { "bfloat" } else { "" }
+    if !guard.is_empty() {
+        if rect || (!quad && !eight) || name.starts_with("matmul_outer_") { fail err(p,"Use a four- or eight-coefficient standard, wide or grouped matrix for guarded MMA") }
+        if short {
+            kernel.tile_samples = 16
+            out.push(compact_stream(call,transpose,p.checked,guard))
+        } else if wide {
+            out.push(wide_stream(call,transpose,p.checked,kernel.coefficient_width,"float",guard))
+        } else {
+            let t = MatrixTile { rows: 32,cols: 32,depth: 32,m: 2,n: 2,transpose,checked: p.checked,width: 4,grouped,guard: guard.clone() }
+            out.push(stream_body(t,call))
+        }
+        p.kernels.push(move kernel)
+        return move out
+    }
+    if short {
         if !quad { fail err(p,"Compact products require a [f32;4] decoder") }
         kernel.tile_samples = 16
         out.push(compact_body(call,transpose,p.checked))
@@ -66,7 +82,8 @@ priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
            (operand == "bfloat" && sig.params[0].kind != "u16")) {
             fail err(p,"Native 16-bit streams need four coefficients from [f16] or BF16 words in [u16]")
         }
-        out.push(wide_stream(call,transpose,p.checked,kernel.coefficient_width,operand))
+        let precision = if operand == "float" { "" } else { operand.clone() }
+        out.push(wide_stream(call,transpose,p.checked,kernel.coefficient_width,operand,precision))
         p.kernels.push(move kernel)
         return move out
     }
