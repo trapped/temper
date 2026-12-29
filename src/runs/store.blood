@@ -21,6 +21,7 @@ pub struct Metric {
     metal_peak_scratch: u64 = 0, metal_peak_kv: u64 = 0, metal_peak_checkpoints: u64 = 0, metal_upload: u64 = 0, metal_readback: u64 = 0, metal_mapped: u64 = 0, metal_cached: u64 = 0, metal_overflow: u64 = 0,
     metal_factor_upload: u64 = 0, metal_factor_readback: u64 = 0, metal_retained: u64 = 0,
     rollout_sha256: Vec<str> = [],
+    active: u64 = 0, skipped_tied: u64 = 0,
     optimizer_step: u64 = 0, generations: u64 = 0, policy_updates: u64 = 0, eval_reward: f32 = 0.0,
 }
 

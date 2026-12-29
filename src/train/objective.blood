@@ -47,6 +47,12 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
     let dh: Vec<f32> = if tape.record { zeros(h.len()) } else { [] }
     let score = Score { tokens: labeled.len() }
     let head: Option<VocabHead> = if seq.classes.is_empty() { vocab_matrix(w,s)? } else { .None }
+    let bound: Option<PolicyLoss> = .None
+    if criterion is .Some(rule) {
+        let c = rule.clone()
+        c.policy.epsilon = clip_width(c.policy.epsilon,c.advantage)
+        bound = .Some(move c)
+    }
     let active = false
     let at: u64 = 0
     while at < labeled.len() {
@@ -59,7 +65,7 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
         if w.backend is .Metal(m) && head is .Some(matrix) {
             let targets: Vec<u64> = []
             for t in 0..count { targets.push(seq.ids[labeled[at+t]+1]) }
-            let dx = vocab_objective(m,w,s,matrix,x,targets,weights,at,factor,temperature,criterion,mut score)?
+            let dx = vocab_objective(m,w,s,matrix,x,targets,weights,at,factor,temperature,bound,mut score)?
             if !dx.is_empty() {
                 active = true
                 for t in 0..count {
@@ -79,7 +85,7 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
             let scale = if weights.len == 0 { factor } else { factor*weights[at+t] }
             let loss = if seq.classes.is_empty() {
                 if argmax(y.view_of()[pos..pos+s.vocab]) == label { score.correct += 1 }
-                if criterion is .Some(c) {
+                if bound is .Some(c) {
                     let dist = distribution(s,mut y.slice_mut(pos,pos+s.vocab),label,temperature,tape.record)
                     let term = policy_term(c,at+t,-dist.nll.to_f32())?
                     scale = factor/score.tokens.to_f32()*term.coefficient

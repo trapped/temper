@@ -10,6 +10,7 @@ priv struct Example {
 pub struct Batch {
     loss: f32 = 0.0, count: f32 = 0.0,
     correct: u64 = 0, tokens: u64 = 0, decisions: u64 = 0,
+    active: u64 = 0, skipped_tied: u64 = 0, reward_weight: f32 = 0.0,
     reward: f32 = 0.0, reward_std: f32 = 0.0, kl: f32 = 0.0, kl_before_update: f32 = 0.0, clip_fraction: f32 = 0.0,
 }
 
@@ -270,9 +271,11 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
         metric.step_ms = dt.to_f32()/1e6
         step_stats(w.backend,mut metric)
         if policy {
-            metric.reward = batch.reward/batch.count
+            metric.active = batch.active
+            metric.skipped_tied = batch.skipped_tied
+            metric.reward = batch.reward/batch.reward_weight
             run.reward = metric.reward
-            metric.reward_std = batch.reward_std/batch.count
+            metric.reward_std = batch.reward_std/batch.reward_weight
             metric.kl = batch.kl/batch.count
             metric.kl_before_update = batch.kl_before_update/batch.count
             metric.clip_fraction = batch.clip_fraction/batch.count

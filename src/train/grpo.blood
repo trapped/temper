@@ -13,7 +13,7 @@ priv struct PolicyLoss {
 priv fn policy_term(criterion: PolicyLoss, i: u64, current: f32) -> Surrogate fails { Problem } {
     let old = if criterion.old.is_empty() { current } else { criterion.old[i] }
     let base = if criterion.same_reference || criterion.policy.kl == 0.0 { current } else { criterion.reference[i] }
-    surrogate(criterion.policy,current,old,base,criterion.advantage)?
+    clipped_term(criterion.policy,current,old,base,criterion.advantage,criterion.policy.epsilon)?
 }
 
 @derive(Copy)
@@ -21,13 +21,26 @@ priv struct Surrogate {
     loss: f32, coefficient: f32, kl: f32, clipped: bool,
 }
 
+// Only the upper bound can bind for positive advantage and only the
+// lower bound for negative advantage. The Metal ABI takes this one width.
+priv fn clip_width(epsilon: f32, advantage: f32) -> f32 {
+    if advantage > 0.0 { epsilon*1.4 } else { epsilon }
+}
+
 // The decoder differentiates C = -log p. For the unclipped term
 // d[-A exp(log p - log old)]/dC = A * ratio. The sampled nonnegative
 // reference penalty is exp(log ref - log p) - (log ref - log p) - 1.
 priv fn surrogate(p: Policy, current: f32, old: f32, reference: f32, advantage: f32) -> Surrogate fails { Problem } {
+    clipped_term(p,current,old,reference,advantage,clip_width(p.epsilon,advantage))?
+}
+
+// PolicyLoss is the per-response kernel binding. Its epsilon has already
+// been selected, so CPU and Metal consume the same one-sided bound.
+priv fn clipped_term(p: Policy, current: f32, old: f32, reference: f32, advantage: f32, width: f32)
+    -> Surrogate fails { Problem } {
     let ratio = (current-old).exp()
-    let clipped = (advantage > 0.0 && ratio > 1.0+p.epsilon) || (advantage < 0.0 && ratio < 1.0-p.epsilon)
-    let selected = if clipped { std.num.max(1.0-p.epsilon,std.num.min(1.0+p.epsilon,ratio)) } else { ratio }
+    let clipped = (advantage > 0.0 && ratio > 1.0+width) || (advantage < 0.0 && ratio < 1.0-width)
+    let selected = if !clipped { ratio } else if advantage > 0.0 { 1.0+width } else { 1.0-width }
     let log_q = if p.kl == 0.0 { 0.0f32 } else { reference-current }
     // Resolve the small post-update drift without cancelling the linear
     // term in f32. At equality both penalty and derivative are exactly zero.
@@ -51,8 +64,10 @@ priv fn normalize_rewards(mut rollouts: Vec<Rollout>, first: u64) -> (f32,f32) {
         variance += v*v
     }
     let stddev = (variance/n).sqrt()
+    // Dr. GRPO centers within each prompt. Scaling by its standard
+    // deviation would give extra weight to low-variance prompts.
     for i in first..rollouts.len() {
-        rollouts[i].advantage = ((rollouts[i].reward.to_f64()-mean)/(stddev+0.00000001)).to_f32()
+        rollouts[i].advantage = (rollouts[i].reward.to_f64()-mean).to_f32()
     }
     (mean.to_f32(),stddev.to_f32())
 }
@@ -104,16 +119,21 @@ priv fn policy_gradient(mut w: Weights, s: Shape, policy: Policy, mut u: Updates
     let criterion = PolicyLoss {
         policy: policy.clone(), old: r.old.clone(), reference: r.reference.clone(), advantage: r.advantage, same_reference,
     }
-    let score = decoder_objective(w,s,r.seq,mut r.prefix,mut u,r.weight,[],policy.temperature,.Some(move criterion))?
+    // The fused policy objective divides by this sequence's labels.
+    // Cancel that local mean, then divide once by all active token weights
+    // at the AdamW boundary. A prefix never contributes to the divisor.
+    let tokens: u64 = 0
+    for j in 1..r.seq.mask.len() { if r.seq.mask[j] { tokens += 1 } }
+    let mass = r.weight*tokens.to_f32()
+    let score = decoder_objective(w,s,r.seq,mut r.prefix,mut u,mass,[],policy.temperature,.Some(move criterion))?
     if r.old.is_empty() { r.old = score.logprobs.clone() }
     if same_reference && policy.kl > 0.0 { r.reference = score.logprobs.clone() }
-    let n = score.tokens
     for term in score.terms {
-        b.loss += term.loss*r.weight/n.to_f32()
-        b.kl += term.kl*r.weight/n.to_f32()
-        if term.clipped { b.clip_fraction += r.weight/n.to_f32() }
+        b.loss += term.loss*r.weight
+        b.kl += term.kl*r.weight
+        if term.clipped { b.clip_fraction += r.weight }
     }
-    b.count += r.weight
+    b.count += mass
     if fresh {
         let cost = nbytes(r.prefix)
         if cost <= remaining { remaining -= cost } else { r.prefix = Prefix {} }
@@ -129,27 +149,39 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
     // A public step and a checkpoint cover one rollout batch. AdamW bias
     // correction counts the actual number of inner parameter updates.
     let outer = u.step
-    // Tied rewards produce no advantage. If there is no reference
-    // regularization (or the two policies still coincide), avoid replaying the
-    // decoder and leave both Adam moments and bias correction untouched.
-    let tied = true
-    let count: f32 = 0.0
-    for r in rollouts {
-        count += r.weight
-        if r.advantage != 0.0 { tied = false }
+    // Filtering is per prompt, including when a frozen reference has
+    // drifted away from the student. A zero-advantage member of an
+    // otherwise active group still contributes its KL and token count.
+    let indices: Vec<u64> = []
+    let first: u64 = 0
+    let weight: f32 = 0.0
+    let size = c.policy.group_size
+    if size == 0 || rollouts.is_empty() || rollouts.len()%size != 0 { fail bad("Incomplete policy group") }
+    while first < rollouts.len() {
+        let active = false
+        for i in first..first+size {
+            weight += rollouts[i].weight
+            if rollouts[i].advantage != 0.0 { active = true }
+        }
+        if active {
+            batch.active += 1
+            for i in first..first+size { indices.push(i) }
+        } else { batch.skipped_tied += 1 }
+        first += size
     }
-    let same = c.policy.kl > 0.0 && matches_reference(w.tuning,c.policy,u)
-    if tied && (c.policy.kl == 0.0 || same) {
-        batch.count = count
+    batch.reward_weight = weight
+    if indices.is_empty() {
+        batch.count = weight
         u.step = outer+1
         return 0.0
     }
+    let same = c.policy.kl > 0.0 && matches_reference(w.tuning,c.policy,u)
     u.step = u.policy_updates
     for inner in 0..updates {
         pin_factors(w.backend,s,mut w.tuning)?
         begin_gradient_sums(w,s,mut u)?
         let b = Batch {}
-        for i in 0..rollouts.len() {
+        for i in indices {
             policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
         }
         finish_gradient_sums(w,mut u)?
@@ -194,7 +226,7 @@ test "a tied GRPO round does not advance AdamW bias correction or alter paramete
 test "GRPO surrogate and sampled KL match central differences on both clipping branches" {
     let p = Policy { kl: 0.08, epsilon: 0.2 }
     for a in [-0.75f32,1.5f32] {
-        for logp in [-0.6f32,-1.0f32,-1.7f32] {
+        for logp in [-0.6f32,-0.79f32,-1.0f32,-1.2f32,-1.7f32] {
             let eps: f32 = 0.001
             let v = surrogate(p,logp,-1.0,-0.75,a)?
             let hi = surrogate(p,logp-eps,-1.0,-0.75,a)?
@@ -215,7 +247,7 @@ test "group relative advantages center per prompt and ties have zero signal" {
     let _ = v.pop()?
     let (avg,sigma) = normalize_rewards(mut v,0)
     assert avg == 0.5 && sigma == 0.5
-    assert (v[0].advantage-1.0).abs() < 0.00001 && (v[1].advantage+1.0).abs() < 0.00001
+    assert v[0].advantage == 0.5 && v[1].advantage == -0.5
 }
 
 
@@ -319,5 +351,89 @@ test "the zero-B policy reuses exact reference log probabilities once and preser
             }
         }
         assert ba.kl > 0.0
+    }
+}
+
+test "DAPO clips above 1.28 for wins and below 0.80 for losses on the CPU and Metal" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        w.tuning = build_tuning(s,Config { rank: 4 })?
+        let u = updates(w.tuning,42)
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Pick","ABC"),48,false)?
+        for metal_device in [false,true] {
+            if metal_device && !std.os.macos() { continue }
+            let device = if metal_device { Backend.Metal(open_metal()?) } else { Backend.Cpu }
+            defer close_backend(device)
+            w.backend = device
+            let prefix = Prefix {}
+            let base = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+            let old = base.logprobs.clone()
+            let ratios: Vec<f32> = [1.24,1.30,0.79,0.81]
+            assert old.len() == ratios.len()
+            for i in 0..old.len() { old[i] -= ratios[i].ln() }
+            for adv in [1.0f32,-1.0f32] {
+                let rule = PolicyLoss { policy: Policy { kl: 0.0 }, old: old.clone(), reference: [], advantage: adv }
+                let score = decoder_objective(w,s,seq,mut prefix,mut u,1.0,[],1.0,.Some(move rule))?
+                for i in 0..old.len() {
+                    let clipped = if adv > 0.0 { i == 1 } else { i == 2 }
+                    let term = score.terms[i]
+                    assert term.clipped == clipped
+                    let expected = if clipped { 0.0f32 } else { adv*ratios[i] }
+                    assert (term.coefficient-expected).abs() < 0.00001
+                }
+            }
+        }
+    }
+}
+
+test "only active prompts enter replay and unequal responses share a single weighted token mean" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let c = Config { recipe: "grpo", rank: 4, alpha: 8.0, decay: 0.0, clip: 0.0,
+                         policy: Policy { group_size: 2, kl: 0.1, updates: 1, kl_ref: "base" } }
+        w.tuning = build_tuning(s,c)?
+        let rng = Generator { state: 778 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let u = updates(w.tuning,42)
+        let t = Tokenizer { family: "tiny" }
+        let yes = prepare(t,pair_record("Pick","ABC"),48,false)?
+        let no = prepare(t,pair_record("Pick","B"),48,false)?
+        let rows: Vec<Rollout> = []
+        for tie in [0.0f32,1.0f32] {
+            // These deliberately have no usable mask. A reference forward
+            // or backward on either of the tied prompts would fail.
+            for _ in 0..2u64 { rows.push(Rollout { seq: Sequence { ids: [1,2],mask: [false,false] }, weight: 3.0,reward: tie }) }
+        }
+        rows.push(Rollout { seq: yes.clone(), weight: 2.0,reward: 1.0 })
+        rows.push(Rollout { seq: no.clone(), weight: 2.0,reward: 0.0 })
+        let _ = normalize_rewards(mut rows,4)
+        let check = updates(w.tuning,42)
+        // Independent, unfused token weights. There are four winning
+        // labels and two losing labels, each with example weight two.
+        let expected: f32 = 0.0
+        for i in 4..6u64 {
+            let r = rows[i].clone()
+            let ref = reference_logprobs(mut w,s,c.policy,mut check,mut r)?
+            let score = decoder_objective(w,s,r.seq,mut r.prefix,mut check,0.0)?
+            let weights = zeros(score.tokens)
+            for j in 0..score.tokens {
+                let v = surrogate(c.policy,score.logprobs[j],score.logprobs[j],ref[j],r.advantage)?
+                weights[j] = v.coefficient
+                expected += 2.0*v.loss
+            }
+            let _ = decoder_objective(w,s,r.seq,mut r.prefix,mut check,2.0,weights)?
+        }
+        let norm = update_tuning(mut w.tuning,mut check,0.0,12.0,0.0,0.0)?
+        let batch = Batch {}
+        let actual = optimize_rollouts(mut w,s,c,mut u,0.001,mut rows,mut batch)?
+        assert batch.active == 1 && batch.skipped_tied == 2 && batch.reward_weight == 16.0
+        assert batch.count == 12.0 && batch.kl_before_update > 0.0 && actual > 0.0
+        assert (norm-actual).abs() < 0.00001 && batch.loss == expected && u.policy_updates == 1
+        for i in 0..4u64 { assert rows[i].old.is_empty() && rows[i].reference.is_empty() }
+        assert rows[4].old.len() == 4 && rows[5].old.len() == 2
     }
 }

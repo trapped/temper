@@ -15,6 +15,15 @@ priv fn policy_token(mut logits: [f32], temperature: f32, draw: f32) -> u64 {
     last
 }
 
+// A capped answer loses half a reward point at the default 64-token
+// budget. The penalty grows smoothly towards one for runaway generations.
+// A stop token on the last allowed draw is a completed answer.
+priv fn shaped_reward(reward: f32, tokens: u64, stopped: bool) -> f32 {
+    if stopped { return reward }
+    let n = tokens.to_f32()
+    reward-n/(64.0+n)
+}
+
 priv fn verifier_request(t: Tokenizer, ex: Example, generated: Vec<u64>, thinking: bool) -> (str,str) {
     let output: Vec<u64> = []
     let reasoning: Vec<u64> = []
@@ -165,6 +174,7 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
         add_ids(mut seq,generated,true)
         let (raw,ids_sha256) = verifier_request(t,ex,generated,c.thinking)
         let score = external_reward(plan.verifier_argv,p.timeout,raw)?
+        let reward = shaped_reward(score,generated.len(),stop_token(t,generated[generated.len()-1]))
         batch.tokens += generated.len()
         batch.decisions += 1
         if score > 0.0 { batch.correct += 1 }
@@ -174,13 +184,30 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
             if saved[i].x.len() != count { fail bad("Missing frozen rollout positions") }
             prefix = saved[i].clone()
         }
-        dest.push(Rollout { seq: move seq, reward: score, weight: ex.weight, prefix: move prefix, ids_sha256: move ids_sha256 })
+        dest.push(Rollout { seq: move seq, reward, weight: ex.weight, prefix: move prefix, ids_sha256: move ids_sha256 })
     }
     let (mean,sigma) = normalize_rewards(mut dest,first)
+    // Check the final reward, including the cap penalty. Release captured
+    // prefixes immediately so the next prompt can use the space.
+    if sigma == 0.0 {
+        for i in first..dest.len() { dest[i].prefix = Prefix {} }
+        if base.capture { remaining += bytes }
+    }
     let weight = ex.weight*p.group_size.to_f32()
     batch.reward += mean*weight
     batch.reward_std += sigma*weight
     batch.count += weight
+}
+
+test "a capped rollout receives a smooth bounded penalty and the last stop token still wins" {
+    assert shaped_reward(1.0,64,true) == 1.0 && shaped_reward(1.0,64,false) == 0.5
+    let previous: f32 = 1.0
+    for i in 1..4097u64 {
+        let score = shaped_reward(1.0,i,false)
+        assert score > 0.0 && score < previous && previous-score < 0.016
+        previous = score
+    }
+    assert shaped_reward(0.0,32,false) < 0.0 && shaped_reward(-1.0,32,true) == -1.0
 }
 
 priv fn policy_step(mut w: Weights, s: Shape, t: Tokenizer, p: Plan, data: Vec<Example>, indices: [u64], dir: str,
