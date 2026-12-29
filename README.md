@@ -50,6 +50,7 @@ The example starts with random weights. For useful predictions, [fine-tune Qwen3
 | Text model | Decoder support |
 | --- | --- |
 | Qwen3.5 · 0.8B, 2B, 4B, 9B, 27B | Dense models with Gated DeltaNet and full attention |
+| [LiquidAI/LFM3-1.7B](docs/training.md#fine-tune-lfm3) | BF16 and affine Q4, gated short convolutions, sliding and full attention |
 | Muse-Glimmer-1.5-30B | Global and sliding attention, separate reasoning and answer turns |
 | Qwen4-35B-A3B | Linear and indexed attention, routed and shared experts |
 | Inkling-2-Mini | Loop decoder with mixed-precision and MLX-quantized experts |

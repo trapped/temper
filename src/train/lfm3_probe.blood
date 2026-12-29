@@ -1,0 +1,27 @@
+namespace temper
+
+// Independent numerical forward for the two displaced adapters. Convolve
+// each sequence from an empty history, including at the midpoint. This
+// path intentionally uses neither the streaming state nor the adjoint.
+priv fn probe_lfm3_conv(w: Weights, s: Shape, p: ProbePair, name: str, x: [f64])
+    -> Vec<f64> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let n = x.len/(2*d)
+    let k = s.kernel
+    let raw = probe_project(w,p,"$name.in_proj",x,d,3*d)?
+    let filter = lfm3_kernel(w,name,d,k)?
+    let out: Vec<f64> = Vec.filled(x.len,0.0)
+    for t in 0..2*n {
+        let taps = std.num.min(k,t%n+1)
+        for channel in 0..d {
+            let at = 3*t*d+channel
+            let sum: f64 = 0.0
+            for lag in 0..taps {
+                let b = at-3*lag*d
+                sum += raw[b]*raw[b+2*d]*filter[channel*k+k-1-lag].to_f64()
+            }
+            out[t*d+channel] = raw[at+d]*sum
+        }
+    }
+    probe_project(w,p,"$name.out_proj",out,d,d)?
+}

@@ -1,0 +1,52 @@
+namespace temper
+
+// Reverse C * conv(B * x). The frozen filter is shared by the forward
+// and adjoint. Gradients for all three chunks reach the in_proj adapter.
+priv fn lfm3_mix_adjoint(t: Lfm3ShortConv, kernel: [f32], d: u64, dy: [f32]) -> Vec<f32> {
+    let n = dy.len/d
+    let k = kernel.len/d
+    let dx = zeros(3*n*d)
+    for i in 0..n {
+        for j in 0..d {
+            let at = i*3*d+d+j
+            let g = dy[i*d+j]
+            dx[at] = g*t.filtered[i*d+j]
+            let delta = g*t.raw[at]
+            // A cached prefix is detached. Its taps still contribute to dC.
+            for lag in 0..std.num.min(i+1,t.taps[i]) {
+                let b = (i-lag)*3*d+j
+                let v = delta*kernel[j*k+k-1-lag]
+                dx[b] += v*t.raw[b+2*d]
+                dx[b+2*d] += v*t.raw[b]
+            }
+        }
+    }
+    move dx
+}
+
+priv fn lfm3_conv_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], t: Lfm3ShortConv,
+                         dy: [f32], mut u: Updates) -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.conv"
+    let d = s.hidden
+    let delta = project_adjoint(w,"$p.out_proj",t.output,dy,d,d,mut u)?
+    let kernel = lfm3_kernel(w,p,d,s.kernel)?
+    let dr = lfm3_mix_adjoint(t,kernel,d,delta)
+    project_adjoint(w,"$p.in_proj",x,dr,d,3*d,mut u)?
+}
+
+priv fn lfm3_gate_adjoint(t: AttentionTrace, mut grad: Vec<f32>, h: u64) -> Vec<f32> {
+    let dg = zeros(t.gate.len())
+    for i in 0..dg.len() {
+        let p = sigmoid(t.gate[i])
+        let a = i*h
+        dg[i] = p*(1.0-p)*dot(grad.view_of()[a..a+h],t.context.view_of()[a..a+h])
+        for j in a..a+h { grad[j] *= p }
+    }
+    move dg
+}
+
+priv fn lfm3_unrotate(mut x: Vec<f32>, s: Shape, sliding: bool, heads: u64) {
+    for i in 0..x.len()/s.hd {
+        lfm3_rotary(mut x.slice_mut(i*s.hd,(i+1)*s.hd),s,sliding,i/heads,true)
+    }
+}

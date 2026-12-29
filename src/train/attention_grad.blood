@@ -95,27 +95,35 @@ priv fn full_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], t: AttentionTra
     let kd = h*s.kv
     let muse = s.family == "muse"
     let tiny = s.family == "tiny"
+    let lfm = s.family == "lfm3"
     let sliding = s.kinds[layer] == "sliding_attention"
     let window = if sliding { s.window } else { 0u64 }
     let width = if muse && !sliding { 0u64 } else { s.rotary }
     let bias = decoder_bias(w,s)
     let dc = project_adjoint(w,"$p.o_proj",t.output,dy,qd,d,mut u)?
-    let dg: Vec<f32> = if tiny { [] } else { split_output_gate(t,mut dc) }
+    let dg: Vec<f32> = if tiny { [] }
+        else if lfm { lfm3_gate_adjoint(t,mut dc,h) }
+        else { split_output_gate(t,mut dc) }
     let n = dc.len()/qd
     let g = if w.backend is .Metal(device) && gpu_attention_shape(s,n,n,!t.index.is_empty()) {
         metal_attention_grad(device,s,t,dc,window)?
     } else { attention_adjoint(s,t,dc,window,BiasTerms {}) }
-    undo_rotary(mut g.q,s.heads,h,width,s.theta)
-    undo_rotary(mut g.k,s.kv,h,width,s.theta)
+    if lfm {
+        lfm3_unrotate(mut g.q,s,sliding,s.heads)
+        lfm3_unrotate(mut g.k,s,sliding,s.kv)
+    } else {
+        undo_rotary(mut g.q,s.heads,h,width,s.theta)
+        undo_rotary(mut g.k,s.kv,h,width,s.theta)
+    }
     let qs: Vec<f32> = if muse { [] } else { w.vector("$p.q_norm.weight",h)? }
     let ks: Vec<f32> = if muse { [] } else { w.vector("$p.k_norm.weight",h)? }
     let dq = norm_gradient(t.raw_q,g.q,h,qs,s.eps,bias)
     let dk = norm_gradient(t.raw_k,g.k,h,ks,s.eps,bias)
     let dx = project_adjoint(w,"$p.k_proj",x,dk,d,kd,mut u)?
     residual(mut dx,project_adjoint(w,"$p.v_proj",x,g.v,d,kd,mut u)?)
-    if muse || tiny {
+    if muse || tiny || lfm {
         residual(mut dx,project_adjoint(w,"$p.q_proj",x,dq,d,qd,mut u)?)
-        if muse { residual(mut dx,project_adjoint(w,"$p.gate_proj",x,dg,d,qd,mut u)?) }
+        if !tiny { residual(mut dx,project_adjoint(w,"$p.gate_proj",x,dg,d,if lfm { s.heads } else { qd },mut u)?) }
     } else {
         let both = zeros(2*dq.len())
         for i in 0..dq.len()/h {

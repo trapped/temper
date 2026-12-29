@@ -3,7 +3,11 @@ namespace temper
 // Text-only adaptations of checkpoint chat templates. Source and modification notices in NOTICE.md.
 
 priv fn default_thinking(family: str) -> bool {
-    family == "muse" || family == "inkling" || family == "neutrino"
+    family == "muse" || family == "inkling" || family == "neutrino" || family == "lfm3"
+}
+
+priv fn think_tags(family: str) -> bool {
+    family.starts_with("qwen") || family == "lfm3"
 }
 
 priv fn utc_date() -> str needs { std.sys.Clock } {

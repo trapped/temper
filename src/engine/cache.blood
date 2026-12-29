@@ -8,6 +8,7 @@ pub struct LayerState {
     key_conv: Vec<f32> = [], value_conv: Vec<f32> = [],
     attn_conv: Vec<f32> = [], mlp_conv: Vec<f32> = [],
     compressed: Pool = Pool {},
+    conv_document: Option<u64> = .None,
 }
 
 pub struct History {

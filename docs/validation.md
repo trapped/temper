@@ -24,7 +24,7 @@ With Xcode’s optional Metal component, run `make verify-metallib` to build a s
 
 After changing `src/apple/lanes.blood` or the [Metal compiler](../pkg/metal/README.md), run `make kernels` and review the generated source. For releases, `make audit` scans the index and Git history with Gitleaks. `make source` repeats the audit and archives the committed tree under `.build/temper-<revision>.tar.gz` with a SHA-256 checksum.
 
-The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks the actual decoder gradients on all five families.
+The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks gradients for Qwen3.5, Qwen4, Muse, Inkling and Neutrino. LFM3 has [separate checks](#lfm3) for its mixed operator schedule.
 
 ## Real checkpoints
 
@@ -54,6 +54,22 @@ make verify-muse-policy
 - `verify-neutrino` tests the native Neutrino-2 checkpoint from Fermion Research, with real SFT, traffic budgets, fusion and Inferrax decoding. `verify-neutrino-loop` exercises 128 adapter factors across eight layers, including the three-pass loop. Review [the model terms](../NOTICE.md) before use.
 - `verify-warm-start` and `verify-muse-policy` test seeded rollout groups, the frozen initial KL reference, explicit base control, deterministic external verification and actual policy updates. The Qwen test moves the initial export and checks resumed parameters and optimizer progress against uninterrupted training.
 
+### LFM3
+
+Each target requires only the named local checkpoint. Run either independently. They check the pinned weights before and after the run. The [Transformers references](../tests/fixtures/README.md#lfm3) are recorded, so verification needs no Python, network access or model-supplied code.
+
+```sh
+make verify-lfm3 LFM3="$HOME/models/LFM3-1.7B"
+make verify-lfm3-q4 LFM3_Q4="$HOME/models/LFM3-1.7B-OptiQ-4bit"
+```
+
+1. Compare every training token, assistant mask bit and generation prefix for eight conversations, with thinking on and off.
+2. On CPU and Metal, match three cached greedy sequences, stop behavior and the first-step top ten IDs in order. Each absolute logit difference must be below 0.001. The 296-token case exceeds the sliding window.
+3. On Metal, check both factors of all 26 LoRA projections in layers 20–23. The first central difference and the fitted slope must each agree with the analytical norm within 1%. Verify every factor's name and size. The short probe must pass using both direct FP32 losses and the independent paired forward. A second probe uses the 18-token arithmetic prompt and its first greedy token to exercise the Metal attention kernels. Its paired losses must agree with the ordinary decoder at each radius.
+4. Compare the first CPU and Metal training losses and gradient norms. Run eight Metal updates on one repeated example. Require final loss below 0.1 and below the initial loss. Reload the exported adapter, fuse it, then require both decoders to produce `ORD` and the stop ID. OptiQ must also preserve the original tensor size, all 13 four-bit and 13 eight-bit projections and the same output with `--dtype source`. This is a memorization check. Use a held-out set to measure generalization.
+
+The receipt directory includes `parity.json`, `gradients.json`, `attention-gradients.json`, `timing.json`, the adapter and the fused checkpoint.
+
 ### Parallel policy sampling
 
 The [Metal rollout test](../src/apple/muse_tests.blood) uses a fixed seed and compares seven continuations at batch widths 1, 2, 3 and 4. It checks every generated token and the final random generator state. Some continuations stop on the first token. The last batch can be shorter than the others. The [sampling tests](../src/apple/sampling_tests.blood) also compare bounded sampling with the full vocabulary and exercise prompt lengths on either side of the 512-token chunk boundary.
@@ -64,9 +80,9 @@ On real weights, `make verify-muse-policy` trains a 16-layer seed adapter, then 
 
 `temper doctor --gradients --model PATH --device metal --num-layers 2 --json` checks both nonzero LoRA factors in each projection. For each matrix the direction is the normalized analytical gradient. The expected directional derivative is its norm. The initial centered-difference radius is `h = min(0.01, 0.002 / norm)`. Before observing the perturbed losses, Temper chooses additional radii for small predicted changes. Below `h × norm = 0.0005 × min(1, loss)` it includes 2h, and below `0.00005 × min(1, loss)` it also includes 3h and 4h. The fit weights the slope for radius jh by j².
 
-Every pair records `h`, both loss values and the ordinary decoder losses. For Qwen3.5 on Metal and CPU a second numerical forward evaluates the two perturbed adapters side by side. A small change in the DeltaNet decay can disappear when two large FP32 logits round independently. The paired calculation projects the midpoint and half-difference through the frozen matrix in the same backend batch. It reconstructs both results, applies the actual displaced LoRA factors and evaluates the nonlinear operations and full-vocabulary losses in FP64 on the CPU. The analytical gradient always comes from normal training. Pairing is selected by architecture and backend before observing any measurements.
+Every pair records `h`, both loss values and the ordinary decoder losses. For Qwen3.5 and LFM3 on Metal and CPU a second numerical forward evaluates the two perturbed adapters side by side. A small change in the DeltaNet decay or a scalar LFM3 attention gate can disappear when two large FP32 logits round independently. The paired calculation projects the midpoint and half-difference through the frozen matrix in the same backend batch. It reconstructs both results, applies the actual displaced LoRA factors and evaluates the nonlinear operations and full-vocabulary losses in FP64 on the CPU. The analytical gradient always comes from normal training. Pairing is selected by architecture and backend before observing any measurements.
 
-Each paired loss must agree with the corresponding direct forward within `1e-5 × max(1, loss)`. The JSON includes `max_direct_first_pair_error` so callers can inspect FP32 cancellation separately. The [pinned Q4 check](../tests/direct-pairs.jq) additionally requires the original FP32 first-pair and fitted slopes to pass the same 1% limit. For other model families the direct scores define the numerical differences.
+Each paired loss must agree with the corresponding direct forward within `1e-5 × max(1, loss)`. The JSON includes `max_direct_first_pair_error` so callers can inspect FP32 cancellation separately. The [direct check](../tests/direct-pairs.jq) additionally requires the FP32 first-pair and fitted slopes to pass the same 1% limit on Qwen3.5 Q4 and on both short LFM3 probes. For other model families the direct scores define the numerical differences.
 
 Both the first pair and the fit must be finite, positive and **within 1%** of the analytic norm. [The independent check](../tests/derivatives.jq) recomputes the slopes from the recorded losses and checks the chosen radii before reconstructing the error. Across two layers the five-model gate checks 30 Qwen3.5, 32 Muse, 32 Inkling, 32 Neutrino and 42 Qwen4 factors. Unit tests also perturb individual coefficients and compare CPU and GPU adjoints.
 

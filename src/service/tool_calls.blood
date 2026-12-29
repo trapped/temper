@@ -87,6 +87,9 @@ priv fn call_args(f: FunctionSpec, contents: str) -> str fails { Problem } {
 // delimiter. Truncated or malformed payloads stay visible as ordinary text.
 priv fn collect_piece(mut out: CallOutput, request: str, target: str, text: str, ended: bool, partial: bool) -> str {
     if out.specs.is_empty() { return text.clone() }
+    if target == "<tool_call>" || out.target == "<tool_call>" {
+        return lfm3_piece(mut out,request,target,text,ended,partial)
+    }
     let visible = ""
     if !target.is_empty() {
         out.target = target.clone()

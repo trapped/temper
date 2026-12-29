@@ -73,18 +73,21 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     let muse = s.family == "muse"
     let tiny = s.family == "tiny"
     let q = zeros(n*qd)
-    let gate = zeros(n*qd)
-    let widths = if muse || tiny { qd } else { 2*qd }
-    let parts = if muse {
-        siblings(w,["$p.q_proj","$p.k_proj","$p.v_proj","$p.gate_proj"],x,d,[widths,kd,kd,qd])?
+    let lfm = s.family == "lfm3"
+    let gate_width = if lfm { s.heads } else { qd }
+    let gate: Vec<f32> = []
+    let widths = if muse || tiny || lfm { qd } else { 2*qd }
+    let parts = if muse || lfm {
+        siblings(w,["$p.q_proj","$p.k_proj","$p.v_proj","$p.gate_proj"],x,d,[widths,kd,kd,gate_width])?
     } else { siblings(w,["$p.q_proj","$p.k_proj","$p.v_proj"],x,d,[widths,kd,kd])? }
     let raw = take_projection(mut parts)?
     let k = take_projection(mut parts)?
     let v = take_projection(mut parts)?
-    if muse || tiny {
+    if muse || tiny || lfm {
         q = move raw
-        if muse { gate = take_projection(mut parts)? }
+        if !tiny { gate = take_projection(mut parts)? }
     } else {
+        gate = zeros(n*qd)
         for i in 0..n*s.heads {
             for j in 0..h {
                 q[i*h+j] = raw[2*i*h+j]
@@ -100,11 +103,13 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     let bias = decoder_bias(w,s)
     for i in 0..n*s.heads {
         rms(mut q.slice_mut(i*h,i*h+h),qnorm,s.eps,bias)
-        rotary(mut q.slice_mut(i*h,i*h+h),pos+i/s.heads,width,s.theta)
+        if lfm { lfm3_rotary(mut q.slice_mut(i*h,i*h+h),s,sliding,pos+i/s.heads,false) }
+        else { rotary(mut q.slice_mut(i*h,i*h+h),pos+i/s.heads,width,s.theta) }
     }
     for i in 0..n*s.kv {
         rms(mut k.slice_mut(i*h,i*h+h),knorm,s.eps,bias)
-        rotary(mut k.slice_mut(i*h,i*h+h),pos+i/s.kv,width,s.theta)
+        if lfm { lfm3_rotary(mut k.slice_mut(i*h,i*h+h),s,sliding,pos+i/s.kv,false) }
+        else { rotary(mut k.slice_mut(i*h,i*h+h),pos+i/s.kv,width,s.theta) }
     }
     let window = if sliding { s.window } else { 0u64 }
     let index: Vec<f32> = if s.family == "qwen4" && (keep || n+pos >= 2052) {
@@ -116,7 +121,8 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
         metal_attention(device,s,q,mem.keys,mem.values,window)?
     } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys) }
     if trace.record { trace.context = out.clone() }
-    if !tiny { for i in 0..out.len() { out[i] *= sigmoid(gate[i]) } }
+    if lfm { lfm3_gate(mut out,gate,h) }
+    else if !tiny { for i in 0..out.len() { out[i] *= sigmoid(gate[i]) } }
     let y = project(w,"$p.o_proj",out,qd,d)?
     if trace.record {
         trace.q = move q
@@ -256,7 +262,7 @@ pub fn dense_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f3
         x = dense_block(w,s,l,x,h.pos,h.keep,mut h.layers[l],mut tape)?
         h.finish_layer(l)
     }
-    norm(w,"norm.weight",x,d,s.eps,final_bias(w,s))?
+    norm(w,final_norm(s),x,d,s.eps,final_bias(w,s))?
 }
 
 test "delta memory decays and updates toward the next value" {

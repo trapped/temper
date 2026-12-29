@@ -1,0 +1,54 @@
+namespace temper
+
+// Function and parameter names are part of the LFM3 body. Do not interpret
+// them until the closing token has arrived and the whole call is well formed.
+priv fn lfm3_arguments(f: FunctionSpec, contents: str) -> str fails { Problem } {
+    let open = "<function=${f.name}>"
+    let close = "</function>"
+    let body = contents.trim()
+    if !body.starts_with(open) || !body.ends_with(close) { fail bad("Unrecognized LFM3 function") }
+    let rest = body[open.len()..body.len()-close.len()].trim().clone()
+    let prefix = "<parameter="
+    let used: Set<str> = Set.new()
+    let args = "{"
+    while !rest.is_empty() {
+        if !rest.starts_with(prefix) { fail bad("Expected LFM3 parameter") }
+        let kv = std.text.split_once(rest[prefix.len()..],">") ?? fail bad("Unclosed LFM3 parameter name")
+        let name = kv.before
+        if name.is_empty() || !used.insert(name.clone()) { fail bad("Invalid or repeated parameter name") }
+        let pair = std.text.split_once(kv.after,"</parameter>") ?? fail bad("Unclosed LFM3 parameter")
+        let v = pair.before
+        let first = if v.starts_with("\n") { 1u64 } else { 0u64 }
+        let last = if v.len() > first && v.ends_with("\n") { v.len()-1 } else { v.len() }
+        if args.len() > 1 { args.push(",") }
+        args.push("${std.json.encode(name)}:${argument_json(f.parameters,name,v[first..last])}")
+        rest = pair.after.trim().clone()
+    }
+    args.push("}")
+    template_json(std.json.Cursor.new(args),true,false)?
+}
+
+priv fn lfm3_piece(mut out: CallOutput, request: str, target: str, text: str, ended: bool, partial: bool) -> str {
+    let close = target.is_empty() && text == "</tool_call>"
+    if !target.is_empty() {
+        out.target = target.clone()
+        out.body.push(text)
+        if !ended { return "" }
+    }
+    let raw = out.body.clone()
+    out.body = ""
+    out.target = ""
+    let open = "<tool_call>"
+    if close && !partial && raw.starts_with(open) {
+        for f in out.specs {
+            if (try lfm3_arguments(f,raw[open.len()..])) is .Ok { value: args } {
+                let id = "call_$request${out.calls.len()}"
+                out.calls.push(Invocation { id: move id, name: f.name.clone(), arguments: move args })
+                return ""
+            }
+        }
+    }
+    let visible = if target.is_empty() { "$raw$text" } else { raw.clone() }
+    out.visible.push(visible)
+    move visible
+}

@@ -23,7 +23,7 @@ pub fn generation(session: Session, input: [u64], c: Sampling, inspect: u64) -> 
     Generation {
         history: History.create(session.shape,true), ids: input.to_vec(), rng: Generator { state: c.seed },
         channel: Recipient { header: !c.raw && session.tok.family == "muse",
-            reasoning: !c.raw && c.thinking && session.tok.family.starts_with("qwen") },
+            reasoning: !c.raw && c.thinking && think_tags(session.tok.family) },
         c: c.clone(), inspect, result: Completion { prompt_tokens: input.len },
     }
 }
@@ -67,9 +67,13 @@ priv struct Recipient {
 }
 
 priv fn route_token(mut state: Recipient, t: Tokenizer, id: u64) -> bool {
-    if t.family.starts_with("qwen") {
+    if think_tags(t.family) {
         if id == (t.special.get("<think>") ?? std.u64.MAX) { state.reasoning = true; return false }
         if id == (t.special.get("</think>") ?? std.u64.MAX) { state.reasoning = false; return false }
+        if t.family == "lfm3" && !state.reasoning {
+            if id == (t.special.get("<tool_call>") ?? std.u64.MAX) { state.target = "<tool_call>" }
+            if id == (t.special.get("</tool_call>") ?? std.u64.MAX) { state.target = "" }
+        }
     } else if t.family == "muse" {
         if id == (t.special.get("<|start|>") ?? std.u64.MAX) || id == (t.special.get("<|eom|>") ?? std.u64.MAX) {
             state.label = ""

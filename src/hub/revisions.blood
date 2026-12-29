@@ -13,6 +13,27 @@ priv fn hub_snapshot(model: Model, quant: str) -> SnapshotFiles fails { Problem 
     } else if q4 { "q4" } else { "source" }
     let key = "${model.id}/$precision"
     match key {
+        "liquidai/lfm3-1.7b/source" => files_from("LiquidAI/LFM3-1.7B","f72dfe953f534820b0cbbbff63b003fd2d43ced5",r#"
+LICENSE 10574 25e731c697c4fe4c52ee654cedf7106a827748d2
+README.md 55262 81ec9a759b7a986e9a890fd3230d84ffb779fd0d
+chat_template.jinja 12463 af7462519fdfb861ccc6b5aa2a90f223d1a640ec
+config.json 1454 99c878848ecd01f7b599148315c84634b5c5c656
+generation_config.json 328 828e9a1ac7789d8b38af0dfe573ab6362598745b
+model.safetensors 3457635448 135922caef64e81e52af88ede8b7c3ddaa9d6da220a9737fb3065275dbfb4330
+special_tokens_map.json 92 5d871daaacbf26aaa9cb47c2935f30e797ee35a7
+tokenizer.json 17908635 7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701
+tokenizer_config.json 1545 562b1ed0762f36c964646b8737081ced6af40754
+"#)?
+        "liquidai/lfm3-1.7b/q4" => files_from("mlx-community/LFM3-1.7B-OptiQ-4bit","82d0e45972a9343db2ab5534b257b2d6fb3edd46",r#"
+README.md 3623 e2e4ae8b1c0e24b1565e1f644a8afa8356d59fad
+chat_template.jinja 12129 d0747b8b5fc99eaecfe02a04eefcff75eb181334
+config.json 35050 0d6be79840fc5839d11184710060e85ed2d29246
+generation_config.json 328 828e9a1ac7789d8b38af0dfe573ab6362598745b
+model.safetensors 1341304990 7d166c997a1e9fdd41659c5e63b46cc5e8243243f9767aa881b70d32c4699f58
+model.safetensors.index.json 41831 10f6005553132c555f4f46cc3ff87256eb13ab5a
+tokenizer.json 17908634 41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44
+tokenizer_config.json 1896 cae927bba07c6ad3aedb1aa18c5f58a7e323d862
+"#)?
         "qwen/qwen3.5-0.8b/source" => files_from("Qwen/Qwen3.5-0.8B","2fc06364715b967f1860aea9cf38778875588b17",r#"
 LICENSE 11544 f938136e3adacfd92be087f6e113b5d6d97f678f
 README.md 61705 5824f1761b2b3a55a2141a9a1172a7f92c7c2ad9

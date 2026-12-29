@@ -1,7 +1,11 @@
 namespace temper
 
 priv fn decoder_bias(w: Weights, s: Shape) -> f32 {
-    if s.family == "tiny" || (s.family == "qwen3.5" && w.folded_norm) { 0.0 } else { 1.0 }
+    if s.family == "tiny" || s.family == "lfm3" || (s.family == "qwen3.5" && w.folded_norm) { 0.0 } else { 1.0 }
+}
+
+priv fn final_norm(s: Shape) -> str {
+    if s.family == "lfm3" { "embedding_norm.weight" } else { "norm.weight" }
 }
 
 priv fn final_bias(w: Weights, s: Shape) -> f32 {
@@ -10,12 +14,15 @@ priv fn final_bias(w: Weights, s: Shape) -> f32 {
 
 priv struct LayerAttention {
     full: AttentionTrace = AttentionTrace {}, delta: DeltaTrace = DeltaTrace {},
+    short: Lfm3ShortConv = Lfm3ShortConv {},
 }
 
 priv fn layer_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool,
                         mut state: LayerState, mut trace: LayerAttention, record: bool)
     -> Vec<f32> needs { Apple } fails { Problem } {
-    if s.kinds[layer] == "linear_attention" {
+    if s.family == "lfm3" && s.kinds[layer] == "conv" {
+        lfm3_conv(w,s,layer,x,[],mut state,mut trace.short,record)?
+    } else if s.kinds[layer] == "linear_attention" {
         trace.delta.record = record
         delta_forward(w,s,layer,x,mut state,mut trace.delta)?
     } else {
@@ -26,7 +33,8 @@ priv fn layer_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, ke
 
 priv fn layer_attention_grad(w: Weights, s: Shape, layer: u64, x: [f32], trace: LayerAttention,
                              dy: [f32], mut u: Updates) -> Vec<f32> needs { Apple } fails { Problem } {
-    if s.kinds[layer] == "linear_attention" { delta_backward(w,s,layer,x,trace.delta,dy,mut u)? }
+    if s.family == "lfm3" && s.kinds[layer] == "conv" { lfm3_conv_adjoint(w,s,layer,x,trace.short,dy,mut u)? }
+    else if s.kinds[layer] == "linear_attention" { delta_backward(w,s,layer,x,trace.delta,dy,mut u)? }
     else { full_adjoint(w,s,layer,x,trace.full,dy,mut u)? }
 }
 
@@ -37,39 +45,57 @@ priv struct DenseTrace {
     product: Vec<f32> = [], pre_out: Vec<f32> = [],
 }
 
+// Both sweeps use the same physical projection and RMSNorm names. Empty
+// post-norm names indicate an ordinary pre-norm residual branch.
+priv struct DenseLayout {
+    input: str = "input_layernorm", mid: str = "post_attention_layernorm",
+    post: str = "", post_ffn: str = "",
+    gate: str = "mlp.gate_proj", up: str = "mlp.up_proj", down: str = "mlp.down_proj",
+}
+
+priv fn dense_layout(s: Shape) -> DenseLayout {
+    match s.family {
+        "muse" => DenseLayout { mid: "pre_feedforward_layernorm", post: "post_attention_layernorm",
+                               post_ffn: "post_feedforward_layernorm" }
+        "lfm3" => DenseLayout { input: "operator_norm", mid: "ffn_norm", post: "post_operator_norm",
+                               post_ffn: "post_ffn_norm", gate: "feed_forward.w1",
+                               up: "feed_forward.w3", down: "feed_forward.w2" }
+        _ => DenseLayout {}
+    }
+}
+
 // The same layer forward is used for inference, training and recomputation.
 // Only the reverse sweep requests a full trace, for one layer at a time.
 priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: bool,
                     mut state: LayerState, mut t: DenseTrace) -> Vec<f32> needs { Apple } fails { Problem } {
     let d = s.hidden
-    let muse = s.family == "muse"
+    let names = dense_layout(s)
     if w.backend is .Metal(device) && muse_eligible(s) {
         let tile = muse_tile(w,s,layer,x.len/d,state.keys.len()/(s.kv*s.hd))
         if tile > 0 { return metal_muse(device,w,s,layer,x,pos,keep,mut state,mut t,tile)? }
     }
     let bias = decoder_bias(w,s)
     let p = "layers.$layer"
-    let input = norm(w,"$p.input_layernorm.weight",x,d,s.eps,bias)?
+    let input = norm(w,"$p.${names.input}.weight",x,d,s.eps,bias)?
     let a = layer_attention(w,s,layer,input,pos,keep,mut state,mut t.attention,t.record)?
     let y = x.to_vec()
-    if muse { residual(mut y,norm(w,"$p.post_attention_layernorm.weight",a,d,s.post_eps,1.0)?) }
+    if !names.post.is_empty() { residual(mut y,norm(w,"$p.${names.post}.weight",a,d,s.post_eps,bias)?) }
     else { residual(mut y,a) }
-    let mid = if muse { "pre_feedforward_layernorm" } else { "post_attention_layernorm" }
-    let v = norm(w,"$p.$mid.weight",y,d,s.eps,bias)?
+    let v = norm(w,"$p.${names.mid}.weight",y,d,s.eps,bias)?
     if t.record { t.mid = y.clone() }
-    let f = if w.backend is .Metal(m) {
+    let f = if w.backend is .Metal(m) && s.family != "lfm3" {
         metal_mlp(m,w,"$p.mlp",v,d,s.inter,mut t)?
     } else {
-        let projs = siblings(w,["$p.mlp.gate_proj","$p.mlp.up_proj"],v,d,[s.inter,s.inter])?
+        let projs = siblings(w,["$p.${names.gate}","$p.${names.up}"],v,d,[s.inter,s.inter])?
         let g = take_projection(mut projs)?
         let up = take_projection(mut projs)?
         if t.record { t.gate = g.clone() }
         gated(mut g,up)
-        let down = project(w,"$p.mlp.down_proj",g,s.inter,d)?
+        let down = project(w,"$p.${names.down}",g,s.inter,d)?
         if t.record { t.up = move up; t.product = move g }
         move down
     }
-    if muse { residual(mut y,norm(w,"$p.post_feedforward_layernorm.weight",f,d,s.post_eps,1.0)?) }
+    if !names.post_ffn.is_empty() { residual(mut y,norm(w,"$p.${names.post_ffn}.weight",f,d,s.post_eps,bias)?) }
     else { residual(mut y,f) }
     if t.record {
         t.input = move input; t.pre_post = move a; t.v = move v
@@ -87,21 +113,20 @@ priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mu
     let state = LayerState {}
     let _ = dense_block(w,s,layer,x,0,false,mut state,mut t)?
     let p = "layers.$layer"
-    let muse = s.family == "muse"
+    let names = dense_layout(s)
     let bias = decoder_bias(w,s)
-    let mid = if muse { "pre_feedforward_layernorm" } else { "post_attention_layernorm" }
     let d = s.hidden
     let h = s.inter
-    let df = if muse { norm_adjoint(w,"$p.post_feedforward_layernorm.weight",t.pre_out,dy,d,s.post_eps,1.0)? } else { dy.to_vec() }
-    let dg = project_adjoint(w,"$p.mlp.down_proj",t.product,df,h,d,mut u)?
+    let df = if !names.post_ffn.is_empty() { norm_adjoint(w,"$p.${names.post_ffn}.weight",t.pre_out,dy,d,s.post_eps,bias)? } else { dy.to_vec() }
+    let dg = project_adjoint(w,"$p.${names.down}",t.product,df,h,d,mut u)?
     let g = gated_adjoint(t.gate,t.up,dg,false)
-    let dv = project_adjoint(w,"$p.mlp.gate_proj",t.v,g.gate,d,h,mut u)?
-    residual(mut dv,project_adjoint(w,"$p.mlp.up_proj",t.v,g.up,d,h,mut u)?)
-    let dx = norm_adjoint(w,"$p.$mid.weight",t.mid,dv,d,s.eps,bias)?
+    let dv = project_adjoint(w,"$p.${names.gate}",t.v,g.gate,d,h,mut u)?
+    residual(mut dv,project_adjoint(w,"$p.${names.up}",t.v,g.up,d,h,mut u)?)
+    let dx = norm_adjoint(w,"$p.${names.mid}.weight",t.mid,dv,d,s.eps,bias)?
     residual(mut dx,dy)
-    let da = if muse { norm_adjoint(w,"$p.post_attention_layernorm.weight",t.pre_post,dx,d,s.post_eps,1.0)? } else { dx.clone() }
+    let da = if !names.post.is_empty() { norm_adjoint(w,"$p.${names.post}.weight",t.pre_post,dx,d,s.post_eps,bias)? } else { dx.clone() }
     let di = layer_attention_grad(w,s,layer,t.input,t.attention,da,mut u)?
-    residual(mut dx,norm_adjoint(w,"$p.input_layernorm.weight",x,di,d,s.eps,bias)?)
+    residual(mut dx,norm_adjoint(w,"$p.${names.input}.weight",x,di,d,s.eps,bias)?)
     move dx
 }
 
@@ -142,14 +167,14 @@ priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut t
         if tape.record { tape.inputs.push(move x) }
         x = move y
     }
-    let out = norm(w,"norm.weight",x,s.hidden,s.eps,final_bias(w,s))?
+    let out = norm(w,final_norm(s),x,s.hidden,s.eps,final_bias(w,s))?
     if tape.record { tape.raw = move x }
     move out
 }
 
 priv fn dense_reverse(w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut u: Updates)
     needs { Apple } fails { Problem } {
-    let dx = norm_adjoint(w,"norm.weight",tape.raw,dy,s.hidden,s.eps,final_bias(w,s))?
+    let dx = norm_adjoint(w,final_norm(s),tape.raw,dy,s.hidden,s.eps,final_bias(w,s))?
     let i = s.layers
     while i > w.tuning.first {
         i -= 1

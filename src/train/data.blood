@@ -5,7 +5,7 @@ namespace temper
 @derive(std.Json)
 pub struct Turn {
     role: str, content: str, reasoning_content: str = "",
-    recipient: str = "", name: str = "", tool_call_id: str = "",
+    recipient: str = "", name: str = "", tool_call_id: str = "", tool_format: str = "",
     calls: Vec<Invocation> = [], parts: Vec<str> = [], timestamp: str = "", end_turn: bool = false,
 }
 
@@ -123,6 +123,7 @@ priv fn content(mut seq: Sequence, tok: Tokenizer, text: str, learn: bool) {
 pub fn eos(tok: Tokenizer) -> u64 {
     match tok.family {
         "tiny" => 257
+        "lfm3" => tok.special.get("<|im_end|>") ?? 124900
         "muse" => tok.special.get("<|eot|>") ?? 200008
         "inkling" | "neutrino" => tok.special.get("<|content_model_end_sampling|>") ?? 200006
         _ => tok.special.get("<|im_end|>") ?? 248046
@@ -162,11 +163,15 @@ priv fn end_turn(mut seq: Sequence, t: Tokenizer, learn: bool) fails { Problem }
 pub fn chat_sequence(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool, override: str = "", context: ChatContext = ChatContext {}) -> Sequence fails { Problem } {
     let effort = if override.is_empty() { t.reasoning_effort.clone() } else { override.clone() }
     if t.family != "muse" && !context.schema.is_empty() { fail bad("JSON schema instructions are supported on Muse") }
+    if t.family != "lfm3" {
+        for turn in turns { if !turn.tool_format.is_empty() { fail bad("This model expects text tool results") } }
+    }
     if !default_thinking(t.family) {
         if !context.tools.is_empty() { fail bad("This model has no tool declaration template") }
         for turn in turns { if !turn.calls.is_empty() { fail bad("This model has no tool call template") } }
     }
     let seq = match t.family {
+        "lfm3" => lfm3_chat(t,turns,generate,thinking,effort,context)?
         "muse" => muse_chat(t,turns,generate,thinking,effort,context)?
         "inkling" | "neutrino" => ink_chat(t,turns,generate,thinking,effort,context)?
         _ => standard_chat(t,turns,generate,thinking)?
@@ -229,7 +234,7 @@ pub fn prepare(t: Tokenizer, record: Record, limit: u64, thinking: bool) -> Sequ
         content(mut seq,t,record.text,true)
         add_ids(mut seq,[eos(t)],true)
     } else {
-        let reasoning = reason_in_example(record.messages,thinking)
+        let reasoning = if t.family == "lfm3" { thinking } else { reason_in_example(record.messages,thinking) }
         seq = chat_sequence(t,record.messages,false,reasoning,"",record.context)?
     }
     if seq.ids.len() > limit {
