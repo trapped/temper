@@ -1,16 +1,32 @@
 namespace grad
 
+// Match only DNS labels under the public download domains. A redirect
+// authority cannot include a port, a query, escaped bytes or user info.
+priv fn hub_host(authority: str) -> bool {
+    if authority.is_empty() || authority.len() > 253 { return false }
+    let host = lower(authority)
+    if host != "huggingface.co" && !host.ends_with(".huggingface.co") && !host.ends_with(".hf.co") { return false }
+    for label in std.text.split(host,".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+        }
+    }
+    true
+}
+
 // Follow the Hub's relative metadata redirects and signed HTTPS data
 // redirects. Never pass credentials or the redirect query into logs.
 priv fn hub_redirect(location: str) -> str fails { Problem } {
+    for i in 0..location.len() {
+        let c = location.byte(i)
+        if c < 33 || c > 126 || c == '\\' || c == '#' { fail bad("Invalid Hub redirect") }
+    }
     if location.starts_with("/") && !location.starts_with("//") { return "https://huggingface.co$location" }
     if !location.starts_with("https://") { fail bad("Expected an HTTPS file redirect") }
     let parts = std.text.split_once(location[8..],"/") ?? fail bad("Malformed file redirect")
-    let host = lower(parts.before)
-    if host.contains("@") || host.contains("\\") ||
-       (host != "huggingface.co" && !host.ends_with(".huggingface.co") && !host.ends_with(".hf.co")) {
-        fail bad("Unexpected Hub redirect host")
-    }
+    if !hub_host(parts.before) { fail bad("Unexpected Hub redirect host") }
     location.clone()
 }
 
@@ -73,6 +89,20 @@ test "model resume cannot splice the wrong byte range or follow arbitrary hosts"
     assert hub_redirect("/api/v1")? == "https://huggingface.co/api/v1"
     assert hub_redirect("https://cdn.hf.co/file")? == "https://cdn.hf.co/file"
     for s in ["https://example.org/file","http://huggingface.co/a","//example.org/file","https://x@cdn.hf.co/file"] {
+        assert (try hub_redirect(s)).is_err()
+    }
+}
+
+test "Hub downloads validate the authority independently of the signed path" {
+    for s in ["https://huggingface.co/file","https://cdn-lfs.US-1.hf.co/data?part=10%2F20&limit=2",
+        "https://cas-bridge.xethub.hf.co/xet-bridge/file","https://cache.huggingface.co/file"] {
+        assert hub_redirect(s)? == s
+    }
+    assert hub_redirect("/api/v1/files?part=123")? == "https://huggingface.co/api/v1/files?part=123"
+    for s in ["https://.hf.co/file","https://cdn..hf.co/file","https://cdn.hf.co:443/file",
+        "https://downloads.example?name=.hf.co/file","https://user%40cdn.hf.co/file",
+        "https://cdn.hf.co/data#fragment","/\\example.org/file","/api/v1\nextra","/file name",
+        "https://a-.hf.co/file","https://-a.hf.co/file","https://你好.hf.co/file"] {
         assert (try hub_redirect(s)).is_err()
     }
 }

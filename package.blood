@@ -6,7 +6,14 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     ffi: Ffi {
         symbols: [
-            "clonefile", "chmod", "umask", "renamex_np", "mlx_*", "memcpy", "mmap", "munmap", "getpagesize", "newBufferWithBytesNoCopy:length:options:deallocator:", "MTLCreateSystemDefaultDevice",
+            "clonefile", "chmod", "umask", "renamex_np", "memcpy", "mmap", "munmap", "getpagesize", "newBufferWithBytesNoCopy:length:options:deallocator:", "MTLCreateSystemDefaultDevice",
+            "mlx_metal_is_available", "mlx_default_gpu_stream_new", "mlx_stream_free", "mlx_array_new_data",
+            "mlx_quantized_matmul", "mlx_astype", "mlx_array_new", "mlx_array_free",
+            "mlx_transpose", "mlx_matmul", "mlx_array_new_float32", "mlx_array_equal",
+            "mlx_array_item_bool", "mlx_multiply", "mlx_add", "mlx_dequantize",
+            "mlx_quantize", "mlx_vector_array_new", "mlx_vector_array_free", "mlx_vector_array_size",
+            "mlx_vector_array_get", "mlx_array_nbytes", "mlx_array_dtype", "mlx_array_data_uint32",
+            "mlx_array_data_float16", "mlx_array_data_bfloat16", "mlx_array_eval", "mlx_array_data_float32",
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain", "objc_release",
             "NSString", "stringWithUTF8String:", "newCommandQueue", "recommendedMaxWorkingSetSize", "newLibraryWithSource:options:error:", "newLibraryWithData:error:", "dispatch_data_create",
             "MTLCompileOptions", "setMathMode:", "localizedDescription", "UTF8String",
