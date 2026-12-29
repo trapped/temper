@@ -28,7 +28,7 @@ priv fn lower_function(mut p: Parser, mut def: Definition) fails { Error } {
     p.calls.clear()
     let wrapper = emit_entry(mut p,sig)?
     let body = block(mut p,"",false)?
-    if !body.returns { fail err(p,"Expected a return on every path of '${def.name}'") }
+    if !body.returns && sig.kind != "unit" { fail err(p,"Expected a return on every path of '${def.name}'") }
     def.code = "inline ${msl_type(p.result)} b_${def.name}(${def.params}) ${body.code}\n$wrapper"
     def.calls = p.calls.clone()
     def.scratch = p.scratch
@@ -96,7 +96,7 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
         }
     }
     for i in 0..defs.len() { lower_function(mut p,mut defs[i])? }
-    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, pack_, reduce_, simd_ or matmul_ entry point") }
+    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, pack_, update_, reduce_, simd_ or matmul_ entry point") }
     let out = Assembly {
         active: Vec.filled(defs.len(),false), height: Vec.filled(defs.len(),0),
         scratch: Vec.filled(defs.len(),0), code: preamble(options.checked),

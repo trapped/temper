@@ -437,4 +437,13 @@ verify-metallib: $(GRAD)
 	reject "$$d/changed.blood"; \
 	cp "$$out.json" "$$d/good"; jq '.kernels[0].output=29' "$$d/good" >"$$out.json"; reject "$$s"; \
 	cp "$$d/good" "$$out.json"; printf x >>"$$out"; reject "$$s"; \
-	echo "Passed offline pipeline creation, runtime parity and stale library rejection."
+	set -- examples/metal/filters.blood examples/metal/statistics.blood; \
+	"$$GRAD" metal compile "$$@" --emit metallib -o "$$out" >/dev/null; \
+	"$$GRAD" metal check "$$@" --metallib "$$out" --json >"$$d/linked.json"; \
+	"$$GRAD" metal run "$$@" --metallib "$$out" --kernel update_axpy --size 3 \
+	  --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}' --json >"$$d/update.json"; \
+	cmp "$$d/runtime.json" "$$d/update.json"; \
+	"$$GRAD" metal run "$$@" --metallib "$$out" --kernel pack_grid_rgb --size 2x2 \
+	  --input '{"x":[1,2],"y":[3,4]}' --json >"$$d/rgb.json"; \
+	jq -e '.data == [1,3,3,2,3,6,1,4,4,2,4,8]' "$$d/rgb.json" >/dev/null; \
+	echo "Passed offline pipeline creation, runtime parity, linked kernels and stale library rejection."

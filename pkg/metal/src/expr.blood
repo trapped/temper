@@ -97,6 +97,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         return Value { code: move code, kind: "f32" }
     }
     if (try p.functions.get(name)) is .Ok(f) {
+        if f.kind == "unit" { fail err(p,"An update_ entry cannot be called from device code") }
         p.calls.push(f.id)
         if f.params.len() != args.len() { fail err(p,"Expected ${f.params.len()} arguments for $name") }
         code = "b_$name("
@@ -155,6 +156,10 @@ priv fn access(mut p: Parser, v: Variable) -> Value fails { Error } {
         let i = expr(mut p,1)?
         check_type(p,i,"u32")?
         expect(mut p,"]")?
+        if v.writable {
+            check_owned_index(p,v,i)?
+            return Value { code: move code, kind: "f32" }
+        }
         if v.count != 0 {
             let at = array_index(p,i,v.count)?
             return Value { code: "$code[$at]", kind: v.kind.clone() }
@@ -162,6 +167,7 @@ priv fn access(mut p: Parser, v: Variable) -> Value fails { Error } {
         let read = if p.checked { "checked_read($code, $count, ${i.code}, fault)" } else { "$code[${i.code}]" }
         return Value { code: move read, kind: v.kind.clone() }
     }
+    if v.writable && peek(p) != "." { fail err(p,"A mutable buffer cannot escape its invocation") }
     Value { code: move code, kind: v.kind.clone(), slice: v.slice, len: move count, count: v.count }
 }
 

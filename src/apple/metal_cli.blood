@@ -86,7 +86,7 @@ pub fn metal_cli(a: Args) needs { Apple, std.sys.Fs, std.sys.Env, std.sys.Stdio,
 priv fn kernel_grid(k: metal.Kernel, value: str) -> Grid fails { Problem } {
     let width: u64 = 0
     let height: u64 = 1
-    if k.kind == "map" { width = std.num.parse_u64(value) ?? fail bad("Pass --size N to set the output length") }
+    if k.kind == "map" || k.kind == "update" { width = std.num.parse_u64(value) ?? fail bad("Pass --size N to set the output length") }
     else {
         let size = std.text.split_once(value,"x") ?? fail bad("Pass --size COLSxROWS")
         width = std.num.parse_u64(size.before) ?? fail bad("Invalid column count")
@@ -136,8 +136,6 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
     let queue = Apple.queue(device) ?? fail bad("Cannot create Metal command queue")
     defer Apple.drop_obj(queue)
     let count = grid.x*grid.y*k.output_width
-    let output = Apple.buffer(device,count*4,0) ?? fail bad("Cannot allocate output")
-    defer Apple.drop_obj(output)
     let buffers: Vec<Obj> = []
     defer release_buffers(buffers)
     let lengths: Vec<u32> = Vec.filled(31,0)
@@ -146,6 +144,7 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
     let groups: u64 = 0
     for arg in k.inputs {
         let bytes = input_bytes(c,arg)?
+        if arg.writable && bytes.len() != count*4 { fail bad("The mutable buffer length must equal --size") }
         if k.kind == "matmul" && arg.name == "dims" {
             if bytes.len() < 8 { fail bad("Expected dims [depth, output rows]") }
             depth = le32(bytes.view_of(),0).to_u64()
@@ -170,11 +169,14 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
         lengths[arg.slot] = (bytes.len()/if arg.element == "u8" { 1u64 } else if arg.element == "u64" { 8u64 } else { 4u64 }).to_u32()
         buffers.push(Apple.packed(device,bytes,bytes.len(),0) ?? fail bad("Cannot allocate ${arg.name}"))
     }
+    let output = if k.kind == "update" { Apple.retain(buffers[0]) }
+        else { Apple.buffer(device,count*4,0) ?? fail bad("Cannot allocate output") }
+    defer Apple.drop_obj(output)
     let cmd = Apple.command(queue) ?? fail bad("Metal command buffer unavailable")
     let enc = Apple.encoder(cmd) ?? fail bad("Metal compute encoder unavailable")
     Apple.bind(enc,pipeline)
     for i in 0..buffers.len() { Apple.bind_buffer(enc,buffers[i],0,k.inputs[i].slot) }
-    Apple.bind_buffer(enc,output,0,k.output)
+    if k.kind != "update" { Apple.bind_buffer(enc,output,0,k.output) }
     Apple.bind_bytes(enc,lengths,124,30)
     let group = Grid { x: 32, y: 1, z: 1 }
     if k.kind == "matmul" {

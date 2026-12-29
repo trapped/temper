@@ -1,0 +1,52 @@
+namespace metal
+
+// One lane owns exactly one element of a mutable slice. The device function
+// receives that value by reference in thread memory. It never has a pointer
+// through which it could read or overwrite a neighbor's work.
+priv fn emit_update(mut p: Parser, sig: Signature) -> str fails { Error } {
+    let n = sig.params.len()
+    let name = sig.name
+    if n < 2 || n > 31 || !sig.params[0].writable || sig.kind != "unit" {
+        fail err(p,"$name requires a mutable f32 slice, optional input slices and index: u32")
+    }
+    let tail = sig.params[n-1]
+    if tail.name != "index" || tail.kind != "u32" || tail.slice || tail.count != 0 {
+        fail err(p,"$name must end with index: u32")
+    }
+    let kernel = Kernel {
+        name: name.clone(), symbol: "blood_$name", kind: "update", output: 0, checked: p.checked,
+    }
+    let out = "kernel void ${kernel.symbol}(\n"
+    let call = "b_$name("
+    for i in 0..n-1 {
+        let v = sig.params[i]
+        if !v.slice { fail err(p,"$name parameter ${v.name} must be a slice") }
+        kernel.inputs.push(Binding { name: v.name.clone(), element: v.kind.clone(), slot: i, writable: v.writable })
+        if v.writable {
+            out.push("    device float *target [[buffer(0)]],\n")
+            call.push("current, ")
+        } else {
+            out.push("    ${arg_text(v)} [[buffer($i)]],\n")
+            call.push("v_${v.name}, ")
+        }
+        if p.checked { call.push("limits[$i], ") }
+    }
+    if p.checked { out.push("    constant uint *limits [[buffer(30)]],\n") }
+    out.push("    uint pos [[thread_position_in_grid]]) {\n")
+    if p.checked {
+        out.push("    if (pos >= limits[0]) return;\n    bool fault = false;\n    uint fuel = 1048576u;\n")
+    }
+    out.push("    float current = target[pos];\n    ${call}pos")
+    if p.checked { out.push(", fault, fuel") }
+    out.push(");\n")
+    if p.checked { out.push("    if (fault) current = as_type<float>(0x7fc00000u);\n") }
+    out.push("    target[pos] = current;\n}\n")
+    p.kernels.push(move kernel)
+    move out
+}
+
+priv fn check_owned_index(p: Parser, v: Variable, i: Value) fails { Error } {
+    if i.kind != "u32" || i.slice || i.count != 0 || i.code != "v_index" {
+        fail err(p,"Mutable access must use ${v.name}[index] so each thread owns one element")
+    }
+}

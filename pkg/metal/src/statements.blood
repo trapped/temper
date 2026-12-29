@@ -11,6 +11,7 @@ priv fn declare(mut p: Parser, move v: Variable) fails { Error } {
 
 priv fn loop_guard(p: Parser, tab: str) -> str {
     if !p.checked { return "" }
+    if p.result == "unit" { return "$tab    if (fuel == 0) { fault = true; return; } --fuel;\n" }
     let zero = if p.result == "block16" { "b_float16{}" } else if p.result == "oct" { "b_float8{}" } else if channels(p.result) > 1 { "${msl_type(p.result)}(0.0f)" } else if p.result == "bool" { "false" } else if p.result == "f32" { "0.0f" } else { "0u" }
     "$tab    if (fuel == 0) { fault = true; return $zero; } --fuel;\n"
 }
@@ -71,8 +72,12 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
             p.vars.truncate(at)
             out.push("for (${msl_type(kind)} v_$var = ${lo.code}, end_$var = ${hi.code}; v_$var < end_$var; ++v_$var) ${body.code}\n")
         } else if take(mut p,"return") {
-            let x = expr(mut p,1)?
-            out.push("return ${result_code(p,x)?};\n")
+            if p.result == "unit" {
+                out.push("return;\n")
+            } else {
+                let x = expr(mut p,1)?
+                out.push("return ${result_code(p,x)?};\n")
+            }
             returns = true
         } else if !word.is_empty() && letter(word.byte(0)) && indexed_assignment(p) {
             out.push(write_element(mut p)?)
@@ -125,6 +130,7 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
     p.vars.clear()
     while !take(mut p,")") {
         if p.vars.len() >= 128 { fail err(p,"Too many parameters in '$name'") }
+        let writable = take(mut p,"mut")
         let id = ident(mut p)?
         expect(mut p,":")?
         let slice = take(mut p,"[")
@@ -137,7 +143,10 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
             if kind == "bool" { fail err(p,"Boolean buffers are unsupported") }
             expect(mut p,"]")?
         }
-        let v = Variable { name: id.clone(), kind, slice, count, fixed: true }
+        if writable && !(name.starts_with("update_") && p.vars.is_empty() && slice && kind == "f32") {
+            fail err(p,"Only the first f32 slice of an update_ entry can be mutable")
+        }
+        let v = Variable { name: id.clone(), kind, slice, count, fixed: true, writable }
         if !params.is_empty() { params.push(", ") }
         params.push(arg_text(v))
         if p.checked && slice { params.push(", uint n_$id") }
@@ -149,13 +158,18 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
         if !params.is_empty() { params.push(", ") }
         params.push("thread bool &fault, thread uint &fuel")
     }
-    expect(mut p,"->")?
-    if take(mut p,"[") {
-        if name.starts_with("map_") || name.starts_with("grid_") {
-            fail err(p,"Use pack_, reduce_, simd_ or matmul_ to return a vector")
-        }
-        p.result = vector_type(mut p)?
-    } else { p.result = scalar(mut p)? }
+    if name.starts_with("update_") {
+        if peek(p) == "->" { fail err(p,"An update_ entry writes its result in place and has no return value") }
+        p.result = "unit"
+    } else {
+        expect(mut p,"->")?
+        if take(mut p,"[") {
+            if name.starts_with("map_") || name.starts_with("grid_") {
+                fail err(p,"Use pack_, reduce_, simd_ or matmul_ to return a vector")
+            }
+            p.result = vector_type(mut p)?
+        } else { p.result = scalar(mut p)? }
+    }
     let sig = Signature { id, name: name.clone(), params: p.vars.clone(), kind: p.result.clone() }
     let def = Definition { wrapping, name: name.clone(), params: move params, body: p.at }
     p.functions.insert(name.clone(),move sig)

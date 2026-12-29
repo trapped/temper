@@ -53,12 +53,13 @@ The offline compiler uses `xcrun metal` with Metal 3.2 and safe floating point m
 
 ## Entry points
 
-All entry points take one or more immutable input slices followed by the exact index parameters below. They return `f32` unless the table specifies a vector. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
+Entry points take one or more input slices followed by the exact index parameters below. Inputs are read-only except for the first slice of `update_`. Most entries return `f32`. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
 
 | Prefix | Last parameters, all `u32` | Dispatch and result |
 | --- | --- | --- |
 | `map_` | `index` | One thread per element |
 | `grid_` | `col, row` | One thread per element of a row-major matrix |
+| `update_` | `index` | One thread updates its element of the first mutable `f32` slice in place |
 | `pack_` | `index` | One thread returns 2, 3, 4, 8 or 16 adjacent floats |
 | `pack_grid_` | `col, row` | One tightly packed vector per cell, in row-major order |
 | `reduce_` | `row, sample, lane` | One 32-thread SIMD group per output. Lane contributions are summed into `result[sample * width + row]` |
@@ -77,7 +78,23 @@ pub fn map_distance(a: [f32], b: [f32], index: u32) -> f32 {
 }
 ```
 
-Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats and dispatch the exact grid size. Checked kernels report an out-of-range access, integer overflow, excessive shift, zero integer divisor or exhausted loop budget as NaN. `grad metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
+Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats for the output and dispatch the exact grid size. An in-place kernel reuses input slot 0 for output. Checked kernels report an out-of-range access, integer overflow, excessive shift, zero integer divisor or exhausted loop budget as NaN. `grad metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
+
+## In-place updates
+
+An `update_` kernel takes a mutable `[f32]` first and has no return value. Each thread can read and write its own `y[index]`. Other slices remain read-only. The compiler rejects cross-thread indexing, forwarding the mutable slice to a helper, or adding a second mutable parameter. It passes a thread-local float to the body and writes it back to the original Metal buffer. Bind a distinct allocation to every other input. The first entry in `Kernel.inputs` has `writable: true` and `Kernel.output` equals its slot. Dispatch exactly as many threads as there are floats in that buffer.
+
+```blood
+pub fn update_axpy(mut y: [f32], x: [f32], scale: [f32], index: u32) {
+    y[index] += x[index]*scale[0]
+}
+```
+
+```sh
+grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+  --kernel update_axpy --size 3 --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}'
+# [6,9,12]
+```
 
 ## Local arrays and packed results
 
@@ -194,6 +211,6 @@ grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2
 
 - Use `i32` for signed arithmetic, offsets and ranges. `u32` and `u64` support arithmetic and bitwise operators. Slices also accept `u8`. Scalar helpers can use booleans, `f32` math, comparisons, explicit conversions, `std.num.min`, `std.num.max` and `std.num.clamp`. Use `0.0` for float literals, `0i32` for signed literals and `0` for unsigned indices. Convert signed indices to `u32` after checking or clamping them. See [the stencil and gather examples](../../examples/metal/filters.blood).
 - Checked kernels report integer overflow and invalid shifts. Annotate a function with `@overflow(wrap)` to wrap addition, subtraction, multiplication and negation and mask shift counts. Integer division by zero and `i32.MIN / -1` or its remainder still fail. Float conversions to `i32` and `u32` saturate and map NaN to zero. Floating point contraction and reduction order can change low bits.
-- Use `let`, assignments, `if`/`else`, `while`, `for i in lo..hi`, explicit returns and final expressions. The compiler checks types, name resolution and return paths. Pure helpers can be defined anywhere in the supplied files. Heap objects, services, generics, recursion, arbitrary imports, mutable buffers and general Blood programs are outside this subset.
+- Use `let`, assignments, `if`/`else`, `while`, `for i in lo..hi`, explicit returns and final expressions. The compiler checks types, name resolution and return paths. Pure helpers can be defined anywhere in the supplied files. Heap objects, services, generics, recursion, arbitrary imports, scattered writes and general Blood programs are outside this subset.
 - The [trainer kernels](../../src/apple/lanes.blood) use target-specific scalar conversions defined for CPU use in [intrinsics.blood](../../src/apple/intrinsics.blood). `make kernels` regenerates their embedded MSL. `make check-kernels` detects a stale bundle. Bundle generation uses `metal.compile_with` with checks disabled for trusted kernels whose inputs are sized by the host. Normal compilation, checking and execution always enable the guards.
 - This package is a source compiler. Apple's Metal runtime finishes compilation on the target device. The standalone Xcode Metal toolchain is optional. Only run trusted local code. Kernel execution is absent from both HTTP servers.

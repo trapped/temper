@@ -2,7 +2,7 @@ namespace metal
 
 /// Host-visible buffer layout. Slot numbers are Metal buffer indices.
 @derive(std.Json)
-pub struct Binding { name: str, element: str, slot: u64 }
+pub struct Binding { name: str, element: str, slot: u64, writable: bool = false }
 
 @derive(std.Json)
 pub struct Kernel {
@@ -20,7 +20,7 @@ pub struct Options {
     checked: bool = true,
 }
 
-priv struct Variable { name: str, kind: str, slice: bool = false, fixed: bool = false, count: u64 = 0 }
+priv struct Variable { name: str, kind: str, slice: bool = false, fixed: bool = false, count: u64 = 0, writable: bool = false }
 priv struct Signature { name: str, params: Vec<Variable>, kind: str, id: u64 }
 
 priv fn channels(kind: str) -> u64 {
@@ -28,10 +28,11 @@ priv fn channels(kind: str) -> u64 {
 }
 
 priv fn msl_type(kind: str) -> str {
-    match kind { "pair" => "float2", "triple" => "float3", "block16" => "b_float16", "oct" => "b_float8", "quad" => "float4", "u32" => "uint", "i32" => "int", "u64" => "ulong", "u8" => "uchar", "f32" => "float", "f16" => "half", _ => "bool" }
+    match kind { "unit" => "void", "pair" => "float2", "triple" => "float3", "block16" => "b_float16", "oct" => "b_float8", "quad" => "float4", "u32" => "uint", "i32" => "int", "u64" => "ulong", "u8" => "uchar", "f32" => "float", "f16" => "half", _ => "bool" }
 }
 
 priv fn arg_text(v: Variable) -> str {
+    if v.writable { return "thread float &v_${v.name}" }
     if v.count != 0 { return "thread const ${msl_type(v.kind)} (&v_${v.name})[${v.count}]" }
     if v.slice { "device const ${msl_type(v.kind)} *v_${v.name}" } else { "${msl_type(v.kind)} v_${v.name}" }
 }
@@ -41,6 +42,7 @@ priv fn emit_entry(mut p: Parser, sig: Signature) -> str fails { Error } {
     let n = sig.params.len()
     let tails: Vec<str> = []
     let dispatch = ""
+    if name.starts_with("update_") { return emit_update(mut p,sig)? }
     if name.starts_with("matmul_") { return emit_matmul(mut p,sig)? }
     let packed = name.starts_with("pack_")
     if name.starts_with("pack_grid_") {

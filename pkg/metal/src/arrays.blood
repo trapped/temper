@@ -90,19 +90,20 @@ priv fn indexed_assignment(p: Parser) -> bool {
 priv fn write_element(mut p: Parser) -> str fails { Error } {
     let name = ident(mut p)?
     let v = lookup(p,name)?
-    if v.fixed || v.count == 0 { fail err(p,"Only local fixed arrays support indexed assignment") }
+    if !v.writable && (v.fixed || v.count == 0) { fail err(p,"Cannot assign through a read-only parameter or scalar") }
     expect(mut p,"[")?
     let i = expr(mut p,1)?
-    let idx = array_index(p,i,v.count)?
+    let idx = if v.writable { check_owned_index(p,v,i)?; "" } else { array_index(p,i,v.count)? }
     expect(mut p,"]")?
     let op = peek(p)
     p.at += 1
     let value = expr(mut p,1)?
     check_type(p,value,v.kind)?
-    let dst = "v_$name[pos]"
+    let dst = if v.writable { "v_$name" } else { "v_$name[pos]" }
     if op != "=" {
         value = binary(p,Value { code: dst.clone(), kind: v.kind.clone() },op[0..1],value)?
     }
+    if v.writable { return "$dst = ${value.code};\n" }
     // Compound writes also evaluate their index once.
     "{ uint pos = $idx; $dst = ${value.code}; }\n"
 }
