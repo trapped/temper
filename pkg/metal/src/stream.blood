@@ -188,5 +188,6 @@ test "wide transposed word tiles alternate panels and guard odd activation tails
     let msl = compile(source)?.msl()
     assert msl.contains("threadgroup float4 scratch[544]")
     assert msl.contains("scratch + ((start/16)%2)*272")
-    assert msl.contains("packed_float2") && msl.contains("x+1 < depth ? lhs[left3+x+1]")
+    assert msl.contains("st = (sg % 4) * 16") && msl.contains("simdgroup_multiply_accumulate(c15, a1, w7, c15)")
+    assert msl.contains("packed_float2") && msl.contains("x+1 < depth ? lhs[left1+x+1]") && !msl.contains("left2 =")
 }

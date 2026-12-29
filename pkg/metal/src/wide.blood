@@ -4,6 +4,10 @@ namespace metal
 // alternates two 4.25 KiB FP32 panels. Activations stay lossless.
 priv fn wide_stream(call: str, transpose: bool, checked: bool, width: u64, operand: str, guard: str = "") -> str {
     let t = MatrixTile { rows: 64,cols: 64,depth: 16,m: 4,n: 4,transpose,checked,width,operand: operand.clone(),guard: guard.clone() }
+    // One transposed Q4 group spans the full 64 channels. Splitting
+    // the 64 tokens four ways halves the activation pair loads without
+    // changing the number of accumulators or the reduction order.
+    if transpose && width == 8 { t.m = 2; t.n = 8 }
     stream_body(t,call)
 }
 
