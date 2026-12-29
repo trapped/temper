@@ -83,6 +83,12 @@ test "the embedded Metal library is the current compiler output of the CPU kerne
         let lanes = read_text("src/apple/lanes.blood")?
         let lib = metal.compile_with(lanes,metal.Options { checked: false })?
         assert lib.msl() == METAL_SOURCE
+        let build = trainer_build()?
+        assert build.kernels == lib.kernels.len()
+        assert build.msl_sha256 == digest(lib.msl())
+        assert (try check_ir(b"")).is_err()
+        assert (try check_ir(b"MTL")).is_err()
+        assert (try check_ir(b"MTLZ")).is_err()
     }
 }
 

@@ -63,6 +63,21 @@ make verify-metallib
 
 The offline compiler uses `xcrun metal` with Metal 3.2 and safe floating point math. It writes the binary and a `.metallib.json` manifest containing SHA-256 digests and binding layouts. Keep these files together. When loading a library, Grad rechecks the supplied Blood source and derives its bindings independently. It refuses to dispatch when the binary, emitted MSL or layout disagrees with the manifest. Recompile after a compiler change that affects generated code or the layout. Only load trusted code. Someone able to replace a library can also replace its manifest.
 
+### Compile the trainer ahead of time
+
+`make aot` builds `.build/grad-aot`. It compiles the trainer’s [Blood functions](../../src/apple/lanes.blood) to MSL, checks that the result matches the built-in source, runs Apple's compiler in fast math mode and embeds the resulting library in an isolated Blood build. The generated IR stays under `.build/`. At runtime the binary loads the embedded bytes from memory and creates the device pipelines. An incompatible library produces an error. Rebuild on the target Mac or use the standard executable.
+
+```sh
+make verify-aot
+.build/grad metal info --json
+.build/grad-aot metal info --json
+make bundle PROGRAM=.build/grad-aot
+# To install the precompiled variant locally
+make install PROGRAM=.build/grad-aot
+```
+
+The worker needs the same macOS and MLX support as the ordinary build. The optional Xcode Metal component is needed only on the build machine. The interactive `metal check` and `metal run` commands continue to use checked kernels and their own bindings.
+
 ## Entry points
 
 Entry points take one or more input slices followed by the exact index parameters below. Inputs are read-only except for the first slice of `update_`. Most entries return `f32`. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.

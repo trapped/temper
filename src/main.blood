@@ -4,7 +4,8 @@ pub const VERSION: str = "0.1.0"
 
 pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
     if topic == "metal" {
-        say(r#"grad metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle] [-o FILE]
+        say(r#"grad metal info [--json]
+grad metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle|embedded] [-o FILE]
 grad metal check FILE.blood [HELPER.blood ...] [--metallib FILE.metallib] [--json]
 grad metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input FILE.json|JSON
                [--metallib FILE.metallib] [--json]
@@ -12,8 +13,9 @@ grad metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input 
   compile emits Metal source by default. Offline builds require Apple's
   Metal toolchain and -o FILE.metallib. Keep the .json manifest beside it.
   check and run build on the current GPU unless given a matching library.
-  Only use trusted local sources and compiled libraries. The bundle format
-  is reserved for the host-validated training kernels."#)?
+  Only use trusted local sources and compiled libraries. The bundle and
+  embedded formats are for host-validated training kernels. Use make aot
+  to build a standalone executable with Metal IR. Inspect it with info."#)?
         return
     }
     if topic == "fuse" {
@@ -83,6 +85,7 @@ grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
     }
     say(r#"grad  ·  train and serve language models
 
+  grad metal info
   grad metal compile|check|run FILE.blood
   grad models list|get|add|pull|recommend
   grad datasets inspect|validate|preview|tokenize|import|push|list|get|versions

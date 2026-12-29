@@ -3,6 +3,8 @@ SHELL := /bin/sh
 PREFIX ?= $(HOME)/.local
 BLOOD ?= blood
 GRAD := .build/grad
+AOT := .build/grad-aot
+PROGRAM ?= $(GRAD)
 DB := .blood/build
 B := $(BLOOD) --db $(DB) --frozen
 BLOOD_VERSION := 0.0.25
@@ -19,7 +21,7 @@ SOURCES := $(shell find src pkg examples/metal -name '*.blood') workspace.blood 
 KERNELS := src/apple/lanes.blood
 LIBRARY := src/apple/library_gen.blood
 
-.PHONY: setup build kernels check-kernels doctor lint check test smoke bundle install clean prune
+.PHONY: setup build aot kernels check-kernels doctor lint check test smoke bundle install clean prune
 
 setup:
 	@command -v mise >/dev/null || { echo "Install mise first (https://mise.jdx.dev)"; exit 1; }
@@ -37,6 +39,20 @@ build: $(GRAD)
 $(GRAD): $(SOURCES)
 	@mkdir -p $(@D)
 	$(B) build --release -o $@
+
+# Embed only the compiled, host-validated training library. Build from a
+# temporary source tree so no generated IR can leak into the repository.
+aot: $(AOT)
+
+$(AOT): $(SOURCES) Makefile $(GRAD)
+	@set -eu; umask 077; \
+	d=$$(mktemp -d "$$PWD/.build/aot.XXXXXX"); trap 'rm -rf "$$d"' EXIT; \
+	COPYFILE_DISABLE=1 tar -cf "$$d/sources.tar" $(SOURCES); \
+	tar -C "$$d" -xf "$$d/sources.tar"; \
+	$(GRAD) metal compile $(KERNELS) --emit embedded -o "$$d/$(LIBRARY)"; \
+	(cd "$$d" && $(B) build --release -o grad); \
+	"$$d/grad" metal info; \
+	mv "$$d/grad" "$@"
 
 kernels: $(GRAD)
 	$(GRAD) metal compile $(KERNELS) --emit bundle -o $(LIBRARY)
@@ -89,11 +105,11 @@ endef
 
 # A relocatable, ad-hoc signed worker for another Apple Silicon Mac.
 # Keep the MLX kernels adjacent to libmlx so it can resolve its own library.
-bundle: $(GRAD)
+bundle: $(PROGRAM)
 	@test "$$(uname -s)-$$(uname -m)" = Darwin-arm64
 	$(check_worker_tree)
 	install -d "$(BUNDLE)/lib" "$(BUNDLE)/licenses/docs/blood"
-	install -m 755 $(GRAD) "$(BUNDLE)/grad"
+	install -m 755 "$(PROGRAM)" "$(BUNDLE)/grad"
 	install -m 755 "$(MLXC)/lib/libmlxc.dylib" "$(MLX)/lib/libmlx.dylib" "$(MLX)/lib/libjaccl.dylib" "$(BUNDLE)/lib/"
 	install -m 644 "$(MLX)/lib/mlx.metallib" "$(BUNDLE)/lib/"
 	install -m 644 $(LEGAL) "$(BUNDLE)/licenses/"
@@ -121,9 +137,9 @@ bundle: $(GRAD)
 	shasum -a 256 -c SHA256SUMS
 	$(check_worker_tree)
 
-install: $(GRAD)
+install: $(PROGRAM)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 $(GRAD) "$(DESTDIR)$(PREFIX)/bin/grad"
+	install -m 755 "$(PROGRAM)" "$(DESTDIR)$(PREFIX)/bin/grad"
 	@set -e; dir="$(DESTDIR)$(PREFIX)/share/grad.blood"; \
 	install -d "$$dir/docs/blood"; \
 	install -m 644 $(LEGAL) "$$dir/"; \

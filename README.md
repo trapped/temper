@@ -24,6 +24,8 @@ The repository pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/t
 
 The application and kernel compiler are written in Blood, including tokenization, model math, analytical gradients, optimization, artifact I/O, services and generation of the Metal programs. It calls Metal, MLX C and Core ML through native bindings. Python is optional for user-supplied reward checkers. Model weights are separate and have their own licenses.
 
+For a standalone executable with precompiled training kernels, install Xcode’s optional Metal component and run `make aot`. Inspect `.build/grad-aot metal info` or run `make verify-aot` to compare it with the runtime build. Both executables include the [Blood to Metal compiler](pkg/metal/README.md).
+
 ## Run a first job
 
 ```sh

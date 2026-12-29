@@ -30,8 +30,12 @@ priv fn metal_manifest(lib: metal.Library, bytes: [u8]) -> MetalManifest {
     MetalManifest { format: "grad.metallib.v1", msl_sha256: digest(lib.msl()), library_sha256: digest(bytes), kernels: lib.kernels.clone() }
 }
 
-priv fn verify_metallib(lib: metal.Library, bytes: [u8], meta: str) fails { Problem } {
+priv fn check_ir(bytes: [u8]) fails { Problem } {
     if bytes.len < 4 || bytes[0] != 'M' || bytes[1] != 'T' || bytes[2] != 'L' || bytes[3] != 'B' { fail bad("Expected an Apple Metal library") }
+}
+
+priv fn verify_metallib(lib: metal.Library, bytes: [u8], meta: str) fails { Problem } {
+    check_ir(bytes)?
     let actual = std.json.decode<MetalManifest>(meta) ?? fail bad("Invalid Metal library manifest")
     let expected = metal_manifest(lib,bytes)
     if actual.format != expected.format || actual.msl_sha256 != expected.msl_sha256 ||
@@ -40,16 +44,16 @@ priv fn verify_metallib(lib: metal.Library, bytes: [u8], meta: str) fails { Prob
     }
 }
 
-// Use a fixed argument vector and names in a private directory. Only the
-// checked MSL emitted by this compiler is passed to Apple's offline tools.
-priv fn emit_metallib(lib: metal.Library, output: str) -> MetalManifest needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
-    if !output.ends_with(".metallib") { fail bad("Use -o FILE.metallib for an offline build") }
+// Use a fixed argument vector and names in a private directory. Standalone
+// kernels use safe math. The trusted trainer uses the runtime's fast mode.
+priv fn compile_offline(source: str, checked: bool) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let tmp = std.r#test.TempDir.with_prefix("grad-metal") ?? fail bad("Cannot prepare the Metal build directory")
     defer tmp.close() ?? ()
-    atom("${tmp.path()}/kernels.metal",lib.msl())?
+    atom("${tmp.path()}/kernels.metal",source)?
     let cmd = std.sys.command("/usr/bin/xcrun")
     std.sys.in_dir(mut cmd,tmp.path())
-    for arg in ["-sdk","macosx","metal","-std=metal3.2","-fmetal-math-mode=safe","-o","kernels.metallib","kernels.metal"] {
+    let math = if checked { "-fmetal-math-mode=safe" } else { "-fmetal-math-mode=fast" }
+    for arg in ["-sdk","macosx","metal","-std=metal3.2",math,"-o","kernels.metallib","kernels.metal"] {
         std.sys.arg(mut cmd,arg)
     }
     std.sys.timeout(mut cmd,180_000_000_000)
@@ -60,6 +64,13 @@ priv fn emit_metallib(lib: metal.Library, output: str) -> MetalManifest needs { 
         fail bad("Apple Metal build failed. Check xcodebuild -showComponent MetalToolchain.\n$why")
     }
     let bytes = kernel_file("${tmp.path()}/kernels.metallib",67108864)?
+    check_ir(bytes)?
+    move bytes
+}
+
+priv fn emit_metallib(lib: metal.Library, output: str) -> MetalManifest needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if !output.ends_with(".metallib") { fail bad("Use -o FILE.metallib for an offline build") }
+    let bytes = compile_offline(lib.msl(),true)?
     let meta = metal_manifest(lib,bytes)
     let json = std.json.encode(meta)
     verify_metallib(lib,bytes,json)?
@@ -68,24 +79,53 @@ priv fn emit_metallib(lib: metal.Library, output: str) -> MetalManifest needs { 
     move meta
 }
 
-priv fn load_metallib(device: Obj, lib: metal.Library, path: str) -> Obj needs { Apple, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let bytes = kernel_file(path,67108864)?
-    let json = kernel_text("$path.json",8388608)?
-    verify_metallib(lib,bytes,json)?
-    // Give the driver the exact bytes that passed validation even if a
-    // concurrent build replaces the original between validation and load.
-    let tmp = std.r#test.TempDir.with_prefix("grad-library") ?? fail bad("Cannot stage the checked Metal library")
-    defer tmp.close() ?? ()
-    let file = "${tmp.path()}/kernels.metallib"
-    atom(file,bytes)?
-    let url = Apple.url(Apple.urls(),ns_string(file)?)
+// Copy into a dispatch_data_t with DISPATCH_DATA_DESTRUCTOR_DEFAULT (NULL).
+// Metal sees precisely the validated bytes. No file can change underneath it.
+priv fn library_bytes(device: Obj, bytes: [u8]) -> Obj needs { Apple } fails { Problem } {
+    check_ir(bytes)?
+    let data = Apple.dispatch_data(bytes,bytes.len,0,0)
+    if data == 0 { fail bad("Cannot allocate the Metal library data") }
+    defer Apple.release_dispatch(data)
     let code: u64 = 0
-    if Apple.load_library(device,url,mut code) is .Some(module) { return module }
+    if Apple.load_library(device,data,mut code) is .Some(module) { return module }
     if code != 0 {
         let detail = Apple.utf8(Apple.message(Obj { raw: code })).to_str() ?? "Incompatible Metal library"
         fail bad("Metal loader  ${clean(detail)}")
     }
     fail bad("Metal could not load the compiled library")
+}
+
+priv fn load_metallib(device: Obj, lib: metal.Library, path: str) -> Obj needs { Apple, std.sys.Fs } fails { Problem } {
+    let bytes = kernel_file(path,67108864)?
+    let json = kernel_text("$path.json",8388608)?
+    verify_metallib(lib,bytes,json)?
+    library_bytes(device,bytes)?
+}
+
+priv fn trainer_ir() -> Vec<u8> fails { Problem } {
+    let ir = std.enc.base64_decode_vec(METAL_IR,.Standard) ?? fail bad("Corrupt embedded Metal library")
+    check_ir(ir)?
+    move ir
+}
+
+priv fn trainer_library(device: Obj) -> Obj needs { Apple } fails { Problem } {
+    if METAL_IR.is_empty() { return build_library(device,METAL_SOURCE,false)? }
+    let bytes = trainer_ir()?
+    library_bytes(device,bytes)?
+}
+
+@derive(std.Json)
+priv struct MetalBuild { mode: str, kernels: u64, msl_sha256: str, ir_bytes: u64, ir_sha256: str }
+
+priv fn trainer_build() -> MetalBuild fails { Problem } {
+    let b = MetalBuild { mode: "runtime", kernels: METAL_KERNEL_COUNT, msl_sha256: digest(METAL_SOURCE), ir_bytes: 0, ir_sha256: "" }
+    if !METAL_IR.is_empty() {
+        let ir = trainer_ir()?
+        b.mode = "embedded"
+        b.ir_bytes = ir.len()
+        b.ir_sha256 = digest(ir)
+    }
+    move b
 }
 
 priv fn check_kernel_output(input: str, dest: str) needs { std.sys.Fs } fails { Problem } {

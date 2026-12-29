@@ -6499,3 +6499,6 @@ kernel void blood_map_route_dx(
     result[pos] = value;
 }
 "#
+
+pub const METAL_IR: str = ""
+pub const METAL_KERNEL_COUNT: u64 = 118

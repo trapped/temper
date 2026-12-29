@@ -43,7 +43,7 @@ pub fn coreml_graph(n: u64, d: u64, rows: u64) -> Vec<u8> {
 // before accepting the model as an ANE backend.
 priv fn uses_ane(url: Obj, config: Obj) -> bool needs { Apple, objc.BlockRuntime } {
     let sem = Apple.semaphore(0)
-    defer Apple.release_sem(sem)
+    defer Apple.release_dispatch(sem)
     let answer = Apple.new_object(Apple.arrays())
     defer Apple.drop_obj(answer)
     let reply = Apple.plan_reply() { plan, _error =>

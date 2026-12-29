@@ -8,7 +8,7 @@ Package {
         symbols: [
             "clonefile", "chmod", "umask", "renamex_np", "mlx_*", "memcpy", "mmap", "munmap", "getpagesize", "newBufferWithBytesNoCopy:length:options:deallocator:", "MTLCreateSystemDefaultDevice",
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain", "objc_release",
-            "NSString", "stringWithUTF8String:", "newCommandQueue", "recommendedMaxWorkingSetSize", "newLibraryWithSource:options:error:", "newLibraryWithURL:error:",
+            "NSString", "stringWithUTF8String:", "newCommandQueue", "recommendedMaxWorkingSetSize", "newLibraryWithSource:options:error:", "newLibraryWithData:error:", "dispatch_data_create",
             "MTLCompileOptions", "setMathMode:", "localizedDescription", "UTF8String",
             "newFunctionWithName:", "newComputePipelineStateWithFunction:error:",
             "newBufferWithLength:options:", "newBufferWithBytes:length:options:", "contents", "length",

@@ -447,3 +447,28 @@ verify-metallib: $(GRAD)
 	  --input '{"x":[1,2],"y":[3,4]}' --json >"$$d/rgb.json"; \
 	jq -e '.data == [1,3,3,2,3,6,1,4,4,2,4,8]' "$$d/rgb.json" >/dev/null; \
 	echo "Passed offline pipeline creation, runtime parity, linked kernels and stale library rejection."
+
+.PHONY: verify-aot
+verify-aot: check-kernels $(AOT)
+	@set -eu; command -v jq >/dev/null; \
+	d=$$(mktemp -d "$$PWD/.build/embedded.XXXXXX"); trap 'rm -rf "$$d"' EXIT; \
+	export GRAD_HOME="$$d/home"; \
+	"$(GRAD)" metal info --json >"$$d/source.json"; \
+	"$(AOT)" metal info --json >"$$d/ir.json"; \
+	jq -se '.[0].data as $$s | .[1].data as $$b | all(.[]; .ok) and \
+	  $$s.mode == "runtime" and $$s.ir_bytes == 0 and $$s.ir_sha256 == "" and \
+	  $$b.mode == "embedded" and $$b.ir_bytes > 0 and ($$b.ir_sha256|length) == 64 and \
+	  $$s.kernels >= 118 and $$s.kernels == $$b.kernels and \
+	  ($$s.msl_sha256|length) == 64 and $$s.msl_sha256 == $$b.msl_sha256' "$$d/source.json" "$$d/ir.json" >/dev/null; \
+	if "$(GRAD)" metal compile examples/metal/kernels.blood --emit embedded -o "$$d/invalid.blood" >"$$d/rejected" 2>&1; then exit 1; fi; \
+	test ! -e "$$d/invalid.blood"; grep -Fq 'require the current trainer source' "$$d/rejected"; \
+	for binary in "$(GRAD)" "$(AOT)"; do \
+	  out="$$d/$$(basename "$$binary").json"; \
+	  "$$binary" doctor --gradients --model test/tiny-qwen3 --num-layers 2 --device metal --json >"$$out"; \
+	  jq -e --argjson count 28 -f tests/derivatives.jq "$$out"; \
+	done; \
+	jq -se '.[0].data as $$s | .[1].data as $$b | (($$s.loss-$$b.loss)|fabs) < 0.00001 and \
+	  all(range(0;28); . as $$i | $$s.checks[$$i] as $$a | $$b.checks[$$i] as $$z | \
+	    $$a.module == $$z.module and $$a.factor == $$z.factor and (($$a.analytic-$$z.analytic)|fabs) < 0.00001)' \
+	  "$$d/grad.json" "$$d/grad-aot.json" >/dev/null; \
+	echo "Passed embedded training library and runtime derivative checks."

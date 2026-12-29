@@ -97,7 +97,7 @@ pub fn open_metal() -> Metal needs { Apple } fails { Problem } {
     errdefer Apple.drop_obj(device)
     let queue = Apple.queue(device) ?? fail bad("Cannot create Metal command queue")
     errdefer Apple.drop_obj(queue)
-    let lib = build_library(device,METAL_SOURCE,false)?
+    let lib = trainer_library(device)?
     defer Apple.drop_obj(lib)
     let arena = Apple.buffer(device,ARENA_BYTES,0) ?? fail bad("Cannot reserve Metal scratch buffer")
     errdefer Apple.drop_obj(arena)

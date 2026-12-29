@@ -57,7 +57,8 @@ pub shareable extern service Apple {
     @objc("localizedDescription") fn message(err: Obj) -> Obj
     @objc("UTF8String") fn utf8(text: Obj) -> std.ffi.CStr
     @objc("newLibraryWithSource:options:error:") fn library(dev: Obj, src: Obj, opts: Obj, mut err: u64) -> Option<Obj>
-    @objc("newLibraryWithURL:error:") fn load_library(dev: Obj, url: Obj, mut err: u64) -> Option<Obj>
+    fn dispatch_data(@ptr bytes: [u8], len: u64, queue: u64, destructor: u64) -> u64 = "dispatch_data_create"
+    @objc("newLibraryWithData:error:") fn load_library(dev: Obj, data: u64, mut err: u64) -> Option<Obj>
     @objc("newFunctionWithName:") fn function(lib: Obj, name: Obj) -> Option<Obj>
     @objc("newComputePipelineStateWithFunction:error:") fn pipeline(dev: Obj, f: Obj, err: u64) -> Option<Obj>
     @objc("threadExecutionWidth") fn group_size(pipeline: Obj) -> u64
@@ -129,7 +130,7 @@ pub shareable extern service Apple {
     fn semaphore(n: i64) -> u64 = "dispatch_semaphore_create"
     fn signal(sem: u64) -> i64 = "dispatch_semaphore_signal"
     fn wait(sem: u64, timeout: u64) -> i64 = "dispatch_semaphore_wait"
-    fn release_sem(sem: u64) = "dispatch_release"
+    fn release_dispatch(object: u64) = "dispatch_release"
     @objc_block("once") fn plan_reply(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>
     @objc("loadContentsOfURL:configuration:completionHandler:") fn inspect(cls: Obj, url: Obj, cfg: Obj, reply: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
 }

@@ -16,7 +16,7 @@ make audit
 
 `make check` verifies that the generated Metal library matches the Blood source, checks types and runs native tests. `make smoke` trains the small decoder, renders the dashboard, exports and reloads a checkpoint and checks that a mismatched reference stops publication. `make doctor` exercises CPU, Metal, MLX and Core ML with a Neural Engine compute-plan check. `make verify-access` runs all three loopback services with synthetic data. It checks Host, Origin and fetch metadata, JSON content types, streaming, basic browser defenses, public model IDs and file permissions under a permissive shell mask. The CPU loopback policy test uses isolated client and server directories, a server-selected verifier, warm-start SFT, resumed RLVR and an adapter export.
 
-With Xcode’s optional Metal component, run `make verify-metallib` to build a standalone library, create all example pipelines, compare runtime and offline results and reject mismatched source, metadata and binary bytes.
+With Xcode’s optional Metal component, run `make verify-metallib` to build a standalone library, create all example pipelines, compare runtime and offline results and reject mismatched source, metadata and binary bytes. `make verify-aot` compares the source identity and runs strict Metal gradient checks in both the runtime and embedded training executables.
 
 The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks the actual decoder gradients on all five families.
 
