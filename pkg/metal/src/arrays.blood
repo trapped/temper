@@ -6,7 +6,12 @@ priv const SCRATCH_LIMIT: u64 = 4096
 priv const ARRAY_LIMIT: u64 = 256
 
 priv fn array_extent(mut p: Parser) -> u64 fails { Error } {
-    let n = std.num.parse_u64(peek(p)) ?? fail err(p,"Expected a fixed array length")
+    let text = if (try p.constants.get(peek(p))) is .Ok(c) {
+        if c.kind != "u32" && c.kind != "u64" { fail err(p,"Expected a positive integer array length") }
+        let suffix: u64 = if c.kind == "u64" { 2 } else { 1 }
+        c.code[0..c.code.len()-suffix].clone()
+    } else { peek(p) }
+    let n = std.num.parse_u64(text) ?? fail err(p,"Expected a fixed array length")
     if n == 0 || n > ARRAY_LIMIT { fail err(p,"Fixed arrays have 1–256 elements") }
     p.at += 1
     expect(mut p,"]")?

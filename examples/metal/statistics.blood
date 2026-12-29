@@ -1,5 +1,7 @@
 namespace kernels
 
+pub const WINDOW_WIDTH: u32 = 4
+
 pub fn inverse_scale(variance: f32) -> f32 {
     if variance <= 0.0 { return 0.0 }
     1.0 / variance.sqrt()

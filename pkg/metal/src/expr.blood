@@ -18,6 +18,11 @@ priv fn check_type(p: Parser, value: Value, kind: str) fails { Error } {
 priv fn literal(p: Parser, text: str) -> Value fails { Error } {
     let raw = std.text.replace(text,"_","")
     if raw.ends_with("i32") { return signed_literal(p,text,false)? }
+    if raw.ends_with("u8") {
+        let n = std.num.parse_u64(raw[0..raw.len()-2]) ?? fail err(p,"Invalid u8 literal '$text'")
+        if n > 255 { fail err(p,"u8 literal out of range") }
+        return Value { code: "uchar(${n}u)", kind: "u8" }
+    }
     let wide = raw.ends_with("u64")
     if wide { raw = raw[0..raw.len()-3].clone() }
     if raw.starts_with("0x") {
@@ -129,7 +134,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
             if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64" && args[0].kind != "i32") { fail err(p,"Expected two numbers") }
             output = args[0].kind.clone()
             inputs = [output.clone(),output.clone()]
-            if name == "std.num.clamp" { inputs.push(output.clone()); "clamp" }
+            if name == "std.num.clamp" { inputs.push(output.clone()); if p.checked { "grad_clamp" } else { "clamp" } }
             else if name == "std.num.min" { "min" } else { "max" }
         }
         _ => fail err(p,"Unsupported device function '$name'. Include the file defining it.")
@@ -141,6 +146,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         if i > 0 { code.push(", ") }
         if output == "i32" { code.push(signed_code(args[i])) } else { code.push(args[i].code) }
     }
+    if name == "std.num.clamp" && p.checked { code.push(", fault") }
     code.push(")")
     Value { code: move code, kind: move output }
 }
@@ -224,8 +230,35 @@ priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
     Value { code: "$f(${x.code})", kind: "f32" }
 }
 
+// A value expression compiles to a conditional operator. Unlike select(),
+// this evaluates only the chosen branch, including its access checks.
+priv fn conditional(mut p: Parser) -> Value fails { Error } {
+    let test_value = expr(mut p,1)?
+    check_type(p,test_value,"bool")?
+    expect(mut p,"{")?
+    let yes = expr(mut p,1)?
+    expect(mut p,"}")?
+    expect(mut p,"else")?
+    let no = if peek(p) == "if" { expr(mut p,1)? } else {
+        expect(mut p,"{")?
+        let other = expr(mut p,1)?
+        expect(mut p,"}")?
+        move other
+    }
+    if yes.slice || no.slice || yes.count != 0 || no.count != 0 {
+        fail err(p,"A device condition must select scalar or vector values")
+    }
+    let kind = if yes.small_integer && no.kind == "i32" { "i32" } else { yes.kind.clone() }
+    check_type(p,yes,kind)?
+    check_type(p,no,kind)?
+    let a = if kind == "i32" { signed_code(yes) } else { yes.code.clone() }
+    let b = if kind == "i32" { signed_code(no) } else { no.code.clone() }
+    Value { code: "(${test_value.code} ? $a : $b)", kind: move kind }
+}
+
 priv fn primary(mut p: Parser) -> Value fails { Error } {
     let first = peek(p)
+    if take(mut p,"if") { return conditional(mut p)? }
     if take(mut p,"[") {
         let n = channels(p.result)
         if n == 1 { fail err(p,"Expected a vector return type") }
@@ -271,6 +304,7 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
         let args = arguments(mut p)?
         return call_expr(mut p,name,args)?
     }
+    if (try p.constants.get(name)) is .Ok(c) { return c.clone() }
     let v = lookup(p,name)?
     access(mut p,v)?
 }
@@ -314,11 +348,18 @@ priv fn expr(mut p: Parser, floor: u64) -> Value fails { Error } {
     p.depth += 1
     defer p.depth -= 1
     let x = primary(mut p)?
-    while take(mut p,".") { x = method(mut p,x)? }
+    let ops: u64 = 0
+    while take(mut p,".") {
+        ops += 1
+        if ops > 256 { fail err(p,"Method chain is too long") }
+        x = method(mut p,x)?
+    }
     loop {
         let op = peek(p)
         let rank = priority(op)
         if rank < floor { break }
+        ops += 1
+        if ops > 512 { fail err(p,"Expression is too long. Use local variables.") }
         p.at += 1
         let rhs = expr(mut p,rank+1)?
         x = binary(p,x,op,rhs)?

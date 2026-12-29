@@ -27,7 +27,7 @@ pub fn map_stencil(x: [f32], index: u32) -> f32 {
 // Sum the squares of four shifted samples using per-thread storage.
 pub fn map_energy(x: [f32], bias: [f32], index: u32) -> f32 {
     let v: [f32;4] = [bias[0];4]
-    for i in 0u32..4u32 { v[i] += x[4u32*index+i] }
+    for i in 0u32..4u32 { v[i] += x[WINDOW_WIDTH*index+i] }
     sum_squares(v)
 }
 
@@ -49,4 +49,18 @@ pub fn pack_moments(x: [f32], index: u32) -> [f32;2] {
 // The mutation is confined to y[index]. Each thread owns that element.
 pub fn update_axpy(mut y: [f32], x: [f32], scale: [f32], index: u32) {
     y[index] += x[index]*scale[0]
+}
+
+// Ignore negative readings and stop at the first sentinel. The conditional
+// expression can omit the read at the right edge of an incomplete window.
+pub fn map_window(x: [f32], index: u32) -> f32 {
+    let total = 0.0
+    for i in 0u32..4u32 {
+        let j = index*4u32+i
+        let v = if j < x.len().to_u32() { x[j] } else { 0.0 }
+        if v == 0.0 { break }
+        else if v < 0.0 { continue }
+        total += v
+    }
+    total
 }

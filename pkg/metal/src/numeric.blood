@@ -16,7 +16,11 @@ inline uint grad_to_uint(float v) {
 }
 "#
     if checked {
-        code.push(r#"inline int grad_narrow(long v, thread bool &fault) {
+        code.push(r#"template<typename T> inline T grad_clamp(T x, T lo, T hi, thread bool &fault) {
+    if (!(lo <= hi)) { fault = true; return x; }
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+inline int grad_narrow(long v, thread bool &fault) {
     if (v < -2147483648l || v > 2147483647l) { fault = true; return 0; }
     return int(v);
 }

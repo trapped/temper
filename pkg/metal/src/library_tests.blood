@@ -133,3 +133,27 @@ test "signed arithmetic guards and explicit wrapping retain their declared seman
         assert (try compile("fn map_bad(x: [i32], index: u32) -> f32 { ($s).to_f32() }")).is_err()
     }
 }
+
+test "conditional values, else-if chains and short-circuit loops enforce control boundaries" {
+    let head = "fn map_next(x: [f32], index: u32) -> f32"
+    let source = r#"fn map_seek(x: [f32], index: u32) -> f32 {
+        let v = 0.0
+        for i in 0..4 {
+            let at = index+i
+            let a = if at < x.len() { x[at] } else if at > 32 { -1.0 } else { 0.0 }
+            if a < 0.0 { continue } else if a == 0.0 { break }
+            v += a
+        }
+        if v > 1.0 { v } else if v == 0.0 { 0.0 } else { -1.0 }
+    }"#
+    let msl = compile(source)?.msl()
+    assert msl.contains(" ? checked_read(") && msl.contains("continue;") && msl.contains("break;")
+    assert msl.contains("else if")
+    for body in [
+        "break", "continue", "if true { break } return 0.0",
+        "while true { break; return 0.0 } 0.0", "for i in 0..3 { continue; x[i] } 0.0",
+        "let v = if true { x } else { x }; v[index]",
+        "let v = if false { 0.0 } else { 0u32 }; v", "let v = if index { 0.0 } else { 1.0 }; v",
+        "if index == 0 { return 1.0 } else if index == 1 { return 2.0 }",
+    ] { assert (try compile("$head { $body }")).is_err() }
+}

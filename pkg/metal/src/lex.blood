@@ -7,7 +7,8 @@ priv struct Token { word: str, line: u64, column: u64, unit: u64 }
 
 priv struct Parser {
     stream: Vec<Token> = [], at: u64 = 0, depth: u64 = 0,
-    wrapping: bool = false, numeric: bool = false, scratch: u64 = 0,
+    wrapping: bool = false, numeric: bool = false, scratch: u64 = 0, loops: u64 = 0,
+    constants: Map<str,Value> = Map.new(), constant_end: Map<u64,u64> = Map.new(),
     functions: Map<str,Signature> = Map.new(), calls: Vec<u64> = [],
     vars: Vec<Variable> = [], result: str = "", cooperative: bool = false,
     kernels: Vec<Kernel> = [], checked: bool,

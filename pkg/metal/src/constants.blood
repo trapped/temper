@@ -1,0 +1,56 @@
+namespace metal
+
+// Scalar literal constants are folded into their use sites, including
+// fixed array lengths. Keep types explicit, as in ordinary Blood.
+priv fn const_value(mut p: Parser, kind: str) -> Value fails { Error } {
+    let minus = take(mut p,"-")
+    let token = peek(p)
+    if token.is_empty() { fail err(p,"Missing device constant") }
+    if kind == "bool" {
+        if minus || token != "true" && token != "false" { fail err(p,"Expected a boolean literal") }
+        p.at += 1
+        return Value { code: token, kind: "bool" }
+    }
+    if !digit(token.byte(0)) { fail err(p,"Device constants require scalar literals") }
+    let value = if kind == "i32" { signed_literal(p,token,minus)? }
+        else if kind == "u64" && !token.ends_with("u64") { literal(p,"${token}u64")? }
+        else if kind == "u8" && !token.ends_with("u8") { literal(p,"${token}u8")? }
+        else { literal(p,token)? }
+    check_type(p,value,kind)?
+    if minus && kind != "i32" {
+        if kind != "f32" { fail err(p,"A negative literal requires a signed type") }
+        value.code = "(-${value.code})"
+    }
+    value.small_integer = false
+    p.at += 1
+    move value
+}
+
+priv fn collect_constants(mut p: Parser) fails { Error } {
+    let depth: u64 = 0
+    while !peek(p).is_empty() {
+        let start = p.at
+        if take(mut p,"{") { depth += 1; continue }
+        if take(mut p,"}") {
+            if depth == 0 { fail err(p,"Unexpected closing brace") }
+            depth -= 1
+            continue
+        }
+        if depth == 0 {
+            let _ = take(mut p,"pub") || take(mut p,"priv")
+            if take(mut p,"const") {
+                let name = ident(mut p)?
+                if p.constants.contains(name) { fail err(p,"Duplicate constant '$name'") }
+                expect(mut p,":")?
+                let kind = scalar(mut p)?
+                expect(mut p,"=")?
+                let value = const_value(mut p,kind)?
+                let _ = take(mut p,";")
+                p.constants.insert(move name,move value)
+                p.constant_end.insert(start,p.at)
+                continue
+            }
+        }
+        p.at = start+1
+    }
+}

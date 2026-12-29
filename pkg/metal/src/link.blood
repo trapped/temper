@@ -75,6 +75,7 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
     let p = Parser { checked: options.checked }
     let ns = ""
     let total: u64 = 0
+    let begins: Vec<u64> = []
     let defs: Vec<Definition> = []
     for unit in 0..sources.len() {
         let s = sources[unit]
@@ -89,7 +90,13 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
         else if scope != ns {
             fail Error { unit, line: 1, column: 1, message: "All Metal sources must have the same namespace" }
         }
+        begins.push(p.at)
+        collect_constants(mut p)?
+    }
+    for start in begins {
+        p.at = start
         while !peek(p).is_empty() {
+            if (try p.constant_end.get(p.at)) is .Ok(end) { p.at = end; continue }
             if defs.len() >= 2048 { fail err(p,"Too many device functions") }
             let d = declaration(mut p,defs.len())?
             defs.push(move d)

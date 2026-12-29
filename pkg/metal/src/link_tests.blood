@@ -59,3 +59,21 @@ test "device stack depth remains bounded with either declaration order" {
     assert (try compile("$start$up$end")).is_err()
     assert (try compile("$end\n$down$start")).is_err()
 }
+
+test "typed constants resolve in signatures, array extents and function bodies across files" {
+    let source = r#"namespace ops
+        fn map_bias(x: [f32], index: u32) -> f32 {
+            let a: [f32;WIDTH] = [BIAS;WIDTH]
+            return x[index]+last(a)
+        }
+        fn last(a: [f32;WIDTH]) -> f32 { a[WIDTH-1] }"#
+    let constants = "namespace ops\npub const WIDTH: u32 = 4\npriv const BIAS: f32 = -1.25\n"
+    let lib = compile_sources([source.clone(),constants.clone()],Options {})?
+    assert lib.msl().contains("float v_a[4]") && lib.msl().contains("(-1.25f)")
+    assert compile_sources([constants.clone(),source.clone()],Options {})?.msl() == lib.msl()
+    for bad in ["const BIAS: f32 = 2.0","const X: u32 = -1","const X: f32 = false","const X: u8 = 256",
+                "const X: f32 = external()","const X: bool = other","const X: u32 = 2+3"] {
+        assert (try compile_sources([source.clone(),"$constants$bad"],Options {})).is_err()
+    }
+    assert (try compile("const X: u32 = 1\nfn map_a(X: [f32], index: u32) -> f32 { X[index] }")).is_err()
+}

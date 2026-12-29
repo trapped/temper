@@ -1,8 +1,9 @@
 namespace metal
 
-priv struct Block { code: str, returns: bool }
+priv struct Block { code: str, returns: bool, stops: bool }
 
 priv fn declare(mut p: Parser, move v: Variable) fails { Error } {
+    if p.constants.contains(v.name) { fail err(p,"Device variable '${v.name}' shadows a constant") }
     for old in p.vars {
         if old.name == v.name { fail err(p,"Device variable '${v.name}' shadows another variable") }
     }
@@ -21,11 +22,12 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
     if indent.len() > 256 { fail err(p,"Block nesting limit reached") }
     let before = p.vars.len()
     let out = "{\n"
-    if guard { out.push(loop_guard(p,indent)) }
+    if guard { p.loops += 1; out.push(loop_guard(p,indent)) }
     let tab = "$indent    "
     let returns = false
+    let stops = false
     while !take(mut p,"}") {
-        if returns { fail err(p,"Unreachable statement after return") }
+        if returns || stops { fail err(p,"Unreachable statement after control transfer") }
         out.push(tab)
         let word = peek(p)
         if take(mut p,"let") {
@@ -51,10 +53,25 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
             check_type(p,cond,"bool")?
             let body = block(mut p,tab,word == "while")?
             out.push("$word (${cond.code}) ${body.code}")
-            if word == "if" && take(mut p,"else") {
-                let other = block(mut p,tab,false)?
-                out.push(" else ${other.code}")
-                returns = body.returns && other.returns
+            if word == "if" {
+                let all_return = body.returns
+                let all_stop = body.stops
+                while take(mut p,"else") {
+                    if take(mut p,"if") {
+                        let other_cond = expr(mut p,1)?
+                        check_type(p,other_cond,"bool")?
+                        let other = block(mut p,tab,false)?
+                        out.push(" else if (${other_cond.code}) ${other.code}")
+                        all_return = all_return && other.returns
+                        all_stop = all_stop && other.stops
+                    } else {
+                        let other = block(mut p,tab,false)?
+                        out.push(" else ${other.code}")
+                        returns = all_return && other.returns
+                        stops = all_stop && other.stops
+                        break
+                    }
+                }
             }
             out.push("\n")
         } else if take(mut p,"for") {
@@ -71,6 +88,10 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
             let body = block(mut p,tab,true)?
             p.vars.truncate(at)
             out.push("for (${msl_type(kind)} v_$var = ${lo.code}, end_$var = ${hi.code}; v_$var < end_$var; ++v_$var) ${body.code}\n")
+        } else if take(mut p,"break") || take(mut p,"continue") {
+            if p.loops == 0 { fail err(p,"'$word' requires a loop") }
+            stops = true
+            out.push("$word;\n")
         } else if take(mut p,"return") {
             if p.result == "unit" {
                 out.push("return;\n")
@@ -107,7 +128,8 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
     }
     p.vars.truncate(before)
     out.push("$indent}")
-    Block { code: move out, returns }
+    if guard { p.loops -= 1 }
+    Block { code: move out, returns, stops: returns || stops }
 }
 
 priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
@@ -124,7 +146,7 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
     if name == "simd_dot" || name == "simd_hadamard" || name == "simd_argmax" || name == "half" || name == "float8" || name == "float16" {
         fail err(p,"Reserved device function '$name'")
     }
-    if p.functions.contains(name) { fail err(p,"Duplicate function '$name'") }
+    if p.functions.contains(name) || p.constants.contains(name) { fail err(p,"Duplicate function '$name'") }
     expect(mut p,"(")?
     let params = ""
     p.vars.clear()
