@@ -1,0 +1,102 @@
+namespace temper
+
+// LFM3 text protocol. Only structural tool delimiters are emitted as
+// control IDs. Untrusted instructions, schemas, arguments and results each
+// pass through ordinary BPE, including quoted role and end markers.
+priv fn lfm3_call(mut seq: Sequence, t: Tokenizer, call: Invocation) fails { Problem } {
+    special(mut seq,t,"<tool_call>",true)?
+    content(mut seq,t,"\n",true)
+    special(mut seq,t,"<function=",true)?
+    content(mut seq,t,"${call.name}>\n",true)
+    let args = std.json.Cursor.new(call.arguments)
+    while (args.next_field() ?? fail bad("Expected an LFM3 argument object")) is .Some(entry) {
+        let key = entry.key_str() ?? fail bad("Invalid argument name")
+        let v = entry.value
+        let value = if (v.kind() ?? .Null) is .Str { v.as_str() ?? fail bad("Invalid string argument") }
+            else { template_json(v,false,false)? }
+        special(mut seq,t,"<parameter=",true)?
+        content(mut seq,t,"$key>\n$value\n",true)
+        special(mut seq,t,"</parameter>",true)?
+        content(mut seq,t,"\n",true)
+    }
+    special(mut seq,t,"</function>",true)?
+    content(mut seq,t,"\n",true)
+    special(mut seq,t,"</tool_call>",true)?
+}
+
+priv fn lfm3_answer(mut seq: Sequence, t: Tokenizer, m: Turn, keep: bool, thinking: bool) fails { Problem } {
+    // Older turns retain their answer but drop the previous user's scratch
+    // work. Current tool rounds all follow the last user and keep reasoning.
+    let body = m.content.clone()
+    if !keep {
+        if body.contains("</think>") {
+            let pieces = std.text.split(body,"</think>")
+            body = pieces[pieces.len()-1].trim().clone()
+        }
+        body = "<think></think>$body"
+    } else if !m.reasoning_content.is_empty() || !body.contains("</think>") {
+        body = "<think>${m.reasoning_content}</think>$body"
+    }
+    // The Jinja generation region begins *after* the prefill. Explicit
+    // reasoning still trains the closing tag when thinking defaults to off.
+    if body.starts_with("<think>") {
+        special(mut seq,t,"<think>",false)?
+        let pos = "<think>".len()
+        if !thinking && body.starts_with("<think></think>") {
+            special(mut seq,t,"</think>",false)?
+            pos += "</think>".len()
+        }
+        assistant_content(mut seq,t,body[pos..])
+    } else { assistant_content(mut seq,t,body) }
+    for i in 0..m.calls.len() {
+        if i > 0 { content(mut seq,t,"\n\n",true) }
+        lfm3_call(mut seq,t,m.calls[i])?
+    }
+    special(mut seq,t,"<|im_end|>",true)?
+    content(mut seq,t,"\n",true)
+}
+
+priv fn lfm3_chat(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool, effort: str, context: ChatContext)
+    -> Sequence fails { Problem } {
+    if !effort.is_empty() { fail bad("Choose --thinking on/off for LFM3") }
+    let seq = Sequence {}
+    special(mut seq,t,"<|startoftext|>",false)?
+    let start: u64 = 0
+    let system = ""
+    if !turns.is_empty() && turns[0].role == "system" { system = turns[0].content.clone(); start = 1 }
+    let tools = lfm3_declarations(context.tools)?
+    if !system.is_empty() || !tools.is_empty() {
+        special(mut seq,t,"<|im_start|>",false)?
+        if !tools.is_empty() && !system.is_empty() { system.push("\n\n") }
+        content(mut seq,t,"system\n$system",false)
+        if !tools.is_empty() {
+            special(mut seq,t,"<tools>",false)?
+            content(mut seq,t,"\n$tools\n",false)
+            special(mut seq,t,"</tools>",false)?
+        }
+        end_turn(mut seq,t,false)?
+    }
+    let keep_from = start
+    for i in start..turns.len() { if turns[i].role == "user" { keep_from = i+1 } }
+    let i = start
+    while i < turns.len() {
+        let m = turns[i]
+        special(mut seq,t,"<|im_start|>",false)?
+        if m.role == "assistant" {
+            content(mut seq,t,"assistant\n",false)
+            lfm3_answer(mut seq,t,m,i >= keep_from,thinking)?
+            i += 1
+        } else {
+            if m.role == "tool" {
+                content(mut seq,t,"tool\n",false)
+                i = lfm3_tool_output(mut seq,t,turns,i,context.tools)?
+            } else {
+                content(mut seq,t,"${m.role}\n${m.content}",false)
+                i += 1
+            }
+            end_turn(mut seq,t,false)?
+        }
+    }
+    if generate { start_turn(mut seq,t,"assistant",thinking)? }
+    move seq
+}

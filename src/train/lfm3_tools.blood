@@ -1,0 +1,114 @@
+namespace temper
+
+// LFM3 omits the transport-only defer_loading flag from both the initial
+// tool list and declarations retrieved later through tool references.
+priv fn lfm3_declaration(tool: std.json.Cursor) -> str fails { Problem } {
+    let f = tool.field("function") ?? tool
+    if get_text(f,"name").is_empty() { fail bad("Missing LFM3 function name") }
+    let fields = f
+    let out = "{"
+    while (fields.next_field() ?? fail bad("Expected a function declaration")) is .Some(entry) {
+        let key = entry.key_str() ?? fail bad("Invalid function field")
+        if key == "defer_loading" { continue }
+        if out.len() > 1 { out.push(", ") }
+        out.push("${std.json.encode(key)}: ${template_json(entry.value,false,false)?}")
+    }
+    out.push("}")
+    move out
+}
+
+priv fn lfm3_declarations(raw: str, reference: str = "", all: bool = false) -> str fails { Problem } {
+    let rows: Vec<str> = []
+    let tools = std.json.Cursor.new(if raw.is_empty() { "[]" } else { raw })
+    while (tools.next_elem() ?? fail bad("Expected an array of tools")) is .Some(tool) {
+        let f = tool.field("function") ?? tool
+        if !reference.is_empty() {
+            if get_text(f,"name") == reference { return lfm3_declaration(f)? }
+        } else if all || (!(f.bool_or("defer_loading",false) ?? false) && !(tool.bool_or("defer_loading",false) ?? false)) {
+            rows.push(lfm3_declaration(f)?)
+        }
+    }
+    if !reference.is_empty() { fail bad("Unknown LFM3 tool reference $reference") }
+    std.text.join(rows,"\n")
+}
+
+priv fn lfm3_additions(v: std.json.Cursor) -> str fails { Problem } {
+    match v.kind() ?? .Null {
+        .Str => v.as_str() ?? fail bad("Invalid tool text")
+        .Object => lfm3_declaration(v)?
+        .Array => lfm3_declarations(json_source(v)?,"",true)?
+        _ => fail bad("Expected LFM3 tool declarations")
+    }
+}
+
+priv struct Lfm3Result { body: str, additions: bool = false, reference: bool = false }
+
+priv fn lfm3_item(mut parts: Vec<Lfm3Result>, item: std.json.Cursor, tools: str) fails { Problem } {
+    let kind = get_text(item,"type")
+    if kind == "tool_reference" {
+        let name = get_text(item,"name")
+        if name.is_empty() { fail bad("Missing LFM3 tool reference name") }
+        let decl = lfm3_declarations(tools,name)?
+        // Adjacent references share one block, even across a split result.
+        if !parts.is_empty() && parts[parts.len()-1].reference {
+            let at = parts.len()-1
+            parts[at].body.push("\n$decl")
+        } else { parts.push(Lfm3Result { body: move decl, additions: true, reference: true }) }
+        return
+    }
+    if (item.get_field("result") ?? .None) is .Some(r) && (r.get_field("tools") ?? .None) is .Some(list) {
+        parts.push(Lfm3Result { body: lfm3_additions(list)?, additions: true })
+        return
+    }
+    if kind == "image" || kind == "video" { fail bad("LFM3 expects text results") }
+    let text = if (item.kind() ?? .Null) is .Str { item.as_str() ?? fail bad("Invalid text") }
+        else if kind == "text" { get_text(item,"text") }
+        else { template_json(item,false,false)? }
+    parts.push(Lfm3Result { body: move text })
+}
+
+priv fn lfm3_tool_output(mut seq: Sequence, t: Tokenizer, turns: Vec<Turn>, at: u64, tools: str) -> u64 fails { Problem } {
+    let end = at+1
+    let id = turns[at].tool_call_id
+    while !id.is_empty() && end < turns.len() && turns[end].role == "tool" && turns[end].tool_call_id == id &&
+          turns[at].tool_format != "additional" && turns[end].tool_format != "additional" { end += 1 }
+    let parts: Vec<Lfm3Result> = []
+    for i in at..end {
+        let m = turns[i]
+        if m.tool_format == "additional" {
+            parts.push(Lfm3Result { body: lfm3_additions(std.json.Cursor.new(m.content))?, additions: true })
+        } else if m.tool_format == "items" {
+            let v = std.json.Cursor.new(m.content)
+            if (v.kind() ?? .Null) is .Array {
+                while (v.next_elem() ?? fail bad("Invalid result list")) is .Some(item) { lfm3_item(mut parts,item,tools)? }
+            } else { lfm3_item(mut parts,v,tools)? }
+        } else if m.parts.is_empty() { parts.push(Lfm3Result { body: m.content.clone() }) }
+        else { for part in m.parts { parts.push(Lfm3Result { body: part.clone() }) } }
+    }
+    let open = "<tool_response>"
+    let close = "</tool_response>"
+    special(mut seq,t,open,false)?
+    let text = "\n"
+    if parts.len() == 1 && parts[0].body.starts_with(open) && parts[0].body.ends_with(close) {
+        let body = parts[0].body
+        text = body[open.len()..body.len()-close.len()].clone()
+    } else {
+        for i in 0..parts.len() {
+            if i > 0 { text.push("\n") }
+            let p = parts[i]
+            if !p.additions { text.push(p.body); continue }
+            content(mut seq,t,text,false)
+            text = ""
+            let a = "<additional_tools>"
+            let b = "</additional_tools>"
+            special(mut seq,t,a,false)?
+            if p.body.starts_with(a) && p.body.ends_with(b) { content(mut seq,t,p.body[a.len()..p.body.len()-b.len()],false) }
+            else { content(mut seq,t,"\n${p.body}\n",false) }
+            special(mut seq,t,b,false)?
+        }
+        text.push("\n")
+    }
+    content(mut seq,t,text,false)
+    special(mut seq,t,close,false)?
+    end
+}

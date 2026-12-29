@@ -31,7 +31,7 @@ priv fn chat_context(row: std.json.Cursor) -> ChatContext fails { Problem } {
 }
 
 priv fn parse_call(v: std.json.Cursor) -> Invocation fails { Problem } {
-    let f = v.field("function") ?? fail bad("Expected tool_call.function")
+    let f = v.field("function") ?? v
     let name = get_text(f,"name")
     if name.is_empty() { fail bad("A tool call needs a function name") }
     let raw = "{}"
@@ -39,6 +39,7 @@ priv fn parse_call(v: std.json.Cursor) -> Invocation fails { Problem } {
         if (args.kind() ?? .Null) is .Str { raw = args.as_str() ?? fail bad("Invalid arguments") }
         else { raw = json_source(args)? }
     }
+    if raw.trim().is_empty() || raw.trim() == "null" { raw = "{}" }
     // Accept the JSON string used on the OpenAI wire as well as a parsed
     // object in a training record. Reject trailing documents in either case.
     let c = std.json.Cursor.new(raw)
@@ -63,6 +64,32 @@ priv fn text_parts(value: std.json.Cursor) -> Vec<str> fails { Problem } {
     move out
 }
 
+// Preserve structured tool results until the renderer has the declarations
+// needed to resolve references. Ordinary text messages use the shared path.
+priv fn structured_result(mut turn: Turn, m: std.json.Cursor) -> bool fails { Problem } {
+    let c = m.field("content") ?? std.json.Cursor.new("null")
+    if (m.get_field("additional_tools") ?? .None) is .Some(a) {
+        let v = if (a.kind() ?? .Null) is .Array || (a.kind() ?? .Null) is .Object { a } else { c }
+        if (a.as_bool() ?? false) || (a.kind() ?? .Null) is .Array || (a.kind() ?? .Null) is .Object {
+            turn.tool_format = "additional"
+            turn.content = json_source(v)?
+            return true
+        }
+    }
+    if (c.kind() ?? .Null) is .Array {
+        let parts = c
+        while (parts.next_elem() ?? fail bad("Expected result parts")) is .Some(item) {
+            if get_text(item,"type") == "tool_reference" || (item.get_field("result") ?? .None) is .Some(_) {
+                turn.tool_format = "items"
+                break
+            }
+        }
+    } else if (c.kind() ?? .Null) is .Object { turn.tool_format = "items" }
+    if turn.tool_format.is_empty() { return false }
+    turn.content = json_source(c)?
+    true
+}
+
 priv fn message_list(messages: std.json.Cursor) -> Vec<Turn> fails { Problem } {
     let turns = messages
     let out: Vec<Turn> = []
@@ -76,6 +103,7 @@ priv fn message_list(messages: std.json.Cursor) -> Vec<Turn> fails { Problem } {
             recipient: get_text(m,"recipient"), name: get_text(m,"name"), tool_call_id: get_text(m,"tool_call_id"),
             end_turn: m.bool_or("end_turn",false) ?? false }
         if turn.reasoning_content.is_empty() { turn.reasoning_content = get_text(m,"reasoning") }
+        if turn.reasoning_content.is_empty() { turn.reasoning_content = get_text(m,"thinking") }
         if m.bool_or("render_timestamp",false) ?? false { turn.timestamp = get_text(m,"timestamp") }
         if (m.get_field("tool_calls") ?? .None) is .Some(calls) && !((calls.kind() ?? .Null) is .Null) {
             if turn.role != "assistant" { fail bad("Only assistant messages may contain tool calls") }
@@ -84,6 +112,7 @@ priv fn message_list(messages: std.json.Cursor) -> Vec<Turn> fails { Problem } {
                 turn.calls.push(parse_call(item)?)
             }
         }
+        if turn.role == "tool" && structured_result(mut turn,m)? { out.push(move turn); continue }
         if (m.get_field("content") ?? .None) is .Some(v) && !((v.kind() ?? .Null) is .Null) {
             if (v.kind() ?? .Null) is .Str { turn.content = v.as_str() ?? fail bad("Expected message text") }
             else {

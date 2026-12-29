@@ -151,6 +151,7 @@ priv fn decoder_logits(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<
 }
 
 priv fn stop_token(t: Tokenizer, n: u64) -> bool {
+    if t.family == "lfm3" { return n == eos(t) }
     if n == eos(t) || n == (t.special.get("<|endoftext|>") ?? std.u64.MAX) { return true }
     if t.family == "muse" { return n == (t.special.get("<|end_of_text|>") ?? std.u64.MAX) }
     false

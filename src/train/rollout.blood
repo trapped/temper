@@ -18,8 +18,7 @@ priv fn policy_token(mut logits: [f32], temperature: f32, draw: f32) -> u64 {
 priv fn verifier_request(t: Tokenizer, ex: Example, generated: Vec<u64>, thinking: bool) -> (str,str) {
     let output: Vec<u64> = []
     let reasoning: Vec<u64> = []
-    let qwen = t.family.starts_with("qwen")
-    let state = Recipient { header: t.family == "muse", reasoning: qwen && thinking }
+    let state = Recipient { header: t.family == "muse", reasoning: think_tags(t.family) && thinking }
     let finish = "length"
     for id in generated {
         if stop_token(t,id) { finish = "stop"; break }
