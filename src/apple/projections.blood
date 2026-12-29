@@ -6,17 +6,35 @@ priv fn metal_add(mut batch: MetalBatch, base: Binding, delta: Binding, scale: f
     dispatch_fields(mut batch,batch.m.combine,[base,delta],[scale.to_bits()],base.bytes/4,1,1,3,false,destination)?
 }
 
-priv fn encode_delta(mut batch: MetalBatch, a: Adapter, x: Binding, index: u64 = 0) -> Binding needs { Apple } fails { Problem } {
-    let z = x
-    let r = a.input
-    if a.rank != 0 {
-        let down = batch.factor(2*index,a.a)?
-        z = batch.dense(x,down,a.input)?
-        r = a.rank
-    }
+priv fn fused_rank(a: Adapter, x: Binding) -> bool {
+    // Prefer full 8-wide K fragments for the register epilogue.
+    a.rank >= 8 && a.rank <= 32 && a.rank%8 == 0 && x.bytes >= a.input*4*8
+}
+
+priv fn encode_low_rank(mut b: MetalBatch, l: Adapter, z: Binding, weight: Binding, base: Binding,
+                        backward: bool = false, drop: bool = false, seed: u64 = 0, prior: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let d = if backward { l.input } else { l.output }
+    let add = prior ?? base
+    if l.rank == 0 || weight.bytes != l.rank*d*4 || z.bytes%(l.rank*4) != 0 ||
+       base.bytes != z.bytes/l.rank*d || add.bytes != base.bytes { fail bad("Invalid adapter epilogue shape") }
+    let mask: f32 = if drop { l.dropout } else { 0.0 }
+    let keep: f32 = 1.0/(1.0-mask)
+    let dims: [u32;8] = [l.rank.to_u32(),d.to_u32(),l.gain().to_bits(),mask.to_bits(),keep.to_bits(),
+                         (seed&0xffffffff).to_u32(),(seed>>32).to_u32(),if prior is .Some(_) { 1 } else { 0 }]
+    b.encode(if backward { b.m.lora_dx } else { b.m.lora },z,weight,dims,base,add,true)?
+}
+
+priv fn encode_delta(mut batch: MetalBatch, a: Adapter, x: Binding, index: u64 = 0,
+                     residual: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
     let up = batch.factor(2*index+1,a.b)?
-    let out = batch.dense(z,up,r)?
-    if a.rank != 0 { batch.retire(z) }
+    if a.rank == 0 { return batch.dense(x,up,a.input)? }
+    let down = batch.factor(2*index,a.a)?
+    let z = batch.dense(x,down,a.input)?
+    let out = if residual is .Some(base) { encode_low_rank(mut batch,a,z,up,base)? }
+        else { batch.dense(z,up,a.rank)? }
+    if batch.keep_rank { batch.saved_rank.push(LowRank { index,down,up,z }) }
+    else { batch.retire(z) }
     out
 }
 
@@ -93,10 +111,15 @@ priv fn encode_projection(mut batch: MetalBatch, w: Weights, key: str, a: Bindin
     if w.tuning.training && l.dropout > 0.0 {
         input = encode_dropout(mut batch,l,a,offset_seed(mask_seed(w.tuning,i,0),first*d))?
     }
-    let delta = encode_delta(mut batch,l,input,i)?
-    let sum = metal_add(mut batch,y,delta,l.gain())?
+    let sum = if fused_rank(l,input) {
+        encode_delta(mut batch,l,input,i,.Some(y))?
+    } else {
+        let delta = encode_delta(mut batch,l,input,i)?
+        let result = metal_add(mut batch,y,delta,l.gain())?
+        batch.retire(delta)
+        result
+    }
     batch.retire(y)
-    batch.retire(delta)
     if w.tuning.training && l.dropout > 0.0 { batch.retire(input) }
     sum
 }
@@ -185,28 +208,43 @@ priv fn outer_product(mut batch: MetalBatch, left: Binding, right: Binding, n: u
 priv struct Pullback { dx: Binding, da: Binding, db: Binding }
 
 // The outer products read their inputs in native layout and contract
-// over the batch. All three adjoints exclude gain until accumulation.
+// over the batch. Factor adjoints exclude gain until accumulation. With
+// a residual, the epilogue returns the full dX including the masked gain.
 priv fn encode_reverse(mut batch: MetalBatch, l: Adapter, input: Binding, g: Binding, index: u64 = 0,
-                       release_input: bool = false)
+                       release_input: bool = false, residual: Option<Binding> = .None,
+                       seed: u64 = 0, prior: Option<Binding> = .None)
     -> Pullback needs { Apple } fails { Problem } {
     let n = input.bytes/4/l.input
     if n == 0 || n*l.input*4 != input.bytes || g.bytes != n*l.output*4 { fail bad("Invalid Metal gradient batch") }
-    let b = batch.factor(2*index+1,l.b)?
+    let cached: Option<LowRank> = .None
+    if batch.keep_rank {
+        for j in 0..batch.saved_rank.len() {
+            if batch.saved_rank[j].index == index {
+                let saved = batch.saved_rank.remove(j) ?? fail bad("Invalid replay activation index")
+                cached = .Some(saved)
+                break
+            }
+        }
+    }
+    let b = if cached is .Some(r) { r.up } else { batch.factor(2*index+1,l.b)? }
     let dz = batch.dense(g,b,l.output,true)?
     if l.rank == 0 {
         let db = outer_product(mut batch,g,input,n)?
         if release_input { batch.retire(input) }
         return Pullback { dx: dz, da: input, db }
     }
-    let a = batch.factor(2*index,l.a)?
-    let z = batch.dense(input,a,l.input)?
+    let a = if cached is .Some(r) { r.down } else { batch.factor(2*index,l.a)? }
+    let z = if cached is .Some(r) { r.z } else { batch.dense(input,a,l.input)? }
+    if z.bytes != n*l.rank*4 { fail bad("Invalid replayed low-rank activation") }
     let da = outer_product(mut batch,dz,input,n)?
     let db = outer_product(mut batch,g,z,n)?
     batch.retire(z)
     // dX is the same shape as the dropped input. Computing it last
     // lets the encoder recycle that scratch after the dA contraction.
     if release_input { batch.retire(input) }
-    let dx = batch.dense(dz,a,l.rank,true)?
+    let dx = if residual is .Some(base) {
+        encode_low_rank(mut batch,l,dz,a,base,true,release_input,seed,prior)?
+    } else { batch.dense(dz,a,l.rank,true)? }
     batch.retire(dz)
     Pullback { dx, da, db }
 }

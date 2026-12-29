@@ -234,6 +234,8 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
             if depth == 0 || depth > 65536 || le32(bytes.view_of(),4).to_u64() != grid.x || depth*grid.y != lengths[0].to_u64() {
                 fail bad("Mismatched lhs, dims and --size for matrix product")
             }
+            if (k.name.starts_with("matmul_epilogue_") || k.name.starts_with("matmul_transposed_epilogue_")) &&
+               depth*grid.x != lengths[1].to_u64() { fail bad("Mismatched dense epilogue weights") }
             let transposed = k.name.starts_with("matmul_transposed_") || k.name.starts_with("matmul_outer_")
             let span = if transposed { grid.x } else { depth }
             if span%k.coefficient_width != 0 { fail bad("The decoded axis must be a multiple of ${k.coefficient_width}") }

@@ -207,3 +207,35 @@ fn map_binary(bits: [u16], index: u32) -> f32 {
         assert execute_example(device,module,lib,"matmul_bfloat",b,"2x2")? == prod
     }
 }
+
+test "checked matrix epilogues handle a partial tile, either weight layout and insufficient input" {
+    provide { Apple } {
+        let source = r#"
+fn matmul_epilogue_add(dims: [u32], bias: [f32], index: u32, value: f32) -> f32 {
+    value+bias[index%dims[1]]
+}
+fn matmul_transposed_epilogue_add(dims: [u32], bias: [f32], index: u32, value: f32) -> f32 {
+    value+bias[index%dims[1]]
+}
+"#
+        let lib = metal.compile(source)?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let a = r#"{"lhs":[1,2,3,-4,-1,0],"w":[1,2,3,7,-2,-1],"dims":[3,2],"bias":[0.5,-1]}"#
+        let b = r#"{"lhs":[1,2,3,-4,-1,0],"w":[1,7,2,-2,3,-1],"dims":[3,2],"bias":[0.5,-1]}"#
+        let y: Vec<f32> = [14.5,-1.0,-5.5,-27.0]
+        assert execute_example(device,module,lib,"matmul_epilogue_add",a,"2x2")? == y
+        assert execute_example(device,module,lib,"matmul_transposed_epilogue_add",b,"2x2")? == y
+        let tiny = r#"{"lhs":[1,2],"w":[1,2,3],"dims":[2,2],"bias":[1,2]}"#
+        let bias = r#"{"lhs":[1,2],"w":[1,2,3,4],"dims":[2,2],"bias":[1]}"#
+        for name in ["matmul_epilogue_add","matmul_transposed_epilogue_add"] {
+            assert (try execute_example(device,module,lib,name,tiny,"2x1")).is_err()
+            assert (try execute_example(device,module,lib,name,bias,"2x1")).is_err()
+        }
+        assert (try metal.compile("fn matmul_epilogue_bad(dims: [u32], k: u32, row: u32) -> f32 { 0.0 }")).is_err()
+    }
+}

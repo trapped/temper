@@ -7,6 +7,9 @@ namespace metal
 priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
     let n = sig.params.len()
     let name = sig.name
+    if name.starts_with("matmul_epilogue_") || name.starts_with("matmul_transposed_epilogue_") {
+        return emit_epilogue(mut p,sig)?
+    }
     let quad = sig.kind == "quad"
     let eight = sig.kind == "oct"
     let transpose = name.starts_with("matmul_transposed_") || name.starts_with("matmul_outer_")

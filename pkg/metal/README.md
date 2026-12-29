@@ -93,6 +93,7 @@ Entry points take one or more input slices followed by the exact index parameter
 | `reduce_4x1_` | `row, sample, lane` | Return `[f32;4]` to reduce four adjacent columns of one sample. |
 | `reduce_4x4_` | `row, sample, lane` | Return `[f32;16]` to reduce a four-column by four-sample block. |
 | `simd_` | `row, sample, lane` | Each lane returns `[f32;4]`. A group writes 128 contiguous `f32` values in lane order. |
+| `matmul_epilogue_` | `index, value` | Apply a scalar function to each FP32 accumulator before storing the dense result. |
 | `matmul_` | `k, row` | Decode a right-hand coefficient. The compiler multiplies by `lhs[sample * depth + k]` and sums over k. |
 
 ```blood
@@ -220,6 +221,14 @@ Grad's causal attention uses this dispatch shape for the online softmax and all 
 ## Tiled products
 
 Use `dims: [u32]` as the second slice in a matrix decoder. Its first two values are the input depth and projected width. The compiler adds an `lhs` input at slot 0. Bind the weight slice at 1, the result at 2, the dimensions at 3 and any remaining inputs in order. Bind `[width, samples, depth]` as three unsigned 32-bit integers at slot 29. Dispatch `ceil(width / Kernel.tile) × ceil(samples / Kernel.tile_samples)` groups of 128 threads. The default tile side is 32. The wrapper pads partial tiles and accumulates in FP32 with SIMD-group matrix operations.
+
+Use `matmul_epilogue_` for a dense FP32 multiply with a final elementwise operation. The compiler supplies `lhs` and `w` as FP32 inputs. Start the function with `dims: [u32]` containing depth and output width, follow it with any extra read-only slices, and finish with the linear output index and accumulator. The 8×32 tile supports partial rows, columns and contraction steps. Weights have shape [width, depth] for `matmul_epilogue_` and [depth, width] for `matmul_transposed_epilogue_`.
+
+```blood
+fn matmul_epilogue_bias(dims: [u32], bias: [f32], index: u32, value: f32) -> f32 {
+    value+bias[index%dims[1]]
+}
+```
 
 The prefix `matmul_transposed_` visits consecutive output rows together for a transposed right-hand operand. `matmul_outer_` additionally reads the left operand in transposed order for per-parameter gradients. The scalar Blood function still defines the right-hand coefficient in both layouts.
 

@@ -34,10 +34,15 @@ priv fn float_slice(raw: Binding, first: u64, count: u64) -> Binding fails { Pro
 @derive(Copy)
 priv struct Window { address: u64, size: u64 }
 
+@derive(Copy)
+pub struct LowRank { index: u64, down: Binding, up: Binding, z: Binding }
+
 pub linear struct MetalBatch {
     m: Metal, pool: u64, cmd: Obj, encoder: Obj,
     // Optional resident A/B bindings, ordered by the decoder's target index.
     factors: Vec<Binding> = [],
+    // Only checkpoint replay has a matching backward pass in this encoder.
+    keep_rank: bool = false, saved_rank: Vec<LowRank> = [],
     loans: Option<Obj> = .None, windows: Vec<Window> = [], replay: bool = false,
     cursor: u64 = 0, extra: Vec<Obj> = [], spare: Vec<Binding> = [], closed: bool = false,
     // Only serial layer replay with an external destination can release
@@ -129,6 +134,7 @@ pub fn MetalBatch.scratch(mut b: MetalBatch, bytes: u64) -> Binding needs { Appl
 // included and stay immutable until the GPU has completed the whole group.
 pub fn MetalBatch.end_replay_layer(mut b: MetalBatch) {
     b.spare = b.scratch_outputs.clone()
+    b.saved_rank = []
 }
 
 pub fn MetalBatch.retire(mut b: MetalBatch, view: Binding) {
@@ -316,6 +322,11 @@ pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Bi
     if tile {
         let extent: [u32;3] = [rows.to_u32(),n.to_u32(),d.to_u32()]
         Apple.bind_bytes(enc,extent,12,29)
+        if pipeline == batch.m.lora || pipeline == batch.m.lora_dx {
+            Apple.dispatch(enc,Grid { x: (rows+31)/32, y: (n+7)/8, z: 1 },Grid { x: 32, y: 1, z: 1 })
+            batch.dispatches += 1
+            return output
+        }
         let rect = pipeline == batch.m.q4_rect || pipeline == batch.m.q4_rect_dx
         let side = if rect || pipeline == batch.m.wide || pipeline == batch.m.wide_dx ||
             pipeline == batch.m.q4 || pipeline == batch.m.q4_dx ||

@@ -395,3 +395,43 @@ test "layer replay recycles full GPU allocations without reusing host uploads or
         assert load_stats(dev)[0] == 1
     }
 }
+
+test "register epilogues preserve masked adapter products and adjacent projection sums exactly" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 657006 }
+        for r in [1u64,7u64,8u64,16u64,32u64] {
+            let l = adapter(37,103,r,13.7,0.27,64)
+            l.b = rng.init(l.b.len(),0.328)
+            let n: u64 = 29
+            let b = begin_metal(m)?
+            defer b.close()
+            let z = b.upload(rng.init(n*r,0.35))?
+            let a = b.upload(l.a)?
+            let up = b.upload(l.b)?
+            let x = b.upload(rng.init(n*l.input,0.75))?
+            let y = b.upload(rng.init(n*l.output,0.15))?
+            let skip = b.upload(rng.init(n*l.input,0.32))?
+            let seed = rng.next()
+            let delta = b.dense(z,up,r)?
+            let adj = b.dense(z,a,r,true)?
+            let direct = metal_add(mut b,y,delta,l.gain())?
+            let unmasked = metal_add(mut b,x,adj,l.gain())?
+            let masked = encode_dropout(mut b,l,adj,seed,.Some(x))?
+            let sum = metal_add(mut b,skip,masked,1.0)?
+            let before = b.dispatches
+            let f = encode_low_rank(mut b,l,z,up,y)?
+            let dx = encode_low_rank(mut b,l,z,a,x,true)?
+            let dx_masked = encode_low_rank(mut b,l,z,a,x,true,true,seed)?
+            let combined = encode_low_rank(mut b,l,z,a,x,true,true,seed,.Some(skip))?
+            assert b.dispatches == before+4
+            b.finish()?
+            assert read_result(b,f)? == read_result(b,direct)?
+            assert read_result(b,dx)? == read_result(b,unmasked)?
+            assert read_result(b,dx_masked)? == read_result(b,masked)?
+            assert read_result(b,combined)? == read_result(b,sum)?
+        }
+    }
+}

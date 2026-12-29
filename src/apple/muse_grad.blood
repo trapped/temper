@@ -22,17 +22,22 @@ priv fn muse_grad_fits(w: Weights, s: Shape, n: u64) -> bool {
 }
 
 priv fn encode_muse_pull(mut b: MetalBatch, w: Weights, key: str, x: Binding, g: Binding,
-                         d: u64, out: u64, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+                         d: u64, out: u64, mut factors: FactorBatch,
+                         prior: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
     let m = matrix(w,"$key.weight",d)?
     let base = encode_matrix(mut b,w,m,g,0,out,true)?
-    projection_correction_dx(mut b,w,key,x,g,d,out,base,mut factors)?
+    projection_correction_dx(mut b,w,key,x,g,d,out,base,mut factors,prior)?
 }
 
 priv fn projection_correction_dx(mut b: MetalBatch, w: Weights, key: str, x: Binding, g: Binding,
-                                  d: u64, out: u64, base: Binding, mut factors: FactorBatch)
+                                  d: u64, out: u64, base: Binding, mut factors: FactorBatch,
+                                  prior: Option<Binding> = .None)
     -> Binding needs { Apple } fails { Problem } {
-    if !w.tuning.enabled { return base }
-    let i = w.tuning.index.get(key) ?? return base
+    if !w.tuning.enabled || !w.tuning.index.contains(key) {
+        if prior is .Some(v) { return add_grad(mut b,v,base)? }
+        return base
+    }
+    let i = w.tuning.index.get(key) ?? fail bad("Missing adapter index")
     let l = w.tuning.params[i]
     if l.input != d || l.output != out { fail bad("Adapter pullback shape mismatch for $key") }
     let input = x
@@ -41,11 +46,18 @@ priv fn projection_correction_dx(mut b: MetalBatch, w: Weights, key: str, x: Bin
     if drop {
         input = encode_dropout(mut b,l,x,seed)?
     }
-    let adj = encode_reverse(mut b,l,input,g,i,drop)?
-    let dx = if drop { encode_dropout(mut b,l,adj.dx,seed,.Some(base))? }
-        else { metal_add(mut b,base,adj.dx,l.gain())? }
+    let fused = fused_rank(l,input)
+    let adj = encode_reverse(mut b,l,input,g,i,drop,if fused { .Some(base) } else { .None },seed,prior)?
+    let dx = adj.dx
+    if fused {
+        if prior is .Some(v) { b.retire(v) }
+    } else {
+        dx = if drop { encode_dropout(mut b,l,adj.dx,seed,.Some(base))? }
+            else { metal_add(mut b,base,adj.dx,l.gain())? }
+        b.retire(adj.dx)
+        if prior is .Some(v) { dx = add_grad(mut b,v,dx)? }
+    }
     b.retire(base)
-    b.retire(adj.dx)
     factors.indices.push(i)
     factors.grads.push(move adj)
     dx
@@ -112,13 +124,10 @@ priv fn muse_attention_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, t
     for v in [t.q,t.k,t.raw_q,t.raw_k] { b.retire(v) }
     let dx = encode_muse_pull(mut b,w,"$p.k_proj",t.input,dk,d,kd,mut factors)?
     b.retire(dk)
-    let dv = encode_muse_pull(mut b,w,"$p.v_proj",t.input,grads.v,d,kd,mut factors)?
-    dx = add_grad(mut b,dx,dv)?
-    let query = encode_muse_pull(mut b,w,"$p.q_proj",t.input,dq,d,qd,mut factors)?
+    dx = encode_muse_pull(mut b,w,"$p.v_proj",t.input,grads.v,d,kd,mut factors,.Some(dx))?
+    dx = encode_muse_pull(mut b,w,"$p.q_proj",t.input,dq,d,qd,mut factors,.Some(dx))?
     b.retire(dq)
-    dx = add_grad(mut b,dx,query)?
-    let gate = encode_muse_pull(mut b,w,"$p.gate_proj",t.input,dg,d,qd,mut factors)?
-    add_grad(mut b,dx,gate)?
+    encode_muse_pull(mut b,w,"$p.gate_proj",t.input,dg,d,qd,mut factors,.Some(dx))?
 }
 
 priv fn encode_muse_grad(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
@@ -127,8 +136,8 @@ priv fn encode_muse_grad(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     let p = "layers.$layer"
     let d = s.hidden
     let h = s.inter
-    let t = encode_muse(mut b,w,s,layer,input,angles,LayerState {})?
-    b.retire(t.result)
+    b.keep_rank = true
+    let t = encode_muse(mut b,w,s,layer,input,angles,LayerState {},0,.None,.None,true)?
     let df = encode_centered_dx(mut b,w,"$p.post_feedforward_layernorm.weight",t.mlp,g,d,s.post_eps,.None)?
     b.retire(t.mlp)
     let dh = encode_muse_pull(mut b,w,"$p.mlp.down_proj",t.product,df,h,d,mut factors)?
@@ -139,9 +148,8 @@ priv fn encode_muse_grad(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     b.retire(t.left)
     b.retire(t.right)
     let dl = encode_muse_pull(mut b,w,"$p.mlp.gate_proj",t.pre,left,d,h,mut factors)?
-    let dr = encode_muse_pull(mut b,w,"$p.mlp.up_proj",t.pre,right,d,h,mut factors)?
+    let sum = encode_muse_pull(mut b,w,"$p.mlp.up_proj",t.pre,right,d,h,mut factors,.Some(dl))?
     b.retire(t.pre)
-    let sum = add_grad(mut b,dl,dr)?
     let mid = encode_centered_dx(mut b,w,"$p.pre_feedforward_layernorm.weight",t.mid,sum,d,s.eps,.Some(g))?
     b.retire(sum)
     b.retire(t.mid)
@@ -149,6 +157,8 @@ priv fn encode_muse_grad(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     b.retire(t.attention)
     let di = muse_attention_dx(mut b,w,s,layer,t,angles,da,mut factors)?
     b.retire(da)
+    if !b.saved_rank.is_empty() { fail bad("Unconsumed Muse activation") }
+    b.keep_rank = false
     encode_centered_dx(mut b,w,"$p.input_layernorm.weight",input,di,d,s.eps,.Some(mid),destination)?
 }
 

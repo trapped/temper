@@ -922,6 +922,23 @@ pub fn map_dropout_sum(base: [f32], delta: [f32], dims: [u32], index: u32) -> f3
     mul_add(gpu_dropout(delta,dims,index),float_bits(dims[4]),base[index])
 }
 
+// The last low-rank contraction produces a residual in registers. Reuse
+// the original SplitMix counter when the transposed pass also masks dX.
+pub fn matmul_epilogue_lora(dims: [u32], base: [f32], index: u32, value: f32) -> f32 {
+    mul_add(value,float_bits(dims[2]),base[index])
+}
+
+pub fn matmul_transposed_epilogue_lora(dims: [u32], base: [f32], prior: [f32], index: u32, value: f32) -> f32 {
+    let v = value
+    if dims[3] != 0 {
+        if gpu_uniform(dims[5],dims[6],index) < float_bits(dims[3]) { v = 0.0 }
+        else { v = value*float_bits(dims[4]) }
+    }
+    let y = mul_add(v,float_bits(dims[2]),base[index])
+    if dims[7] != 0 { return prior[index]+y }
+    return y
+}
+
 // Keep a Muse residual block in a single command encoder. The reductions
 // run once per token, independent of the number of hidden channels.
 pub fn reduce_squares(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {

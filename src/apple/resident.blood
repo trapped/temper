@@ -63,7 +63,9 @@ priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool =
 priv fn retire_pass(mut b: MetalBatch, t: MusePass) {
     // All trace views have had their last reader. The output was written
     // directly into the next checkpoint plane and is never scratch.
-    for view in [t.input,t.raw_q,t.raw_k,t.q,t.k,t.v,t.gate,t.context,t.gated,t.attention,t.mid,
+    let ctx = t.context
+    if t.stats is .Some(view) { ctx.bytes += view.bytes }
+    for view in [t.input,t.raw_q,t.raw_k,t.q,t.k,t.v,t.gate,ctx,t.gated,t.attention,t.mid,
                  t.pre,t.left,t.right,t.product,t.mlp] { b.retire(view) }
 }
 

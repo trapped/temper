@@ -71,7 +71,7 @@ priv fn encode_previous(mut b: MetalBatch, history: [f32], tail: Binding) -> Bin
 
 priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
                     x: Binding, angles: Binding, state: LayerState, offset: u64 = 0, group: Option<KVStep> = .None,
-                    destination: Option<Binding> = .None)
+                    destination: Option<Binding> = .None, replay: bool = false)
     -> MusePass needs { Apple } fails { Problem } {
     b.replay = layer >= w.tuning.first
     if b.factors.is_empty() && w.tuning.enabled && layer >= w.tuning.first && !w.tuning.resident.is_empty() {
@@ -114,7 +114,9 @@ priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     let right = encode_projection(mut b,w,"$p.mlp.up_proj",pre,d,s.inter,offset)?
     let product = dispatch_fields(mut b,b.m.swiglu,[left,right],[],n*s.inter,1,1,2,false)?
     let mlp = encode_projection(mut b,w,"$p.mlp.down_proj",product,s.inter,d,offset)?
-    let result = encode_centered(mut b,w,"$p.post_feedforward_layernorm.weight",mlp,d,s.post_eps,.Some(mid),destination)?
+    // The adjoint of the last RMS uses its input, never its output.
+    let result = if replay { mlp }
+        else { encode_centered(mut b,w,"$p.post_feedforward_layernorm.weight",mlp,d,s.post_eps,.Some(mid),destination)? }
     MusePass { input,raw_q,raw_k,q,k,v,gate,stats: pass.stats,context,gated,attention,mid,pre,left,right,product,mlp,result }
 }
 
