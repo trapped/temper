@@ -1,0 +1,137 @@
+namespace metal
+
+// One SIMD group owns (8*m) x (8*n) results. Stream the FP32 activation
+// pairs directly into registers. Only the decoded weights need to cross
+// SIMD groups. All tile shapes keep 32-bit accumulator and result planes.
+priv struct MatrixTile {
+    rows: u64, cols: u64, depth: u64, m: u64, n: u64, grouped: bool = false,
+    transpose: bool, checked: bool, width: u64, operand: str = "float",
+}
+
+priv fn stream_body(t: MatrixTile, call: str) -> str {
+    let source = r#"    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+"#
+    let groups = t.rows/(8*t.m)
+    source.push("    const uint r0 = ${t.cols} * tile.x, sr = (sg / $groups) * ${t.n*8}, st = (sg % $groups) * ${t.m*8};\n")
+    let stride = (if t.transpose { t.cols } else { t.depth })+4
+    let size = (if t.transpose { t.depth } else { t.cols })*stride/4
+    source.push("    threadgroup ${t.operand}4 scratch[$size];\n")
+    source.push("    threadgroup ${t.operand} *right = reinterpret_cast<threadgroup ${t.operand} *>(scratch);\n")
+    if t.grouped {
+        if t.checked { source.push("    if (tile.y + 1 >= limits[4]) return;\n") }
+        source.push(r#"    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+"#)
+        source.push("    for (uint t0 = first; t0 < samples; t0 += ${t.rows}) {\n")
+    } else {
+        source.push("    const uint t0 = ${t.rows} * tile.y, samples = extent[1];\n")
+    }
+    source.push("    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;\n")
+    for i in 0..t.m {
+        source.push("    const uint left$i = min(sample + ${i*8}u,samples-1u)*depth;\n")
+    }
+    for i in 0..t.m*t.n {
+        source.push("    simdgroup_matrix<float,8,8> c$i = make_filled_simdgroup_matrix<float,8,8>(0.f);\n")
+    }
+    if t.checked { source.push("    uint fuel = 1048576u;\n") }
+    source.push("    for (uint start = 0; start < depth; start += ${t.depth}) {\n")
+    source.push(stream_weights(t,call,stride))
+    source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    source.push(stream_contraction(t,stride))
+    source.push("        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+    source.push(stream_store(t))
+    if t.grouped { source.push("    }\n") }
+    source.push("}\n")
+    move source
+}
+
+priv fn stream_weights(t: MatrixTile, call: str, stride: u64) -> str {
+    let size = t.cols*t.depth/t.width
+    let source = "        for (uint i = tid; i < $size; i += 128) {\n"
+    let span = (if t.transpose { t.cols } else { t.depth })/t.width
+    let along = "${t.width}*(i%$span)"
+    let across = "i/$span"
+    let k = if t.transpose { across.clone() } else { along.clone() }
+    let row = if t.transpose { along } else { across }
+    source.push("            uint k = start + $k, row = r0 + $row;\n")
+    source.push("            uint base = ${stride/4}*(i/$span)+${t.width/4}*(i%$span);\n")
+    if t.checked { source.push("            bool fault = false;\n") }
+    if t.width == 8 {
+        source.push("            b_float8 v = k < depth && row < rows ? $call : b_float8{float4(0.f),float4(0.f)};\n")
+        if t.checked { source.push("            if (fault) { v.lo = float4(as_type<float>(0x7fc00000u)); v.hi = v.lo; }\n") }
+        source.push("            scratch[base] = ${t.operand}4(v.lo);\n            scratch[base+1] = ${t.operand}4(v.hi);\n")
+    } else {
+        source.push("            float4 v = k < depth && row < rows ? $call : float4(0.f);\n")
+        if t.checked { source.push("            if (fault) v = float4(as_type<float>(0x7fc00000u));\n") }
+        source.push("            scratch[base] = ${t.operand}4(v);\n")
+    }
+    source.push("        }\n")
+    move source
+}
+
+priv fn stream_contraction(t: MatrixTile, stride: u64) -> str {
+    let source = "        for (uint j = 0; j < ${t.depth}; j += 8) {\n"
+    source.push("            uint x = start + j + colLane;\n")
+    for i in 0..t.m {
+        source.push("            simdgroup_matrix<float,8,8> a$i;\n")
+        source.push("            a$i.thread_elements()[0] = x < depth ? lhs[left$i+x] : 0.f;\n")
+        source.push("            a$i.thread_elements()[1] = x+1 < depth ? lhs[left$i+x+1] : 0.f;\n")
+    }
+    for i in 0..t.n {
+        source.push("            simdgroup_matrix<${t.operand},8,8> w$i;\n")
+        let pos = if t.transpose { "j*$stride+sr+${i*8}" } else { "(sr+${i*8})*$stride+j" }
+        let flip = if t.transpose { "false" } else { "true" }
+        source.push("            simdgroup_load(w$i, right+$pos, $stride, ulong2(0), $flip);\n")
+    }
+    for i in 0..t.m {
+        for j in 0..t.n {
+            let at = i*t.n+j
+            source.push("            simdgroup_multiply_accumulate(c$at, a$i, w$j, c$at);\n")
+        }
+    }
+    source.push("        }\n")
+    move source
+}
+
+priv fn stream_store(t: MatrixTile) -> str {
+    let source = "    if (r0+${t.cols} <= rows && t0+${t.rows} <= samples) {\n"
+    for i in 0..t.m {
+        for j in 0..t.n {
+            source.push("        simdgroup_store(c${i*t.n+j}, result+(t0+st+${i*8})*rows+r0+sr+${j*8}, rows, ulong2(0), false);\n")
+        }
+    }
+    source.push("    } else {\n")
+    for i in 0..t.m {
+        source.push("        if (sample+${i*8} < samples) {\n")
+        for j in 0..t.n {
+            let at = i*t.n+j
+            for k in 0..2u64 {
+                let col = j*8+k
+                source.push("            if (channel+$col < rows) result[(sample+${i*8})*rows+channel+$col] = c$at.thread_elements()[$k];\n")
+            }
+        }
+        source.push("        }\n")
+    }
+    source.push("    }\n")
+    move source
+}
+
+test "streamed matrices use typed right panels, float accumulation and masked stores" {
+    let source = r#"fn matmul_wide_stream_f16_read(w:[f16],dims:[u32],k:u32,row:u32)->[f32;4] {
+        [w[k].to_f32(),w[k+1].to_f32(),w[k+2].to_f32(),w[k+3].to_f32()]
+    }"#
+    let lib = compile(source)?
+    let msl = lib.msl()
+    assert lib.kernels[0].tile == 64 && lib.kernels[0].tile_samples == 64 && lib.kernels[0].lanes == 128
+    assert msl.contains("threadgroup half4 scratch[320]") && msl.contains("simdgroup_matrix<half,8,8> w3")
+    assert msl.contains("simdgroup_matrix<float,8,8> c15") && msl.contains("if (channel+25 < rows)")
+    assert msl.contains("if (fault) v = float4")
+    assert (try compile(std.text.replace(source,"stream_f16","stream_bf16"))).is_err()
+}

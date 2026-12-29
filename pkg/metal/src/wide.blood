@@ -1,5 +1,12 @@
 namespace metal
 
+// A 64x64 product with a 16-deep decoded panel needs at most 5 KiB
+// of FP32 threadgroup memory. Streamed activations are never rounded.
+priv fn wide_stream(call: str, transpose: bool, checked: bool, width: u64, operand: str) -> str {
+    let t = MatrixTile { rows: 64,cols: 64,depth: 16,m: 4,n: 4,transpose,checked,width,operand: operand.clone() }
+    stream_body(t,call)
+}
+
 // One SIMD group owns 32 sample rows and either 32 or 64 output
 // channels. The two shapes both use four groups and 2048 coefficients
 // per reduction step. A padding column avoids shared-memory conflicts.

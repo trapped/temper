@@ -315,6 +315,33 @@ pub fn matmul_transposed_packed(data: [u8], dims: [u32], scales: [u8], offsets: 
     gpu_value(data,scales,offsets,dims,k*dims[1]+row)
 }
 
+// Read native 16-bit tensors without expanding them into a temporary
+// FP32 matrix. BF16 is the upper word of the IEEE single representation.
+priv fn native_bf16(data: [u16], i: u32) -> [f32;4] {
+    return [float_bits(data[i].to_u32()<<16),float_bits(data[i+1].to_u32()<<16),
+            float_bits(data[i+2].to_u32()<<16),float_bits(data[i+3].to_u32()<<16)]
+}
+
+priv fn native_fp16(data: [f16], i: u32) -> [f32;4] {
+    return [data[i].to_f32(),data[i+1].to_f32(),data[i+2].to_f32(),data[i+3].to_f32()]
+}
+
+pub fn matmul_wide_stream_bf16_native(data: [u16], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    native_bf16(data,row*dims[0]+k)
+}
+
+pub fn matmul_transposed_wide_stream_bf16_native(data: [u16], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    native_bf16(data,k*dims[1]+row)
+}
+
+pub fn matmul_wide_stream_f16_native(data: [f16], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    native_fp16(data,row*dims[0]+k)
+}
+
+pub fn matmul_transposed_wide_stream_f16_native(data: [f16], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    native_fp16(data,k*dims[1]+row)
+}
+
 // MLX affine Q4 with FP16 or BF16 metadata. The host checks complete
 // pairs of scales and groups of 32, 64 or 128 columns. Load a whole packed
 // word at a time and use shifts in place of variable integer division.
@@ -642,6 +669,22 @@ pub fn matmul_transposed_wide_q4(data: [u32], dims: [u32], scales: [u32], offset
 }
 
 pub fn matmul_transposed_wide_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,dims[2])
+}
+
+pub fn matmul_wide_stream_q4(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,row*dims[0]+k,0)
+}
+
+pub fn matmul_wide_stream_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,row*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_wide_stream_q4(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,0)
+}
+
+pub fn matmul_transposed_wide_stream_q4_shifted(data: [u32], dims: [u32], scales: [u32], offsets: [u32], k: u32, row: u32) -> [f32;8] {
     gpu_affine_eight(data,dims,scales,offsets,k*dims[1]+row,dims[2])
 }
 

@@ -232,6 +232,8 @@ grad metal run examples/metal/kernels.blood --kernel matmul_quad --size 2x2 \
 
 Use `matmul_wide_` or `matmul_transposed_wide_` with a four- or eight-coefficient decoder to select 64×64 tiles. The compiler shares decoded weights and activations across four SIMD groups, reuses each matrix fragment in four products and emits a bounds-checked store for partial output tiles. The host can inspect `tile: 64` and `tile_samples: 64` in the kernel metadata.
 
+Use `matmul_wide_stream_` or `matmul_transposed_wide_stream_` for 64×64 tiles with activation pairs loaded directly into registers. The right panel is 16 coefficients deep. The `stream_f16_` and `stream_bf16_` forms take four-value decoders over native half values and BF16 words respectively. They convert the decoded values back to their storage type for the matrix multiply. Use these forms when the decoder returns the original 16-bit values. The general stream keeps both operands in FP32, including all decoded Q4 values.
+
 `matmul_128x64_` and `matmul_transposed_128x64_` accept an eight-coefficient decoder. Four SIMD groups share a 16-element contraction slice. Each group accumulates 32 columns across 64 samples. Dispatch with `tile: 128` and `tile_samples: 64` in either direction. The [example kernels](../../examples/metal/kernels.blood) exercise both layouts.
 
 Returning `[f32;8]` sets `coefficient_width: 8` and expands each call into two consecutive groups of four coefficients. That axis must be a multiple of eight. For affine Q4 this shares one packed word, scale and offset across all eight outputs. The input values and accumulators stay in FP32.

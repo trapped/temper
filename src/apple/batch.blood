@@ -280,6 +280,8 @@ priv fn offset_kernel(m: Metal, kernel: Obj) -> Obj {
     if kernel == m.wide_dx { return m.shifted.wide_dx }
     if kernel == m.q4 { return m.shifted.q4 }
     if kernel == m.q4_dx { return m.shifted.q4_dx }
+    if kernel == m.stream { return m.shifted.stream }
+    if kernel == m.stream_dx { return m.shifted.stream_dx }
     if kernel == m.q4_rect { return m.shifted.q4_rect }
     if kernel == m.q4_rect_dx { return m.shifted.q4_rect_dx }
     kernel
@@ -317,6 +319,9 @@ pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Bi
         let rect = pipeline == batch.m.q4_rect || pipeline == batch.m.q4_rect_dx
         let side = if rect || pipeline == batch.m.wide || pipeline == batch.m.wide_dx ||
             pipeline == batch.m.q4 || pipeline == batch.m.q4_dx ||
+            pipeline == batch.m.stream || pipeline == batch.m.stream_dx ||
+            pipeline == batch.m.fp16 || pipeline == batch.m.fp16_dx ||
+            pipeline == batch.m.bf16 || pipeline == batch.m.bf16_dx ||
             pipeline == batch.m.nf_wide || pipeline == batch.m.nf_wide_dx ||
             pipeline == batch.m.trellis_wide || pipeline == batch.m.trellis_wide_dx { 64u64 } else { 32u64 }
         let columns = if rect { 128u64 } else { side }
@@ -365,10 +370,16 @@ priv fn packed_planes(mut b: MetalBatch, w: Weights, data: Span, scales: Span, b
 }
 
 priv fn packed_pipeline(m: Metal, dims: [u32], data: Binding, s: Binding, bias: Binding, tiled: bool, backward: bool, wide: bool = false) -> Obj {
+    if tiled && dims.len >= 5 && (dims[2] == 2 || dims[2] == 3) && data.offset%2 == 0 &&
+       data.bytes == dims[0].to_u64()*dims[1].to_u64()*2 && (if backward { dims[1] } else { dims[0] })%4 == 0 &&
+       dims[0] >= 64 && dims[1] >= 64 {
+        if dims[2] == 2 { return if backward { m.bf16_dx } else { m.bf16 } }
+        return if backward { m.fp16_dx } else { m.fp16 }
+    }
     if dims.len >= 5 && (dims[2]&255) == 4 && (dims[3] == 32 || dims[3] == 64 || dims[3] == 128) &&
        (dims[4] == 2 || dims[4] == 3) && data.bytes%4 == 0 && s.bytes%4 == 0 && bias.bytes%4 == 0 {
         let axis = if backward { dims[1] } else { dims[0] }
-        if tiled && axis%8 == 0 && wide && dims[1] >= 128 { return if backward { m.q4_rect_dx } else { m.q4_rect } }
+        if tiled && axis%8 == 0 && wide && dims[1] >= 128 { return if backward { m.stream_dx } else { m.stream } }
         if tiled && axis%8 == 0 && wide { return if backward { m.q4_dx } else { m.q4 } }
         if tiled && axis%4 == 0 && wide { return if backward { m.wide_dx } else { m.wide } }
         if tiled && axis%4 == 0 { return if backward { m.affine_dx } else { m.affine } }

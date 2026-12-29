@@ -316,6 +316,8 @@ test "word-addressed affine contractions match the scalar decoder in both direct
                 let wider_dx = b.encode(dev.wide_dx,g,w,dt,s,z,true)?
                 let word = b.encode(dev.q4,a,w,dims,s,z,true)?
                 let word_dx = b.encode(dev.q4_dx,g,w,dt,s,z,true)?
+                let stream = b.encode(dev.stream,a,w,dims,s,z,true)?
+                let stream_dx = b.encode(dev.stream_dx,g,w,dt,s,z,true)?
                 let rect = b.encode(dev.q4_rect,a,w,dims,s,z,true)?
                 let rect_dx = b.encode(dev.q4_rect_dx,g,w,dt,s,z,true)?
                 b.finish()?
@@ -331,6 +333,8 @@ test "word-addressed affine contractions match the scalar decoder in both direct
                 assert max_difference(grad,read_result(b,wider_dx)?) == 0.0
                 assert max_difference(res,read_result(b,word)?) == 0.0
                 assert max_difference(grad,read_result(b,word_dx)?) == 0.0
+                assert max_difference(res,read_result(b,stream)?) == 0.0
+                assert max_difference(grad,read_result(b,stream_dx)?) == 0.0
                 assert max_difference(res,read_result(b,rect)?) == 0.0
                 assert max_difference(grad,read_result(b,rect_dx)?) == 0.0
                 assert max_difference(res,matmul(x,plain,256,35)) < 0.00001
@@ -408,6 +412,50 @@ test "the parallel trellis decoder matches serial state at every label, plane an
                     state = ((state << rate) | bits)&65535
                     assert trellis_code(data,base.to_u32(),rate.to_u32(),r.to_u32(),(group*16+i).to_u32()) == state.to_u32()
                 }
+            }
+        }
+    }
+}
+
+test "native FP16 and BF16 streams reproduce byte decoders at every boundary in both directions" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 918 }
+        let d: u64 = 132
+        let rows: u64 = 73
+        for kind in [2u32,3u32] {
+            let bytes = std.bytes.Bytes.new()
+            for i in 0..rows*d {
+                let v = (rng.uniform()-0.5)*0.12
+                if kind == 2 {
+                    bytes.push_u16_le(if i == 0 { 0x4800u16 } else { (v.to_bits()>>16).to_u16() })
+                } else {
+                    bytes.push_u16_le(if i == 0 { 1u16 } else { v.to_f16().to_bits() })
+                }
+            }
+            for back in [false,true] {
+                let b = begin_metal(m)?
+                defer b.close()
+                let source = b.raw(bytes)?
+                let n = if back { rows } else { d }
+                let out = if back { d } else { rows }
+                let x = rng.init(71*n,0.2)
+                x[0] = 100000.0
+                x[n] = 1e-10
+                let lhs = b.upload(x)?
+                let dims: [u32;6] = [n.to_u32(),out.to_u32(),kind,0,0,0]
+                let pipe = packed_pipeline(m,dims,source,source,source,true,back)
+                if kind == 2 { assert pipe == (if back { m.bf16_dx } else { m.bf16 }) }
+                else { assert pipe == (if back { m.fp16_dx } else { m.fp16 }) }
+                let reference = if back { m.dx_tile } else { m.packed_tile }
+                let y = b.encode(pipe,lhs,source,dims,source,source,true)?
+                let ref = b.encode(reference,lhs,source,dims,source,source,true)?
+                b.finish()?
+                let left = read_result(b,y)?
+                let right = read_result(b,ref)?
+                if left != right { fail bad("Native matrix mismatch for $kind, backward=$back, max ${max_difference(left,right)}") }
             }
         }
     }

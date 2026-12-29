@@ -124,7 +124,7 @@ priv fn profile_cli(a: Args) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.F
         _ => "32×32 × 4 coefficients"
     }
     let candidate = if decode { "four channels per SIMD group" }
-        else if x.rows >= 128 && x.cols >= 128 { "128×64 × 8 coefficients" } else { "wide × 8 coefficients" }
+        else if x.rows >= 128 && x.cols >= 128 { "64×64 × 8 streamed coefficients" } else { "wide × 8 coefficients" }
     let report = MetalProfile { baseline,candidate,
                                 model: model.id.clone(), projection: key.clone(),group: x.group,
                                 scale_format: if x.scale_kind == 2 { "BF16" } else { "FP16" },repeats }
