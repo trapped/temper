@@ -119,11 +119,14 @@ pub fn monitor(e: Endpoint, id: str, a: Args, stay: bool) -> Run needs {
 pub fn view_run(e: Endpoint, key: str, a: Args) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
 } fails { Problem } {
+    if a.has("redact") && !a.has("svg") { fail bad("Use --redact with --svg FILE") }
     if a.has("svg") {
         if a.has("json") { fail bad("Choose --svg or --json") }
         let dest = expand_home(a.opt("svg"))
         if dest != "-" && exists(dest) { fail bad("Choose a new SVG path. $dest already exists.") }
-        let frame = svg_dashboard(snapshot(e,key)?,a.uint("width",100)?,a.uint("height",28)?,a.has("metrics"))?
+        let s = snapshot(e,key)?
+        if a.has("redact") { redact_dashboard(mut s) }
+        let frame = svg_dashboard(s,a.uint("width",100)?,a.uint("height",28)?,a.has("metrics"))?
         if dest == "-" { say(frame.trim_end())? } else { atom(dest,frame)? }
         return
     }

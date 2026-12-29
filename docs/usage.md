@@ -38,7 +38,10 @@ grad runs checkpoints support-sft
 grad runs get support-sft --yaml
 grad runs view support-sft --metrics
 grad runs view support-sft --width 100 --height 28 --svg ./run.svg
+grad runs view support-sft --metrics --svg ./chart.svg --redact
 ```
+
+For a chart you plan to share, `--redact` removes the run name, identifier, creation time, model, dataset, error details and event messages from the SVG. It keeps the recipe, hardware type, LoRA settings, progress, timings and metrics. Check those numbers and the file name before sharing. The option only applies to `--svg`. It leaves local records intact.
 
 An explicit `--project NAME` overrides `GRAD_PROJECT` and a linked `grad.toml`. If there are multiple projects, select one before submitting. Use `grad projects move RUN NAME` to move a run, and `grad runs list --all-projects` to search across them. Run IDs identify one job. A name resolves to the newest run by that name. `NAME@latest` picks its newest successful artifact.
 

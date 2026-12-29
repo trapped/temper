@@ -74,7 +74,7 @@ priv fn flag(key: str) -> bool {
     match key {
         "version" | "help" | "preflight" | "gradients" | "metal-profile" | "wait" | "detach" | "plain" | "json" | "plan" | "no-color" | "no-tui" |
         "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "stop" | "raw" |
-        "metrics" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
+        "metrics" | "redact" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
         _ => false
     }
 }

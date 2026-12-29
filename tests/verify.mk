@@ -415,6 +415,12 @@ verify-access: $(GRAD)
 	id=$$(jq -er '.data | select(.status=="succeeded") | .id' "$$d/local.json"); \
 	jq -e --arg dir "$$d/checkpoint" '.model == $$dir' "$$d/local-export/adapter_config.json" >/dev/null; \
 	grep -Fq "$$d/local-export" "$$GRAD_HOME/runs/$$id/events.jsonl"; \
+	"$$GRAD" runs view "$$id" --svg "$$d/chart.svg" --redact; \
+	"$$GRAD" runs view "$$id" --metrics --svg - --redact >"$$d/metrics.svg"; \
+	grep -Fq '[redacted]' "$$d/chart.svg"; grep -Fq '>Metrics</text>' "$$d/metrics.svg"; \
+	if grep -Fq -e "$$id" -e "$$d" -e portable -e train.jsonl -e tiny-qwen3 "$$d/chart.svg" "$$d/metrics.svg"; then \
+	  echo "Sensitive label in chart"; exit 1; fi; \
+	if "$$GRAD" runs view "$$id" --redact --json >/dev/null 2>&1; then exit 1; fi; \
 	for path in runs "runs/$$id" "runs/$$id/events" "runs/$$id/snapshot" "runs/$$id/artifact/adapter_config.json"; do \
 	  status 200 "$$worker/v1/$$path"; private_paths_absent; \
 	done; \

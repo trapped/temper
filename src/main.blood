@@ -96,7 +96,7 @@ grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   grad projects list|create|link|current|move
   grad runs plan|create|list|counts|get|watch|wait|view|cancel|resume|metrics|checkpoints|logs
   grad runs get RUN --yaml             Print a reusable training recipe
-  grad runs view RUN [--metrics] [--svg FILE]
+  grad runs view RUN [--metrics] [--svg FILE [--redact]]
   grad artifacts list|get|download|export
   grad fuse RUN -o DIR [--verify-against CHECKPOINT] | grad fuse --model PATH --adapter-path DIR --save-path DIR
   grad fuse RUN --plan [--dtype auto|source|f16|bf16|f32]

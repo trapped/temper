@@ -54,13 +54,45 @@ priv fn svg_letters(mut out: str, x: u64, y: u64, text: str, ink: terminal.Style
     out.push("<text x=\"$x\" y=\"${y+15}\" fill=\"${svg_color(ink)}\"$bold textLength=\"${width(text)*10}\" lengthAdjust=\"spacingAndGlyphs\">${html.escape_text(text)}</text>\n")
 }
 
+// Project only the fields used for a public chart. Never try to identify
+// personal data by pattern matching against individual event strings.
+priv fn redact_dashboard(mut s: Snapshot) {
+    let c = s.run.config
+    let recipe = match c.recipe {
+        "sft" | "cpt" | "decision" | "dpo" | "embedding" | "router" | "grpo" | "rlvr" => c.recipe.clone()
+        _ => "training"
+    }
+    let display = Config {
+        name: "Training run", recipe: move recipe, dataset: "hidden", model: "hidden",
+        rank: c.rank, alpha: c.alpha, num_layers: c.num_layers, epochs: c.epochs,
+    }
+    s.run.config = move display
+    s.run.id = "[redacted]"
+    s.run.created = "hidden"
+    s.run.created_ms = 0
+    s.run.parent = ""
+    s.run.artifact = ""
+    s.run.adapter_from = ""
+    s.run.reference_sha256 = ""
+    s.run.error = ""
+    s.run.phase = match s.run.status {
+        "failed" => "Failed", "cancelled" => "Cancelled", "succeeded" => "Completed",
+        "queued" => "Queued", _ => "Training"
+    }
+    match s.run.device {
+        "cpu" | "metal" | "mlx" | "ane" => {}
+        _ => s.run.device = "hidden"
+    }
+    s.events = [Event { step: 0, elapsed_ms: 0, message: "Events hidden" }]
+}
+
 priv fn svg_dashboard(s: Snapshot, cols: u64, rows: u64, details: bool) -> str fails { Problem } {
     if cols == 0 || cols > 512 || rows == 0 || rows > 256 { fail bad("Expected 1–512 columns and 1–256 rows") }
     let g = terminal.new_grid(cols,rows)
     dashboard(mut g,s,View { metrics: details })
     let w = 10*cols+32
     let h = 20*rows+32
-    let title = html.escape_text("Grad · ${clean(s.run.config.name)} · step ${s.run.step} of ${s.run.steps}")
+    let title = html.escape_text("grad.blood · ${clean(s.run.config.name)} · step ${s.run.step} of ${s.run.steps}")
     let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"0 0 $w $h\" role=\"img\">\n<title>$title</title>\n"
     out.push("<rect width=\"$w\" height=\"$h\" rx=\"12\" fill=\"#10141d\"/>\n")
     out.push("<g font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\" font-size=\"16\" xml:space=\"preserve\">\n")

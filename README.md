@@ -38,7 +38,7 @@ grad artifacts export support-sft --format mlx -o ./support-adapter
 
 The example uses a small, randomly initialized two-layer decoder so it works offline and exercises the whole training loop. Use a pretrained checkpoint for meaningful generation. In the illustrated run the validation minimum was at step 55 of 90. The exported adapter comes from step 55. The final optimizer checkpoint is still available for resume.
 
-Press `m` for detailed metrics, `l` for logs, `?` for help and `q` to detach. Press `c` and confirm with `y` to request cancellation. Use `grad runs view RUN --svg report.svg` to capture the same grid, or `grad ui RUN` for a local browser view.
+Press `m` for detailed metrics, `l` for logs, `?` for help and `q` to detach. Press `c` and confirm with `y` to request cancellation. Use `grad runs view RUN --svg report.svg` to capture the same grid, or `grad ui RUN` for a local browser view. Add `--redact` to the SVG command to hide names, paths, identifiers and log text.
 
 ## Use real weights
 

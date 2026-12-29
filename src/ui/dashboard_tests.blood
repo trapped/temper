@@ -85,3 +85,41 @@ test "SVG snapshots render dashboard dots and escape labels in the grid and titl
     assert detail != svg && detail.contains(">Metrics</text>")
     assert (try svg_dashboard(s,513,10,false)).is_err()
 }
+
+test "redacted chart titles and both grids retain measurements and remove free text" {
+    let s = example_snapshot()
+    s.run.id = "run_sensitive"
+    s.run.config.name = "sensitive-title"
+    s.run.config.project = "sensitive-project"
+    s.run.config.dataset = "/tmp/sensitive-folder/data.jsonl"
+    s.run.config.model = "sensitive-model"
+    s.run.config.policy.verifier = ["sensitive-argument"]
+    s.run.created = "sensitive-date"
+    s.run.error = "sensitive-error"
+    s.run.status = "failed"
+    s.run.phase = "sensitive-failure"
+    s.run.device = "sensitive-device"
+    s.events.push(Event { step: 0, elapsed_ms: 0, message: "sensitive-event" })
+    assert svg_dashboard(s,100,28,false)?.contains("sensitive-title")
+    redact_dashboard(mut s)
+    assert !std.json.encode(s.run).contains("sensitive")
+    for details in [false,true] {
+        for dims in [[100u64,28u64],[58,16],[22,5]] {
+            let svg = svg_dashboard(s,dims[0],dims[1],details)?
+            assert !svg.contains("sensitive") && svg.contains("grad.blood · Training run · step 640 of 1062")
+        }
+    }
+    let grid = text_frame(s,100,28)?
+    assert grid.contains("[redacted]") && grid.contains("Events hidden") && grid.contains("0.6194") && grid.contains("Failed")
+    assert svg_dashboard(s,100,28,true)?.contains("0.61940")
+}
+
+test "public policy charts preserve the recipe, hardware and optimizer counts" {
+    let s = example_snapshot()
+    s.run.config.recipe = "rlvr"
+    s.run.device = "metal"
+    s.metrics[s.metrics.len()-1].policy_updates = 27
+    redact_dashboard(mut s)
+    let grid = text_frame(s,100,28,true)?
+    assert grid.contains("27 updates") && grid.contains("Reward") && grid.contains("metal")
+}

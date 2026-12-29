@@ -102,7 +102,7 @@ pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
             if a.has("yaml") { say(replay_yaml(e,run)?.trim_end())? }
             else if a.has("json") { json_out(run)? } else { result_line(run)? }
         }
-        "view" => { a.accept(3,"width height metrics svg")?; view_run(e,key,a)? }
+        "view" => { a.accept(3,"width height metrics svg redact")?; view_run(e,key,a)? }
         "checkpoints" | "metrics" | "logs" | "events" => {
             a.accept(3,"")?
             let s = snapshot(e,key)?
