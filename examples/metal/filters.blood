@@ -23,3 +23,25 @@ pub fn map_stencil(x: [f32], index: u32) -> f32 {
     }
     sum/3.0
 }
+
+// Sum the squares of four shifted samples using per-thread storage.
+pub fn map_energy(x: [f32], bias: [f32], index: u32) -> f32 {
+    let v: [f32;4] = [bias[0];4]
+    for i in 0u32..4u32 { v[i] += x[4u32*index+i] }
+    sum_squares(v)
+}
+
+// Return three tightly packed channels. The first grid axis varies fastest.
+pub fn pack_grid_rgb(x: [f32], y: [f32], col: u32, row: u32) -> [f32;3] {
+    [x[col],y[row],x[col]*y[row]]
+}
+
+pub fn pack_moments(x: [f32], index: u32) -> [f32;2] {
+    let v: [f32;2] = [0.0;2]
+    for i in 0u32..4u32 {
+        let a = x[4u32*index+i]
+        v[0] += a
+        v[1] += a*a
+    }
+    v
+}

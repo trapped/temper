@@ -80,3 +80,59 @@ fn map_masks(x: [u32], index: u32) -> f32 { (x[index]<<x[1]).to_f32() }
         assert execute_example(device,module,lib,"map_to_uint",floats,"4")? == [0.0,2.0,0.0,4294967296.0]
     }
 }
+
+test "fixed arrays, packed vector stores and scratch bounds execute on the GPU" {
+    provide { Apple, std.sys.Host } {
+        let extras = r#"
+namespace kernels
+fn map_local(x: [f32], idx: [u32], index: u32) -> f32 {
+    let t = [1.0,3.0]
+    t[idx[index]] += x[index]
+    t[0]+t[1]
+}
+fn map_read(idx: [u32], index: u32) -> f32 {
+    let t: [i32;2] = [-1i32,1i32]
+    t[idx[index]].to_f32()
+}
+fn pack_four(x: [f32], index: u32) -> [f32;4] { [1.0,2.0,3.0,x[index]] }
+fn pack_eight(x: [f32], index: u32) -> [f32;8] {
+    let t = [x[index];8]
+    t[7] = 9.0
+    t
+}
+fn pack_sixteen(x: [f32], index: u32) -> [f32;16] {
+    let t = [0.0;16]
+    for i in 0..16 { t[i] = x[index]*i.to_f32() }
+    t
+}"#
+        let src = [read_text("examples/metal/filters.blood")?,read_text("examples/metal/statistics.blood")?,extras]
+        let lib = metal.compile_sources(src,metal.Options {})?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let x = r#"{"x":[1,2,3,4,0,-1,-1,0],"y":[3,4],"bias":[0],"idx":[1,0]}"#
+        assert execute_example(device,module,lib,"map_energy",x,"2")? == [30.0,2.0]
+        assert execute_example(device,module,lib,"map_local",x,"2")? == [5.0,6.0]
+        assert execute_example(device,module,lib,"map_read",x,"2")? == [1.0,-1.0]
+        assert execute_example(device,module,lib,"pack_grid_rgb",x,"2x2")? ==
+            [1.0,3.0,3.0,2.0,3.0,6.0,1.0,4.0,4.0,2.0,4.0,8.0]
+        assert execute_example(device,module,lib,"pack_moments",x,"2")? == [10.0,30.0,-2.0,2.0]
+        assert execute_example(device,module,lib,"pack_four",x,"2")? == [1.0,2.0,3.0,1.0,1.0,2.0,3.0,2.0]
+        let eight = execute_example(device,module,lib,"pack_eight",x,"2")?
+        let sixteen = execute_example(device,module,lib,"pack_sixteen",x,"2")?
+        for i in 0..16u64 {
+            assert eight[i] == (if i%8 == 7 { 9.0 } else if i > 7 { 2.0 } else { 1.0 })
+            assert sixteen[i] == i.to_f32() && sixteen[i+16] == 2.0*i.to_f32()
+        }
+        let invalid = r#"{"x":[1],"idx":[2]}"#
+        for name in ["map_local","map_read"] {
+            assert (try execute_example(device,module,lib,name,invalid)).is_err()
+        }
+        for name in ["pack_moments","pack_four","pack_eight","pack_sixteen"] {
+            assert (try execute_example(device,module,lib,name,invalid,"2")).is_err()
+        }
+    }
+}

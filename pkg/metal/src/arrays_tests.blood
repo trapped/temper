@@ -1,0 +1,55 @@
+namespace metal
+
+test "fixed arrays have checked dynamic accesses and concrete parameter sizes" {
+    let source = r#"fn map_sum(x: [f32], index: u32) -> f32 {
+        let v: [f32;3] = [x[index];3]
+        v[0] = 4.0
+        v[index] += v[0]
+        sum(v)
+    }
+    fn sum(y: [f32;3]) -> f32 { y[0]+y[1]+y[2] }"#
+    let lib = compile(source)?
+    let msl = lib.msl()
+    assert msl.contains("thread const float (&v_y)[3]")
+    assert msl.contains("uint pos = grad_index(v_index, 3u, fault)")
+    assert msl.contains("v_v[pos] = (v_v[pos] + v_v[0u])")
+    let lean = compile_with(source,Options { checked: false })?.msl()
+    assert !lean.contains("grad_index") && !lean.contains("fault")
+}
+
+test "packed vector widths describe the exact number of contiguous scalar outputs" {
+    for n in [2u64,3,4,8,16] {
+        let s = "fn pack_x(x: [f32], index: u32) -> [f32;$n] { let t = [x[index];$n]; t }"
+        let lib = compile(s)?
+        let k = lib.kernels[0]
+        assert k.kind == "map" && k.output_width == n && k.output == 1
+        assert lib.msl().contains("uint at = (pos) * ${n}u;")
+        assert lib.msl().contains("result[at + ${n-1}u]")
+    }
+    assert (try compile("fn pack_empty(x: [f32], index: u32) -> f32 { x[index] }")).is_err()
+    assert (try compile("fn pack_wrong(x: [f32], index: u32) -> [f32;3] { [1.0,2.0] }")).is_err()
+    assert (try compile("fn pack_odd(x: [f32], index: u32) -> [f32;5] { let t = [1.0;5]; t }")).is_err()
+    assert (try compile("fn pack_bad(x: [f32], index: u32) -> [f32;3] { let t = [1.0;2]; t }")).is_err()
+}
+
+test "arrays reject mismatched sizes, static overflow, writes to inputs and excess storage" {
+    let head = "fn map_local(x: [f32], index: u32) -> f32"
+    for body in [
+        "let t = [1.0;0]; t[0]", "let t = [1.0;257]; t[0]", "let t = [1.0,2]; t[0]",
+        "let t: [f32;4] = [0.0;2]; t[0]", "let t: [f32;3] = [0.0,1.0]; t[0]",
+        "let t = [1.0;2]; t[2]", "let t = [1.0;2]; t[2] = 0.0; t[0]",
+        "let t = [0.0;2]; t[1.0] = 0.0; t[0]", "let t = [0.0;2]; t[0] += 1; t[0]",
+        "let t = [0.0;2]; t = 0.0; t[0]", "let t = [0.0;2]; t.to_f32()",
+        "let t = [0.0;2]; t+x[0]", "let t = [0.0;2]; t", "x[index] = 0.0; x[index]",
+        "let t = [0.0;2]; needs_four(t)", "needs_four(x)", "let t = [0.0;4]; needs_slice(t)",
+        "let a = [0u64;256]; let b = [0u64;256]; let c = [0u64;1]; x[index]",
+    ] {
+        let source = "$head { $body }\nfn needs_four(a: [f32;4]) -> f32 { a[0] }\nfn needs_slice(b: [f32]) -> f32 { b[0] }"
+        assert (try compile(source)).is_err()
+    }
+    assert (try compile("$head { let t = [1.0;2]; edit(t) }\nfn edit(a: [f32;2]) -> f32 { a[0]=1.0; a[0] }")).is_err()
+    let helper = "fn mem() -> f32 { let v = [0u64;256]; v[0].to_f32() }"
+    let costly = "$head { let a = [0u64;256]; let b = [0.0;1]; mem()+a[0].to_f32()+b[0] }"
+    assert (try compile("$helper\n$costly")).is_err()
+    assert (try compile("$costly\n$helper")).is_err()
+}

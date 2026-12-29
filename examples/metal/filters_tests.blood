@@ -16,3 +16,15 @@ test "host signed indexing clamps both sides of the buffer" {
     assert map_stencil(x,0) == 4.0 && map_stencil(x,1) == 3.0
     assert map_stencil(x,2) == 6.0 && map_stencil(x,3) == 8.0
 }
+
+test "fixed array helpers share host and device layout" {
+    let x: [f32;8] = [0.0,1.0,2.0,3.0,0.0,-2.0,-2.0,0.0]
+    assert map_energy(x,[1.0],0) == 30.0 && map_energy(x,[1.0],1) == 4.0
+}
+
+test "the Blood vector contract agrees with tightly packed outputs" {
+    let rgb = pack_grid_rgb([1.0,2.0],[3.0,4.0],1,1)
+    assert rgb[0] == 2.0 && rgb[1] == 4.0 && rgb[2] == 8.0
+    let x = pack_moments([1.0,2.0,3.0,4.0],0)
+    assert x[0] == 10.0 && x[1] == 30.0
+}

@@ -4,3 +4,9 @@ pub fn inverse_scale(variance: f32) -> f32 {
     if variance <= 0.0 { return 0.0 }
     1.0 / variance.sqrt()
 }
+
+pub fn sum_squares(v: [f32;4]) -> f32 {
+    let sum = 0.0
+    for i in 0u32..v.len().to_u32() { sum += v[i]*v[i] }
+    sum
+}

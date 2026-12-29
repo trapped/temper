@@ -102,7 +102,8 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         code = "b_$name("
         for i in 0..args.len() {
             if i > 0 { code.push(", ") }
-            if (f.params[i].kind != args[i].kind && !(f.params[i].kind == "i32" && args[i].small_integer)) || f.params[i].slice != args[i].slice {
+            if (f.params[i].kind != args[i].kind && !(f.params[i].kind == "i32" && args[i].small_integer)) ||
+                f.params[i].slice != args[i].slice || f.params[i].count != args[i].count {
                 fail err(p,"Incorrect type for parameter ${f.params[i].name} of $name")
             }
             code.push(args[i].code)
@@ -148,20 +149,29 @@ priv fn access(mut p: Parser, v: Variable) -> Value fails { Error } {
     let count = "n_${v.name}"
     // A new-line array literal can be the tail expression following a
     // scalar assignment. A slice access can still span multiple lines.
-    let tail = !v.slice && channels(p.result) > 1 && p.at > 0 && p.stream[p.at].line > p.stream[p.at-1].line
+    let tail = !v.slice && v.count == 0 && channels(p.result) > 1 && p.at > 0 && p.stream[p.at].line > p.stream[p.at-1].line
     if !tail && take(mut p,"[") {
-        if !v.slice { fail err(p,"Cannot index a scalar") }
+        if !v.slice && v.count == 0 { fail err(p,"Cannot index a scalar") }
         let i = expr(mut p,1)?
         check_type(p,i,"u32")?
         expect(mut p,"]")?
+        if v.count != 0 {
+            let at = array_index(p,i,v.count)?
+            return Value { code: "$code[$at]", kind: v.kind.clone() }
+        }
         let read = if p.checked { "checked_read($code, $count, ${i.code}, fault)" } else { "$code[${i.code}]" }
         return Value { code: move read, kind: v.kind.clone() }
     }
-    Value { code: move code, kind: v.kind.clone(), slice: v.slice, len: move count }
+    Value { code: move code, kind: v.kind.clone(), slice: v.slice, len: move count, count: v.count }
 }
 
 priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
     let op = ident(mut p)?
+    if x.count != 0 {
+        if op != "len" { fail err(p,"Only .len is available on fixed arrays") }
+        if take(mut p,"(") { expect(mut p,")")? }
+        return Value { code: "${x.count}u", kind: "u32" }
+    }
     if x.slice {
         if op != "len" || !p.checked { fail err(p,"Only checked input slices expose .len") }
         if take(mut p,"(") { expect(mut p,")")? }
@@ -212,17 +222,17 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
     let first = peek(p)
     if take(mut p,"[") {
         let n = channels(p.result)
-        if n == 1 { fail err(p,"Use [f32;4], [f32;8] or [f32;16] as the return type to construct an array") }
-        let code = if n > 4 { "${msl_type(p.result)}{float4(" } else { "float4(" }
+        if n == 1 { fail err(p,"Expected a vector return type") }
+        let values: Vec<str> = []
         for i in 0..n {
-            if i != 0 { expect(mut p,",")?; code.push(if i%4 == 0 { "),float4(" } else { ", " }) }
+            if i != 0 { expect(mut p,",")? }
             let x = expr(mut p,1)?
             check_type(p,x,"f32")?
-            code.push(x.code)
+            values.push(x.code.clone())
         }
+        let _ = take(mut p,",")
         expect(mut p,"]")?
-        code.push(if n > 4 { ")}" } else { ")" })
-        return Value { code: move code, kind: p.result.clone() }
+        return Value { code: vector_code(p.result,values), kind: p.result.clone() }
     }
     if take(mut p,"(") {
         let x = expr(mut p,1)?

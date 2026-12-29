@@ -60,7 +60,10 @@ pub fn metal_cli(a: Args) needs { Apple, std.sys.Fs, std.sys.Env, std.sys.Stdio,
         for k in lib.kernels {
             let pipeline = compile_kernel(device,module,k.symbol)?
             Apple.drop_obj(pipeline)
-            if !a.has("json") { say("✓  ${k.name}  ·  ${k.kind}  ·  ${k.inputs.len()} buffers → f32")? }
+            if !a.has("json") {
+                let output = if k.output_width == 1 { "f32" } else { "[f32;${k.output_width}]" }
+                say("✓  ${k.name}  ·  ${k.kind}  ·  ${k.inputs.len()} buffers → $output")?
+            }
         }
         if a.has("json") { json_out(lib.kernels)? }
         return

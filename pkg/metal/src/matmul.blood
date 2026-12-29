@@ -14,7 +14,7 @@ priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
     for i in 0..2u64 {
         let v = sig.params[n-2+i]
         let wanted = if i == 0 { "k" } else { "row" }
-        if v.slice || v.kind != "u32" || v.name != wanted { fail err(p,"$name must end with k: u32, row: u32") }
+        if v.slice || v.count != 0 || v.kind != "u32" || v.name != wanted { fail err(p,"$name must end with k: u32, row: u32") }
     }
     if sig.params[1].name != "dims" || sig.params[1].kind != "u32" { fail err(p,"$name needs dims: [u32] as the second input") }
     let grouped = name.starts_with("matmul_grouped_") || name.starts_with("matmul_transposed_grouped_")
@@ -23,7 +23,7 @@ priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
             fail err(p,"Grouped products need groups: [u32] as the third input")
         }
         let id = sig.params[n-3]
-        if id.name != "group" || id.kind != "u32" || id.slice { fail err(p,"Expected group: u32 before k and row") }
+        if id.name != "group" || id.kind != "u32" || id.slice || id.count > 0 { fail err(p,"Expected group: u32 before k and row") }
     }
     let kernel = Kernel { grouped, name: name.clone(), symbol: "blood_$name", kind: "matmul", output: 2, checked: p.checked, lanes: 128, coefficient_width: if eight { 8 } else if quad { 4 } else { 1 } }
     let rect = name.starts_with("matmul_128x64_") || name.starts_with("matmul_transposed_128x64_")

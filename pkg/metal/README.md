@@ -59,6 +59,8 @@ All entry points take one or more immutable input slices followed by the exact i
 | --- | --- | --- |
 | `map_` | `index` | One thread per element |
 | `grid_` | `col, row` | One thread per element of a row-major matrix |
+| `pack_` | `index` | One thread returns 2, 3, 4, 8 or 16 adjacent floats |
+| `pack_grid_` | `col, row` | One tightly packed vector per cell, in row-major order |
 | `reduce_` | `row, sample, lane` | One 32-thread SIMD group per output. Lane contributions are summed into `result[sample * width + row]` |
 | `reduce_4x1_` | `row, sample, lane` | Return `[f32;4]` to reduce four adjacent columns of one sample. |
 | `reduce_4x4_` | `row, sample, lane` | Return `[f32;16]` to reduce a four-column by four-sample block. |
@@ -75,7 +77,31 @@ pub fn map_distance(a: [f32], b: [f32], index: u32) -> f32 {
 }
 ```
 
-Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats and dispatch the exact grid size. Checked kernels report an out-of-range read, excessive shift, zero integer divisor or exhausted loop budget as NaN. `grad metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
+Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel.output` as Metal buffer indices. Bind 31 `u32` element counts at slot 30, indexed by input buffer slot. Allocate `width × height × Kernel.output_width` floats and dispatch the exact grid size. Checked kernels report an out-of-range access, integer overflow, excessive shift, zero integer divisor or exhausted loop budget as NaN. `grad metal run` rejects non-finite results and accepts JSON arrays inline or in a file.
+
+## Local arrays and packed results
+
+A thread can declare a fixed array from an explicit list or a repeated value, update individual elements and pass it to a read-only helper taking `[T;N]`. A fixed array lives in the thread address space. A device slice still refers to an external buffer. Each local array holds 1–256 scalars. The compiler budgets 4 KiB of explicitly declared arrays along any call chain, rounding each allocation to 16 bytes. It rejects constant out-of-range indices and guards dynamic reads and writes in checked kernels.
+
+```blood
+pub fn pack_moments(x: [f32], index: u32) -> [f32;2] {
+    let v: [f32;2] = [0.0;2]
+    for i in 0u32..4u32 {
+        let a = x[4u32*index+i]
+        v[0] += a
+        v[1] += a*a
+    }
+    v
+}
+```
+
+For a width of 2, the output contains `[sum0, squares0, sum1, squares1, …]`. The output width is measured in floats, even for an RGB triple. The generated kernel writes three adjacent floats without Metal's `float3` padding.
+
+```sh
+grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+  --kernel pack_moments --size 2 --input '{"x":[1,2,3,4,0,-1,-1,0]}'
+# [10,30,-2,2]
+```
 
 ## Grouped matrix products
 

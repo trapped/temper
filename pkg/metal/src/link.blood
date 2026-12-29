@@ -4,7 +4,7 @@ pub const SOURCE_LIMIT: u64 = 524288
 pub const UNIT_LIMIT: u64 = 64
 
 priv struct Definition {
-    name: str, params: str, body: u64, wrapping: bool, calls: Vec<u64> = [], code: str = "",
+    name: str, params: str, body: u64, wrapping: bool, scratch: u64 = 0, calls: Vec<u64> = [], code: str = "",
 }
 
 priv fn namespace_name(mut p: Parser) -> str fails { Error } {
@@ -24,12 +24,14 @@ priv fn lower_function(mut p: Parser, mut def: Definition) fails { Error } {
     p.result = sig.kind.clone()
     p.cooperative = def.name.starts_with("simd_") || def.name.starts_with("reduce_")
     p.wrapping = def.wrapping
+    p.scratch = 0
     p.calls.clear()
     let wrapper = emit_entry(mut p,sig)?
     let body = block(mut p,"",false)?
     if !body.returns { fail err(p,"Expected a return on every path of '${def.name}'") }
     def.code = "inline ${msl_type(p.result)} b_${def.name}(${def.params}) ${body.code}\n$wrapper"
     def.calls = p.calls.clone()
+    def.scratch = p.scratch
 }
 
 priv fn link_error(p: Parser, def: Definition, message: str) -> Error {
@@ -38,7 +40,7 @@ priv fn link_error(p: Parser, def: Definition, message: str) -> Error {
 }
 
 priv struct Assembly {
-    active: Vec<bool>, height: Vec<u64>, code: str,
+    active: Vec<bool>, height: Vec<u64>, scratch: Vec<u64>, code: str,
 }
 
 // Definitions precede uses in the emitted Metal library. The height check
@@ -50,10 +52,14 @@ priv fn link_function(p: Parser, defs: [Definition], mut out: Assembly, id: u64,
     if out.height[id] != 0 { return }
     out.active[id] = true
     let height: u64 = 1
+    let scratch: u64 = 0
     for target in def.calls {
         link_function(p,defs,mut out,target,depth+1)?
         height = std.num.max(height,out.height[target]+1)
+        scratch = std.num.max(scratch,out.scratch[target])
     }
+    out.scratch[id] = def.scratch+scratch
+    if out.scratch[id] > SCRATCH_LIMIT { fail link_error(p,def,"Per-thread arrays exceed 4096 bytes across calls") }
     out.code.push(def.code)
     out.active[id] = false
     out.height[id] = height
@@ -90,9 +96,10 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
         }
     }
     for i in 0..defs.len() { lower_function(mut p,mut defs[i])? }
-    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, reduce_, simd_ or matmul_ entry point") }
+    if p.kernels.is_empty() { fail err(p,"Expected a map_, grid_, pack_, reduce_, simd_ or matmul_ entry point") }
     let out = Assembly {
-        active: Vec.filled(defs.len(),false), height: Vec.filled(defs.len(),0), code: preamble(options.checked),
+        active: Vec.filled(defs.len(),false), height: Vec.filled(defs.len(),0),
+        scratch: Vec.filled(defs.len(),0), code: preamble(options.checked),
     }
     if options.checked || p.numeric { out.code.push(numeric_helpers(options.checked)) }
     for i in 0..defs.len() { link_function(p,defs,mut out,i,0)? }
