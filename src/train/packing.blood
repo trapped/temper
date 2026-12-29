@@ -1,0 +1,71 @@
+namespace temper
+
+@derive(Copy)
+priv struct PackItem { index: u64, length: u64 }
+
+// Pack a microbatch of prepared SFT/CPT examples with the same loss weight.
+// Keep the original row index as the segment ID, even after sorting. A
+// max tree over remaining capacities finds the first fit in O(log rows).
+priv fn pack_sequences(rows: [Sequence], max_length: u64) -> Vec<Sequence> fails { Problem } {
+    if max_length < 2 { fail bad("Packing needs room for an input and a target") }
+    let order: Vec<PackItem> = []
+    for i in 0..rows.len {
+        let row = rows[i]
+        let n = row.ids.len()
+        if n < 2 || n > max_length || row.mask.len() != n || !row.classes.is_empty() ||
+           !row.seq_idx.is_empty() || !row.local_pos.is_empty() {
+            fail bad("Invalid document $i for sequence packing")
+        }
+        let labeled = for j in 1..n { if row.mask[j] { break true } } else { false }
+        if !labeled { fail bad("Document $i has no supervised targets") }
+        order.push(PackItem { index: i, length: n })
+    }
+    order.sort_by { a,b => if a.length == b.length { a.index.cmp(b.index) } else { b.length.cmp(a.length) } }
+    let base: u64 = 1
+    while base < rows.len { base *= 2 }
+    let room = Vec.filled(2*base,max_length)
+    let bins: Vec<Sequence> = []
+    for item in order {
+        let node: u64 = 1
+        while node < base {
+            node *= 2
+            if room[node] < item.length { node += 1 }
+        }
+        let slot = node-base
+        if slot == bins.len() { bins.push(Sequence {}) }
+        let row = rows[item.index]
+        bins[slot].ids.append_copy(row.ids)
+        if row.truncated { bins[slot].truncated = true }
+        for j in 0..item.length {
+            // mask[j] labels the target itself. No previous document can
+            // predict a new document's first token, even for raw CPT text.
+            bins[slot].mask.push(j != 0 && row.mask[j])
+            bins[slot].seq_idx.push(item.index)
+            bins[slot].local_pos.push(j)
+        }
+        room[node] -= item.length
+        while node > 1 {
+            node /= 2
+            room[node] = std.num.max(room[2*node],room[2*node+1])
+        }
+    }
+    move bins
+}
+
+test "sequence packing uses stable first fit decreasing and never labels document starts" {
+    let a = Sequence { ids: [1,2,3], mask: [true,false,true] }
+    let b = Sequence { ids: [4,5,6,7,8,9], mask: [false,false,true,true,false,true], truncated: true }
+    let c = Sequence { ids: [10,11,12,13,14], mask: [false,true,true,true,true] }
+    let d = Sequence { ids: [15,16,17], mask: [false,true,true] }
+    let bins = pack_sequences([a,b.clone(),c,d],9)?
+    assert bins.len() == 2 && bins[0].truncated && !bins[1].truncated
+    assert bins[0].ids == [4,5,6,7,8,9,1,2,3]
+    assert bins[0].mask == [false,false,true,true,false,true,false,false,true]
+    assert bins[0].seq_idx == [1,1,1,1,1,1,0,0,0]
+    assert bins[0].local_pos == [0,1,2,3,4,5,0,1,2]
+    assert bins[1].ids == [10,11,12,13,14,15,16,17]
+    assert (try pack_sequences([b],5)).is_err()
+    assert (try pack_sequences(bins,20)).is_err()
+    assert (try pack_sequences([Sequence { ids: [1,2], mask: [true,false] }],2)).is_err()
+    assert pack_sequences([],9)?.is_empty()
+}
