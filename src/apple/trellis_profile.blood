@@ -59,7 +59,8 @@ priv fn profile_neutrino(a: Args, w: Weights, model: str, layer: u64, proj: str,
         for backward in [false,true] {
             let t = profile_bank(m,w,bank,n,backward,repeats)?
             if !a.has("json") {
-                say("$n tokens   ${t.direction}   32×32 ${fixed(t.regular_ms,3)} ms   16×32 ${fixed(t.compact_ms,3)} ms   ${fixed(t.speedup,2)}×   exact")?
+                let short = if n <= 64 { "8×64" } else { "16×64" }
+                say("$n tokens   ${t.direction}   32×64 ${fixed(t.regular_ms,3)} ms   $short ${fixed(t.compact_ms,3)} ms   ${fixed(t.speedup,2)}×   exact")?
             }
             report.samples.push(move t)
         }

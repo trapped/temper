@@ -89,16 +89,17 @@ priv fn encode_bank(mut b: MetalBatch, r: RouteTable, w: Weights, bank: CodeBank
         let _ = dispatch_fields(mut b,mv,[x,data,scales,lut,meta,r.table],dims,rows,n,1,2,true,.Some(y))?
         return
     }
-    let pipeline = if compact { if backward { b.m.bank_compact_dx } else { b.m.bank_compact } }
+    let pipeline = if compact && n <= 4*route_count(r) { if backward { b.m.bank_tiny_dx } else { b.m.bank_tiny } }
+        else if compact { if backward { b.m.bank_compact_dx } else { b.m.bank_compact } }
         else if backward { b.m.bank_dx } else { b.m.bank_mm }
-    dispatch_bank(mut b,r,pipeline,x,data,y,dims,[scales,lut,meta])?
+    dispatch_bank(mut b,r,pipeline,x,data,y,dims,[scales,lut,meta],64)?
 }
 
 // All grouped projection kernels share the same group offsets and
 // [tokens,channels] input/output layout. The remaining buffers describe
 // the checkpoint's coefficient format.
 priv fn dispatch_bank(mut b: MetalBatch, r: RouteTable, pipe: Obj, x: Binding, data: Binding,
-                      y: Binding, dims: [u32], extra: [Binding], first: u64 = 0, count: u64 = 0)
+                      y: Binding, dims: [u32], extra: [Binding], tile: u64, first: u64 = 0, count: u64 = 0)
     needs { Apple } fails { Problem } {
     if dims.len < 3 || dims.len > 6 { fail bad("Invalid grouped contraction metadata") }
     let n = r.tokens*r.top
@@ -119,6 +120,6 @@ priv fn dispatch_bank(mut b: MetalBatch, r: RouteTable, pipe: Obj, x: Binding, d
     Apple.bind_buffer(e,r.bounds.buffer,r.bounds.offset+4*first,4)
     for i in 0..extra.len { Apple.bind_buffer(e,extra[i].buffer,extra[i].offset,i+5) }
     Apple.bind_bytes(e,extent,12,29)
-    Apple.dispatch(e,Grid { x: (rows+31)/32,y: groups,z: 1 },Grid { x: 128,y: 1,z: 1 })
+    Apple.dispatch(e,Grid { x: (rows+tile-1)/tile,y: groups,z: 1 },Grid { x: 128,y: 1,z: 1 })
     b.dispatches += 1
 }

@@ -9103,10 +9103,10 @@ inline float4 b_mixed_quad(device const uchar *v_data, device const uchar *v_sca
     uint v_hi = uint(v_data[((v_start + (v_at >> 1u)) + 1u)]);
     return float4((b_gpu_fp4((v_lo & 15u)) * v_scale), (b_gpu_fp4((v_lo >> 4u)) * v_scale), (b_gpu_fp4((v_hi & 15u)) * v_scale), (b_gpu_fp4((v_hi >> 4u)) * v_scale));
 }
-inline float4 b_matmul_grouped_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
-    return b_gpu_affine_quad(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[1u]) + v_row) * v_dims[0u]) + v_k), v_dims[2u]);
+inline b_float8 b_matmul_grouped_64x8_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
+    return b_gpu_affine_eight(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[1u]) + v_row) * v_dims[0u]) + v_k), v_dims[2u]);
 }
-kernel void blood_matmul_grouped_f16mma_affine(
+kernel void blood_matmul_grouped_64x8_f16mma_affine(
     device const float *lhs [[buffer(0)]],
     device const uint *v_data [[buffer(1)]],
     device const uint *v_dims [[buffer(3)]],
@@ -9121,9 +9121,277 @@ kernel void blood_matmul_grouped_f16mma_affine(
     const uint rows = extent[0], depth = extent[2];
     const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
     const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 8;
     threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
+    threadgroup float4 scratch[576];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 8) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 72;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 64; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x8_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            { uint4 bits = as_type<uint4>(v.lo) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v.lo); }
+            { uint4 bits = as_type<uint4>(v.hi) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base+1] = half4(v.hi); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x8_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x8_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+8 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+        }
+    }
+    }
+}
+inline b_float8 b_matmul_transposed_grouped_64x8_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
+    return b_gpu_affine_eight(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[0u]) + v_k) * v_dims[1u]) + v_row), v_dims[2u]);
+}
+kernel void blood_matmul_transposed_grouped_64x8_f16mma_affine(
+    device const float *lhs [[buffer(0)]],
+    device const uint *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uint *v_scales [[buffer(5)]],
+    device const uint *v_offsets [[buffer(6)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 8;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[544];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 8) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 72;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 64; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x8_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            { uint4 bits = as_type<uint4>(v.lo) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v.lo); }
+            { uint4 bits = as_type<uint4>(v.hi) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base+1] = half4(v.hi); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x8_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x8_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+8 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+        }
+    }
+    }
+}
+inline b_float8 b_matmul_grouped_64x32_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
+    return b_gpu_affine_eight(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[1u]) + v_row) * v_dims[0u]) + v_k), v_dims[2u]);
+}
+kernel void blood_matmul_grouped_64x32_f16mma_affine(
+    device const float *lhs [[buffer(0)]],
+    device const uint *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uint *v_scales [[buffer(5)]],
+    device const uint *v_offsets [[buffer(6)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 2) * 32, st = (sg % 2) * 16;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[576];
     const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
     if (samples > extent[1] || first >= samples) return;
     for (uint t0 = first; t0 < samples; t0 += 32) {
@@ -9134,6 +9402,10 @@ kernel void blood_matmul_grouped_f16mma_affine(
     simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
     simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
     simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
     uint start = 0;
     const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
     if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
@@ -9150,10 +9422,405 @@ kernel void blood_matmul_grouped_f16mma_affine(
             { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
         }
         for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x32_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            { uint4 bits = as_type<uint4>(v.lo) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v.lo); }
+            { uint4 bits = as_type<uint4>(v.hi) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base+1] = half4(v.hi); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x32_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> a1;
+            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
+            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x32_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> a1;
+            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
+            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+32 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+    }
+    }
+}
+inline b_float8 b_matmul_transposed_grouped_64x32_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
+    return b_gpu_affine_eight(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[0u]) + v_k) * v_dims[1u]) + v_row), v_dims[2u]);
+}
+kernel void blood_matmul_transposed_grouped_64x32_f16mma_affine(
+    device const float *lhs [[buffer(0)]],
+    device const uint *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uint *v_scales [[buffer(5)]],
+    device const uint *v_offsets [[buffer(6)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 2) * 32, st = (sg % 2) * 16;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[544];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 32) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    const uint left1 = min(sample + 8u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 288;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 256; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x32_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            { uint4 bits = as_type<uint4>(v.lo) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v.lo); }
+            { uint4 bits = as_type<uint4>(v.hi) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base+1] = half4(v.hi); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x32_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> a1;
+            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
+            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x32_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> a1;
+            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
+            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+32 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+    }
+    }
+}
+inline b_float8 b_matmul_grouped_64x16_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
+    return b_gpu_affine_eight(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[1u]) + v_row) * v_dims[0u]) + v_k), v_dims[2u]);
+}
+kernel void blood_matmul_grouped_64x16_f16mma_affine(
+    device const float *lhs [[buffer(0)]],
+    device const uint *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uint *v_scales [[buffer(5)]],
+    device const uint *v_offsets [[buffer(6)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 16;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[576];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 16) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    const uint left1 = min(sample + 8u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 144;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 128; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 256; i += 128) {
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x16_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            { uint4 bits = as_type<uint4>(v.lo) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v.lo); }
+            { uint4 bits = as_type<uint4>(v.hi) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base+1] = half4(v.hi); }
         }
         bool fits = simd_all(exact);
         if ((tid & 31) == 0) valid[sg] = uint(fits);
@@ -9184,10 +9851,11 @@ kernel void blood_matmul_grouped_f16mma_affine(
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
         for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x16_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < 32; j += 8) {
@@ -9213,10 +9881,11 @@ kernel void blood_matmul_grouped_f16mma_affine(
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
         for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
+            uint k = start + 8*(i%4), row = r0 + i/4;
+            uint base = 9*(i/4)+2*(i%4);
+            b_float8 v = k < depth && row < rows ? b_matmul_grouped_64x16_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < 32; j += 8) {
@@ -9238,7 +9907,7 @@ kernel void blood_matmul_grouped_f16mma_affine(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (r0+32 <= rows && t0+32 <= samples) {
+    if (r0+64 <= rows && t0+16 <= samples) {
         simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
         simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
         simdgroup_store(c2, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
@@ -9259,10 +9928,10 @@ kernel void blood_matmul_grouped_f16mma_affine(
     }
     }
 }
-inline float4 b_matmul_transposed_grouped_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
-    return b_gpu_affine_quad(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[0u]) + v_k) * v_dims[1u]) + v_row), v_dims[2u]);
+inline b_float8 b_matmul_transposed_grouped_64x16_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
+    return b_gpu_affine_eight(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[0u]) + v_k) * v_dims[1u]) + v_row), v_dims[2u]);
 }
-kernel void blood_matmul_transposed_grouped_f16mma_affine(
+kernel void blood_matmul_transposed_grouped_64x16_f16mma_affine(
     device const float *lhs [[buffer(0)]],
     device const uint *v_data [[buffer(1)]],
     device const uint *v_dims [[buffer(3)]],
@@ -9277,12 +9946,12 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
     const uint rows = extent[0], depth = extent[2];
     const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
     const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 16;
     threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
+    threadgroup float4 scratch[544];
     const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
     if (samples > extent[1] || first >= samples) return;
-    for (uint t0 = first; t0 < samples; t0 += 32) {
+    for (uint t0 = first; t0 < samples; t0 += 16) {
     const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
     const uint left0 = min(sample + 0u,samples-1u)*depth;
     const uint left1 = min(sample + 8u,samples-1u)*depth;
@@ -9294,10 +9963,10 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
     const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
     if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
     threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
-    threadgroup half4 *b16 = a16 + 288;
+    threadgroup half4 *b16 = a16 + 144;
     for (; start < depth; start += 32) {
         bool exact = true;
-        for (uint i = tid; i < 256; i += 128) {
+        for (uint i = tid; i < 128; i += 128) {
             uint t = t0 + i/8, j = i%8, k = start + 4*j;
             float4 value = 0.f;
             if (t < samples) {
@@ -9306,10 +9975,11 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
             { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
         }
         for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x16_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            { uint4 bits = as_type<uint4>(v.lo) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v.lo); }
+            { uint4 bits = as_type<uint4>(v.hi) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base+1] = half4(v.hi); }
         }
         bool fits = simd_all(exact);
         if ((tid & 31) == 0) valid[sg] = uint(fits);
@@ -9325,9 +9995,9 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
             simdgroup_matrix<half,8,8> a1;
             simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
             simdgroup_matrix<half,8,8> w0;
-            simdgroup_load(w0, right16+j*36+sr+0, 36, ulong2(0), false);
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
             simdgroup_matrix<half,8,8> w1;
-            simdgroup_load(w1, right16+j*36+sr+8, 36, ulong2(0), false);
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
             simdgroup_multiply_accumulate(c0, a0, w0, c0);
             simdgroup_multiply_accumulate(c1, a0, w1, c1);
             simdgroup_multiply_accumulate(c2, a1, w0, c2);
@@ -9340,10 +10010,11 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
         for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x16_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < 32; j += 8) {
@@ -9355,9 +10026,9 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
             float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
             a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
             simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
             simdgroup_matrix<float,8,8> w1;
-            simdgroup_load(w1, right+j*36+sr+8, 36, ulong2(0), false);
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
             simdgroup_multiply_accumulate(c0, a0, w0, c0);
             simdgroup_multiply_accumulate(c1, a0, w1, c1);
             simdgroup_multiply_accumulate(c2, a1, w0, c2);
@@ -9369,10 +10040,11 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
         for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
+            uint k = start + i/8, row = r0 + 8*(i%8);
+            uint base = 17*(i/8)+2*(i%8);
+            b_float8 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x16_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : b_float8{float4(0.f),float4(0.f)};
+            next[base] = float4(v.lo);
+            next[base+1] = float4(v.hi);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < 32; j += 8) {
@@ -9384,9 +10056,9 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
             a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
             a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
             simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
             simdgroup_matrix<float,8,8> w1;
-            simdgroup_load(w1, right+j*36+sr+8, 36, ulong2(0), false);
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
             simdgroup_multiply_accumulate(c0, a0, w0, c0);
             simdgroup_multiply_accumulate(c1, a0, w1, c1);
             simdgroup_multiply_accumulate(c2, a1, w0, c2);
@@ -9394,7 +10066,7 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (r0+32 <= rows && t0+32 <= samples) {
+    if (r0+64 <= rows && t0+16 <= samples) {
         simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
         simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
         simdgroup_store(c2, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
@@ -9411,278 +10083,6 @@ kernel void blood_matmul_transposed_grouped_f16mma_affine(
             if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c2.thread_elements()[1];
             if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c3.thread_elements()[0];
             if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c3.thread_elements()[1];
-        }
-    }
-    }
-}
-inline float4 b_matmul_grouped_compact_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
-    return b_gpu_affine_quad(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[1u]) + v_row) * v_dims[0u]) + v_k), v_dims[2u]);
-}
-kernel void blood_matmul_grouped_compact_f16mma_affine(
-    device const float *lhs [[buffer(0)]],
-    device const uint *v_data [[buffer(1)]],
-    device const uint *v_dims [[buffer(3)]],
-    device const uint *v_groups [[buffer(4)]],
-    device const uint *v_scales [[buffer(5)]],
-    device const uint *v_offsets [[buffer(6)]],
-    device float *result [[buffer(2)]],
-    constant uint *extent [[buffer(29)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint rows = extent[0], depth = extent[2];
-    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
-    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 1) * 8, st = (sg % 1) * 16;
-    threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
-    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
-    if (samples > extent[1] || first >= samples) return;
-    for (uint t0 = first; t0 < samples; t0 += 16) {
-    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
-    const uint left0 = min(sample + 0u,samples-1u)*depth;
-    const uint left1 = min(sample + 8u,samples-1u)*depth;
-    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    uint start = 0;
-    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
-    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
-    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
-    threadgroup half4 *b16 = a16 + 144;
-    for (; start < depth; start += 32) {
-        bool exact = true;
-        for (uint i = tid; i < 128; i += 128) {
-            uint t = t0 + i/8, j = i%8, k = start + 4*j;
-            float4 value = 0.f;
-            if (t < samples) {
-                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
-            }
-            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
-        }
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_compact_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
-        }
-        bool fits = simd_all(exact);
-        if ((tid & 31) == 0) valid[sg] = uint(fits);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
-            break;
-        }
-        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
-        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
-        for (uint j = 0; j < 32; j += 8) {
-            simdgroup_matrix<half,8,8> a0;
-            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> a1;
-            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> w0;
-            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    }
-    for (; start+32 <= depth; start += 32) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_compact_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
-            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
-            simdgroup_matrix<float,8,8> a1;
-            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
-            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (start < depth) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_compact_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
-            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> a1;
-            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
-            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (r0+32 <= rows && t0+16 <= samples) {
-        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
-        simdgroup_store(c1, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
-    } else {
-        if (sample+0 < samples) {
-            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
-        }
-        if (sample+8 < samples) {
-            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c1.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c1.thread_elements()[1];
-        }
-    }
-    }
-}
-inline float4 b_matmul_transposed_grouped_compact_f16mma_affine(device const uint *v_data, device const uint *v_dims, device const uint *v_groups, device const uint *v_scales, device const uint *v_offsets, uint v_group, uint v_k, uint v_row) {
-    return b_gpu_affine_quad(v_data, v_dims, v_scales, v_offsets, ((((v_group * v_dims[0u]) + v_k) * v_dims[1u]) + v_row), v_dims[2u]);
-}
-kernel void blood_matmul_transposed_grouped_compact_f16mma_affine(
-    device const float *lhs [[buffer(0)]],
-    device const uint *v_data [[buffer(1)]],
-    device const uint *v_dims [[buffer(3)]],
-    device const uint *v_groups [[buffer(4)]],
-    device const uint *v_scales [[buffer(5)]],
-    device const uint *v_offsets [[buffer(6)]],
-    device float *result [[buffer(2)]],
-    constant uint *extent [[buffer(29)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint rows = extent[0], depth = extent[2];
-    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
-    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 1) * 8, st = (sg % 1) * 16;
-    threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
-    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
-    if (samples > extent[1] || first >= samples) return;
-    for (uint t0 = first; t0 < samples; t0 += 16) {
-    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
-    const uint left0 = min(sample + 0u,samples-1u)*depth;
-    const uint left1 = min(sample + 8u,samples-1u)*depth;
-    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    uint start = 0;
-    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
-    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
-    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
-    threadgroup half4 *b16 = a16 + 144;
-    for (; start < depth; start += 32) {
-        bool exact = true;
-        for (uint i = tid; i < 128; i += 128) {
-            uint t = t0 + i/8, j = i%8, k = start + 4*j;
-            float4 value = 0.f;
-            if (t < samples) {
-                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
-            }
-            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
-        }
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_compact_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
-        }
-        bool fits = simd_all(exact);
-        if ((tid & 31) == 0) valid[sg] = uint(fits);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
-            break;
-        }
-        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
-        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
-        for (uint j = 0; j < 32; j += 8) {
-            simdgroup_matrix<half,8,8> a0;
-            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> a1;
-            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> w0;
-            simdgroup_load(w0, right16+j*36+sr+0, 36, ulong2(0), false);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    }
-    for (; start+32 <= depth; start += 32) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_compact_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
-            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
-            simdgroup_matrix<float,8,8> a1;
-            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
-            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (start < depth) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_compact_f16mma_affine(v_data, v_dims, v_groups, v_scales, v_offsets, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
-            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> a1;
-            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
-            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (r0+32 <= rows && t0+16 <= samples) {
-        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
-        simdgroup_store(c1, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
-    } else {
-        if (sample+0 < samples) {
-            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
-        }
-        if (sample+8 < samples) {
-            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c1.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c1.thread_elements()[1];
         }
     }
     }
@@ -10610,10 +11010,10 @@ inline float4 b_expert_quad(device const uchar *v_data, device const uchar *v_al
     float v_scale = (b_gpu_scalar(v_alpha, 3u, ((v_expert * 2304u) + v_row)) / 32.0f);
     return float4((v_lut[v_code] * v_scale), (v_lut[(v_code + 1u)] * v_scale), (v_lut[(v_code + 2u)] * v_scale), (v_lut[(v_code + 3u)] * v_scale));
 }
-inline float4 b_matmul_grouped_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
+inline float4 b_matmul_grouped_64x8_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
     return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_row, v_k, v_dims[0u]);
 }
-kernel void blood_matmul_grouped_f16mma_trellis(
+kernel void blood_matmul_grouped_64x8_f16mma_trellis(
     device const float *lhs [[buffer(0)]],
     device const uchar *v_data [[buffer(1)]],
     device const uint *v_dims [[buffer(3)]],
@@ -10629,9 +11029,273 @@ kernel void blood_matmul_grouped_f16mma_trellis(
     const uint rows = extent[0], depth = extent[2];
     const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
     const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 8;
     threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
+    threadgroup float4 scratch[576];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 8) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 72;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 64; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x8_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x8_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x8_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+8 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+        }
+    }
+    }
+}
+inline float4 b_matmul_transposed_grouped_64x8_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
+    return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_k, v_row, v_dims[1u]);
+}
+kernel void blood_matmul_transposed_grouped_64x8_f16mma_trellis(
+    device const float *lhs [[buffer(0)]],
+    device const uchar *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uchar *v_alpha [[buffer(5)]],
+    device const float *v_lut [[buffer(6)]],
+    device const uint *v_meta [[buffer(7)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 8;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[544];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 8) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 72;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 64; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x8_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x8_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x8_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+8 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+        }
+    }
+    }
+}
+inline float4 b_matmul_grouped_64x32_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
+    return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_row, v_k, v_dims[0u]);
+}
+kernel void blood_matmul_grouped_64x32_f16mma_trellis(
+    device const float *lhs [[buffer(0)]],
+    device const uchar *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uchar *v_alpha [[buffer(5)]],
+    device const float *v_lut [[buffer(6)]],
+    device const uint *v_meta [[buffer(7)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 2) * 32, st = (sg % 2) * 16;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[576];
     const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
     if (samples > extent[1] || first >= samples) return;
     for (uint t0 = first; t0 < samples; t0 += 32) {
@@ -10642,6 +11306,10 @@ kernel void blood_matmul_grouped_f16mma_trellis(
     simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
     simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
     simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
     uint start = 0;
     const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
     if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
@@ -10657,10 +11325,400 @@ kernel void blood_matmul_grouped_f16mma_trellis(
             }
             { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
         }
-        for (uint i = tid; i < 256; i += 128) {
+        for (uint i = tid; i < 512; i += 128) {
             uint k = start + 4*(i%8), row = r0 + i/8;
             uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x32_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x32_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> a1;
+            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
+            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x32_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> a1;
+            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
+            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+32 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+    }
+    }
+}
+inline float4 b_matmul_transposed_grouped_64x32_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
+    return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_k, v_row, v_dims[1u]);
+}
+kernel void blood_matmul_transposed_grouped_64x32_f16mma_trellis(
+    device const float *lhs [[buffer(0)]],
+    device const uchar *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uchar *v_alpha [[buffer(5)]],
+    device const float *v_lut [[buffer(6)]],
+    device const uint *v_meta [[buffer(7)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 2) * 32, st = (sg % 2) * 16;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[544];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 32) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    const uint left1 = min(sample + 8u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 288;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 256; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x32_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
+        }
+        bool fits = simd_all(exact);
+        if ((tid & 31) == 0) valid[sg] = uint(fits);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
+            break;
+        }
+        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
+        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
+    for (; start+32 <= depth; start += 32) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x32_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
+            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
+            simdgroup_matrix<float,8,8> a1;
+            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
+            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (start < depth) {
+        threadgroup float4 *next = scratch;
+        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x32_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            next[base] = float4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            uint x = start + j + colLane;
+            simdgroup_matrix<float,8,8> a0;
+            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
+            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> a1;
+            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
+            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
+            simdgroup_matrix<float,8,8> w0;
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w1;
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w2;
+            simdgroup_load(w2, right+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<float,8,8> w3;
+            simdgroup_load(w3, right+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+32 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+    }
+    }
+}
+inline float4 b_matmul_grouped_64x16_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
+    return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_row, v_k, v_dims[0u]);
+}
+kernel void blood_matmul_grouped_64x16_f16mma_trellis(
+    device const float *lhs [[buffer(0)]],
+    device const uchar *v_data [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device const uchar *v_alpha [[buffer(5)]],
+    device const float *v_lut [[buffer(6)]],
+    device const uint *v_meta [[buffer(7)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], depth = extent[2];
+    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
+    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 16;
+    threadgroup uint valid[4];
+    threadgroup float4 scratch[576];
+    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    for (uint t0 = first; t0 < samples; t0 += 16) {
+    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
+    const uint left0 = min(sample + 0u,samples-1u)*depth;
+    const uint left1 = min(sample + 8u,samples-1u)*depth;
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint start = 0;
+    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
+    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
+    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
+    threadgroup half4 *b16 = a16 + 144;
+    for (; start < depth; start += 32) {
+        bool exact = true;
+        for (uint i = tid; i < 128; i += 128) {
+            uint t = t0 + i/8, j = i%8, k = start + 4*j;
+            float4 value = 0.f;
+            if (t < samples) {
+                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
+            }
+            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x16_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
             { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
         }
         bool fits = simd_all(exact);
@@ -10691,10 +11749,10 @@ kernel void blood_matmul_grouped_f16mma_trellis(
     for (; start+32 <= depth; start += 32) {
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
+        for (uint i = tid; i < 512; i += 128) {
             uint k = start + 4*(i%8), row = r0 + i/8;
             uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x16_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
             next[base] = float4(v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -10720,10 +11778,10 @@ kernel void blood_matmul_grouped_f16mma_trellis(
     if (start < depth) {
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
+        for (uint i = tid; i < 512; i += 128) {
             uint k = start + 4*(i%8), row = r0 + i/8;
             uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+            float4 v = k < depth && row < rows ? b_matmul_grouped_64x16_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
             next[base] = float4(v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -10746,7 +11804,7 @@ kernel void blood_matmul_grouped_f16mma_trellis(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (r0+32 <= rows && t0+32 <= samples) {
+    if (r0+64 <= rows && t0+16 <= samples) {
         simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
         simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
         simdgroup_store(c2, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
@@ -10767,10 +11825,10 @@ kernel void blood_matmul_grouped_f16mma_trellis(
     }
     }
 }
-inline float4 b_matmul_transposed_grouped_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
+inline float4 b_matmul_transposed_grouped_64x16_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
     return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_k, v_row, v_dims[1u]);
 }
-kernel void blood_matmul_transposed_grouped_f16mma_trellis(
+kernel void blood_matmul_transposed_grouped_64x16_f16mma_trellis(
     device const float *lhs [[buffer(0)]],
     device const uchar *v_data [[buffer(1)]],
     device const uint *v_dims [[buffer(3)]],
@@ -10786,12 +11844,12 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
     const uint rows = extent[0], depth = extent[2];
     const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
     const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    const uint r0 = 64 * tile.x, sr = (sg / 1) * 16, st = (sg % 1) * 16;
     threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
+    threadgroup float4 scratch[544];
     const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
     if (samples > extent[1] || first >= samples) return;
-    for (uint t0 = first; t0 < samples; t0 += 32) {
+    for (uint t0 = first; t0 < samples; t0 += 16) {
     const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
     const uint left0 = min(sample + 0u,samples-1u)*depth;
     const uint left1 = min(sample + 8u,samples-1u)*depth;
@@ -10803,10 +11861,10 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
     const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
     if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
     threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
-    threadgroup half4 *b16 = a16 + 288;
+    threadgroup half4 *b16 = a16 + 144;
     for (; start < depth; start += 32) {
         bool exact = true;
-        for (uint i = tid; i < 256; i += 128) {
+        for (uint i = tid; i < 128; i += 128) {
             uint t = t0 + i/8, j = i%8, k = start + 4*j;
             float4 value = 0.f;
             if (t < samples) {
@@ -10814,10 +11872,10 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
             }
             { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
         }
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x16_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
             { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
         }
         bool fits = simd_all(exact);
@@ -10834,9 +11892,9 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
             simdgroup_matrix<half,8,8> a1;
             simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
             simdgroup_matrix<half,8,8> w0;
-            simdgroup_load(w0, right16+j*36+sr+0, 36, ulong2(0), false);
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
             simdgroup_matrix<half,8,8> w1;
-            simdgroup_load(w1, right16+j*36+sr+8, 36, ulong2(0), false);
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
             simdgroup_multiply_accumulate(c0, a0, w0, c0);
             simdgroup_multiply_accumulate(c1, a0, w1, c1);
             simdgroup_multiply_accumulate(c2, a1, w0, c2);
@@ -10848,10 +11906,10 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
     for (; start+32 <= depth; start += 32) {
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x16_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
             next[base] = float4(v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -10864,9 +11922,9 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
             float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
             a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
             simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
             simdgroup_matrix<float,8,8> w1;
-            simdgroup_load(w1, right+j*36+sr+8, 36, ulong2(0), false);
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
             simdgroup_multiply_accumulate(c0, a0, w0, c0);
             simdgroup_multiply_accumulate(c1, a0, w1, c1);
             simdgroup_multiply_accumulate(c2, a1, w0, c2);
@@ -10877,10 +11935,10 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
     if (start < depth) {
         threadgroup float4 *next = scratch;
         threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_64x16_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
             next[base] = float4(v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -10893,9 +11951,9 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
             a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
             a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
             simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
+            simdgroup_load(w0, right+j*68+sr+0, 68, ulong2(0), false);
             simdgroup_matrix<float,8,8> w1;
-            simdgroup_load(w1, right+j*36+sr+8, 36, ulong2(0), false);
+            simdgroup_load(w1, right+j*68+sr+8, 68, ulong2(0), false);
             simdgroup_multiply_accumulate(c0, a0, w0, c0);
             simdgroup_multiply_accumulate(c1, a0, w1, c1);
             simdgroup_multiply_accumulate(c2, a1, w0, c2);
@@ -10903,7 +11961,7 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (r0+32 <= rows && t0+32 <= samples) {
+    if (r0+64 <= rows && t0+16 <= samples) {
         simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
         simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
         simdgroup_store(c2, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
@@ -10920,280 +11978,6 @@ kernel void blood_matmul_transposed_grouped_f16mma_trellis(
             if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c2.thread_elements()[1];
             if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c3.thread_elements()[0];
             if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c3.thread_elements()[1];
-        }
-    }
-    }
-}
-inline float4 b_matmul_grouped_compact_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
-    return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_row, v_k, v_dims[0u]);
-}
-kernel void blood_matmul_grouped_compact_f16mma_trellis(
-    device const float *lhs [[buffer(0)]],
-    device const uchar *v_data [[buffer(1)]],
-    device const uint *v_dims [[buffer(3)]],
-    device const uint *v_groups [[buffer(4)]],
-    device const uchar *v_alpha [[buffer(5)]],
-    device const float *v_lut [[buffer(6)]],
-    device const uint *v_meta [[buffer(7)]],
-    device float *result [[buffer(2)]],
-    constant uint *extent [[buffer(29)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint rows = extent[0], depth = extent[2];
-    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
-    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 1) * 8, st = (sg % 1) * 16;
-    threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
-    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
-    if (samples > extent[1] || first >= samples) return;
-    for (uint t0 = first; t0 < samples; t0 += 16) {
-    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
-    const uint left0 = min(sample + 0u,samples-1u)*depth;
-    const uint left1 = min(sample + 8u,samples-1u)*depth;
-    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    uint start = 0;
-    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
-    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
-    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
-    threadgroup half4 *b16 = a16 + 144;
-    for (; start < depth; start += 32) {
-        bool exact = true;
-        for (uint i = tid; i < 128; i += 128) {
-            uint t = t0 + i/8, j = i%8, k = start + 4*j;
-            float4 value = 0.f;
-            if (t < samples) {
-                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
-            }
-            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
-        }
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_compact_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
-            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
-        }
-        bool fits = simd_all(exact);
-        if ((tid & 31) == 0) valid[sg] = uint(fits);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
-            break;
-        }
-        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
-        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
-        for (uint j = 0; j < 32; j += 8) {
-            simdgroup_matrix<half,8,8> a0;
-            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> a1;
-            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> w0;
-            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    }
-    for (; start+32 <= depth; start += 32) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_compact_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
-            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
-            simdgroup_matrix<float,8,8> a1;
-            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
-            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (start < depth) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + 4*(i%8), row = r0 + i/8;
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_grouped_compact_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
-            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> a1;
-            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
-            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+(sr+0)*36+j, 36, ulong2(0), true);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (r0+32 <= rows && t0+16 <= samples) {
-        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
-        simdgroup_store(c1, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
-    } else {
-        if (sample+0 < samples) {
-            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
-        }
-        if (sample+8 < samples) {
-            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c1.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c1.thread_elements()[1];
-        }
-    }
-    }
-}
-inline float4 b_matmul_transposed_grouped_compact_f16mma_trellis(device const uchar *v_data, device const uint *v_dims, device const uint *v_groups, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, uint v_group, uint v_k, uint v_row) {
-    return b_expert_quad(v_data, v_alpha, v_lut, v_meta, v_group, v_dims[2u], v_k, v_row, v_dims[1u]);
-}
-kernel void blood_matmul_transposed_grouped_compact_f16mma_trellis(
-    device const float *lhs [[buffer(0)]],
-    device const uchar *v_data [[buffer(1)]],
-    device const uint *v_dims [[buffer(3)]],
-    device const uint *v_groups [[buffer(4)]],
-    device const uchar *v_alpha [[buffer(5)]],
-    device const float *v_lut [[buffer(6)]],
-    device const uint *v_meta [[buffer(7)]],
-    device float *result [[buffer(2)]],
-    constant uint *extent [[buffer(29)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint rows = extent[0], depth = extent[2];
-    const uint rowLane = ((tid >> 1) & 3) | ((tid >> 2) & 4);
-    const uint colLane = ((tid & 1) << 1) | ((tid >> 1) & 4);
-    const uint r0 = 32 * tile.x, sr = (sg / 1) * 8, st = (sg % 1) * 16;
-    threadgroup uint valid[4];
-    threadgroup float4 scratch[288];
-    const uint group = tile.y, first = v_groups[group], samples = v_groups[group+1];
-    if (samples > extent[1] || first >= samples) return;
-    for (uint t0 = first; t0 < samples; t0 += 16) {
-    const uint sample = t0 + st + rowLane, channel = r0 + sr + colLane;
-    const uint left0 = min(sample + 0u,samples-1u)*depth;
-    const uint left1 = min(sample + 8u,samples-1u)*depth;
-    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
-    uint start = 0;
-    const uint firstBits = as_type<uint>(lhs[t0*depth]) & 0x7fffffffu;
-    if (((firstBits & 0x1fffu) == 0u) & ((firstBits == 0u) | ((firstBits >= 0x38800000u) & (firstBits <= 0x477fe000u)))) {
-    threadgroup half4 *a16 = reinterpret_cast<threadgroup half4 *>(scratch);
-    threadgroup half4 *b16 = a16 + 144;
-    for (; start < depth; start += 32) {
-        bool exact = true;
-        for (uint i = tid; i < 128; i += 128) {
-            uint t = t0 + i/8, j = i%8, k = start + 4*j;
-            float4 value = 0.f;
-            if (t < samples) {
-                for (uint f = 0; f < 4; ++f) if (k+f < depth) value[f] = lhs[t*depth+k+f];
-            }
-            { uint4 bits = as_type<uint4>(value) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); a16[(t-t0)*9+j] = half4(value); }
-        }
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_compact_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
-            { uint4 bits = as_type<uint4>(v) & 0x7fffffffu; exact = exact && all(((bits & 0x1fffu) == 0u) & ((bits == 0u) | ((bits >= 0x38800000u) & (bits <= 0x477fe000u)))); b16[base] = half4(v); }
-        }
-        bool fits = simd_all(exact);
-        if ((tid & 31) == 0) valid[sg] = uint(fits);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!(valid[0] & valid[1] & valid[2] & valid[3])) {
-            break;
-        }
-        threadgroup half *left = reinterpret_cast<threadgroup half *>(a16);
-        threadgroup half *right16 = reinterpret_cast<threadgroup half *>(b16);
-        for (uint j = 0; j < 32; j += 8) {
-            simdgroup_matrix<half,8,8> a0;
-            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> a1;
-            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
-            simdgroup_matrix<half,8,8> w0;
-            simdgroup_load(w0, right16+j*36+sr+0, 36, ulong2(0), false);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    }
-    for (; start+32 <= depth; start += 32) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_compact_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            float2 p0 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left0+x));
-            a0.thread_elements()[0] = p0.x; a0.thread_elements()[1] = p0.y;
-            simdgroup_matrix<float,8,8> a1;
-            float2 p1 = float2(*reinterpret_cast<device const packed_float2 *>(lhs+left1+x));
-            a1.thread_elements()[0] = p1.x; a1.thread_elements()[1] = p1.y;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (start < depth) {
-        threadgroup float4 *next = scratch;
-        threadgroup float *right = reinterpret_cast<threadgroup float *>(next);
-        for (uint i = tid; i < 256; i += 128) {
-            uint k = start + i/8, row = r0 + 4*(i%8);
-            uint base = 9*(i/8)+1*(i%8);
-            float4 v = k < depth && row < rows ? b_matmul_transposed_grouped_compact_f16mma_trellis(v_data, v_dims, v_groups, v_alpha, v_lut, v_meta, group, k, row) : float4(0.f);
-            next[base] = float4(v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < 32; j += 8) {
-            uint x = start + j + colLane;
-            simdgroup_matrix<float,8,8> a0;
-            a0.thread_elements()[0] = x < depth ? lhs[left0+x] : 0.f;
-            a0.thread_elements()[1] = x+1 < depth ? lhs[left0+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> a1;
-            a1.thread_elements()[0] = x < depth ? lhs[left1+x] : 0.f;
-            a1.thread_elements()[1] = x+1 < depth ? lhs[left1+x+1] : 0.f;
-            simdgroup_matrix<float,8,8> w0;
-            simdgroup_load(w0, right+j*36+sr+0, 36, ulong2(0), false);
-            simdgroup_multiply_accumulate(c0, a0, w0, c0);
-            simdgroup_multiply_accumulate(c1, a1, w0, c1);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (r0+32 <= rows && t0+16 <= samples) {
-        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
-        simdgroup_store(c1, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
-    } else {
-        if (sample+0 < samples) {
-            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
-        }
-        if (sample+8 < samples) {
-            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c1.thread_elements()[0];
-            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c1.thread_elements()[1];
         }
     }
     }
@@ -12181,4 +12965,4 @@ kernel void blood_map_qwen_expand(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 166
+pub const METAL_KERNEL_COUNT: u64 = 170

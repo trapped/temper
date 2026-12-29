@@ -15,7 +15,7 @@ priv fn grouped_layout(a: Matrix, width: u64, count: u64) -> bool {
     if count == 0 || a.cols == 0 || a.cols%4 != 0 || width%4 != 0 || a.rows != count*width ||
        a.rows > 0xffffffffu64/a.cols || (a.expert_rows != 0 && a.expert_rows != width) { return false }
     if a.kind == 14 || a.kind == 18 { return true }
-    a.kind == 4 && (a.group == 32 || a.group == 64 || a.group == 128) &&
+    a.kind == 4 && a.cols%8 == 0 && (a.group == 32 || a.group == 64 || a.group == 128) &&
         (a.scale_kind == 2 || a.scale_kind == 3) && a.biases.size == a.scales.size &&
         a.data.size%(4*count) == 0 && a.scales.size%(4*count) == 0
 }
@@ -69,7 +69,8 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
             (affine && partial_bank(w,a.biases,count,b.m.page))
         let short = short_routes(r)
         let pipe = if affine {
-            if short { if backward { b.m.affine_short_dx } else { b.m.affine_short } }
+            if short && n <= 4*count { if backward { b.m.affine_tiny_dx } else { b.m.affine_tiny } }
+            else if short { if backward { b.m.affine_short_dx } else { b.m.affine_short } }
             else { if backward { b.m.affine_bank_dx } else { b.m.affine_bank } }
         } else if short { if backward { b.m.mixed_compact_dx } else { b.m.mixed_compact } }
             else { if backward { b.m.mixed_dx } else { b.m.mixed } }
@@ -98,7 +99,7 @@ priv fn expert_stack(mut b: MetalBatch, w: Weights, r: RouteTable, a: Matrix, wi
                     row_span(a.scales,first,size,count),row_span(a.biases,first,size,count),a.kind.to_u32())?
                 let dims: [u32;5] = [d.to_u32(),rows.to_u32(),format,a.group.to_u32(),a.scale_kind.to_u32()]
                 let bias = if affine { offsets } else { float_slice(gains,first,size)? }
-                dispatch_bank(mut b,r,pipe,x,data,y,dims,[scales,bias],first,size)?
+                dispatch_bank(mut b,r,pipe,x,data,y,dims,[scales,bias],if affine { 64 } else { 32 },first,size)?
             }
             first = end
         }

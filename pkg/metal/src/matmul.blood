@@ -1,8 +1,8 @@
 namespace metal
 
 // matmul_* specifies one coefficient of the right-hand matrix in ordinary
-// Blood. Lower the contraction over k to four SIMD groups sharing the same
-// 32x32 input tiles. The synthetic lhs binding is a row-major f32 matrix.
+// Blood. Lower the contraction over k to four SIMD groups sharing a
+// weight panel. The synthetic lhs binding is a row-major f32 matrix.
 // Padded edge lanes participate in every barrier, even for one output row.
 priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
     let n = sig.params.len()
@@ -33,7 +33,12 @@ priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
     if rect && !eight { fail err(p,"128×64 products require eight coefficients") }
     let wide = rect || name.starts_with("matmul_wide_") || name.starts_with("matmul_transposed_wide_")
     if wide && !quad && !eight { fail err(p,"Wide products require four or eight coefficients") }
-    if eight && !wide { fail err(p,"Use matmul_wide_ or matmul_transposed_wide_ with eight coefficients") }
+    let prefix = if transpose { "matmul_transposed_grouped_" } else { "matmul_grouped_" }
+    let samples: u64 = if name.starts_with("${prefix}64x8_") { 8 }
+        else if name.starts_with("${prefix}64x16_") { 16 }
+        else if name.starts_with("${prefix}64x32_") { 32 } else { 0 }
+    if samples != 0 && !quad && !eight { fail err(p,"64-channel groups require four or eight coefficients") }
+    if eight && !wide && samples == 0 { fail err(p,"Use wide or 64-channel grouped products with eight coefficients") }
     kernel.tile = if rect { 128 } else if wide { 64 } else { 32 }
     kernel.tile_samples = if wide { 64 } else { 32 }
     kernel.inputs.push(Binding { name: "lhs", element: "f32", slot: 0 })
@@ -58,6 +63,18 @@ priv fn emit_matmul(mut p: Parser, sig: Signature) -> str fails { Error } {
     call.push(")")
     let short = name.starts_with("matmul_grouped_compact_") || name.starts_with("matmul_transposed_grouped_compact_")
     let guard = if name.contains("_f16mma_") { "half" } else if name.contains("_bf16mma_") { "bfloat" } else { "" }
+    if samples != 0 {
+        // Short routes share a single strip of samples across all four
+        // SIMD groups. Longer ones split the work into two 16-row strips.
+        kernel.tile = 64
+        kernel.tile_samples = samples
+        let t = MatrixTile { rows: samples,cols: 64,depth: 32,m: if samples == 8 { 1 } else { 2 },
+                             n: if samples == 32 { 4 } else { 2 },transpose,checked: p.checked,
+                             width: kernel.coefficient_width,grouped: true,guard }
+        out.push(stream_body(t,call))
+        p.kernels.push(move kernel)
+        return move out
+    }
     if !guard.is_empty() {
         if rect || (!quad && !eight) || name.starts_with("matmul_outer_") { fail err(p,"Use a four- or eight-coefficient standard, wide or grouped matrix for guarded MMA") }
         if short {
@@ -204,4 +221,18 @@ fn matmul_transposed_grouped_dense(w:[f32],dims:[u32],groups:[u32],group:u32,k:u
     assert (try compile("fn matmul_grouped_bad(w:[f32],dims:[u32],k:u32,row:u32) -> f32 { w[k] }")).is_err()
     assert (try compile("fn matmul_grouped_bad(w:[f32],dims:[u32],groups:[f32],group:u32,k:u32,row:u32) -> f32 { w[k] }")).is_err()
     assert (try compile("fn matmul_grouped_bad(w:[f32],dims:[u32],groups:[u32],g:u32,k:u32,row:u32) -> f32 { w[k] }")).is_err()
+}
+
+test "64-channel groups tile eight, sixteen and thirty-two samples with checked word decoders" {
+    let source = r#"fn matmul_grouped_64x8_f16mma_word(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> [f32;8] {
+    [w[k],w[k+1],w[k+2],w[k+3],w[k+4],w[k+5],w[k+6],w[k+7]]
+}"#
+    for rows in [8u64,16u64,32u64] {
+        let lib = compile(std.text.replace(source,"64x8_","64x${rows}_"))?
+        let k = lib.kernels[0]
+        assert k.grouped && k.tile == 64 && k.tile_samples == rows && k.lanes == 128 && k.coefficient_width == 8
+        assert lib.msl().contains("tile.y + 1 >= limits[4]") && lib.msl().contains("t0 += $rows")
+        assert lib.msl().contains("b16[base+1]") && lib.msl().contains("next[base+1]")
+    }
+    assert (try compile("fn matmul_grouped_64x8_bad(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32) -> f32 { w[k] }")).is_err()
 }

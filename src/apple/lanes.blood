@@ -1531,24 +1531,34 @@ priv fn mixed_quad(data: [u8], scales: [u8], outer: [f32], group: u32, format: u
 
 // The per-expert range table stays on the GPU. Group offsets are in
 // logical elements, including when a split bank starts in another shard.
-pub fn matmul_grouped_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
-                              group: u32, k: u32, row: u32) -> [f32;4] {
-    gpu_affine_quad(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
+pub fn matmul_grouped_64x8_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                              group: u32, k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
 }
 
-pub fn matmul_transposed_grouped_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
-                                         group: u32, k: u32, row: u32) -> [f32;4] {
-    gpu_affine_quad(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
+pub fn matmul_transposed_grouped_64x8_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                         group: u32, k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
 }
 
-pub fn matmul_grouped_compact_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
-                                      group: u32, k: u32, row: u32) -> [f32;4] {
-    gpu_affine_quad(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
+pub fn matmul_grouped_64x32_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                              group: u32, k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
 }
 
-pub fn matmul_transposed_grouped_compact_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
-                                                 group: u32, k: u32, row: u32) -> [f32;4] {
-    gpu_affine_quad(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
+pub fn matmul_transposed_grouped_64x32_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                         group: u32, k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
+}
+
+pub fn matmul_grouped_64x16_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                      group: u32, k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,(group*dims[1]+row)*dims[0]+k,dims[2])
+}
+
+pub fn matmul_transposed_grouped_64x16_f16mma_affine(data: [u32], dims: [u32], groups: [u32], scales: [u32], offsets: [u32],
+                                                 group: u32, k: u32, row: u32) -> [f32;8] {
+    gpu_affine_eight(data,dims,scales,offsets,(group*dims[0]+k)*dims[1]+row,dims[2])
 }
 
 pub fn matmul_grouped_f16mma_mixed(data: [u8], dims: [u32], groups: [u32], scales: [u8], outer: [f32],
@@ -1757,22 +1767,32 @@ pub fn expert_quad(data: [u8], alpha: [u8], lut: [f32], meta: [u32],
     [lut[code]*scale,lut[code+1]*scale,lut[code+2]*scale,lut[code+3]*scale]
 }
 
-pub fn matmul_grouped_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+pub fn matmul_grouped_64x8_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
                               group: u32, k: u32, row: u32) -> [f32;4] {
     expert_quad(data,alpha,lut,meta,group,dims[2],row,k,dims[0])
 }
 
-pub fn matmul_transposed_grouped_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+pub fn matmul_transposed_grouped_64x8_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
                                          group: u32, k: u32, row: u32) -> [f32;4] {
     expert_quad(data,alpha,lut,meta,group,dims[2],k,row,dims[1])
 }
 
-pub fn matmul_grouped_compact_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+pub fn matmul_grouped_64x32_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+                              group: u32, k: u32, row: u32) -> [f32;4] {
+    expert_quad(data,alpha,lut,meta,group,dims[2],row,k,dims[0])
+}
+
+pub fn matmul_transposed_grouped_64x32_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+                                         group: u32, k: u32, row: u32) -> [f32;4] {
+    expert_quad(data,alpha,lut,meta,group,dims[2],k,row,dims[1])
+}
+
+pub fn matmul_grouped_64x16_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
                                       group: u32, k: u32, row: u32) -> [f32;4] {
     expert_quad(data,alpha,lut,meta,group,dims[2],row,k,dims[0])
 }
 
-pub fn matmul_transposed_grouped_compact_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
+pub fn matmul_transposed_grouped_64x16_f16mma_trellis(data: [u8], dims: [u32], groups: [u32], alpha: [u8], lut: [f32], meta: [u32],
                                                  group: u32, k: u32, row: u32) -> [f32;4] {
     expert_quad(data,alpha,lut,meta,group,dims[2],k,row,dims[1])
 }

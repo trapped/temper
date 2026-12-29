@@ -508,3 +508,39 @@ test "guarded half and bfloat MMA preserve every partial, grouped and transposed
         }
     }
 }
+
+test "grouped word tiles match scalar outputs on empty experts and partial panels in both directions" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let src = ""
+        for dir in ["matmul_grouped_","matmul_transposed_grouped_"] {
+            let at = if dir.contains("_transposed_") { "k*dims[1]+row" } else { "row*dims[0]+k" }
+            let args = "(w:[f32],dims:[u32],groups:[u32],group:u32,k:u32,row:u32)"
+            src.push("fn ${dir}ref$args -> f32 { w[group*72*72+$at] }\n")
+            for h in ["8","16","32"] {
+                src.push("fn ${dir}64x${h}_f16mma_word$args -> [f32;8] { let i=group*72*72+$at\n [w[i],w[i+1],w[i+2],w[i+3],w[i+4],w[i+5],w[i+6],w[i+7]] }\n")
+            }
+        }
+        let lib = metal.compile(src)?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let w = zeros(4*72*72)
+        let x = zeros(65*72)
+        for i in 0..w.len() { w[i] = ((i*11%13).to_f32()-6.0)/8.0 }
+        for i in 0..x.len() { x[i] = ((i*31%19).to_f32()-9.0)/16.0 }
+        x[7*72+43] = 0.33333334
+        w[2*72*72+35] = 65537.0
+        let input = "{\"w\":${std.json.encode(w)},\"lhs\":${std.json.encode(x)},\"dims\":[72,72],\"groups\":[0,0,9,47,65]}"
+        for dir in ["matmul_grouped_","matmul_transposed_grouped_"] {
+            let expected = execute_example(device,module,lib,"${dir}ref",input,"72x65")?
+            for h in ["8","16","32"] {
+                let actual = execute_example(device,module,lib,"${dir}64x${h}_f16mma_word",input,"72x65")?
+                assert actual == expected
+            }
+        }
+    }
+}
