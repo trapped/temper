@@ -56,7 +56,9 @@ $(AOT): $(SOURCES) Makefile $(GRAD)
 
 kernels: $(GRAD)
 	$(GRAD) metal compile $(KERNELS) --emit bundle -o $(LIBRARY)
-	$(MAKE) build
+	# Darwin make compares mtimes at second precision. The generated
+	# library can be newer than the compiler within that same second.
+	$(MAKE) -B build
 
 check-kernels: $(GRAD)
 	@$(GRAD) metal compile $(KERNELS) --emit bundle -o .build/expected.blood
