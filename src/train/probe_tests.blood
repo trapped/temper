@@ -1,0 +1,48 @@
+namespace grad
+
+test "the paired projection retains changes smaller than one float ULP" {
+    provide { Apple } {
+        let w = Weights.empty()
+        defer w.close()
+        let f = TensorFile {}
+        f.put("projection.weight",[2,2],[1.0,0.0,0.0,-2.0])
+        w.add(std.ReadMap.from_bytes(f.finish()))?
+        let a = Adapter { input: 2, output: 2, rank: 1, alpha: 1.0, dropout: 0.0, a: [1.0,0.0], b: [0.0,0.0] }
+        let p = ProbePair { index: 0, plus: a.clone() }
+        let h: f64 = 0.000000001
+        let x: Vec<f64> = [4.0+h,2.0+h,4.0-h,2.0-h]
+        assert x[0].to_f32() == x[2].to_f32()
+        let y = probe_project(w,p,"projection",x,2,2)?
+        assert ((y[0]-y[2])/(2.0*h)-1.0).abs() < 0.000001
+        assert ((y[1]-y[3])/(2.0*h)+2.0).abs() < 0.000001
+        assert (try checked_pair(0.01,1.0,2.0,1.1,2.0)).is_err()
+        assert (try checked_pair(0.01,1.0,2.0,1.0,2.1)).is_err()
+        assert (try checked_pair(0.0,1.0,2.0,1.0,2.0)).is_err()
+    }
+}
+
+test "all Qwen3.5 factors use both measured losses and agree with the direct decoder" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.kinds[0] = "linear_attention"
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let c = Config { num_layers: 2, rank: 3, alpha: 4.5 }
+        for folded in [false,true] {
+            let w = derivative_fixture(s,folded)?
+            defer w.close()
+            let report = verify_derivatives(mut w,s,c,[8,2,6,15,51,177,49])?
+            assert report.passed && report.paired_forward && report.checks.len() == 30
+            for d in report.checks {
+                assert d.losses.len() == d.central_differences.len() && !d.losses.is_empty()
+                for i in 0..d.losses.len() {
+                    let v = d.losses[i]
+                    assert v.h == (d.epsilon*(i+1).to_f32()).to_f64()
+                    assert d.central_differences[i] == (v.plus-v.minus)/(2.0*v.h)
+                    assert (v.plus-v.direct_plus).abs() < 0.00001
+                    assert (v.minus-v.direct_minus).abs() < 0.00001
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,23 @@ select(.ok) | .data
 | select((.checks | length) == $count and .max_relative_error <= 0.01)
 | select(all(.checks[]; (.module | startswith("layers.")) and .relative_error <= 0.01
     and .analytic > 0 and .observed > 0 and .elements > 0 and .epsilon > 0))
+# Recompute the signed central differences from both losses at the specified
+# radii. The independent paired calculation must also match both production
+# scores. This check is in addition to the first-pair and weighted gates.
+| .paired_forward as $paired
+| select(($paired | type) == "boolean")
+| select(all(.checks[];
+    . as $d | .losses as $l | .central_differences as $s |
+    ($l|length) == ($s|length) and
+    (($d.epsilon / ([0.01,0.002/$d.analytic]|min) - 1)|fabs) < 1e-6 and
+    all(range(0;$l|length);
+      . as $i | $l[$i] as $v |
+      ([$v.h,$v.plus,$v.minus,$v.direct_plus,$v.direct_minus] | all(.[]; type == "number" and . >= 0)) and
+      (($v.h / (($i+1)*$d.epsilon) - 1)|fabs) < 1e-6 and
+      (($v.plus-$v.direct_plus)|fabs) <= 1e-5*([1,$v.direct_plus]|max) and
+      (($v.minus-$v.direct_minus)|fabs) <= 1e-5*([1,$v.direct_minus]|max) and
+      ($paired or ($v.plus == $v.direct_plus and $v.minus == $v.direct_minus)) and
+      (((($v.plus-$v.minus)/(2*$v.h)) / $s[$i] - 1)|fabs) < 1e-7)))
 | .loss as $loss
 | select(all(.checks[];
     . as $d | .central_differences as $s |

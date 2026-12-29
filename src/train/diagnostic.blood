@@ -1,15 +1,32 @@
 namespace grad
 
+// Store the actual perturbation radii and both losses. When a paired
+// forward is used, keep the direct FP32 training scores for comparison.
+@derive(std.Json)
+priv struct LossPair {
+    h: f64, plus: f64, minus: f64, direct_plus: f64, direct_minus: f64,
+}
+
+priv fn checked_pair(h: f64, plus: f64, minus: f64, hi: f64, lo: f64) -> LossPair fails { Problem } {
+    if !plus.is_finite() || !minus.is_finite() || !hi.is_finite() || !lo.is_finite() || !h.is_finite() || h <= 0.0 ||
+        plus < 0.0 || minus < 0.0 || hi < 0.0 || lo < 0.0 ||
+        (plus-hi).abs() > 0.00001*std.num.max(1.0f64,hi) || (minus-lo).abs() > 0.00001*std.num.max(1.0f64,lo) {
+        fail bad("Numerical losses disagree with the production decoder")
+    }
+    LossPair { h, plus, minus, direct_plus: hi, direct_minus: lo }
+}
+
 @derive(std.Json)
 priv struct Derivative {
     module: str, factor: str, elements: u64,
     analytic: f32, observed: f32, epsilon: f32, relative_error: f32,
-    central_differences: Vec<f64>,
+    central_differences: Vec<f64>, losses: Vec<LossPair> = [],
 }
 
 @derive(std.Json)
 priv struct GradientReport {
     model: str, device: str, rank: u64, layers: u64, tokens: Vec<u64>, loss: f32, checks: Vec<Derivative> = [],
+    paired_forward: bool = false, max_direct_first_pair_error: f64 = 0.0,
     tolerance: f32 = 0.01, max_relative_error: f32 = 0.0, max_first_pair_error: f64 = 0.0, passed: bool = true,
 }
 
@@ -45,13 +62,20 @@ priv fn central_slope(slopes: [f64]) -> f64 {
 // Test the first pair separately so the command cannot report success
 // when the fitted slope hides a discrepancy at the original radius.
 priv fn record_derivative(mut result: GradientReport, move key: str, factor: str, elements: u64,
-                          norm: f32, step: f32, move slopes: Vec<f64>) fails { Problem } {
+                          norm: f32, step: f32, move slopes: Vec<f64>, move losses: Vec<LossPair> = []) fails { Problem } {
     let observed = central_slope(slopes).to_f32()
     let err = (observed-norm).abs()/norm
     let first = (slopes[0]/norm.to_f64()-1.0).abs()
     if !err.is_finite() || !first.is_finite() { fail bad("Nonfinite numerical derivative of $key.$factor") }
+    if !losses.is_empty() {
+        let v = losses[0]
+        let delta = (v.direct_plus-v.direct_minus)/(2.0*v.h)
+        let raw = (delta/norm.to_f64()-1.0).abs()
+        if !raw.is_finite() { fail bad("Nonfinite direct loss difference") }
+        result.max_direct_first_pair_error = std.num.max(result.max_direct_first_pair_error,raw)
+    }
     result.checks.push(Derivative { module: move key, factor: factor.clone(), elements, analytic: norm, observed,
-                                   epsilon: step, relative_error: err, central_differences: move slopes })
+                                   epsilon: step, relative_error: err, central_differences: move slopes, losses: move losses })
     result.max_relative_error = std.num.max(result.max_relative_error,err)
     result.max_first_pair_error = std.num.max(result.max_first_pair_error,first)
     if err > result.tolerance || first > result.tolerance.to_f64() { result.passed = false }
@@ -79,6 +103,7 @@ priv fn verify_derivatives(mut w: Weights, s: Shape, c: Config, ids: Vec<u64>) -
     let result = GradientReport {
         model: c.model.clone(), device: device_name(w.backend), rank: c.rank,
         layers: c.num_layers, tokens: ids.clone(), loss: ref.loss,
+        paired_forward: s.family == "qwen3.5" && (w.backend is .Metal(_) || w.backend is .Cpu),
     }
     for i in 0..w.tuning.params.len() {
         for a in [true,false] {
@@ -91,16 +116,25 @@ priv fn verify_derivatives(mut w: Weights, s: Shape, c: Config, ids: Vec<u64>) -
             let step = std.num.min(0.01f32,0.002/norm)
             let pairs = derivative_pairs(norm,step,ref.total_nll)
             let slopes: Vec<f64> = []
+            let losses: Vec<LossPair> = []
             for j in 0..pairs {
                 let h = step*(j+1).to_f32()
                 shift_factor(mut w.tuning.params[i],a,original,g,h/norm)
                 let hi = decoder_objective(w,s,seq,mut cache,mut u,0.0)?.total_nll
+                let upper: Option<ProbePair> = if result.paired_forward {
+                    .Some(ProbePair { index: i, plus: w.tuning.params[i].clone() })
+                } else { .None }
                 shift_factor(mut w.tuning.params[i],a,original,g,-h/norm)
                 let lo = decoder_objective(w,s,seq,mut cache,mut u,0.0)?.total_nll
-                slopes.push((hi-lo)/(2.0*h.to_f64()))
+                let (plus,minus) = if upper is .Some(pair) {
+                    paired_losses(w,s,pair,cache,ids[ids.len()-1])?
+                } else { (hi,lo) }
+                let points = checked_pair(h.to_f64(),plus,minus,hi,lo)?
+                slopes.push((points.plus-points.minus)/(2.0*points.h))
+                losses.push(move points)
             }
             shift_factor(mut w.tuning.params[i],a,original,g,0.0)
-            record_derivative(mut result,move key,factor,g.len(),norm,step,move slopes)?
+            record_derivative(mut result,move key,factor,g.len(),norm,step,move slopes,move losses)?
         }
     }
     move result
@@ -137,6 +171,9 @@ priv fn gradient_cli(a: Args, scratch: str) -> u8 needs { std.sys.Stdio, std.sys
         for d in report.checks {
             let raw = (d.central_differences[0]/d.analytic.to_f64()-1.0).abs().to_f32()
             say("${d.module}.${d.factor}   analytical ${d.analytic}   numerical ${d.observed}   first ${fixed(raw*100.0,4)}%   fit ${fixed(d.relative_error*100.0,4)}%")?
+        }
+        if report.paired_forward {
+            say("Paired decoder forward  ·  max direct FP32 first-pair error ${fixed(report.max_direct_first_pair_error.to_f32()*100.0,4)}%")?
         }
         let status = if report.passed { "passed" } else { "failed" }
         say("${report.checks.len()} factor checks   ${report.device}   max first ${fixed(report.max_first_pair_error.to_f32()*100.0,4)}%   max fit ${fixed(report.max_relative_error*100.0,4)}%   $status")?

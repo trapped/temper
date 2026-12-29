@@ -172,6 +172,9 @@ verify-qwen35-q4: $(GRAD)
 	mkdir -p .build; dir=$$(mktemp -d "$$PWD/.build/qwen35.XXXXXX"); echo "Receipts in $$dir"; \
 	export GRAD_HOME="$$dir/home"; ref=tests/fixtures/qwen35-forward.json; \
 	test "$$(shasum -a 256 "$$QWEN35_Q4/model.safetensors" | awk '{print $$1}')" = "$$(jq -er .model_sha256 "$$ref")"; \
+	"$$GRAD" doctor --gradients --model "$$QWEN35_Q4" --device metal --num-layers 2 --json >"$$dir/gradients.json"; \
+	jq -e --argjson count 30 -f tests/derivatives.jq "$$dir/gradients.json"; \
+	jq -e -f tests/direct-pairs.jq "$$dir/gradients.json"; \
 	jq -c '.cases[] | {prompt}' "$$ref" >"$$dir/questions.jsonl"; \
 	"$$GRAD" datasets tokenize "$$dir/questions.jsonl" --model "$$QWEN35_Q4" --thinking off --recipe rlvr \
 	  --limit 2 --json >"$$dir/prompts.json"; \

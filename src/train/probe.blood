@@ -1,0 +1,237 @@
+namespace grad
+
+// Independent numerical forward for dense Qwen3.5. Both halves of a buffer
+// represent actual parameter settings (+h, -h). Frozen linear maps project
+// their midpoint and half-difference in the same backend batch. This keeps
+// roundoff in a small change proportional to the change, even on Metal
+// hardware without FP64. No gradient or backward routine enters this code.
+priv struct ProbePair { index: u64, plus: Adapter }
+
+priv fn probe_adapter(l: Adapter, x: [f64], mut y: [f64]) fails { Problem } {
+    if l.rank == 0 || l.dropout != 0.0 || x.len%l.input != 0 || x.len/l.input*l.output != y.len {
+        fail bad("Invalid adapter for finite differences")
+    }
+    let z: Vec<f64> = Vec.filled(l.rank,0.0)
+    for t in 0..x.len/l.input {
+        for r in 0..l.rank {
+            let v: f64 = 0.0
+            for i in 0..l.input { v += x[t*l.input+i]*l.a[r*l.input+i].to_f64() }
+            z[r] = v
+        }
+        for j in 0..l.output {
+            let v: f64 = 0.0
+            for r in 0..l.rank { v += z[r]*l.b[j*l.rank+r].to_f64() }
+            y[t*l.output+j] += v*l.alpha.to_f64()/l.rank.to_f64()
+        }
+    }
+}
+
+priv fn probe_project(w: Weights, p: ProbePair, key: str, x: [f64], d: u64, rows: u64)
+    -> Vec<f64> needs { Apple } fails { Problem } {
+    if x.len%(2*d) != 0 { fail bad("Expected two complete probe inputs") }
+    let m = x.len/2
+    let split = zeros(x.len)
+    for j in 0..m {
+        split[j] = (0.5*(x[j]+x[m+j])).to_f32()
+        split[m+j] = (0.5*(x[j]-x[m+j])).to_f32()
+    }
+    let y = project_rows(w,"$key.weight",split,d,rows,0)?
+    let n = y.len()/2
+    let out: Vec<f64> = Vec.filled(2*n,0.0)
+    for j in 0..n {
+        out[j] = y[j].to_f64()+y[n+j].to_f64()
+        out[n+j] = y[j].to_f64()-y[n+j].to_f64()
+    }
+    if (try w.tuning.index.get(key)) is .Ok { value: i } {
+        let minus = w.tuning.params[i]
+        if i == p.index { probe_adapter(p.plus,x[0..m],mut out.slice_mut(0,n))? }
+        else { probe_adapter(minus,x[0..m],mut out.slice_mut(0,n))? }
+        probe_adapter(minus,x[m..2*m],mut out.slice_mut(n,2*n))?
+    }
+    move out
+}
+
+priv fn probe_norm(mut x: [f64], gain: [f32], eps: f32, bias: f32) {
+    let n = gain.len
+    for i in 0..x.len/n {
+        let sum: f64 = 0.0
+        for j in i*n..i*n+n { sum += x[j]*x[j] }
+        let inv = 1.0/(sum/n.to_f64()+eps.to_f64()).sqrt()
+        for j in 0..n { x[i*n+j] *= inv*(bias.to_f64()+gain[j].to_f64()) }
+    }
+}
+
+priv fn probe_rotary(mut x: [f64], n: u64, heads: u64, s: Shape) {
+    let r = s.rotary/2
+    for a in 0..2*n*heads {
+        let start = a*s.hd
+        for j in 0..r {
+            let phi = ((a/heads)%n).to_f64()*s.theta.to_f64().pow(-j.to_f64()/r.to_f64())
+            let u = x[start+j]
+            let v = x[start+r+j]
+            x[start+j] = u*phi.cos()-v*phi.sin()
+            x[start+r+j] = v*phi.cos()+u*phi.sin()
+        }
+    }
+}
+
+priv fn probe_sigmoid(x: f64) -> f64 { 1.0/(1.0+(-x).exp()) }
+
+priv fn probe_attention(w: Weights, s: Shape, p: ProbePair, name: str, x: [f64], window: u64)
+    -> Vec<f64> needs { Apple } fails { Problem } {
+    let h = s.hd
+    let d = s.hidden
+    let n = x.len/(2*d)
+    let qd = h*s.heads
+    let kd = h*s.kv
+    let raw = probe_project(w,p,"$name.q_proj",x,d,2*qd)?
+    let k = probe_project(w,p,"$name.k_proj",x,d,kd)?
+    let v = probe_project(w,p,"$name.v_proj",x,d,kd)?
+    let q: Vec<f64> = Vec.filled(2*n*qd,0.0)
+    for i in 0..2*n*s.heads { for j in 0..h { q[i*h+j] = raw[2*i*h+j] } }
+    let bias = decoder_bias(w,s)
+    probe_norm(mut q.slice_mut(0,q.len()),w.vector("$name.q_norm.weight",h)?,s.eps,bias)
+    probe_norm(mut k.slice_mut(0,k.len()),w.vector("$name.k_norm.weight",h)?,s.eps,bias)
+    probe_rotary(mut q.slice_mut(0,q.len()),n,s.heads,s)
+    probe_rotary(mut k.slice_mut(0,k.len()),n,s.kv,s)
+    let scores: Vec<f64> = Vec.filled(n,0.0)
+    let out: Vec<f64> = Vec.filled(2*n*qd,0.0)
+    for t in 0..2*n {
+        let count = if window == 0 { t%n+1 } else { std.num.min(window,t%n+1) }
+        let start = t+1-count
+        for a in 0..s.heads {
+            let at = t*qd+a*h
+            let key = start*kd+a/(s.heads/s.kv)*h
+            let peak: f64 = 0.0
+            for i in 0..count {
+                let v0: f64 = 0.0
+                for j in 0..h { v0 += q[at+j]*k[key+i*kd+j] }
+                scores[i] = v0*s.qscale.to_f64()/h.to_f64().sqrt()
+                if i == 0 || scores[i] > peak { peak = scores[i] }
+            }
+            let z: f64 = 0.0
+            for i in 0..count { scores[i] = (scores[i]-peak).exp(); z += scores[i] }
+            for i in 0..count {
+                for j in 0..h { out[at+j] += scores[i]*v[key+i*kd+j] }
+            }
+            for j in 0..h { out[at+j] *= probe_sigmoid(raw[2*at+h+j])/z }
+        }
+    }
+    probe_project(w,p,"$name.o_proj",out,qd,d)?
+}
+
+// Re-evaluate the exact causal recurrence for each perturbation. Only the
+// current key-by-value state is needed. The two examples never share state.
+priv fn probe_delta(w: Weights, s: Shape, p: ProbePair, name: str, x: [f64])
+    -> Vec<f64> needs { Apple } fails { Problem } {
+    let n = x.len/(2*s.hidden)
+    let kd = s.kd
+    let vd = s.vd
+    let vh = s.value_heads
+    let kk = s.key_heads*kd
+    let vv = vh*vd
+    let m = 2*kk+vv
+    let raw = probe_project(w,p,"$name.in_proj_qkv",x,s.hidden,m)?
+    let z = probe_project(w,p,"$name.in_proj_z",x,s.hidden,vv)?
+    let a = probe_project(w,p,"$name.in_proj_a",x,s.hidden,vh)?
+    let b = probe_project(w,p,"$name.in_proj_b",x,s.hidden,vh)?
+    let filter = w.vector("$name.conv1d.weight",m*s.kernel)?
+    let transposed = w.tensor("$name.conv1d.weight")?.shape[0] == s.kernel
+    let offset = w.vector("$name.dt_bias",vh)?
+    let log_a = w.vector("$name.A_log",vh)?
+    let mixed: Vec<f64> = Vec.filled(raw.len(),0.0)
+    for t in 0..2*n {
+        for j in 0..m {
+            let v: f64 = 0.0
+            for lag in 0..std.num.min(t%n+1,s.kernel) {
+                let tap = s.kernel-1-lag
+                let wi = if transposed { tap*m+j } else { j*s.kernel+tap }
+                v += filter[wi].to_f64()*raw[(t-lag)*m+j]
+            }
+            mixed[t*m+j] = v*probe_sigmoid(v)
+        }
+        for i in 0..2*s.key_heads {
+            let at = t*m+i*kd
+            let sum: f64 = 0.000001
+            for j in at..at+kd { sum += mixed[j]*mixed[j] }
+            let scale = 1.0/sum.sqrt()
+            for j in at..at+kd { mixed[j] *= scale }
+        }
+    }
+    let out: Vec<f64> = Vec.filled(2*n*vv,0.0)
+    let err: Vec<f64> = Vec.filled(vd,0.0)
+    let scale = 1.0/kd.to_f64().sqrt()
+    for part in 0..2u64 {
+        for h in 0..vh {
+            let state: Vec<f64> = Vec.filled(kd*vd,0.0)
+            for t in part*n..part*n+n {
+                let q = t*m+(h/(vh/s.key_heads))*kd
+                let k = q+kk
+                let v = t*m+2*kk+h*vd
+                let o = t*vv+h*vd
+                let rate = a[t*vh+h]+offset[h].to_f64()
+                let softplus = if rate > 20.0 { rate } else { rate.exp().log1p() }
+                let decay = (-log_a[h].to_f64().exp()*softplus).exp()
+                let beta = probe_sigmoid(b[t*vh+h])
+                for j in 0..vd { err[j] = mixed[v+j] }
+                for i in 0..kd {
+                    for j in 0..vd {
+                        state[i*vd+j] *= decay
+                        err[j] -= state[i*vd+j]*mixed[k+i]
+                    }
+                }
+                for i in 0..kd {
+                    for j in 0..vd {
+                        state[i*vd+j] += mixed[k+i]*beta*err[j]
+                        out[o+j] += scale*mixed[q+i]*state[i*vd+j]
+                    }
+                }
+            }
+        }
+    }
+    probe_norm(mut out.slice_mut(0,out.len()),w.vector("$name.norm.weight",vd)?,s.eps,0.0)
+    for j in 0..out.len() { out[j] *= z[j]*probe_sigmoid(z[j]) }
+    probe_project(w,p,"$name.out_proj",out,vv,s.hidden)?
+}
+
+priv fn probe_nll(logits: [f64], label: u64) -> f64 {
+    let best: u64 = 0
+    for j in 1..logits.len { if logits[j] > logits[best] { best = j } }
+    let tail: f64 = 0.0
+    for j in 0..logits.len { if j != best { tail += (logits[j]-logits[best]).exp() } }
+    logits[best]-logits[label]+tail.log1p()
+}
+
+priv fn paired_losses(w: Weights, s: Shape, p: ProbePair, prefix: Prefix, label: u64)
+    -> (f64,f64) needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let len = prefix.x.len()
+    if s.family != "qwen3.5" || len == 0 || len%d != 0 || label >= s.vocab { fail bad("Invalid paired Qwen probe") }
+    let x: Vec<f64> = Vec.filled(2*len,0.0)
+    for i in 0..len { x[i] = prefix.x[i].to_f64(); x[len+i] = x[i] }
+    let bias = decoder_bias(w,s)
+    for i in w.tuning.first..s.layers {
+        let key = "layers.$i"
+        let v = x.clone()
+        probe_norm(mut v.slice_mut(0,v.len()),w.vector("$key.input_layernorm.weight",d)?,s.eps,bias)
+        let a = if s.kinds[i] == "linear_attention" { probe_delta(w,s,p,"$key.linear_attn",v)? }
+            else { probe_attention(w,s,p,"$key.self_attn",v,if s.kinds[i] == "sliding_attention" { s.window } else { 0 })? }
+        for j in 0..x.len() { x[j] += a[j]; v[j] = x[j] }
+        probe_norm(mut v.slice_mut(0,v.len()),w.vector("$key.post_attention_layernorm.weight",d)?,s.eps,bias)
+        let g = probe_project(w,p,"$key.mlp.gate_proj",v,d,s.inter)?
+        let u = probe_project(w,p,"$key.mlp.up_proj",v,d,s.inter)?
+        for j in 0..g.len() { g[j] *= probe_sigmoid(g[j])*u[j] }
+        let down = probe_project(w,p,"$key.mlp.down_proj",g,s.inter,d)?
+        for j in 0..x.len() { x[j] += down[j] }
+    }
+    let last: Vec<f64> = Vec.filled(2*d,0.0)
+    for j in 0..d { last[j] = x[len-d+j]; last[d+j] = x[2*len-d+j] }
+    probe_norm(mut last.slice_mut(0,2*d),w.vector("norm.weight",d)?,s.eps,bias)
+    let head = if w.has("unembed.weight") { "unembed" } else if s.tied { "embed_tokens" } else { "lm_head" }
+    let scores = probe_project(w,p,head,last,d,s.vocab)?
+    for j in 0..scores.len() {
+        scores[j] *= s.logit_scale.to_f64()
+        if s.softcap > 0.0 { scores[j] = s.softcap.to_f64()*(scores[j]/s.softcap.to_f64()).tanh() }
+    }
+    (probe_nll(scores.view_of()[0..s.vocab],label),probe_nll(scores.view_of()[s.vocab..2*s.vocab],label))
+}
