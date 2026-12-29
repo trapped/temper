@@ -21,7 +21,7 @@ priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, st
             for r in list_evaluations(root,500)? {
                 let score = if r.result is .Some(v) { fixed(v.score,5) } else { "—" }
                 let gate = if r.passed { "Passed" } else { "Failed" }
-                rows.html(html"<tr><td><a href='/evals/${r.id}'>${r.name}</a><small>${r.dataset}</small></td><td>${r.model}</td><td>${r.metric}</td><td>$score</td><td>$gate</td><td>${timestamp(r.created)}</td></tr>")
+                rows.html(html"<tr><td><a href='/evals/${r.id}'>${r.name}</a><small>${shared_dataset(r.dataset)}</small></td><td>${shared_model(r.model)}</td><td>${r.metric}</td><td>$score</td><td>$gate</td><td>${timestamp(r.created)}</td></tr>")
             }
         }
         5 => {
@@ -50,7 +50,7 @@ priv fn web_catalog(root: str, section: u64) -> html.Html needs { std.sys.Fs, st
 
 priv fn web_evaluation(r: Evaluation) -> html.Html {
     let b = html.Buffer.new()
-    b.html(html"<h1>${r.name}</h1><p>${r.model} · ${r.dataset} · ${timestamp(r.created)}</p>")
+    b.html(html"<h1>${r.name}</h1><p>${shared_model(r.model)} · ${shared_dataset(r.dataset)} · ${timestamp(r.created)}</p>")
     if r.result is .Some(v) {
         b.raw_trusted("<dl class='summary'>")
         b.html(web_kpi(r.metric,fixed(v.score,5)))
@@ -82,13 +82,13 @@ priv fn workspace_response(root: str, host: str, req: http.Request) -> http.Resp
         1 => web_runs(root,project_name(id)?)?
         2 => {
             check_key(id)?
-            web_run(local_snapshot(root,id)?)
+            web_run(local_snapshot(root,id,true)?)
         }
         3 | 4 | 5 | 6 => web_catalog(root,req.route_id.to_u64())?
         7 => web_evaluation(saved_eval(root,id)?)
         8 => {
             let dir = run_dir(root,id)?
-            let bytes = bundle(dir)?
+            let bytes = bundle(dir,true)?
             return http.Response.bytes(200,move bytes).with_content_type("application/gzip")
                 .with_header("Content-Disposition","attachment; filename=\"$id.tar.gz\"")
         }
@@ -112,7 +112,7 @@ pub layer WorkspaceUI(move root: str, move host: str): http.App needs { std.sys.
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
-        let answer = workspace_response(root,host,req) catch { Problem { message } => http.Response.text(404,move message) }
+        let answer = workspace_response(root,host,req) catch { Problem { message } => http.Response.text(404,shared_message(message)) }
         answer.with_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             .with_header("Cache-Control","no-store").with_header("X-Content-Type-Options","nosniff")
             .with_header("Referrer-Policy","no-referrer")

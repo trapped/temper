@@ -9,16 +9,25 @@ priv fn json_request<T: std.Json>(req: http.Request) -> T fails { Problem } {
 }
 
 priv fn shared_run(move r: Run) -> Run {
-    // A worker can also contain local runs. Do not send local verifier
-    // arguments or the client dataset's full path when listing them.
+    // A worker can also contain runs started by a local CLI.
     if r.config.policy.verifier != ["server"] { r.config.policy.verifier = [] }
-    if r.config.dataset.contains("/") { r.config.dataset = std.path.file_name(r.config.dataset) ?? "upload" }
+    r.config.dataset = shared_dataset(r.config.dataset)
+    r.config.model = shared_model(r.config.model)
+    r.error = shared_message(r.error)
     move r
+}
+
+priv fn shared_events(move events: Vec<Event>) -> Vec<Event> {
+    for i in 0..events.len() {
+        let message = shared_message(events[i].message)
+        events[i].message = move message
+    }
+    move events
 }
 
 priv fn reply_error(message: str) -> http.Response {
     let status: u16 = if message.starts_with("No run matching") { 404 } else { 400 }
-    http.Response.json(status,bad(message.clone()))
+    http.Response.json(status,bad(shared_message(message)))
 }
 
 pub fn training_answer(root: str, req: http.Request, allowed: Vec<str>) -> http.Response
@@ -45,15 +54,17 @@ pub fn training_answer(root: str, req: http.Request, allowed: Vec<str>) -> http.
         3 | 4 => {
             let data = json_request<Submission>(req)?
             authorize_policy(data.config,allowed)?
+            data.config.dataset = shared_dataset(data.config.dataset)
             let p = submission_plan(root,data)?
             if req.route_id == 3 {
                 p.base_path = ""
+                p.verifier_argv = []
                 return http.Response.json(200,p)
             }
             p.serial = true
             if reinforcement(p.config.recipe) { p.verifier_argv = allowed.clone() }
             let r = create_run(root,p,data.raw,data.validation)?
-            return http.Response.json(201,start_run(root,move r)?)
+            return http.Response.json(201,shared_run(start_run(root,move r)?))
         }
         _ => {}
     }
@@ -67,13 +78,9 @@ pub fn training_answer(root: str, req: http.Request, allowed: Vec<str>) -> http.
             let project = json_request<Project>(req)?
             http.Response.json(200,project_move(root,run.id,project.name)?)
         }
-        6 => {
-            let snap = local_snapshot(root,run.id)?
-            snap.run = shared_run(snap.run.clone())
-            http.Response.json(200,snap)
-        }
+        6 => http.Response.json(200,local_snapshot(root,run.id,true)?)
         7 => http.Response.json(200,get_metrics(dir)?)
-        8 => http.Response.json(200,get_events(dir)?)
+        8 => http.Response.json(200,shared_events(get_events(dir)?))
         9 => http.Response.json(200,get_checkpoints(dir)?)
         10 => http.Response.json(202,shared_run(cancel(root,run.id)?))
         11 => {
@@ -82,13 +89,13 @@ pub fn training_answer(root: str, req: http.Request, allowed: Vec<str>) -> http.
                 if read_plan(dir)?.verifier_argv != allowed { fail bad("The original verifier is unavailable on this server") }
             }
             let changes = json_request<Resume>(req)?
-            let next = resume_run(root,run.id,changes)?
+            let next = resume_run(root,run.id,changes,true)?
             http.Response.json(201,shared_run(start_run(root,move next)?))
         }
         12 => http.Response.json(200,read_artifact(dir)?)
         13 => {
             let name = req.param(1) ?? fail bad("Expected an artifact file")
-            let bytes = if name == "archive" { bundle(dir)? } else { artifact_file(dir,name)? }
+            let bytes = if name == "archive" { bundle(dir,true)? } else { artifact_file(dir,name,true)? }
             http.Response.bytes(200,move bytes)
         }
         _ => http.Response.status(404)

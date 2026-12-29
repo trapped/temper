@@ -1,5 +1,29 @@
 namespace grad
 
+// Paths in filesystem errors and legacy adapter export events belong in
+// the local run log. Keep actionable validation errors on the wire.
+priv fn shared_message(message: str) -> str {
+    if message.starts_with("Saved MLX adapter to ") { return "Saved MLX adapter" }
+    if message.starts_with("Missing model ") {
+        return "Missing model. Register the checkpoint on the worker with grad models add."
+    }
+    if message.contains("/") || message.contains("\\") || message.contains("\n") || message.contains("\r") {
+        return "Check the local worker log."
+    }
+    message.clone()
+}
+
+priv fn shared_dataset(name: str) -> str {
+    if name.contains("\\") { return "upload" }
+    if name.contains("/") { return std.path.file_name(name) ?? "upload" }
+    name.clone()
+}
+
+priv fn shared_model(spec: str) -> str {
+    if safe_name(spec) || (try lookup(spec)).is_ok() { return spec.clone() }
+    "local model"
+}
+
 // SSH forwards can use a different local port from the worker. Check the
 // authority itself and never resolve a Host supplied by the caller.
 priv fn loopback_authority(authority: str) -> bool {

@@ -6,7 +6,7 @@ pub struct Resume {
     device: str = "", name: str = "",
 }
 
-pub fn resume_run(root: str, id: str, changes: Resume) -> Run needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+pub fn resume_run(root: str, id: str, changes: Resume, serial: bool = false) -> Run needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
     let source = resolve_run(root,id)?
     let dir = run_dir(root,source.id)?
     let original = read_plan(dir)?
@@ -53,7 +53,7 @@ pub fn resume_run(root: str, id: str, changes: Resume) -> Run needs { std.sys.Fs
     p.reference_sha256 = original.reference_sha256.clone()
     p.initial_path = original.initial_path.clone()
     p.adapter_from = original.adapter_from.clone()
-    p.serial = original.serial
+    p.serial = serial || original.serial
     p.verifier_argv = original.verifier_argv.clone()
     create_run(root,p,raw,val)?
 }

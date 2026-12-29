@@ -45,7 +45,7 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
         if !prior.is_empty() { check_key(prior)? }
         if !dest.is_empty() { fail bad("Use --adapter-path none and export the remote artifact after training") }
         if !explicit.is_empty() { fail bad("Register the model on the server with grad models add") }
-        if cfg.dataset.contains("/") { cfg.dataset = std.path.file_name(cfg.dataset) ?? "upload" }
+        cfg.dataset = shared_dataset(cfg.dataset)
     }
     let data = Submission { config: move cfg, raw: move raw, validation: move validation, adapter_from: move prior, preflight: a.has("preflight") }
     if a.has("plan") {

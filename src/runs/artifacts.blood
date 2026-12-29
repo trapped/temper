@@ -221,21 +221,28 @@ pub fn artifact_files(format: str) -> Vec<str> {
     else { ["manifest.json","delta.safetensors"] }
 }
 
-pub fn artifact_file(dir: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+pub fn artifact_file(dir: str, file: str, portable: bool = false) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
     let a = read_artifact(dir)?
     if !artifact_files(a.format).contains(file) { fail bad("Unknown artifact file") }
+    if portable && file == "adapter_config.json" {
+        // A local export can name an absolute checkpoint directory. A
+        // download has to identify its base on another machine.
+        let cfg = std.json.decode<MlxConfig>(read_text("$dir/artifact/$file")?) ?? fail bad("Invalid adapter configuration")
+        cfg.model = lookup(a.model)?.repo.clone()
+        return std.bytes.of_str(std.json.encode(cfg))
+    }
     let bytes = std.sys.Fs.read("$dir/artifact/$file") ?? fail bad("Cannot read $file")
     let sha = if file == "adapters.safetensors" { a.mlx_sha256 } else { a.sha256 }
     if file.ends_with(".safetensors") && digest(bytes) != sha { fail bad("Artifact checksum mismatch") }
     move bytes
 }
 
-pub fn bundle(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+pub fn bundle(dir: str, portable: bool = false) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
     let a = read_artifact(dir)?
     let out: Vec<u8> = []
     let writer = tar.Writer.new()
     for name in artifact_files(a.format) {
-        let bytes = artifact_file(dir,name)?
+        let bytes = artifact_file(dir,name,portable)?
         writer.write_entry(tar.Header.file(name,bytes.len()),bytes,mut out) ?? fail bad("Cannot archive $name")
     }
     writer.finish(mut out) ?? fail bad("Cannot finish archive")

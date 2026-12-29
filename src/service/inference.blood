@@ -101,7 +101,7 @@ priv fn serve_loaded(session: Session, info: Served, dir: str)
             .Ok { .. } => std.sys.Stdio.eprintln("  request completed  ${ms} ms")
             .Err { error: Problem { message } } => {
                 std.sys.Stdio.eprintln("  request interrupted  ${ms} ms")
-                let err = "{\"error\":{\"message\":${std.json.encode(message)},\"type\":\"invalid_request_error\"}}"
+                let err = "{\"error\":{\"message\":${std.json.encode(shared_message(message))},\"type\":\"invalid_request_error\"}}"
                 if streaming { write_socket(mut socket,"data: $err\n\ndata: [DONE]\n\n") ?? () }
                 else { respond(mut socket,400,err) ?? () }
             }

@@ -64,3 +64,28 @@ test "run snapshots omit local dataset paths and verifier arguments" {
     assert r.config.policy.verifier == ["checker","local-argument"]
     assert r.config.dataset == "datasets/training.jsonl"
 }
+
+test "downloads and snapshots keep host paths in the worker's own records" {
+    let source = "checkpoints/private/adapter"
+    let failure = "Cannot read $source/plan.json"
+    let r = Run { id: "run_demo", config: Config { model: source.clone(), dataset: "datasets/train.jsonl" },
+        device: "cpu", created: "", created_ms: 0, steps: 2, per_epoch: 2, records: 2, eval_records: 0, error: failure.clone() }
+    let display = shared_run(r.clone())
+    assert !std.json.encode(display).contains(source)
+    assert r.error == failure && r.config.model == source
+    assert shared_model("test/tiny-qwen3") == "test/tiny-qwen3"
+    assert shared_dataset("dataset@3") == "dataset@3"
+    assert shared_dataset("C:\\data\\train.jsonl") == "upload"
+    let events = shared_events([
+        Event { step: 0, elapsed_ms: 0, message: "Starting" },
+        Event { step: 1, elapsed_ms: 10, message: "Saved MLX adapter to $source" },
+        Event { step: 2, elapsed_ms: 20, message: failure.clone() },
+    ])
+    assert events[0].message == "Starting" && events[1].message == "Saved MLX adapter"
+    assert events[2].message == display.error && !std.json.encode(events).contains(source)
+    assert !shared_message("Missing model test/tiny-qwen3 at $source").contains(source)
+    assert !shared_message("Cannot open C:\\data\\model").contains("data")
+    assert !shared_message("Malformed input\nmore detail").contains("detail")
+    assert shared_message("Malformed input\nmore detail") == "Check the local worker log."
+    assert shared_message("Missing verifier reward") == "Missing verifier reward"
+}

@@ -62,6 +62,8 @@ A plan or preflight with `--remote` sends the dataset too. Resolve client-side f
 
 You can detach from the TUI and reconnect. `grad runs cancel RUN --remote "$u"` requests a cooperative stop. `grad runs resume RUN --epochs 6 --remote "$u"` creates a child run from the latest saved checkpoint. A lock serializes worker training within one server workspace. Stopping the HTTP server leaves detached jobs running. To reconnect, start the same server with the same `GRAD_HOME`. Jobs, data and checkpoints are durable files on that host.
 
+Downloads from the API and dashboard use the catalog repository ID in `adapter_config.json`. If you trained from a custom or quantized checkpoint, keep track of the exact base revision yourself and select that base when reloading or merging. The local adapter keeps its original path. HTTP responses omit the worker’s local checkpoint path and verifier arguments. Datasets appear by filename. Run names, metrics, generated evaluation text and adapter weights can still be sensitive.
+
 ## Training HTTP API
 
 Use `Content-Type: application/json` on POST requests. The server accepts loopback Host values only and refuses requests with `Origin` or `Sec-Fetch-Site` headers. These checks do not verify client identity. The request size limit is 64 MiB after JSON encoding. The CLI wraps its own `--json` output in `{"ok":true,"data":...}`. The server returns the underlying value directly.

@@ -55,10 +55,15 @@ pub fn submission_plan(root: str, data: Submission, explicit: str = "") -> Plan 
     move p
 }
 
-pub fn local_snapshot(root: str, id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+pub fn local_snapshot(root: str, id: str, shared: bool = false) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
     let r = resolve_run(root,id)?
     let dir = run_dir(root,r.id)?
-    Snapshot { run: move r, metrics: get_metrics(dir)?, events: get_events(dir)?, checkpoints: get_checkpoints(dir)? }
+    let events = get_events(dir)?
+    Snapshot {
+        run: if shared { shared_run(move r) } else { move r },
+        metrics: get_metrics(dir)?, checkpoints: get_checkpoints(dir)?,
+        events: if shared { shared_events(move events) } else { move events },
+    }
 }
 
 pub fn check_key(key: str) fails { Problem } {

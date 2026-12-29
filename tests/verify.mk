@@ -373,7 +373,7 @@ verify-qwen4: $(GRAD)
 # Exercise every listener on loopback with only the tiny decoder. Ignore the
 # user's curl config and proxies. Each server uses a fresh temporary workspace.
 verify-access: $(GRAD)
-	@set -eu; command -v curl >/dev/null; mkdir -p .build; \
+	@set -eu; command -v curl >/dev/null; command -v jq >/dev/null; mkdir -p .build; \
 	d=$$(mktemp -d "$$PWD/.build/access.XXXXXX"); export GRAD_HOME="$$d/home"; \
 	port=$$((24000+$$$$%15000)); worker="http://127.0.0.1:$$port"; ui=$$((port+1)); model=$$((port+2)); \
 	cleanup() { "$$GRAD" stop --port "$$model" >/dev/null 2>&1 || true; \
@@ -384,10 +384,17 @@ verify-access: $(GRAD)
 	status() { expected=$$1; shift; \
 	  actual=$$(curl -q --noproxy '*' -sS --max-time 10 -D "$$d/headers" -o "$$d/body" -w '%{http_code}' "$$@"); \
 	  test "$$actual" = "$$expected" || { echo "Expected HTTP $$expected, got $$actual"; exit 1; }; }; \
+	private_paths_absent() { \
+	  if grep -Fq "$$d" "$$d/body"; then echo "Local directory disclosed"; exit 1; fi; }; \
+	portable_archive() { \
+	  tar -xzOf "$$d/body" adapter_config.json >"$$d/shared.json"; \
+	  cmp "$$d/shared.json" "$$d/config.json"; \
+	  tar -xzOf "$$d/body" adapters.safetensors >"$$d/adapters.safetensors"; \
+	  cmp "$$d/adapters.safetensors" "$$d/local-export/adapters.safetensors"; }; \
 	api_checks() { \
 	  status 200 "$$1/health"; grep -iq '^cache-control: no-store' "$$d/headers"; \
 	  grep -iq '^x-content-type-options: nosniff' "$$d/headers"; \
-	  if grep -Fq "$$d" "$$d/body"; then echo "Local directory disclosed"; exit 1; fi; \
+	  private_paths_absent; \
 	  status 403 "$$1/health" -H 'Host: app.example'; \
 	  status 403 "$$1/health" -H 'Origin: null'; \
 	  status 403 "$$1/health" -H 'Sec-Fetch-Site: same-origin'; \
@@ -402,6 +409,20 @@ verify-access: $(GRAD)
 	"$$GRAD" models list --remote "http://localhost:$$port" --json >"$$d/list"; \
 	"$$GRAD" train examples/support.jsonl --model test/tiny-qwen3 --name support-sft --iters 2 --device cpu --json --timeout 120 >"$$d/run"; \
 	"$$GRAD" fuse support-sft -o "$$d/checkpoint" --json >"$$d/fusion"; \
+	cp examples/support.jsonl "$$d/train.jsonl"; \
+	"$$GRAD" train "$$d/train.jsonl" --model "$$d/checkpoint" --name portable --adapter-path "$$d/local-export" \
+	  --iters 2 --device cpu --json --timeout 120 >"$$d/local.json"; \
+	id=$$(jq -er '.data | select(.status=="succeeded") | .id' "$$d/local.json"); \
+	jq -e --arg dir "$$d/checkpoint" '.model == $$dir' "$$d/local-export/adapter_config.json" >/dev/null; \
+	grep -Fq "$$d/local-export" "$$GRAD_HOME/runs/$$id/events.jsonl"; \
+	for path in runs "runs/$$id" "runs/$$id/events" "runs/$$id/snapshot" "runs/$$id/artifact/adapter_config.json"; do \
+	  status 200 "$$worker/v1/$$path"; private_paths_absent; \
+	done; \
+	jq -e '.model == "test/tiny-qwen3"' "$$d/body" >/dev/null; cp "$$d/body" "$$d/config.json"; \
+	status 200 "$$worker/v1/runs/$$id/artifact/archive"; portable_archive; \
+	"$$GRAD" runs resume "$$id" --name resumed --iters 3 --remote "$$worker" --wait --json >"$$d/resume.json"; \
+	resumed=$$(jq -er '.data | select(.status=="succeeded" and .step==3) | .id' "$$d/resume.json"); \
+	jq -e '.serial == true' "$$GRAD_HOME/runs/$$resumed/plan.json" >/dev/null; \
 	"$$GRAD" serve "$$d/checkpoint" --port "$$model" --device cpu --detach --json >"$$d/serve"; \
 	api_checks "http://127.0.0.1:$$model" v1/completions; \
 	status 200 "http://127.0.0.1:$$model/v1/models"; grep -Fq 'test/tiny-qwen3' "$$d/body"; \
@@ -409,9 +430,11 @@ verify-access: $(GRAD)
 	  -d '{"prompt":"Hello","max_tokens":2,"stream":true}'; grep -Fq 'data: [DONE]' "$$d/body"; \
 	"$$GRAD" ui --port "$$ui" --no-open >"$$d/address"; dashboard="http://127.0.0.1:$$ui"; \
 	status 200 "$$dashboard/"; grep -iq '^content-security-policy:' "$$d/headers"; grep -Fq 'support-sft' "$$d/body"; \
+	status 200 "$$dashboard/runs/$$id"; private_paths_absent; grep -Fq 'Saved MLX adapter' "$$d/body"; \
+	status 200 "$$dashboard/runs/$$id/adapter"; portable_archive; \
 	status 403 "$$dashboard/" -H 'Host: app.example'; status 403 "$$dashboard/" -H 'Sec-Fetch-Site: cross-site'; \
 	status 403 "$$dashboard/" -H 'Origin: null'; \
-	find "$$GRAD_HOME" "$$d/checkpoint" -exec stat -f '%Lp' {} + >"$$d/modes"; \
+	find "$$GRAD_HOME" "$$d/checkpoint" "$$d/local-export" -exec stat -f '%Lp' {} + >"$$d/modes"; \
 	test -s "$$d/modes"; if grep -Evq '00$$' "$$d/modes"; then echo 'Found a non-private output'; exit 1; fi; \
 	echo "Passed loopback, browser isolation, streaming, metadata and private file checks."
 
