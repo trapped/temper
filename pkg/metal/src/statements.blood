@@ -51,15 +51,16 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
             let var = ident(mut p)?
             expect(mut p,"in")?
             let lo = expr(mut p,1)?
-            check_type(p,lo,"u32")?
+            let kind = if lo.kind == "i32" { "i32" } else { "u32" }
+            check_type(p,lo,kind)?
             expect(mut p,"..")?
             let hi = expr(mut p,1)?
-            check_type(p,hi,"u32")?
+            check_type(p,hi,kind)?
             let at = p.vars.len()
-            declare(mut p,Variable { name: var.clone(), kind: "u32", fixed: true })?
+            declare(mut p,Variable { name: var.clone(), kind: kind.clone(), fixed: true })?
             let body = block(mut p,tab,true)?
             p.vars.truncate(at)
-            out.push("for (uint v_$var = ${lo.code}, end_$var = ${hi.code}; v_$var < end_$var; ++v_$var) ${body.code}\n")
+            out.push("for (${msl_type(kind)} v_$var = ${lo.code}, end_$var = ${hi.code}; v_$var < end_$var; ++v_$var) ${body.code}\n")
         } else if take(mut p,"return") {
             let x = expr(mut p,1)?
             check_type(p,x,p.result)?
@@ -96,7 +97,8 @@ priv fn block(mut p: Parser, indent: str, guard: bool) -> Block fails { Error } 
 }
 
 priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
-    if take(mut p,"@") {
+    let wrapping = take(mut p,"@")
+    if wrapping {
         expect(mut p,"overflow")?
         expect(mut p,"(")?
         expect(mut p,"wrap")?
@@ -147,7 +149,7 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
         expect(mut p,"]")?
     } else { p.result = scalar(mut p)? }
     let sig = Signature { id, name: name.clone(), params: p.vars.clone(), kind: p.result.clone() }
-    let def = Definition { name: name.clone(), params: move params, body: p.at }
+    let def = Definition { wrapping, name: name.clone(), params: move params, body: p.at }
     p.functions.insert(name.clone(),move sig)
     expect(mut p,"{")?
     let depth: u64 = 1

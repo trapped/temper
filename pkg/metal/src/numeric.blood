@@ -1,0 +1,93 @@
+namespace metal
+
+// Use unsigned math for wrapping i32 and widen checked signed operations.
+// MSL can optimize on the assumption that signed overflow never happens.
+priv fn numeric_helpers(checked: bool) -> str {
+    let code = r#"inline int grad_to_int(float v) {
+    if (isnan(v)) return 0;
+    if (v >= 2147483648.0f) return 2147483647;
+    if (v <= -2147483648.0f) return (-2147483647-1);
+    return int(v);
+}
+inline uint grad_to_uint(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 4294967296.0f) return 0xffffffffu;
+    return uint(v);
+}
+"#
+    if checked {
+        code.push(r#"inline int grad_narrow(long v, thread bool &fault) {
+    if (v < -2147483648l || v > 2147483647l) { fault = true; return 0; }
+    return int(v);
+}
+inline int grad_abs(int v, thread bool &fault) {
+    if (v == (-2147483647-1)) { fault = true; return 0; }
+    return v < 0 ? -v : v;
+}
+inline uint grad_add(uint a, uint b, thread bool &fault) { if (a+b < a) fault = true; return a+b; }
+inline ulong grad_add(ulong a, ulong b, thread bool &fault) { if (a+b < a) fault = true; return a+b; }
+inline uint grad_sub(uint a, uint b, thread bool &fault) { if (a < b) fault = true; return a-b; }
+inline ulong grad_sub(ulong a, ulong b, thread bool &fault) { if (a < b) fault = true; return a-b; }
+inline uint grad_mul(uint a, uint b, thread bool &fault) { if (ulong(a)*ulong(b) > 0xfffffffful) fault = true; return a*b; }
+inline ulong grad_mul(ulong a, ulong b, thread bool &fault) { if (b && a > (~0ul)/b) fault = true; return a*b; }
+"#)
+    }
+    let params = if checked { ", thread bool &fault" } else { "" }
+    let problem = if checked { "fault = true; " } else { "" }
+    for op in ["/","%"] {
+        let fun = if op == "/" { "grad_div" } else { "grad_rem" }
+        code.push("inline int $fun(int a, int b$params) {\n")
+        code.push("    if (!b || (a == (-2147483647-1) && b == -1)) { ${problem}return 0; }\n")
+        code.push("    return a $op b;\n}\n")
+    }
+    move code
+}
+
+priv fn signed_literal(p: Parser, text: str, negative: bool) -> Value fails { Error } {
+    let raw = std.text.replace(text,"_","")
+    if raw.ends_with("i32") { raw = raw[0..raw.len()-3].clone() }
+    let n = std.num.parse_u64(raw) ?? fail err(p,"Invalid i32 literal '$text'")
+    if negative && n == 2147483648 { return Value { code: "(-2147483647-1)", kind: "i32" } }
+    if n > 2147483647 { fail err(p,"i32 literal out of range") }
+    Value { code: if negative { "(-$n)" } else { "$n" }, kind: "i32" }
+}
+
+priv fn signed_value(x: Value) -> bool { x.kind == "i32" || x.small_integer }
+
+priv fn signed_code(x: Value) -> str {
+    if x.small_integer { "int(${x.code})" } else { x.code.clone() }
+}
+
+priv fn negative(p: Parser, x: Value) -> Value fails { Error } {
+    if x.slice || x.count > 0 || !signed_value(x) { fail err(p,"Unary minus requires f32 or i32") }
+    let n = signed_code(x)
+    let code = if p.checked && !p.wrapping { "grad_narrow(-long($n), fault)" } else { "as_type<int>(0u - uint($n))" }
+    Value { code, kind: "i32" }
+}
+
+priv fn signed_binary(p: Parser, lhs: Value, op: str, rhs: Value) -> Value fails { Error } {
+    if !signed_value(lhs) || !signed_value(rhs) || priority(op) < 3 { fail err(p,"Expected two i32 operands for '$op'") }
+    let a = signed_code(lhs)
+    let b = signed_code(rhs)
+    let kind = "i32"
+    let code = match op {
+        "+" | "-" | "*" => {
+            if p.checked && !p.wrapping { "grad_narrow(long($a) $op long($b), fault)" }
+            else { "as_type<int>(uint($a) $op uint($b))" }
+        }
+        "/" | "%" => {
+            let handler = if op == "/" { "grad_div" } else { "grad_rem" }
+            let fault = if p.checked { ", fault" } else { "" }
+            "$handler($a, $b$fault)"
+        }
+        ">>" | "<<" => {
+            let n = if p.checked && !p.wrapping { "shift_amount(uint($b), fault)" } else { "(uint($b) & 31u)" }
+            if op == ">>" { "($a >> $n)" } else { "as_type<int>(uint($a) << $n)" }
+        }
+        _ => {
+            if priority(op) <= 5 { kind = "bool" }
+            "($a $op $b)"
+        }
+    }
+    Value { code: move code, kind: move kind }
+}

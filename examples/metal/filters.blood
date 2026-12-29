@@ -7,3 +7,19 @@ pub fn map_normalize(x: [f32], mean: [f32], variance: [f32], index: u32) -> f32 
 }
 
 priv fn centered(x: f32, mean: f32) -> f32 { x-mean }
+
+// Offsets may be negative. Clamp both edges before converting to an index.
+pub fn map_gather(x: [f32], offsets: [i32], index: u32) -> f32 {
+    let source = index.to_i32()+offsets[index]
+    let last = x.len().to_i32()-1
+    x[std.num.clamp(source,0,last).to_u32()]
+}
+
+pub fn map_stencil(x: [f32], index: u32) -> f32 {
+    let sum = 0.0
+    for delta in -1i32..2i32 {
+        let i = std.num.clamp(index.to_i32()+delta,0,x.len().to_i32()-1)
+        sum += x[i.to_u32()]
+    }
+    sum/3.0
+}

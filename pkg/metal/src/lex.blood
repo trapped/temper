@@ -7,6 +7,7 @@ priv struct Token { word: str, line: u64, column: u64, unit: u64 }
 
 priv struct Parser {
     stream: Vec<Token> = [], at: u64 = 0, depth: u64 = 0,
+    wrapping: bool = false, numeric: bool = false,
     functions: Map<str,Signature> = Map.new(), calls: Vec<u64> = [],
     vars: Vec<Variable> = [], result: str = "", cooperative: bool = false,
     kernels: Vec<Kernel> = [], checked: bool,
@@ -81,8 +82,12 @@ priv fn ident(mut p: Parser) -> str fails { Error } {
 priv fn scalar(mut p: Parser) -> str fails { Error } {
     let kind = peek(p)
     match kind {
-        "f32" | "u32" | "u64" | "u8" | "bool" => { p.at += 1; move kind }
-        _ => fail err(p,"Unsupported scalar '$kind'. Use f32, u32, u64, u8 or bool.")
+        "f32" | "u32" | "u64" | "u8" | "i32" | "bool" => {
+            if kind == "i32" { p.numeric = true }
+            p.at += 1
+            move kind
+        }
+        _ => fail err(p,"Unsupported scalar '$kind'. Use f32, i32, u32, u64, u8 or bool.")
     }
 }
 

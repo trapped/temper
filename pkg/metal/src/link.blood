@@ -4,7 +4,7 @@ pub const SOURCE_LIMIT: u64 = 524288
 pub const UNIT_LIMIT: u64 = 64
 
 priv struct Definition {
-    name: str, params: str, body: u64, calls: Vec<u64> = [], code: str = "",
+    name: str, params: str, body: u64, wrapping: bool, calls: Vec<u64> = [], code: str = "",
 }
 
 priv fn namespace_name(mut p: Parser) -> str fails { Error } {
@@ -23,6 +23,7 @@ priv fn lower_function(mut p: Parser, mut def: Definition) fails { Error } {
     p.vars = sig.params.clone()
     p.result = sig.kind.clone()
     p.cooperative = def.name.starts_with("simd_") || def.name.starts_with("reduce_")
+    p.wrapping = def.wrapping
     p.calls.clear()
     let wrapper = emit_entry(mut p,sig)?
     let body = block(mut p,"",false)?
@@ -93,6 +94,7 @@ pub fn compile_sources(sources: [str], options: Options) -> Library fails { Erro
     let out = Assembly {
         active: Vec.filled(defs.len(),false), height: Vec.filled(defs.len(),0), code: preamble(options.checked),
     }
+    if options.checked || p.numeric { out.code.push(numeric_helpers(options.checked)) }
     for i in 0..defs.len() { link_function(p,defs,mut out,i,0)? }
     Library { source: move out.code, kernels: move p.kernels }
 }

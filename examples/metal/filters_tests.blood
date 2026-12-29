@@ -7,3 +7,12 @@ test "host normalization uses the same helpers as the GPU program" {
     assert map_normalize(x,[1.0],[4.0],2) == 4.0
     assert map_normalize(x,[1.0],[0.0],2) == 0.0
 }
+
+test "host signed indexing clamps both sides of the buffer" {
+    let x: [f32;4] = [3.0,6.0,0.0,12.0]
+    let d: [i32;4] = [-10,-1,1,7]
+    assert map_gather(x,d,0) == 3.0 && map_gather(x,d,1) == 3.0
+    assert map_gather(x,d,2) == 12.0 && map_gather(x,d,3) == 12.0
+    assert map_stencil(x,0) == 4.0 && map_stencil(x,1) == 3.0
+    assert map_stencil(x,2) == 6.0 && map_stencil(x,3) == 8.0
+}

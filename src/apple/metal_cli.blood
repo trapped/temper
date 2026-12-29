@@ -102,6 +102,9 @@ priv fn input_bytes(c: std.json.Cursor, b: metal.Binding) -> std.bytes.Bytes fai
             if !x.is_finite() { fail bad("Non-finite input") }
             bytes.push_u32_le(x.to_bits())
         }
+    } else if b.element == "i32" {
+        let values = v.decode<Vec<i32>>() ?? fail bad("Expected an i32 array for ${b.name}")
+        for x in values { bytes.push_u32_le(x.to_u32()) }
     } else if b.element == "u64" {
         let values = v.decode<Vec<u64>>() ?? fail bad("Expected a u64 array for ${b.name}")
         for x in values { bytes.push_u64_le(x) }

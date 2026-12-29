@@ -1,6 +1,6 @@
 namespace metal
 
-priv struct Value { code: str, kind: str, len: str = "", slice: bool = false }
+priv struct Value { code: str, kind: str, len: str = "", slice: bool = false, count: u64 = 0, small_integer: bool = false }
 
 priv fn lookup(p: Parser, name: str) -> Variable fails { Error } {
     let n = p.vars.len()
@@ -11,11 +11,13 @@ priv fn lookup(p: Parser, name: str) -> Variable fails { Error } {
 }
 
 priv fn check_type(p: Parser, value: Value, kind: str) fails { Error } {
-    if value.slice || value.kind != kind { fail err(p,"Expected $kind, got ${value.kind}${if value.slice { " slice" } else { "" }}") }
+    if value.small_integer && kind == "i32" { return }
+    if value.slice || value.count != 0 || value.kind != kind { fail err(p,"Expected $kind, got ${value.kind}${if value.slice { " slice" } else { "" }}") }
 }
 
 priv fn literal(p: Parser, text: str) -> Value fails { Error } {
     let raw = std.text.replace(text,"_","")
+    if raw.ends_with("i32") { return signed_literal(p,text,false)? }
     let wide = raw.ends_with("u64")
     if wide { raw = raw[0..raw.len()-3].clone() }
     if raw.starts_with("0x") {
@@ -33,6 +35,7 @@ priv fn literal(p: Parser, text: str) -> Value fails { Error } {
         return Value { code: "${n}ul", kind: "u64" }
     }
     let floating = raw.ends_with("f32") || raw.contains(".") || raw.contains("e") || raw.contains("E")
+    if floating && raw.ends_with("u32") { fail err(p,"An unsigned literal cannot have a fraction or exponent") }
     if raw.ends_with("f32") || raw.ends_with("u32") { raw = raw[0..raw.len()-3].clone() }
     if floating {
         let v = std.num.parse_f64(raw) ?? fail err(p,"Invalid float '$text'")
@@ -42,7 +45,7 @@ priv fn literal(p: Parser, text: str) -> Value fails { Error } {
     }
     let n = std.num.parse_u64(raw) ?? fail err(p,"Invalid u32 literal '$text'")
     if n > 0xffffffffu64 { fail err(p,"u32 literal out of range") }
-    Value { code: "${n}u", kind: "u32" }
+    Value { code: "${n}u", kind: "u32", small_integer: n <= 2147483647 && !text.ends_with("u32") }
 }
 
 priv fn arguments(mut p: Parser) -> Vec<Value> fails { Error } {
@@ -99,7 +102,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         code = "b_$name("
         for i in 0..args.len() {
             if i > 0 { code.push(", ") }
-            if f.params[i].kind != args[i].kind || f.params[i].slice != args[i].slice {
+            if (f.params[i].kind != args[i].kind && !(f.params[i].kind == "i32" && args[i].small_integer)) || f.params[i].slice != args[i].slice {
                 fail err(p,"Incorrect type for parameter ${f.params[i].name} of $name")
             }
             code.push(args[i].code)
@@ -120,11 +123,12 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
         "float_bits" | "std.f32.from_bits" => { inputs = ["u32"]; "as_type<float>" }
         "half_bits" => { inputs = ["u32"]; "b_half" }
         "mul_add" => { inputs = ["f32","f32","f32"]; "fma" }
-        "std.num.min" | "std.num.max" => {
-            if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64") { fail err(p,"Expected two numbers") }
+        "std.num.min" | "std.num.max" | "std.num.clamp" => {
+            if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64" && args[0].kind != "i32") { fail err(p,"Expected two numbers") }
             output = args[0].kind.clone()
             inputs = [output.clone(),output.clone()]
-            if name == "std.num.min" { "min" } else { "max" }
+            if name == "std.num.clamp" { inputs.push(output.clone()); "clamp" }
+            else if name == "std.num.min" { "min" } else { "max" }
         }
         _ => fail err(p,"Unsupported device function '$name'. Include the file defining it.")
     }
@@ -133,7 +137,7 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>) -> Value fails { E
     for i in 0..args.len() {
         check_type(p,args[i],inputs[i])?
         if i > 0 { code.push(", ") }
-        code.push(args[i].code)
+        if output == "i32" { code.push(signed_code(args[i])) } else { code.push(args[i].code) }
     }
     code.push(")")
     Value { code: move code, kind: move output }
@@ -171,6 +175,24 @@ priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
         return Value { code: "pow(${x.code}, ${args[0].code})", kind: "f32" }
     }
     if !args.is_empty() { fail err(p,"$op takes no arguments") }
+    if op == "to_i32" && (x.kind == "f32" || x.kind == "u8" || x.kind == "u32" || x.kind == "u64" || x.kind == "i32") {
+        p.numeric = true
+        let code = if x.kind == "f32" { "grad_to_int(${x.code})" } else { "as_type<int>(uint(${x.code}))" }
+        return Value { code, kind: "i32" }
+    }
+    if op == "to_u32" && x.kind == "f32" {
+        p.numeric = true
+        return Value { code: "grad_to_uint(${x.code})", kind: "u32" }
+    }
+    if x.kind == "i32" {
+        if op == "to_u32" { return Value { code: "uint(${x.code})", kind: "u32" } }
+        if op == "to_u64" { return Value { code: "ulong(long(${x.code}))", kind: "u64" } }
+        if op == "unsigned_abs" { return Value { code: "abs(${x.code})", kind: "u32" } }
+        if op == "abs" {
+            let code = if p.checked { "grad_abs(${x.code}, fault)" } else { "as_type<int>(abs(${x.code}))" }
+            return Value { code, kind: "i32" }
+        }
+    }
     if op == "to_u64" && (x.kind == "u8" || x.kind == "u32" || x.kind == "u64") {
         return Value { code: "ulong(${x.code})", kind: "u64" }
     }
@@ -208,13 +230,20 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
         return x
     }
     if take(mut p,"-") || take(mut p,"!") {
+        if first == "-" && std.text.replace(peek(p),"_","").ends_with("i32") { p.numeric = true }
+        if first == "-" && std.text.replace(peek(p),"_","") == "2147483648i32" {
+            p.at += 1
+            return signed_literal(p,"2147483648",true)?
+        }
         let x = expr(mut p,12)?
+        if first == "-" && x.kind != "f32" { p.numeric = true; return negative(p,x)? }
         check_type(p,x,if first == "-" { "f32" } else { "bool" })?
         return Value { code: "($first${x.code})", kind: x.kind.clone() }
     }
     if take(mut p,"true") || take(mut p,"false") { return Value { code: first, kind: "bool" } }
     if !first.is_empty() && digit(first.byte(0)) {
         let v = literal(p,first)?
+        if v.kind == "i32" { p.numeric = true }
         p.at += 1
         return v
     }
@@ -231,7 +260,10 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
 }
 
 priv fn binary(p: Parser, a: Value, op: str, b: Value) -> Value fails { Error } {
-    if a.slice || b.slice || channels(a.kind) > 1 || a.kind != b.kind { fail err(p,"'$op' needs two scalars of the same type") }
+    if !a.slice && !b.slice && a.count == 0 && b.count == 0 && (a.kind == "i32" || b.kind == "i32") {
+        return signed_binary(p,a,op,b)?
+    }
+    if a.slice || b.slice || a.count > 0 || b.count > 0 || channels(a.kind) > 1 || a.kind != b.kind { fail err(p,"'$op' needs two scalars of the same type") }
     let r = priority(op)
     let kind = a.kind.clone()
     if r < 3 {
@@ -239,12 +271,24 @@ priv fn binary(p: Parser, a: Value, op: str, b: Value) -> Value fails { Error } 
     } else if r == 4 || r == 5 {
         kind = "bool"
     } else if (r >= 6 && r <= 9) || op == "%" {
-        if kind != "u32" && kind != "u64" { fail err(p,"Integer operations require u32 or u64") }
-    } else if kind != "u32" && kind != "u64" && kind != "f32" { fail err(p,"Arithmetic needs u32, u64 or f32") }
+        if kind != "u32" && kind != "u64" { fail err(p,"Integer operations require i32, u32 or u64") }
+    } else if kind != "u32" && kind != "u64" && kind != "f32" { fail err(p,"Arithmetic needs i32, u32, u64 or f32") }
     let rhs = b.code.clone()
-    if p.checked && (kind == "u32" || kind == "u64") {
-        if op == "/" || op == "%" { rhs = "divisor($rhs, fault)" }
-        if op == ">>" || op == "<<" { rhs = "shift_amount($rhs, fault)" }
+    if kind == "u32" || kind == "u64" {
+        if p.checked && !p.wrapping && (op == "+" || op == "-" || op == "*") {
+            let name = if op == "+" { "grad_add" } else if op == "-" { "grad_sub" } else { "grad_mul" }
+            return Value { code: "$name(${a.code}, $rhs, fault)", kind: move kind }
+        }
+        if p.checked && (op == "/" || op == "%") { rhs = "divisor($rhs, fault)" }
+        if op == ">>" || op == "<<" {
+            if p.wrapping {
+                let digits = if kind == "u64" { 64u64 } else { 32u64 }
+                let suffix = if kind == "u64" { "ul" } else { "u" }
+                let known = if rhs.ends_with(suffix) { std.num.parse_u64(rhs[0..rhs.len()-suffix.len()]) ?? digits } else { digits }
+                if known >= digits { rhs = "($rhs & ${digits-1}$suffix)" }
+            }
+            if p.checked { rhs = "shift_amount($rhs, fault)" }
+        }
     }
     Value { code: "(${a.code} $op $rhs)", kind: move kind }
 }

@@ -112,3 +112,24 @@ test "adjacent reduction tiles expose their sample and column counts and reject 
     assert (try compile("fn simd_invalid$v$block")).is_err()
     assert (try compile("fn reduce_4x4_bad$v[f32;16] { [1.0,2.0] }")).is_err()
 }
+
+test "signed arithmetic guards and explicit wrapping retain their declared semantics" {
+    let source = r#"fn map_adjust(x: [i32], index: u32) -> f32 {
+        let v: i32 = -2147483648i32
+        let n = 0i32
+        for i in -1i32..2i32 { n += i }
+        return std.num.clamp(n+x[index],v,7).to_f32()
+    }
+    @overflow(wrap)
+    fn map_wrap_shift(x: [i32], index: u32) -> f32 { ((x[index]*2i32)<<x[0]).to_f32() }"#
+    let lib = compile(source)?
+    let msl = lib.msl()
+    assert lib.kernels[0].inputs[0].element == "i32"
+    assert msl.contains("grad_narrow(long(v_n)") && msl.contains("for (int v_i")
+    assert msl.contains("as_type<int>(uint(") && msl.contains("& 31u")
+    let unchecked = compile_with(source,Options { checked: false })?.msl()
+    assert !unchecked.contains("fault") && !unchecked.contains("fuel")
+    for s in ["2147483648i32","-2147483649i32","1i32 + 1u32","-1u32","1.5u32","-true"] {
+        assert (try compile("fn map_bad(x: [i32], index: u32) -> f32 { ($s).to_f32() }")).is_err()
+    }
+}
