@@ -1,0 +1,222 @@
+namespace temper
+
+// Compare both LoRA factors at every projection, with nonzero B so that
+// the input-side adjoints are exercised too.
+priv fn packing_grad_error(ref: Updates, got: Updates) -> f32 {
+    let peak: f32 = 0.0
+    for i in 0..ref.states.len() {
+        peak = std.num.max(peak,max_difference(ref.states[i].a.grad,got.states[i].a.grad))
+        peak = std.num.max(peak,max_difference(ref.states[i].b.grad,got.states[i].b.grad))
+    }
+    peak
+}
+
+priv fn packing_logits(w: Weights, s: Shape, bin: Sequence) -> Vec<f32> needs { Apple } fails { Problem } {
+    let tape = Checkpoints {}
+    let blocks: Vec<DocumentTape> = []
+    let y = packed_forward(w,s,bin,mut tape,mut blocks)?
+    base_scores(w,s,y)?
+}
+
+priv fn verify_packing(mut w: Weights, s: Shape, length: u64, frozen: u64 = 0, dropout: f32 = 0.0)
+    needs { Apple } fails { Problem } {
+    w.tuning = build_tuning(s,Config { num_layers: s.layers-frozen, rank: 3, alpha: 4.5, dropout })?
+    w.tuning.training = true
+    let rng = Generator { state: 167 }
+    for i in 0..w.tuning.params.len() {
+        w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.07)
+    }
+    let a = Sequence { ids: Vec.from_fn(length,{ i => (i*37+7)%s.vocab }), mask: Vec.filled(length,false) }
+    a.mask[3] = true
+    a.mask[length-1] = true
+    let b = Sequence { ids: [13,61,24,107,9,38,77], mask: [false,true,true,false,true,false,true] }
+    let bins = pack_sequences([a.clone(),b.clone()],length+7)?
+    let bin = bins[0]
+    let ref = updates(w.tuning,91)
+    let second = updates(w.tuning,91)
+    let got = updates(w.tuning,91)
+    let left = Prefix {}
+    let right = Prefix {}
+    let cache = Prefix {}
+    let x = decoder_objective(w,s,a,mut left,mut ref,1.0)?
+    let y = decoder_objective(w,s,b,mut right,mut second,1.0)?
+    for i in 0..ref.states.len() {
+        residual(mut ref.states[i].a.grad,second.states[i].a.grad)
+        residual(mut ref.states[i].b.grad,second.states[i].b.grad)
+    }
+    let z = decoder_objective(w,s,bin,mut cache,mut got,1.0)?
+    let err = packing_grad_error(ref,got)
+    if err > 0.00001 || (z.total_nll-x.total_nll-y.total_nll).abs() > 0.00001 || (z.loss-(x.loss+y.loss)).abs() > 0.00001 ||
+       z.tokens != x.tokens+y.tokens || z.correct != x.correct+y.correct {
+        fail bad("${s.family} packed loss ${z.total_nll} vs ${x.total_nll} + ${y.total_nll}, gradient error $err")
+    }
+    // Hold one document's objective fixed, changing every token in the
+    // other. Compare all vocabulary logits and all factor gradients exactly.
+    let logits = packing_logits(w,s,bin)?
+    for keep in 0..2u64 {
+        let only = bin.clone()
+        for i in 0..only.ids.len() { if only.seq_idx[i] != keep { only.mask[i] = false } }
+        let changed = only.clone()
+        for i in 0..changed.ids.len() {
+            if changed.seq_idx[i] != keep { changed.ids[i] = (changed.ids[i]+97)%s.vocab }
+        }
+        let after = packing_logits(w,s,changed)?
+        let begin = if keep == 0 { 0u64 } else { length*s.vocab }
+        let end = if keep == 0 { length*s.vocab } else { logits.len() }
+        if max_difference(logits.view_of()[begin..end],after.view_of()[begin..end]) != 0.0 {
+            fail bad("${s.family} changed logits in document $keep")
+        }
+        let before = updates(w.tuning,91)
+        let other = updates(w.tuning,91)
+        let l = decoder_objective(w,s,only,mut cache,mut before,1.0)?
+        let r = decoder_objective(w,s,changed,mut cache,mut other,1.0)?
+        if l.total_nll != r.total_nll || packing_grad_error(before,other) != 0.0 ||
+           packing_grad_error(before,updates(w.tuning,91)) == 0.0 {
+            fail bad("${s.family} invalid isolated gradient for document $keep")
+        }
+    }
+}
+
+test "sequence packing preserves tiny causal and sliding losses, gradients and bidirectional isolation" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.window = 3
+        s.kinds[1] = "sliding_attention"
+        let w = tiny_weights()?
+        defer w.close()
+        verify_packing(mut w,s,11)?
+        verify_packing(mut w,s,11,1)?
+        verify_packing(mut w,s,11,1,0.125)?
+    }
+}
+
+test "sequence packing isolates Muse sliding and full attention with sandwich norms" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "muse"
+        s.window = 3
+        s.kinds[0] = "sliding_attention"
+        let w = derivative_fixture(s)?
+        defer w.close()
+        verify_packing(mut w,s,9)?
+    }
+}
+
+test "sequence packing isolates LFM3 width seven convolutions and both rotary schedules" {
+    provide { Apple } {
+        let s = lfm3_example()
+        let w = lfm3_fixture(s)?
+        defer w.close()
+        verify_packing(mut w,s,11)?
+    }
+}
+
+test "sequence packing cuts DeltaNet convolution and recurrent adjoints across replay checkpoints" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.kinds[0] = "linear_attention"
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let w = derivative_fixture(s)?
+        defer w.close()
+        for n in [63u64,64u64,65u64] { verify_packing(mut w,s,n)? }
+    }
+}
+
+test "sequence packing isolates Qwen4 grouped DeltaNet, hyperconnections and expert routing" {
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "qwen4"; s.layers = 1; s.kinds = ["linear_attention"]
+        s.hidden = 64; s.hc = 4; s.hc_rank = 16
+        s.top = 8; s.experts = 12; s.inter = 32; s.shared = 32
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let rng = Generator { state: 1694 }
+        let w = qwen_tape_fixture(s,mut rng)?
+        defer w.close()
+        verify_packing(mut w,s,9)?
+    }
+}
+
+// Exercise the full 48 visits, including the previous-pass controllers,
+// with small channels and the same raw attention fixture as the GPU tests.
+priv fn packing_loop_weights(s: Shape) -> Weights fails { Problem } {
+    let w = Weights.empty()
+    errdefer w.close()
+    let f = TensorFile {}
+    let rng = Generator { state: 1986 }
+    let d = s.hidden
+    let h = s.inter
+    let norm = Vec.filled<f32>(d,1.0)
+    random_matrix(mut f,mut rng,"embed",s.vocab,d)
+    random_matrix(mut f,mut rng,"unembed",s.vocab,d)
+    for name in ["embed_norm.weight","norm.weight"] { f.put(name,[d],norm) }
+    f.put("attn_res.output_query",[d],rng.init(d,0.12))
+    for name in ["middle_cycle_cross_pass_queries","middle_cycle_cross_pass_kv_queries"] {
+        f.put(name,[24,d],rng.init(24*d,0.1))
+    }
+    for i in 0..s.layers {
+        let attention = ink_attention_fixture(s,i,mut rng)?
+        defer attention.close()
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(attention.files[0].view_of())
+        w.add(std.ReadMap.from_bytes(move bytes))?
+        let p = "layers.$i"
+        let heads = if i%6 == 5 { 3u64 } else { 1u64 }
+        if i > 0 { f.put("attn_res.attn_queries.${i-1}",[heads,d],rng.init(heads*d,0.12)) }
+        f.put("attn_res.mlp_queries.$i",[d],rng.init(d,0.12))
+        if heads == 3 {
+            for branch in ["q","k","v"] { f.put("$p.${branch}_input_norm.weight",[d],norm) }
+        } else { f.put("$p.attn_norm.weight",[d],norm) }
+        f.put("$p.mlp_norm.weight",[d],norm)
+        for name in ["attn","mlp"] { f.put("$p.${name}_sconv.weight",[d,4],rng.init(4*d,0.2)) }
+        if i >= 6 && i < 18 {
+            for branch in ["attn","k","v","mlp"] {
+                let key = "$p.controllers.$branch"
+                f.put("$key.down_weight",[64,2*d],rng.init(128*d,0.05))
+                for kind in ["forget","gain"] { f.put("$key.${kind}_weight",[d,64],rng.init(64*d,0.04)) }
+            }
+        }
+        random_matrix(mut f,mut rng,"$p.mlp.gate",s.experts,d)
+        f.put("$p.mlp.gate.bias",[s.experts],rng.init(s.experts,0.1))
+        f.put("$p.mlp.experts.w13_weight",[s.experts,2*h,d],rng.init(2*s.experts*h*d,0.12))
+        f.put("$p.mlp.experts.w2_weight",[s.experts,d,h],rng.init(s.experts*h*d,0.12))
+    }
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+test "sequence packing isolates Inkling and Neutrino through all three middle passes" {
+    provide { Apple } {
+        let s = Shape { family: "inkling", hidden: 8, layers: 24, vocab: 259, heads: 2, kv: 1, hd: 4,
+                        inter: 8, experts: 2, top: 2, kinds: Vec.filled(24,"full_attention") }
+        let w = packing_loop_weights(s)?
+        defer w.close()
+        verify_packing(mut w,s,8)?
+        s.family = "neutrino"
+        verify_packing(mut w,s,8)?
+    }
+}
+
+// A common phase shift can cancel in QK. Compare the rotated vectors
+// themselves, including the zero-frequency tail of partial LFM3 heads.
+test "sequence packing resets RoPE phases in the recorded queries and keys" {
+    provide { Apple } {
+        let s = lfm3_example()
+        s.hidden = 128
+        s.hd = 128
+        s.rotary = 64
+        let w = lfm3_fixture(s)?
+        defer w.close()
+        let x = dense_embeddings(w,s,[1,2,3,1,2,3])?
+        let layout = PackedLayout { seq_idx: [0,0,0,1,1,1], local_pos: [0,1,2,0,1,2] }
+        for i in [0u64,2u64] {
+            let state = LayerState {}
+            let t = LayerAttention {}
+            let _ = layer_attention(w,s,i,x,0,false,mut state,mut t,true,layout)?
+            let q = t.full.q.view_of()
+            let k = t.full.k.view_of()
+            assert q[0..q.len/2] == q[q.len/2..]
+            assert k[0..k.len/2] == k[k.len/2..]
+        }
+    }
+}
