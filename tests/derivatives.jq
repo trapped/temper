@@ -1,5 +1,5 @@
 select(.ok) | .data
-| select(.device == "metal" and .layers == 2 and .passed and .tolerance == 0.01)
+| select(.device == "metal" and .layers == ($ARGS.named.layers // 2) and .passed and .tolerance == 0.01)
 | select((.checks | length) == $count and .max_relative_error <= 0.01)
 | select(all(.checks[]; (.module | startswith("layers.")) and .relative_error <= 0.01
     and .analytic > 0 and .observed > 0 and .elements > 0 and .epsilon > 0))

@@ -28,7 +28,7 @@ Pulls use [pinned public Hub snapshots](../src/hub/revisions.blood). Inspect the
 
 Use `temper datasets import hf OWNER/NAME --split train` to fetch a public JSONL-compatible split. A local push creates a version under the chosen dataset name. `temper datasets validate` checks record structure. `temper train --preflight` additionally verifies the selected tokenizer, prompt masks and model context limits.
 
-In Inkling, Neutrino and both Qwen families, a checkpoint control token quoted in assistant text or `reasoning_content` receives its native ID. The same spelling in user, system or tool input stays literal. Temper builds the training mask from message roles so quoted delimiters cannot move the prompt boundary. Inspect the IDs, `first_label` and `mask` with `temper datasets tokenize FILE --model PATH --thinking on --mask-prompt --json`.
+In LFM3, Inkling, Neutrino and both Qwen families, a checkpoint control token quoted in assistant text or `reasoning_content` receives its native ID. The same spelling in user, system or tool input stays literal. Temper builds the training mask from message roles so quoted delimiters cannot move the prompt boundary. Inspect the IDs, `first_label` and `mask` with `temper datasets tokenize FILE --model PATH --thinking on --mask-prompt --json`.
 
 ## Keep experiments organized
 

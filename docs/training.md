@@ -28,6 +28,29 @@ temper infer tickets "My card was charged twice." --max-tokens 8
 
 The validation split has only three examples. Use it to check the workflow. For an estimate of classification quality, collect a larger held-out set. To try the trained adapter interactively, run `temper chat tickets`. See [export and fusion](usage.md#export-and-fuse) to use it elsewhere.
 
+## Fine-tune LFM3
+
+Use a local [LiquidAI/LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) directory or run `temper models pull LFM3-1.7B`. The default is BF16. Add `--quantization q4` for the MLX OptiQ checkpoint with mixed four-bit and eight-bit affine projections. See the [LFM Open License notice](../NOTICE.md).
+
+```sh
+m="$HOME/models/LFM3-1.7B"
+temper train examples/support.jsonl --name lfm-tickets --model "$m" \
+  --device metal --num-layers 4 --rank 4 --lora-scale 2 --grad-checkpoint \
+  --thinking off --mask-prompt --learning-rate 0.0004 --iters 8
+temper infer lfm-tickets "My order hasn't arrived." --thinking off --max-tokens 8
+temper fuse lfm-tickets -o ./lfm-tickets-fused
+```
+
+The last four layers span all three operators. Layer 20 uses a 256-token window, layers 21 and 23 use a causal width-seven convolution and layer 22 uses full attention with partial RoPE. The default selection trains 26 projections. Use `--target-modules` with these suffixes to narrow it.
+
+| Block | LoRA targets |
+| --- | --- |
+| Attention | `self_attn.q_proj`, `self_attn.k_proj`, `self_attn.v_proj`, `self_attn.o_proj`, `self_attn.gate_proj` (one sigmoid gate per head) |
+| Short convolution | `conv.in_proj`, `conv.out_proj` |
+| SwiGLU in every layer | `feed_forward.w1` (gate), `feed_forward.w3` (up), `feed_forward.w2` (down) |
+
+LFM3 defaults to thinking on. Generation begins after `<think>`, or after `<think></think>` with `--thinking off`. The template retains explicit reasoning after the last user turn and strips older reasoning. The assistant mask includes the answer, `<|im_end|>` (124900) and the following newline. The stop ID ends decoding. Structured calls use `<tool_call>` and results use `<tool_response>`. Temper returns proposed calls to the client without executing them. [Examples](../tests/fixtures/lfm3.jsonl) cover tool arguments, grouped responses and deferred tool declarations.
+
 ## Decoder updates
 
 The pretrained model is read-only. Temper trains the last `--num-layers N` physical decoder layers, two by default. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.

@@ -541,3 +541,68 @@ verify-aot: check-kernels $(AOT)
 	    $$a.module == $$z.module and $$a.factor == $$z.factor and (($$a.analytic-$$z.analytic)|fabs) < 0.00001)' \
 	  "$$d/temper.json" "$$d/temper-aot.json" >/dev/null; \
 	echo "Passed embedded training library and runtime derivative checks."
+
+# Both targets run the complete LFM3 gate. Each requires one local checkpoint.
+LFM3 ?= $(HOME)/models/LFM3-1.7B
+LFM3_Q4 ?= $(HOME)/models/LFM3-1.7B-OptiQ-4bit
+export LFM3 LFM3_Q4
+
+.PHONY: verify-lfm3 verify-lfm3-q4
+verify-lfm3 verify-lfm3-q4: $(TEMPER)
+	@set -eu; umask 077; command -v jq >/dev/null; mkdir -p .build; \
+	model="$$LFM3"; kind=bf16; \
+	if [ "$@" = verify-lfm3-q4 ]; then model="$$LFM3_Q4"; kind=q4; fi; \
+	dir=$$(mktemp -d "$$PWD/.build/lfm3-$$kind.XXXXXX"); echo "Receipts in $$dir"; \
+	export TEMPER_HOME="$$dir/home"; platform=$$(sysctl -n machdep.cpu.brand_string); \
+	ref=tests/fixtures/lfm3-forward.json; \
+	model_sha=$$(jq -er --arg kind "$$kind" '.checkpoints[$$kind].model_sha256' "$$ref"); \
+	printf '%s  model.safetensors\n' "$$model_sha" >"$$dir/base.sha256"; \
+	(cd "$$model" && shasum -a 256 -c "$$dir/base.sha256"); \
+	binary=$$(shasum -a 256 "$$TEMPER" | awk '{print $$1}'); \
+	jq -c '.messages=.messages[:-1]' tests/fixtures/lfm3.jsonl >"$$dir/prompts.jsonl"; \
+	tokenize() { "$$TEMPER" datasets tokenize --model "$$model" --limit 50 --max-length 1024 \
+	    --thinking "$$mode" --mask-prompt --json "$$@"; }; \
+	for mode in on off; do \
+	  tokenize tests/fixtures/lfm3.jsonl >"$$dir/full-$$mode.json"; \
+	  tokenize --recipe rlvr "$$dir/prompts.jsonl" >"$$dir/prefix-$$mode.json"; \
+	  jq -es --arg thinking "$$mode" --slurpfile ref tests/fixtures/lfm3-template.json -f tests/lfm3-template.jq \
+	    "$$dir/full-$$mode.json" "$$dir/prefix-$$mode.json"; \
+	done; \
+	for i in 0 1 2; do \
+	  jq -c --argjson i "$$i" '{messages:[{role:"user",content:.cases[$$i].text}]}' "$$ref" >"$$dir/prompt-$$i.jsonl"; \
+	  text=$$(jq -er --argjson i "$$i" '.cases[$$i].text' "$$ref"); \
+	  mode=$$(jq -er --argjson i "$$i" '.cases[$$i].thinking|if . then "on" else "off" end' "$$ref"); \
+	  steps=$$(jq -er --argjson i "$$i" '.cases[$$i].steps' "$$ref"); \
+	  tokenize --recipe rlvr "$$dir/prompt-$$i.jsonl" >"$$dir/prompt-$$i.json"; \
+	  for dev in cpu metal; do \
+	    echo "LFM3 $$kind prompt $$i on $$dev"; \
+	    "$$TEMPER" infer "$$model" "$$text" --device "$$dev" --thinking "$$mode" --temperature 0 \
+	      --top-logits 10 --max-tokens "$$steps" --json >"$$dir/$$dev-$$i.json"; \
+	  done; \
+	done; \
+	jq -es --arg kind "$$kind" --arg platform "$$platform" --arg binary "$$binary" --slurpfile ref "$$ref" \
+	  -f tests/lfm3-forward.jq "$$dir"/prompt-?.json "$$dir"/cpu-?.json "$$dir"/metal-?.json >"$$dir/parity.json"; \
+	jq -c '.backends[]|{device,worst:([.cases[].max_abs_logit_difference]|max)}' "$$dir/parity.json"; \
+	"$$TEMPER" doctor --gradients --model "$$model" --num-layers 4 --device metal \
+	  --token-ids 124894,35808,11,101,1819,0 --json >"$$dir/gradients.json"; \
+	jq -e --argjson count 52 --argjson layers 4 -f tests/derivatives.jq "$$dir/gradients.json"; \
+	prompt='Return the routing code for order support.'; \
+	jq -cn --arg prompt "$$prompt" '{prompt:$$prompt,completion:"ORD"}' >"$$dir/sft.jsonl"; \
+	train_lfm3() { \
+	  "$$TEMPER" train "$$dir/sft.jsonl" --model "$$model" --name "lfm3-$$1" --device "$$1" --iters "$$2" \
+	    --grad-checkpoint --num-layers 4 --rank 4 --lora-scale 2 --thinking off --batch-size 1 --mask-prompt \
+	    --learning-rate 0.0004 --schedule constant --seed 42 --save-every "$$2" --adapter-path "$$dir/$$1-adapter" \
+	    --timeout 1200 --json >"$$dir/$$1-run.json"; \
+	  "$$TEMPER" runs metrics "lfm3-$$1" --json >"$$dir/$$1-metrics.json"; \
+	}; \
+	train_lfm3 cpu 1; train_lfm3 metal 8; \
+	adapter="$$dir/metal-adapter"; test -s "$$adapter/adapters.safetensors"; \
+	sha=$$(shasum -a 256 "$$adapter/adapters.safetensors" | awk '{print $$1}'); \
+	"$$TEMPER" fuse --model "$$model" --adapter-path "$$adapter" -o "$$dir/fused" --json >"$$dir/fusion.json"; \
+	probe() { "$$TEMPER" infer "$$@" "$$prompt" --device metal --thinking off --temperature 0 --max-tokens 4 --top-logits 3 --json; }; \
+	probe "$$model" --adapter "$$adapter" >"$$dir/live.json"; probe "$$dir/fused" >"$$dir/merged.json"; \
+	jq -es --arg sha "$$sha" --arg platform "$$platform" -f tests/lfm3-sft.jq "$$dir/gradients.json" \
+	  "$$dir/cpu-run.json" "$$dir/cpu-metrics.json" "$$dir/metal-run.json" "$$dir/metal-metrics.json" \
+	  "$$adapter/adapter_config.json" "$$dir/fusion.json" "$$dir/live.json" "$$dir/merged.json" >"$$dir/timing.json"; \
+	cat "$$dir/timing.json"; (cd "$$model" && shasum -a 256 -c "$$dir/base.sha256"); \
+	echo "Passed LFM3 $$kind chat, forward, derivatives, SFT and fusion. Receipts in $$dir"

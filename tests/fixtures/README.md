@@ -33,6 +33,27 @@ The `*-words.json` fixtures include every expected token ID and the length of th
 
 [The forward reference](qwen35-forward.json) pins the Hub revision and weight digest. Transformers 5.27.1 rendered each prompt with thinking disabled and `add_generation_prompt=true`. The reference unpacks the same four-bit tensors into FP32, reverses MLX's depthwise convolution layout and subtracts one from the pre-folded RMSNorm scales before loading the text decoder. It recomputes the full prefix at every step. The fixture records the five leading first-step IDs and logits plus the entire greedy sequence, including the stop ID where emitted. The test compares Temper's incremental decoder on all four backends.
 
+## LFM3
+
+[Eight original conversations](lfm3.jsonl) cover reasoning history, text parts, Unicode, contractions, digit groups, nested JSON arguments, split responses and deferred tools. [Template expectations](lfm3-template.json) contain only IDs and masks. Transformers 5.27.1 rendered each row with the pinned LiquidAI tokenizer and [chat template](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/chat_template.jinja) (SHA-256 `9587f19b9e5a7bff8fb919556267f33fa886c7dce6818a68fe074175b616a094`). For each setting of `enable_thinking`, pass `tools`, `tokenize=True` and `return_dict=True` to `apply_chat_template`. Use `return_assistant_tokens_mask=True` for the complete messages. Withhold the final reply and use `add_generation_prompt=True` for the prefix.
+
+[Forward expectations](lfm3-forward.json) identify both Hub revisions and SHA-256 digests. The BF16 reference used the checkpoint's Transformers implementation with PyTorch 2.16.0 on CPU. To reproduce it, review the Python files at that exact LiquidAI revision first. The following reference-only call executes those files from a separate local snapshot. Temper's own model pull installs data files only.
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch
+
+opts = dict(trust_remote_code=True, local_files_only=True)
+tokenizer = AutoTokenizer.from_pretrained(snapshot, **opts)
+model = AutoModelForCausalLM.from_pretrained(
+    snapshot, dtype=torch.float32, attn_implementation="eager", **opts
+).eval()
+```
+
+For OptiQ, replace all 286 model parameters before inference. Read the per-projection bit width and group size from `config.json`. Unpack each unsigned 32-bit word low bits first and compute `value * scale + bias` in FP32 for each group. Transpose the depthwise filters from `[2048,7,1]` to `[2048,1,7]`. Keep the embeddings tied.
+
+For each case, render one user message with the recorded thinking setting and a generation prompt. Use `torch.inference_mode()` and `model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=1)`, starting with the entire prefix and `cache=None`. Save `torch.topk(logits[0,-1], 10)` on the first step. Feed the argmax ID and returned cache into each subsequent step, stopping at ID 124900 or the case's step limit. [The forward gate](../lfm3-forward.jq) compares every prefix ID, each top-ten logit and the complete greedy continuation.
+
 ## Neutrino training and fusion
 
 [neutrino-step.jsonl](neutrino-step.jsonl) contains two original questions about transformer dimensions. The expected answers are 2,048 key and value channels and 27,648 trainable weights for one rank-eight gate. The fixture has the same row lengths as the short training example used to identify GPU transfer overhead. It can be shared without the training corpus.

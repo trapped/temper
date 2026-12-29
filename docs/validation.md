@@ -24,7 +24,7 @@ With Xcode’s optional Metal component, run `make verify-metallib` to build a s
 
 After changing `src/apple/lanes.blood` or the [Metal compiler](../pkg/metal/README.md), run `make kernels` and review the generated source. For releases, `make audit` scans the index and Git history with Gitleaks. `make source` repeats the audit and archives the committed tree under `.build/temper-<revision>.tar.gz` with a SHA-256 checksum.
 
-The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks the actual decoder gradients on all five families.
+The [fixture guide](../tests/fixtures/README.md) explains the independent token IDs and prompt masks. The tests compare every ID and mask bit, including reasoning, tool responses, quoted control tokens and the final recipient. `make verify-models` repeats the comparisons with full tokenizers and checks gradients for Qwen3.5, Qwen4, Muse, Inkling and Neutrino. LFM3 has [separate checks](#lfm3) for its mixed operator schedule.
 
 ## Real checkpoints
 
@@ -53,6 +53,22 @@ make verify-muse-policy
 - `verify-qwen4` checks 42 factors each for sparse decoding and grouped expert training.
 - `verify-neutrino` tests the native Neutrino-2 checkpoint from Fermion Research, with real SFT, traffic budgets, fusion and Inferrax decoding. `verify-neutrino-loop` exercises 128 adapter factors across eight layers, including the three-pass loop. Review [the model terms](../NOTICE.md) before use.
 - `verify-warm-start` and `verify-muse-policy` test seeded rollout groups, the frozen initial KL reference, explicit base control, deterministic external verification and actual policy updates. The Qwen test moves the initial export and checks resumed parameters and optimizer progress against uninterrupted training.
+
+### LFM3
+
+Each target requires only the named local checkpoint. Run either independently. They check the pinned weights before and after the run. The [Transformers references](../tests/fixtures/README.md#lfm3) are recorded, so verification needs no Python, network access or model-supplied code.
+
+```sh
+make verify-lfm3 LFM3="$HOME/models/LFM3-1.7B"
+make verify-lfm3-q4 LFM3_Q4="$HOME/models/LFM3-1.7B-OptiQ-4bit"
+```
+
+1. Compare every training token, assistant mask bit and generation prefix for eight conversations, with thinking on and off.
+2. On CPU and Metal, match three cached greedy sequences, stop behavior and the first-step top ten IDs in order. Each absolute logit difference must be below 0.001. The 296-token case exceeds the sliding window.
+3. On Metal, check both factors of all 26 LoRA projections in layers 20–23. The first central difference and the fitted slope must each agree with the analytical norm within 1%. Verify every factor's name and size.
+4. Compare the first CPU and Metal training losses and gradient norms. Run eight Metal updates on one repeated example. Require final loss below 0.1 and below the initial loss. Reload the exported adapter, fuse it, then require both decoders to produce `ORD` and the stop ID. This is a memorization check. Use a held-out set to measure generalization.
+
+The receipt directory includes `parity.json`, `gradients.json`, `timing.json`, the adapter and the fused checkpoint.
 
 ### Parallel policy sampling
 
