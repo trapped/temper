@@ -11635,7 +11635,341 @@ kernel void blood_map_route_dx(
     float value = b_map_route_dx(v_scores, v_routes, v_order, v_logits, v_dims, pos);
     result[pos] = value;
 }
+inline uint b_delta_128_gva(device const uint *v_dims, uint v_head) {
+    return (v_head / (v_dims[1u] / v_dims[0u]));
+}
+kernel void blood_delta_128_gva(
+    device const float *qkv [[buffer(0)]],
+    device const float *rates [[buffer(1)]],
+    device const uint *dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128;
+    const uint j = tile.x, h = tile.y;
+    const uint key = b_delta_128_gva(dims,h);
+    const uint keys = dims[0]*H, values = dims[1]*H, tokens = dims[2];
+    const uint width = keys*2+values, plane = tokens*values;
+    const float scale = 1.f/sqrt(float(H));
+    float4 state = 0.f;
+    for (uint t = 0; t < tokens; ++t) {
+        uint qi = t*width+key*H+4*lane, at = t*values+h*H+j;
+        float4 q = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi))*scale;
+        float4 k = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi+keys));
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        state *= r.x;
+        float err = qkv[t*width+2*keys+h*H+j]-simd_sum(dot(k,state));
+        state = fma(k*r.y, float4(err), state);
+        float y = simd_sum(dot(q,state));
+        if (!lane) {
+            result[at] = y;
+            result[at+plane] = err;
+        }
+    }
+}
+kernel void blood_dv_delta_128_gva(
+    device const float *qkv [[buffer(0)]],
+    device const float *rates [[buffer(1)]],
+    device const float *dy [[buffer(2)]],
+    device const uint *dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128;
+    const uint j = tile.x, h = tile.y;
+    const uint key = b_delta_128_gva(dims,h);
+    const uint keys = dims[0]*H, values = dims[1]*H, tokens = dims[2];
+    const uint width = keys*2+values, plane = tokens*values;
+    const float scale = 1.f/sqrt(float(H));
+    float4 state = 0.f;
+    for (uint t = tokens; t-- > 0;) {
+        uint qi = t*width+key*H+4*lane, at = t*values+h*H+j;
+        float4 q = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi))*scale;
+        float4 k = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi+keys));
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        state = fma(q, float4(dy[at]), state);
+        float proj = simd_sum(dot(k,state));
+        float dv = r.y*proj;
+        state = r.x*fma(k, float4(-dv), state);
+        if (!lane) {
+            result[at] = dv;
+            result[at+plane] = proj;
+        }
+    }
+}
+kernel void blood_dqk_delta_128_gva(
+    device const float *qkv [[buffer(0)]],
+    device const float *rates [[buffer(1)]],
+    device const float *dy [[buffer(2)]],
+    device const float *innovation [[buffer(3)]],
+    device const float *dv [[buffer(4)]],
+    device const uint *dims [[buffer(5)]],
+    device float *result [[buffer(6)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128;
+    const uint j = tile.x, h = tile.y;
+    const uint key = b_delta_128_gva(dims,h);
+    const uint keys = dims[0]*H, values = dims[1]*H, tokens = dims[2];
+    const uint width = keys*2+values, plane = tokens*values;
+    const float scale = 1.f/sqrt(float(H));
+    float4 state = 0.f;
+    for (uint t = 0; t < tokens; ++t) {
+        uint at = t*values+h*H, qi = t*width+key*H+j;
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        float4 v = float4(*reinterpret_cast<device const packed_float4 *>(dv+at+4*lane));
+        float4 g = float4(*reinterpret_cast<device const packed_float4 *>(dy+at+4*lane));
+        float4 err = float4(*reinterpret_cast<device const packed_float4 *>(innovation+at+4*lane));
+        state *= r.x;
+        float dk = -simd_sum(dot(state,v));
+        state = fma(err, float4(qkv[qi+keys]*r.y), state);
+        float dq = scale*simd_sum(dot(state,g));
+        if (!lane) {
+            result[at+j] = dq;
+            result[at+j+plane] = dk;
+        }
+    }
+    state = 0.f;
+    for (uint t = tokens; t-- > 0;) {
+        uint at = t*values+h*H, qi = t*width+key*H+j;
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        float4 v = float4(*reinterpret_cast<device const packed_float4 *>(dv+at+4*lane));
+        float4 g = float4(*reinterpret_cast<device const packed_float4 *>(dy+at+4*lane));
+        float4 err = float4(*reinterpret_cast<device const packed_float4 *>(innovation+at+4*lane));
+        state = fma(g, float4(qkv[qi]*scale), state);
+        float dk = r.y*simd_sum(dot(state,err));
+        state = r.x*fma(v, float4(-qkv[qi+keys]), state);
+        if (!lane) result[at+j+plane] += dk;
+    }
+}
+inline float b_gpu_logistic(float v_x) {
+    return (1.0f / (1.0f + exp((-v_x))));
+}
+inline float2 b_pack_delta_rates(device const float *v_a, device const float *v_b, device const float *v_bias, device const float *v_log_a, device const uint *v_dims, uint v_index) {
+    uint v_h = (v_index % v_dims[1u]);
+    float v_x = (v_a[v_index] + v_bias[v_h]);
+    float v_sp = v_x;
+    if ((v_x <= 20.0f)) {
+        float v_v = exp(v_x);
+        if ((v_v < 0.001f)) {
+            v_sp = (v_v * (1.0f - (v_v * (0.5f - (v_v / 3.0f)))));
+        } else {
+            v_sp = log((1.0f + v_v));
+        }
+    }
+    return float2(exp(((-exp(v_log_a[v_h])) * v_sp)), b_gpu_logistic(v_b[v_index]));
+}
+kernel void blood_pack_delta_rates(
+    device const float *v_a [[buffer(0)]],
+    device const float *v_b [[buffer(1)]],
+    device const float *v_bias [[buffer(2)]],
+    device const float *v_log_a [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(5)]],
+    uint pos [[thread_position_in_grid]]) {
+    float2 value = b_pack_delta_rates(v_a, v_b, v_bias, v_log_a, v_dims, pos);
+    uint at = (pos) * 2u;
+    result[at + 0u] = value[0];
+    result[at + 1u] = value[1];
+}
+inline float b_map_qwen_conv(device const float *v_x, device const float *v_taps, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_j = (v_index % v_d);
+    uint v_t = (v_index / v_d);
+    float v_sum = 0.0f;
+    for (uint v_lag = 0u, end_lag = 4u; v_lag < end_lag; ++v_lag) {
+        uint v_time = v_t;
+        if ((v_dims[4u] == 0u)) {
+            if (((v_lag * v_dims[2u]) > v_t)) {
+                return v_sum;
+            }
+            v_time = (v_time - (v_lag * v_dims[2u]));
+        } else {
+            v_time = (v_time + (v_lag * v_dims[2u]));
+            if ((v_time >= v_dims[1u])) {
+                return v_sum;
+            }
+        }
+        uint v_tap = (((v_j * 4u) + 3u) - v_lag);
+        if ((v_dims[3u] == 1u)) {
+            v_tap = (((3u - v_lag) * v_d) + v_j);
+        }
+        v_sum = fma(v_taps[v_tap], v_x[((v_time * v_d) + v_j)], v_sum);
+    }
+    return v_sum;
+}
+kernel void blood_map_qwen_conv(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_taps [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_conv(v_x, v_taps, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_qwen_silu(device const float *v_x, device const float *v_dy, device const uint *v_dims, uint v_index) {
+    float v_count = as_type<float>(v_dims[0u]);
+    float v_v = (v_x[v_index] / v_count);
+    float v_gate = b_gpu_logistic(v_v);
+    if ((v_dims[1u] == 0u)) {
+        return (v_v * v_gate);
+    }
+    return (((v_dy[v_index] * v_gate) * (1.0f + (v_v * (1.0f - v_gate)))) / v_count);
+}
+kernel void blood_map_qwen_silu(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_dy [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_qwen_silu(v_x, v_dy, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_reduce_delta_dot(device const float *v_x, device const float *v_y, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_at = (((v_sample * ((2u * v_dims[0u]) + v_dims[1u])) + v_row) * 128u);
+    float v_v = cooperative_dot(v_x, v_y, v_at, v_at, 128u, v_lane);
+    if ((v_lane == 0u)) {
+        return v_v;
+    }
+    return 0.0f;
+}
+kernel void blood_reduce_delta_dot(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_y [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_delta_dot(v_x, v_y, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_map_delta_unit(device const float *v_x, device const float *v_norms, device const uint *v_dims, uint v_index) {
+    uint v_keys = (2u * v_dims[0u]);
+    uint v_head = (v_index / 128u);
+    uint v_local = (v_head % (v_keys + v_dims[1u]));
+    if ((v_local >= v_keys)) {
+        return v_x[v_index];
+    }
+    uint v_at = (((v_head / (v_keys + v_dims[1u])) * v_keys) + v_local);
+    return (v_x[v_index] / sqrt((v_norms[v_at] + 0.000001f)));
+}
+kernel void blood_map_delta_unit(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_norms [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_delta_unit(v_x, v_norms, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_delta_join(device const float *v_qk, device const float *v_dv, device const uint *v_dims, uint v_index) {
+    uint v_keys = (v_dims[0u] * 128u);
+    uint v_values = (v_dims[1u] * 128u);
+    uint v_t = (v_index / ((2u * v_keys) + v_values));
+    uint v_i = (v_index % ((2u * v_keys) + v_values));
+    if ((v_i >= (2u * v_keys))) {
+        return v_dv[(((v_t * v_values) + v_i) - (2u * v_keys))];
+    }
+    uint v_at = (v_t * v_values);
+    if ((v_i >= v_keys)) {
+        v_at = (v_at + (v_dims[2u] * v_values));
+    }
+    uint v_ratio = (v_values / v_keys);
+    v_at = (v_at + (((((v_i % v_keys) / 128u) * v_ratio) * 128u) + (v_i % 128u)));
+    float v_v = 0.0f;
+    for (uint v_j = 0u, end_j = v_ratio; v_j < end_j; ++v_j) {
+        v_v = (v_v + v_qk[(v_at + (v_j * 128u))]);
+    }
+    return v_v;
+}
+kernel void blood_map_delta_join(
+    device const float *v_qk [[buffer(0)]],
+    device const float *v_dv [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_delta_join(v_qk, v_dv, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_delta_unit_dx(device const float *v_x, device const float *v_dy, device const float *v_norms, device const float *v_proj, device const uint *v_dims, uint v_index) {
+    uint v_keys = (2u * v_dims[0u]);
+    uint v_head = (v_index / 128u);
+    uint v_local = (v_head % (v_keys + v_dims[1u]));
+    if ((v_local >= v_keys)) {
+        return v_dy[v_index];
+    }
+    uint v_at = (((v_head / (v_keys + v_dims[1u])) * v_keys) + v_local);
+    return ((v_dy[v_index] - (v_x[v_index] * v_proj[v_at])) / sqrt((v_norms[v_at] + 0.000001f)));
+}
+kernel void blood_map_delta_unit_dx(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_dy [[buffer(1)]],
+    device const float *v_norms [[buffer(2)]],
+    device const float *v_proj [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(5)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_delta_unit_dx(v_x, v_dy, v_norms, v_proj, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_reduce_delta_terms(device const float *v_mixed, device const float *v_output, device const float *v_dy, device const float *v_grad, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_at = (v_sample * 128u);
+    uint v_plane = ((v_dims[1u] * v_dims[2u]) * 128u);
+    float v_result = 0.0f;
+    if ((v_row == 0u)) {
+        uint v_vi = (v_at + ((((v_sample / v_dims[1u]) + 1u) * v_dims[0u]) * 256u));
+        v_result = (cooperative_dot(v_dy, v_output, v_at, v_at, 128u, v_lane) - cooperative_dot(v_grad, v_mixed, v_at, v_vi, 128u, v_lane));
+    } else {
+        v_result = cooperative_dot(v_grad, v_output, (v_plane + v_at), (v_plane + v_at), 128u, v_lane);
+    }
+    if ((v_lane == 0u)) {
+        return v_result;
+    }
+    return 0.0f;
+}
+kernel void blood_reduce_delta_terms(
+    device const float *v_mixed [[buffer(0)]],
+    device const float *v_output [[buffer(1)]],
+    device const float *v_dy [[buffer(3)]],
+    device const float *v_grad [[buffer(4)]],
+    device const uint *v_dims [[buffer(5)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_delta_terms(v_mixed, v_output, v_dy, v_grad, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_map_delta_rates_dx(device const float *v_terms, device const float *v_rates, device const float *v_a, device const float *v_bias, device const float *v_log_a, device const uint *v_dims, uint v_index) {
+    uint v_count = (v_dims[1u] * v_dims[2u]);
+    if ((v_index >= v_count)) {
+        uint v_i = ((2u * (v_index - v_count)) + 1u);
+        float v_beta = v_rates[v_i];
+        return ((v_terms[v_i] * v_beta) * (1.0f - v_beta));
+    }
+    if ((v_index < v_dims[1u])) {
+        return 0.0f;
+    }
+    float v_sum = 0.0f;
+    uint v_i = v_index;
+    while ((v_i < v_count)) {
+        v_sum = (v_sum + v_terms[(v_i * 2u)]);
+        v_i = (v_i + v_dims[1u]);
+    }
+    uint v_h = (v_index % v_dims[1u]);
+    return (((-v_sum) * exp(v_log_a[v_h])) * b_gpu_logistic((v_a[v_index] + v_bias[v_h])));
+}
+kernel void blood_map_delta_rates_dx(
+    device const float *v_terms [[buffer(0)]],
+    device const float *v_rates [[buffer(1)]],
+    device const float *v_a [[buffer(2)]],
+    device const float *v_bias [[buffer(3)]],
+    device const float *v_log_a [[buffer(4)]],
+    device const uint *v_dims [[buffer(5)]],
+    device float *result [[buffer(6)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_delta_rates_dx(v_terms, v_rates, v_a, v_bias, v_log_a, v_dims, pos);
+    result[pos] = value;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 144
+pub const METAL_KERNEL_COUNT: u64 = 156

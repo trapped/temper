@@ -207,6 +207,19 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
     for arg in k.inputs {
         let bytes = fields.remove(arg.name) ?? fail bad("Missing packed kernel input")
         if arg.writable && bytes.len() != count*4 { fail bad("The mutable buffer length must equal --size") }
+        if k.kind.starts_with("delta") && arg.name == "dims" {
+            if bytes.len() < 12 { fail bad("Expected key heads, value heads and sequence length") }
+            let keys = le32(bytes,0).to_u64()
+            let heads = le32(bytes,4).to_u64()
+            let n = le32(bytes,8).to_u64()
+            if keys == 0 || heads != grid.x || heads%keys != 0 || n != grid.y ||
+               lengths[0].to_u64() != n*(2*keys+heads)*128 || lengths[1].to_u64() != 2*n*heads {
+                fail bad("Invalid grouped DeltaNet dimensions")
+            }
+            for i in 2..arg.slot {
+                if lengths[i].to_u64() != n*heads*128 { fail bad("Invalid DeltaNet adjoint inputs") }
+            }
+        }
         if k.kind.starts_with("flash") && arg.name == "dims" {
             if bytes.len() < 28 { fail bad("Expected seven tiled attention dimensions") }
             let heads = le32(bytes,0).to_u64()
@@ -268,6 +281,8 @@ priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs
         let extent: [u32;3] = [grid.x.to_u32(),grid.y.to_u32(),depth.to_u32()]
         Apple.bind_bytes(enc,extent,12,29)
         Apple.dispatch(enc,Grid { x: (grid.x+k.tile-1)/k.tile, y: if k.grouped { groups } else { (grid.y+k.tile_samples-1)/k.tile_samples }, z: 1 },Grid { x: k.lanes, y: 1, z: 1 })
+    } else if k.kind.starts_with("delta") {
+        Apple.dispatch(enc,Grid { x: k.tile,y: grid.x,z: 1 },group)
     } else if k.kind.starts_with("flash") {
         Apple.dispatch(enc,Grid { x: grid.x, y: (grid.y+k.tile_samples-1)/k.tile_samples, z: 1 },group)
     } else if k.kind == "reduce" || k.kind == "simd" { Apple.dispatch(enc,grid,group) }

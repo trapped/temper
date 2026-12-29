@@ -1,0 +1,136 @@
+namespace metal
+
+// One head mapping supplies the same grouped-value layout to all three
+// sweeps. Each SIMD group owns a column of the state (a row for dQ/dK).
+// Only the innovation and its adjoint cross sweeps, so no sequence of
+// 128 by 128 recurrent matrices is stored or reconstructed by division.
+priv fn emit_delta(mut p: Parser, sig: Signature) -> str fails { Error } {
+    let name = sig.name
+    if sig.kind != "u32" || sig.params.len() != 2 || sig.params[0].name != "dims" ||
+       !sig.params[0].slice || sig.params[0].kind != "u32" || sig.params[0].writable ||
+       sig.params[1].name != "head" || sig.params[1].slice || sig.params[1].count != 0 ||
+       sig.params[1].kind != "u32" { fail err(p,"$name expects dims: [u32], head: u32 and returns u32") }
+    let source = ""
+    for mode in 0..3u64 {
+        let entry = if mode == 0 { name.clone() } else if mode == 1 { "dv_$name" } else { "dqk_$name" }
+        let kind = if mode == 0 { "delta" } else if mode == 1 { "delta_v" } else { "delta_qk" }
+        let args: Vec<str> = ["qkv","rates"]
+        if mode > 0 { args.push("dy") }
+        if mode == 2 { args.push("innovation"); args.push("dv") }
+        args.push("dims")
+        let kernel = Kernel {
+            name: entry.clone(),symbol: "blood_$entry",kind,tile: 128,
+            checked: p.checked,lanes: 32,output: args.len(),output_width: 256,
+        }
+        source.push("kernel void blood_$entry(\n")
+        for i in 0..args.len() {
+            let field = args[i]
+            let element = if field == "dims" { "u32" } else { "f32" }
+            source.push("    device const ${msl_type(element)} *$field [[buffer($i)]],\n")
+            kernel.inputs.push(Binding { name: field.clone(),element,slot: i })
+        }
+        if p.checked { source.push("    constant uint *limits [[buffer(30)]], uint2 grid [[threadgroups_per_grid]],\n") }
+        source.push("    device float *result [[buffer(${args.len()})]],\n")
+        source.push(r#"    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128;
+    const uint j = tile.x, h = tile.y;
+"#)
+        if p.checked {
+            let last = args.len()-1
+            source.push("    bool fault = false; uint fuel = 1048576u;\n")
+            source.push("    if (limits[$last] < 3 || !dims[0] || !dims[1] || !dims[2] || dims[1]%dims[0] ||\n")
+            source.push("        grid.x != H || grid.y != dims[1] || dims[1] > 65536u ||\n")
+            source.push("        dims[2] > limits[0]/H/(2*dims[0]+dims[1]) || dims[2] > limits[1]/2/dims[1]")
+            for i in 2..last { source.push(" ||\n        dims[2] > limits[$i]/H/dims[1]") }
+            source.push(") { if (!lane) result[h*H+j] = as_type<float>(0x7fc00000u); return; }\n")
+            source.push("    const uint key = b_$name(dims,limits[$last],h,fault,fuel);\n")
+            source.push("    if (fault || key >= dims[0]) { if (!lane) result[h*H+j] = as_type<float>(0x7fc00000u); return; }\n")
+        } else { source.push("    const uint key = b_$name(dims,h);\n") }
+        source.push(r#"    const uint keys = dims[0]*H, values = dims[1]*H, tokens = dims[2];
+    const uint width = keys*2+values, plane = tokens*values;
+    const float scale = 1.f/sqrt(float(H));
+    float4 state = 0.f;
+"#)
+        if mode == 2 { source.push(delta_keys()) } else { source.push(delta_column(mode == 1)) }
+        source.push("}\n")
+        p.kernels.push(move kernel)
+    }
+    move source
+}
+
+priv fn delta_column(reverse: bool) -> str {
+    let out = if reverse { "    for (uint t = tokens; t-- > 0;) {\n" }
+        else { "    for (uint t = 0; t < tokens; ++t) {\n" }
+    out.push(r#"        uint qi = t*width+key*H+4*lane, at = t*values+h*H+j;
+        float4 q = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi))*scale;
+        float4 k = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi+keys));
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+"#)
+    if reverse {
+        out.push(r#"        state = fma(q, float4(dy[at]), state);
+        float proj = simd_sum(dot(k,state));
+        float dv = r.y*proj;
+        state = r.x*fma(k, float4(-dv), state);
+        if (!lane) {
+            result[at] = dv;
+            result[at+plane] = proj;
+        }
+"#)
+    } else {
+        out.push(r#"        state *= r.x;
+        float err = qkv[t*width+2*keys+h*H+j]-simd_sum(dot(k,state));
+        state = fma(k*r.y, float4(err), state);
+        float y = simd_sum(dot(q,state));
+        if (!lane) {
+            result[at] = y;
+            result[at+plane] = err;
+        }
+"#)
+    }
+    out.push("    }\n")
+    move out
+}
+
+// Replay along the other axis. The prediction term in dK uses the old
+// state and dV. The update term uses the reverse state and innovation.
+// The same lane owns both writes to an element, even across the sweeps.
+priv fn delta_keys() -> str {
+    r#"    for (uint t = 0; t < tokens; ++t) {
+        uint at = t*values+h*H, qi = t*width+key*H+j;
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        float4 v = float4(*reinterpret_cast<device const packed_float4 *>(dv+at+4*lane));
+        float4 g = float4(*reinterpret_cast<device const packed_float4 *>(dy+at+4*lane));
+        float4 err = float4(*reinterpret_cast<device const packed_float4 *>(innovation+at+4*lane));
+        state *= r.x;
+        float dk = -simd_sum(dot(state,v));
+        state = fma(err, float4(qkv[qi+keys]*r.y), state);
+        float dq = scale*simd_sum(dot(state,g));
+        if (!lane) {
+            result[at+j] = dq;
+            result[at+j+plane] = dk;
+        }
+    }
+    state = 0.f;
+    for (uint t = tokens; t-- > 0;) {
+        uint at = t*values+h*H, qi = t*width+key*H+j;
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        float4 v = float4(*reinterpret_cast<device const packed_float4 *>(dv+at+4*lane));
+        float4 g = float4(*reinterpret_cast<device const packed_float4 *>(dy+at+4*lane));
+        float4 err = float4(*reinterpret_cast<device const packed_float4 *>(innovation+at+4*lane));
+        state = fma(g, float4(qkv[qi]*scale), state);
+        float dk = r.y*simd_sum(dot(state,err));
+        state = r.x*fma(v, float4(-qkv[qi+keys]), state);
+        if (!lane) result[at+j+plane] += dk;
+    }
+"#
+}
+
+test "Gated DeltaNet lowers one checked head map to three bounded state sweeps" {
+    let src = "fn delta_128_gva(dims:[u32],head:u32)->u32 { head/(dims[1]/dims[0]) }"
+    let lib = compile(src)?
+    assert lib.kernels.len() == 3 && lib.kernels[2].output == 6
+    for k in lib.kernels { assert k.checked && k.lanes == 32 && k.output_width == 256 && k.tile == 128 }
+    assert lib.msl().contains("key >= dims[0]") && lib.msl().contains("limits[4]/H/dims[1]")
+    assert (try compile("fn delta_128_bad(dims:[u32],head:u32)->f32 { 0.0 }")).is_err()
+    assert (try compile("fn delta_128_bad(dims:[u32],head:[u32])->u32 { 0 }")).is_err()
+}

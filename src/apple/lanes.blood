@@ -2036,3 +2036,134 @@ pub fn map_route_dx(scores: [f32], routes: [u32], order: [u32], logits: [f32], d
     if dims[2] == 0 { return (selected-avg)*weight }
     (selected-avg)*weight*(1.0-1.0/(1.0+(-logits[index]).exp()))
 }
+
+// A value head shares the normalized Q and K of its key group. Lower this
+// map to recurrent column and row sweeps with FP32 state and reductions.
+pub fn delta_128_gva(dims: [u32], head: u32) -> u32 {
+    head/(dims[1]/dims[0])
+}
+
+priv fn gpu_logistic(x: f32) -> f32 { 1.0/(1.0+(-x).exp()) }
+
+pub fn pack_delta_rates(a: [f32], b: [f32], bias: [f32], log_a: [f32], dims: [u32], index: u32) -> [f32;2] {
+    let h = index%dims[1]
+    let x = a[index]+bias[h]
+    let sp = x
+    if x <= 20.0 {
+        let v = x.exp()
+        // log(1+v) loses its small argument when the decay is near one.
+        if v < 0.001 { sp = v*(1.0-v*(0.5-v/3.0)) }
+        else { sp = (1.0+v).ln() }
+    }
+    [(-log_a[h].exp()*sp).exp(),gpu_logistic(b[index])]
+}
+
+// Both the lexical and linear attention paths have four causal taps.
+// The lexical path spaces its taps three tokens apart.
+pub fn map_qwen_conv(x: [f32], taps: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let j = index%d
+    let t = index/d
+    let sum = 0.0
+    for lag in 0..4u32 {
+        let time = t
+        if dims[4] == 0 {
+            if lag*dims[2] > t { return sum }
+            time -= lag*dims[2]
+        } else {
+            time += lag*dims[2]
+            if time >= dims[1] { return sum }
+        }
+        let tap = j*4+3-lag
+        if dims[3] == 1 { tap = (3-lag)*d+j }
+        sum = mul_add(taps[tap],x[time*d+j],sum)
+    }
+    sum
+}
+
+pub fn map_qwen_silu(x: [f32], dy: [f32], dims: [u32], index: u32) -> f32 {
+    let count = float_bits(dims[0])
+    let v = x[index]/count
+    let gate = gpu_logistic(v)
+    if dims[1] == 0 { return v*gate }
+    dy[index]*gate*(1.0+v*(1.0-gate))/count
+}
+
+// Only the first two sections of the convolution contain normalized
+// vectors. The value channels bypass both normalization and its adjoint.
+pub fn reduce_delta_dot(x: [f32], y: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let at = (sample*(2*dims[0]+dims[1])+row)*128
+    let v = simd_dot(x,y,at,at,128,lane)
+    if lane == 0 { return v }
+    0.0
+}
+
+pub fn map_delta_unit(x: [f32], norms: [f32], dims: [u32], index: u32) -> f32 {
+    let keys = 2*dims[0]
+    let head = index/128
+    let local = head%(keys+dims[1])
+    if local >= keys { return x[index] }
+    let at = head/(keys+dims[1])*keys+local
+    x[index]/(norms[at]+0.000001).sqrt()
+}
+
+pub fn map_delta_join(qk: [f32], dv: [f32], dims: [u32], index: u32) -> f32 {
+    let keys = dims[0]*128
+    let values = dims[1]*128
+    let t = index/(2*keys+values)
+    let i = index%(2*keys+values)
+    if i >= 2*keys { return dv[t*values+i-2*keys] }
+    let at = t*values
+    if i >= keys { at += dims[2]*values }
+    let ratio = values/keys
+    at += (i%keys)/128*ratio*128+i%128
+    let v = 0.0
+    for j in 0..ratio { v += qk[at+j*128] }
+    v
+}
+
+pub fn map_delta_unit_dx(x: [f32], dy: [f32], norms: [f32], proj: [f32], dims: [u32], index: u32) -> f32 {
+    let keys = 2*dims[0]
+    let head = index/128
+    let local = head%(keys+dims[1])
+    if local >= keys { return dy[index] }
+    let at = head/(keys+dims[1])*keys+local
+    return (dy[index]-x[index]*proj[at])/(norms[at]+0.000001).sqrt()
+}
+
+// <dS_prev,S_prev> is the derivative with respect to log(decay).
+// Substituting S = decay*S_prev + beta*k*innovation into that dot
+// cancels the innovation terms, leaving <dS,S> + <dy,y> - <dv,v>.
+pub fn reduce_delta_terms(mixed: [f32], output: [f32], dy: [f32], grad: [f32], dims: [u32],
+                          row: u32, sample: u32, lane: u32) -> f32 {
+    let at = sample*128
+    let plane = dims[1]*dims[2]*128
+    let result = 0.0
+    if row == 0 {
+        let vi = at+(sample/dims[1]+1)*dims[0]*256
+        result = simd_dot(dy,output,at,at,128,lane)-simd_dot(grad,mixed,at,vi,128,lane)
+    } else {
+        result = simd_dot(grad,output,plane+at,plane+at,128,lane)
+    }
+    if lane == 0 { return result }
+    0.0
+}
+
+pub fn map_delta_rates_dx(terms: [f32], rates: [f32], a: [f32], bias: [f32], log_a: [f32],
+                          dims: [u32], index: u32) -> f32 {
+    let count = dims[1]*dims[2]
+    if index >= count {
+        let i = 2*(index-count)+1
+        let beta = rates[i]
+        return terms[i]*beta*(1.0-beta)
+    }
+    if index < dims[1] { return 0.0 }
+    let sum = 0.0
+    let i = index
+    while i < count {
+        sum += terms[i*2]
+        i += dims[1]
+    }
+    let h = index%dims[1]
+    return -sum*log_a[h].exp()*gpu_logistic(a[index]+bias[h])
+}

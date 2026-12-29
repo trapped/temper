@@ -1,0 +1,93 @@
+namespace temper
+
+priv fn qwen_conv(mut b: MetalBatch, w: Weights, name: str, x: Binding, d: u64,
+                  spacing: u32, reverse: bool = false) -> Binding needs { Apple } fails { Problem } {
+    let taps = metal_vector(mut b,w,name,d*4)?
+    let transposed = w.tensor(name)?.shape[0] == 4
+    let dims: [u32;5] = [d.to_u32(),(x.bytes/(4*d)).to_u32(),spacing,if transposed { 1 } else { 0 },if reverse { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.qwen_conv,[x,taps],dims,x.bytes/4,1,1,3,false)?
+}
+
+priv fn qwen_silu(mut b: MetalBatch, x: Binding, divisor: f32, dy: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let dims: [u32;2] = [divisor.to_bits(),if dy is .Some(_) { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.qwen_silu,[x,dy ?? x],dims,x.bytes/4,1,1,3,false)?
+}
+
+// Keep only per-token activations. The three recurrent sweeps run with
+// a single 128-element column or row of FP32 state per SIMD group.
+priv struct QwenDelta {
+    a: Binding, z: Binding, conv: Binding, norms: Binding, mixed: Binding,
+    rates: Binding, output: Binding, normed: Binding, gated: Binding, value: Binding,
+}
+
+priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding)
+    -> QwenDelta needs { Apple } fails { Problem } {
+    let p = "layers.$layer.linear_attn"
+    let d = s.hidden
+    let n = x.bytes/(4*d)
+    let kh = s.key_heads
+    let vh = s.value_heads
+    let vv = vh*128
+    let m = 2*kh*128+vv
+    let dims: [u32;3] = [kh.to_u32(),vh.to_u32(),n.to_u32()]
+    let raw = encode_projection(mut b,w,"$p.in_proj_qkv",x,d,m,0)?
+    let z = encode_projection(mut b,w,"$p.in_proj_z",x,d,vv,0)?
+    let a = encode_projection(mut b,w,"$p.in_proj_a",x,d,vh,0)?
+    let beta = encode_projection(mut b,w,"$p.in_proj_b",x,d,vh,0)?
+    let bias = metal_vector(mut b,w,"$p.dt_bias",vh)?
+    let log_a = metal_vector(mut b,w,"$p.A_log",vh)?
+    let rates = dispatch_fields(mut b,b.m.delta_rates,[a,beta,bias,log_a],dims,n*vh,1,2,5,false)?
+    b.retire(beta)
+    let conv = qwen_conv(mut b,w,"$p.conv1d.weight",raw,m,1)?
+    b.retire(raw)
+    let silu = qwen_silu(mut b,conv,1.0)?
+    let norms = dispatch_fields(mut b,b.m.delta_dot,[silu,silu],dims,2*kh,n,1,2)?
+    let mixed = dispatch_fields(mut b,b.m.delta_unit,[silu,norms],dims,n*m,1,1,3,false)?
+    b.retire(silu)
+    let output = dispatch_fields(mut b,b.m.delta,[mixed,rates],dims,128,vh,2*n,3)?
+    let (y,_) = attention_split(output,n*vv*4)
+    let scale = metal_vector(mut b,w,"$p.norm.weight",128)?
+    let normed = encode_ink_norm(mut b,y,128,s.eps,.Some(scale))?
+    let gated = dispatch_fields(mut b,b.m.gate,[normed,z],[],vv*n,1,1,2,false)?
+    let value = encode_projection(mut b,w,"$p.out_proj",gated,vv,d,0)?
+    QwenDelta { a,z,conv,norms,mixed,rates,output,normed,gated,value }
+}
+
+priv fn qwen_delta_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, t: QwenDelta,
+                      dy: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.$layer.linear_attn"
+    let d = s.hidden
+    let n = x.bytes/(4*d)
+    let kh = s.key_heads
+    let vh = s.value_heads
+    let vv = vh*128
+    let m = 2*kh*128+vv
+    let dims: [u32;3] = [kh.to_u32(),vh.to_u32(),n.to_u32()]
+    let g = encode_muse_pull(mut b,w,"$p.out_proj",t.gated,dy,vv,d,mut factors)?
+    let (dn,dz) = paired_grad(mut b,b.m.gate_dx,t.normed,t.z,g)?
+    b.retire(g)
+    let (y,err) = attention_split(t.output,n*vv*4)
+    let scale = metal_vector(mut b,w,"$p.norm.weight",128)?
+    let dc = encode_ink_norm_dx(mut b,y,dn,128,s.eps,.Some(scale))?
+    let grad = dispatch_fields(mut b,b.m.delta_v,[t.mixed,t.rates,dc],dims,128,vh,2*n,4)?
+    let (dv,_) = attention_split(grad,n*vv*4)
+    let qk = dispatch_fields(mut b,b.m.delta_qk,[t.mixed,t.rates,dc,err,dv],dims,128,vh,2*n,6)?
+    let terms = dispatch_fields(mut b,b.m.delta_terms,[t.mixed,t.output,dc,grad],dims,2,n*vh,1,2)?
+    let joined = dispatch_fields(mut b,b.m.delta_join,[qk,dv],dims,n*m,1,1,3,false)?
+    b.retire(qk); b.retire(grad); b.retire(dc)
+    let proj = dispatch_fields(mut b,b.m.delta_dot,[t.mixed,joined],dims,2*kh,n,1,2)?
+    let du = dispatch_fields(mut b,b.m.delta_unit_dx,[t.mixed,joined,t.norms,proj],dims,n*m,1,1,5,false)?
+    b.retire(joined); b.retire(proj)
+    let delta = qwen_silu(mut b,t.conv,1.0,.Some(du))?
+    b.retire(du)
+    let raw = qwen_conv(mut b,w,"$p.conv1d.weight",delta,m,1,true)?
+    let bias = metal_vector(mut b,w,"$p.dt_bias",vh)?
+    let log_a = metal_vector(mut b,w,"$p.A_log",vh)?
+    let rates = dispatch_fields(mut b,b.m.delta_rates_dx,[terms,t.rates,t.a,bias,log_a],dims,n*vh*2,1,1,6,false)?
+    let (da,db) = attention_split(rates,n*vh*4)
+    let dx = encode_muse_pull(mut b,w,"$p.in_proj_qkv",x,raw,d,m,mut factors)?
+    dx = encode_muse_pull(mut b,w,"$p.in_proj_a",x,da,d,vh,mut factors,.Some(dx))?
+    dx = encode_muse_pull(mut b,w,"$p.in_proj_b",x,db,d,vh,mut factors,.Some(dx))?
+    encode_muse_pull(mut b,w,"$p.in_proj_z",x,dz,d,vv,mut factors,.Some(dx))?
+}
