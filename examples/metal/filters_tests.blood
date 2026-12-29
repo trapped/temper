@@ -48,3 +48,14 @@ test "one generic helper works on integers and floats" {
     assert map_clipped(x,indices,1) == 0.5
     assert map_clipped(x,indices,2) == -1.0
 }
+
+test "binary16 values and bfloat words decode before the float matrix product" {
+    let x: [f16;3] = [(-1.0f32).to_f16(),0.25f32.to_f16(),2.0f32.to_f16()]
+    assert map_half_affine(x,[2.0f32.to_f16()],0) == -1.5
+    assert map_half_affine(x,[2.0f32.to_f16()],1) == 1.0
+    assert map_half_affine(x,[2.0f32.to_f16()],2) == 4.5
+    assert pack_half_bits([1.00048828125],0) == [1.0,15360.0]
+    assert matmul_half(x,[3,1],1,0) == 0.25
+    assert matmul_bfloat([0x3f80u16,0xc000u16],[2,1],0,0) == 1.0
+    assert matmul_bfloat([0x3f80u16,0xc000u16],[2,1],1,0) == -2.0
+}

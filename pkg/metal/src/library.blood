@@ -30,7 +30,7 @@ priv fn channels(kind: str) -> u64 {
 }
 
 priv fn msl_type(kind: str) -> str {
-    match kind { "unit" => "void", "pair" => "float2", "triple" => "float3", "block16" => "b_float16", "oct" => "b_float8", "quad" => "float4", "u32" => "uint", "i32" => "int", "u64" => "ulong", "u8" => "uchar", "f32" => "float", "f16" => "half", _ => "bool" }
+    match kind { "unit" => "void", "pair" => "float2", "triple" => "float3", "block16" => "b_float16", "oct" => "b_float8", "quad" => "float4", "u32" => "uint", "i32" => "int", "u64" => "ulong", "u8" => "uchar", "u16" => "ushort", "f32" => "float", "f16" => "half", _ => "bool" }
 }
 
 priv fn arg_text(v: Variable) -> str {

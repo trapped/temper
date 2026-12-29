@@ -145,6 +145,7 @@ priv fn input_fields(inputs: str, expected: [metal.Binding], limit: u64 = 268435
 priv fn element_bytes(kind: str) -> u64 fails { Problem } {
     match kind {
         "u8" => 1
+        "f16" | "u16" => 2
         "f32" | "i32" | "u32" => 4
         "u64" => 8
         _ => fail bad("Unsupported kernel buffer type")
@@ -163,6 +164,13 @@ priv fn input_bytes(c: std.json.Cursor, b: metal.Binding, limit: u64) -> std.byt
             let x = item.decode<f32>() ?? fail bad("Expected an f32 array for ${b.name}")
             if !x.is_finite() { fail bad("Non-finite input") }
             bytes.push_u32_le(x.to_bits())
+        } else if b.element == "f16" {
+            let raw = item.decode<f64>() ?? fail bad("Expected an f16 array for ${b.name}")
+            let x = raw.to_f16()
+            if !x.to_f32().is_finite() { fail bad("Non-finite half-precision input") }
+            bytes.push_u16_le(x.to_bits())
+        } else if b.element == "u16" {
+            bytes.push_u16_le(item.decode<u16>() ?? fail bad("Expected a u16 array for ${b.name}"))
         } else if b.element == "i32" {
             let x = item.decode<i32>() ?? fail bad("Expected an i32 array for ${b.name}")
             bytes.push_u32_le(x.to_u32())

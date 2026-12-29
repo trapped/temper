@@ -19,7 +19,8 @@ priv fn array_extent(mut p: Parser) -> u64 fails { Error } {
 }
 
 priv fn array_bytes(kind: str, count: u64) -> u64 {
-    let bytes = if kind == "u64" { 8u64 } else if kind == "u8" || kind == "bool" { 1u64 } else { 4u64 }
+    let bytes = if kind == "u64" { 8u64 } else if kind == "u8" || kind == "bool" { 1u64 }
+        else if kind == "u16" || kind == "f16" { 2u64 } else { 4u64 }
     (bytes*count+15)/16*16
 }
 

@@ -449,6 +449,12 @@ verify-metallib: $(GRAD)
 	"$$GRAD" metal run "$$@" --metallib "$$out" --kernel pack_grid_rgb --size 2x2 \
 	  --input '{"x":[1,2],"y":[3,4]}' --json >"$$d/rgb.json"; \
 	jq -e '.data == [1,3,3,2,3,6,1,4,4,2,4,8]' "$$d/rgb.json" >/dev/null; \
+	"$$GRAD" metal run "$$@" --metallib "$$out" --kernel matmul_half --size 2x2 \
+	  --input '{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3,2]}' --json >"$$d/half.json"; \
+	cmp "$$d/mm.json" "$$d/half.json"; \
+	"$$GRAD" metal run "$$@" --metallib "$$out" --kernel matmul_bfloat --size 2x2 \
+	  --input '{"lhs":[1,2,3,4,5,6],"w":[16256,0,16256,0,16256,0],"dims":[3,2]}' --json >"$$d/bfloat.json"; \
+	cmp "$$d/mm.json" "$$d/bfloat.json"; \
 	echo "Passed offline pipeline creation, runtime parity, linked kernels and stale library rejection."
 
 .PHONY: verify-aot

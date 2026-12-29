@@ -18,10 +18,15 @@ priv fn check_type(p: Parser, value: Value, kind: str) fails { Error } {
 priv fn literal(p: Parser, text: str) -> Value fails { Error } {
     let raw = std.text.replace(text,"_","")
     if raw.ends_with("i32") { return signed_literal(p,text,false)? }
-    if raw.ends_with("u8") {
-        let n = std.num.parse_u64(raw[0..raw.len()-2]) ?? fail err(p,"Invalid u8 literal '$text'")
-        if n > 255 { fail err(p,"u8 literal out of range") }
-        return Value { code: "uchar(${n}u)", kind: "u8" }
+    if raw.ends_with("u8") || raw.ends_with("u16") {
+        let byte = raw.ends_with("u8")
+        let kind = if byte { "u8" } else { "u16" }
+        let digits = raw[0..raw.len()-kind.len()]
+        let n = if digits.starts_with("0x") {
+            std.num.parse_u64_radix(digits[2..],16) ?? fail err(p,"Invalid $kind literal '$text'")
+        } else { std.num.parse_u64(digits) ?? fail err(p,"Invalid $kind literal '$text'") }
+        if n > 65535 || (byte && n > 255) { fail err(p,"$kind literal out of range") }
+        return Value { code: "${msl_type(kind)}(${n}u)", kind: move kind }
     }
     let wide = raw.ends_with("u64")
     if wide { raw = raw[0..raw.len()-3].clone() }
@@ -135,10 +140,15 @@ priv fn call_expr(mut p: Parser, name: str, args: Vec<Value>, explicit: str) -> 
         "as_uint" => { inputs = ["u8"]; output = "u32"; "uint" }
         "as_float" => { inputs = ["u32"]; "float" }
         "float_bits" | "std.f32.from_bits" => { inputs = ["u32"]; "as_type<float>" }
+        "std.f16.from_bits" => { inputs = ["u16"]; output = "f16"; "as_type<half>" }
+        "std.f16.to_bits" => { inputs = ["f16"]; output = "u16"; "as_type<ushort>" }
+        "std.f16.to_f32" => { inputs = ["f16"]; "float" }
+        "std.f32.to_f16" => { inputs = ["f32"]; output = "f16"; "half" }
+        "std.f32.to_bits" => { inputs = ["f32"]; output = "u32"; "as_type<uint>" }
         "half_bits" => { inputs = ["u32"]; "b_half" }
         "mul_add" => { inputs = ["f32","f32","f32"]; "fma" }
         "std.num.min" | "std.num.max" | "std.num.clamp" => {
-            if args.is_empty() || (args[0].kind != "f32" && args[0].kind != "u32" && args[0].kind != "u64" && args[0].kind != "i32" && args[0].kind != "u8") { fail err(p,"Expected two numbers") }
+            if args.is_empty() || args[0].kind == "bool" || channels(args[0].kind) != 1 { fail err(p,"Expected two numbers") }
             output = args[0].kind.clone()
             inputs = [output.clone(),output.clone()]
             if name == "std.num.clamp" { inputs.push(output.clone()); if p.checked { "grad_clamp" } else { "clamp" } }
@@ -205,7 +215,15 @@ priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
     }
     if !args.is_empty() { fail err(p,"$op takes no arguments") }
     if op == "clone" { return x.clone() }
-    if op == "to_i32" && (x.kind == "f32" || x.kind == "u8" || x.kind == "u32" || x.kind == "u64" || x.kind == "i32") {
+    if op == "to_f16" && x.kind == "f32" { return Value { code: "half(${x.code})", kind: "f16" } }
+    if op == "to_bits" {
+        if x.kind == "f16" { return Value { code: "as_type<ushort>(${x.code})", kind: "u16" } }
+        if x.kind == "f32" { return Value { code: "as_type<uint>(${x.code})", kind: "u32" } }
+    }
+    if op == "to_u16" && (x.kind == "u32" || x.kind == "u64" || x.kind == "i32" || x.kind == "u8" || x.kind == "u16") {
+        return Value { code: "ushort(${x.code})", kind: "u16" }
+    }
+    if op == "to_i32" && (x.kind == "f32" || x.kind == "u8" || x.kind == "u16" || x.kind == "u32" || x.kind == "u64" || x.kind == "i32") {
         p.numeric = true
         let code = if x.kind == "f32" { "grad_to_int(${x.code})" } else { "as_type<int>(uint(${x.code}))" }
         return Value { code, kind: "i32" }
@@ -223,11 +241,11 @@ priv fn method(mut p: Parser, x: Value) -> Value fails { Error } {
             return Value { code, kind: "i32" }
         }
     }
-    if op == "to_u64" && (x.kind == "u8" || x.kind == "u32" || x.kind == "u64") {
+    if op == "to_u64" && (x.kind == "u8" || x.kind == "u16" || x.kind == "u32" || x.kind == "u64") {
         return Value { code: "ulong(${x.code})", kind: "u64" }
     }
     if op == "to_f32" && channels(x.kind) == 1 { return Value { code: "float(${x.code})", kind: "f32" } }
-    if op == "to_u32" && (x.kind == "u8" || x.kind == "u32" || x.kind == "u64") { return Value { code: "uint(${x.code})", kind: "u32" } }
+    if op == "to_u32" && (x.kind == "u8" || x.kind == "u16" || x.kind == "u32" || x.kind == "u64") { return Value { code: "uint(${x.code})", kind: "u32" } }
     check_type(p,x,"f32")?
     let f = match op {
         "abs" => "fabs"
@@ -293,6 +311,10 @@ priv fn primary(mut p: Parser) -> Value fails { Error } {
             return signed_literal(p,"2147483648",true)?
         }
         let x = expr(mut p,12)?
+        if first == "-" && x.kind == "f16" {
+            check_type(p,x,"f16")?
+            return Value { code: "(-${x.code})", kind: "f16" }
+        }
         if first == "-" && x.kind != "f32" { p.numeric = true; return negative(p,x)? }
         check_type(p,x,if first == "-" { "f32" } else { "bool" })?
         return Value { code: "($first${x.code})", kind: x.kind.clone() }
@@ -336,7 +358,7 @@ priv fn binary(p: Parser, a: Value, op: str, b: Value) -> Value fails { Error } 
         kind = "bool"
     } else if (r >= 6 && r <= 9) || op == "%" {
         if kind != "u32" && kind != "u64" { fail err(p,"Integer operations require i32, u32 or u64") }
-    } else if kind != "u32" && kind != "u64" && kind != "f32" { fail err(p,"Arithmetic needs i32, u32, u64 or f32") }
+    } else if kind != "u32" && kind != "u64" && kind != "f32" && kind != "f16" { fail err(p,"Arithmetic needs i32, u32, u64, f16 or f32") }
     let rhs = b.code.clone()
     if kind == "u32" || kind == "u64" {
         if p.checked && !p.wrapping && (op == "+" || op == "-" || op == "*") {

@@ -88,12 +88,12 @@ priv fn scalar(mut p: Parser) -> str fails { Error } {
         return if p.concrete.is_empty() { kind.clone() } else { p.concrete.clone() }
     }
     match kind {
-        "f32" | "u32" | "u64" | "u8" | "i32" | "bool" => {
+        "f32" | "f16" | "u32" | "u64" | "u16" | "u8" | "i32" | "bool" => {
             if kind == "i32" { p.numeric = true }
             p.at += 1
             move kind
         }
-        _ => fail err(p,"Unsupported scalar '$kind'. Use f32, i32, u32, u64, u8 or bool.")
+        _ => fail err(p,"Unsupported scalar '$kind'. Use f32, f16, i32, u8, u16, u32, u64 or bool.")
     }
 }
 

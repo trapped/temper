@@ -49,8 +49,8 @@ priv fn parameter_text(sig: Signature, checked: bool) -> str {
 priv fn add_definition(mut p: Parser, mut defs: Vec<Definition>, move def: Definition) fails { Error } {
     let template = (p.functions.get(def.name) ?? fail err(p,"Missing device declaration")).clone()
     if template.parameter.is_empty() { defs.push(move def); return }
-    if defs.len()+5 > 2048 { fail err(p,"Too many device specializations") }
-    for kind in ["u32","i32","f32","u64","u8"] {
+    if defs.len()+7 > 2048 { fail err(p,"Too many device specializations") }
+    for kind in ["u32","i32","f32","u64","u8","f16","u16"] {
         let name = "${def.name}<$kind>"
         let sig = template.clone()
         sig.concrete = kind.clone()

@@ -1,0 +1,39 @@
+namespace metal
+
+test "half storage, u16 words and bit casts keep their exact two-byte types" {
+    let source = r#"
+const OFFSET: u16 = 0x3c00
+fn map_convert(x: [f16], y: [u16], index: u32) -> f32 {
+    let local: [f16;3] = [pick(x,index),std.f16.from_bits(y[index]),std.f16.from_bits(OFFSET)]
+    let v = -local[0]+local[1]*local[2]
+    let bits = std.f16.to_bits(v).to_u32()
+    std.f16.to_f32(std.f16.from_bits(bits.to_u16()))
+}
+fn pick<T: Copy>(x: [T], i: u32) -> T { x[i] }
+fn map_roundtrip(x: [f32], index: u32) -> f32 {
+    std.f32.from_bits(std.f32.to_f16(x[index]).to_f32().to_bits())
+}"#
+    let lib = compile(source)?
+    let msl = lib.msl()
+    assert lib.kernels[0].inputs[0].element == "f16" && lib.kernels[0].inputs[1].element == "u16"
+    assert msl.contains("device const half *v_x") && msl.contains("device const ushort *v_y")
+    assert msl.contains("g_f16_pick(") && msl.contains("half v_local[3]")
+    assert msl.contains("as_type<half>(ushort(15360u))") && msl.contains("as_type<ushort>(")
+    assert msl.contains("as_type<float>(as_type<uint>(")
+    assert array_bytes("u16",16) == 32 && array_bytes("f16",16) == 32
+}
+
+test "half operands require explicit widening and bit-exact word types" {
+    let prefix = "fn map_bad(x: [f16], index: u32) -> f32"
+    for src in [
+        "$prefix { x[index] }",
+        "$prefix { (x[index]+0.5).to_f32() }",
+        "$prefix { x[index].to_bits() }",
+        "$prefix { std.f16.from_bits(1u32).to_f32() }",
+        "$prefix { std.f16.from_bits(65536u16).to_f32() }",
+        "$prefix { std.f16.from_bits(0x10000u16).to_f32() }",
+        "$prefix { std.f16.from_bits(0xc0zz0u16).to_f32() }",
+        "$prefix { std.f32.from_bits(x[index].to_bits()) }",
+        "$prefix { (x[index] % x[0]).to_f32() }",
+    ] { assert (try compile(src)).is_err() }
+}

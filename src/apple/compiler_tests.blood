@@ -169,3 +169,41 @@ test "the Metal runner bounds decoded arrays and rejects ambiguous input objects
     let float = metal.Binding { name: "x", element: "f32", slot: 0 }
     assert (try input_fields(r#"{"x":[1e99]}"#,[float])).is_err()
 }
+
+test "Metal accepts half and bfloat data with exact IEEE rounding, bounds and float accumulation" {
+    provide { Apple, std.sys.Host } {
+        let extra = r#"namespace kernels
+fn map_binary(bits: [u16], index: u32) -> f32 {
+    let v = std.f16.from_bits(bits[index])
+    let test: [f16;2] = [v,std.f16.from_bits(0x3c00u16)]
+    std.f16.to_f32(-test[0]*test[1])
+}"#
+        let src = [read_text("examples/metal/filters.blood")?,read_text("examples/metal/statistics.blood")?,extra]
+        let lib = metal.compile_sources(src,metal.Options {})?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let values = r#"{"x":[-1,0.25,2],"scale":[2]}"#
+        assert execute_example(device,module,lib,"map_half_affine",values,"3")? == [-1.5,1.0,4.5]
+        assert (try execute_example(device,module,lib,"map_half_affine",values,"4")).is_err()
+        let words = r#"{"bits":[0,1,15360,49152,31743]}"#
+        let small = std.f16.from_bits(1).to_f32()
+        assert execute_example(device,module,lib,"map_binary",words,"5")? == [0.0,-small,-1.0,2.0,-65504.0]
+        for input in [r#"{"bits":[65536]}"#,r#"{"bits":[-2]}"#,r#"{"bits":[31744]}"#,r#"{"bits":[32256]}"#] {
+            assert (try execute_example(device,module,lib,"map_binary",input)).is_err()
+        }
+        let half = r#"{"x":[1.00048828125,-2,65504,0.000000059604644775390625]}"#
+        assert execute_example(device,module,lib,"pack_half_bits",half,"4")? ==
+            [1.0,15360.0,-2.0,49152.0,65504.0,31743.0,small,1.0]
+        let overflow = r#"{"x":[65520],"scale":[0]}"#
+        assert (try execute_example(device,module,lib,"map_half_affine",overflow)).is_err()
+        let a = r#"{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3,2]}"#
+        let b = r#"{"lhs":[1,2,3,4,5,6],"w":[16256,0,16256,0,16256,0],"dims":[3,2]}"#
+        let prod = execute_example(device,module,lib,"matmul_half",a,"2x2")?
+        assert prod == [4.0,2.0,10.0,5.0]
+        assert execute_example(device,module,lib,"matmul_bfloat",b,"2x2")? == prod
+    }
+}

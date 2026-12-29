@@ -35,7 +35,7 @@ In Blood, call `metal.compile_sources(sources,metal.Options {})?` with a slice o
 
 ## Numeric helpers
 
-Helpers can have a single type parameter. The compiler specializes it for `u8`, `u32`, `i32`, `u64` or `f32` and emits only the instances reached by callers. Kernels need concrete parameter and return types so the host can allocate buffers. Use `Copy`, `Clone`, `Eq` and `Ord` bounds as needed. For example, [the clipping kernel](../../examples/metal/filters.blood) uses one helper for sample values and signed offsets.
+Helpers can have a single type parameter. The compiler specializes it for `u8`, `u16`, `u32`, `i32`, `u64`, `f16` or `f32` and emits only the instances reached by callers. Kernels need concrete parameter and return types so the host can allocate buffers. Use `Copy`, `Clone`, `Eq` and `Ord` bounds as needed. For example, [the clipping kernel](../../examples/metal/filters.blood) uses one helper for sample values and signed offsets.
 
 ```blood
 pub fn bounded<T: std.Ord + std.Copy + std.Clone>(v: T, low: T, high: T) -> T {
@@ -161,6 +161,19 @@ For `Kernel.grouped`, validate the nondecreasing offsets on the host. Dispatch o
 
 For many small groups, `matmul_grouped_compact_` and `matmul_transposed_grouped_compact_` use 16 samples, 32 output channels and a contraction depth of 64. The decoder returns `[f32;4]` and the launch grid stays the same. `examples/metal/kernels.blood` shows both layouts. The Neutrino decoder counts how often the two layouts would have to read each expert's weights and chooses the compact tile when it needs at most one third more reads.
 
+## Half-precision and bfloat data
+
+Blood `[f16]` inputs become Metal `half` buffers. The runner rounds JSON numbers directly to binary16, rejects out-of-range values and binds the true element count. A helper can compute in `f16`, use `to_bits()` and `std.f16.from_bits` to preserve the bit pattern, or widen to `f32`. Use `0.5f32.to_f16()` to make a half constant. Output buffers, matrix accumulators and reductions use `f32`.
+
+For BF16 inputs use `[u16]` containing the raw upper 16 bits of each binary32 value. The [example matrix decoder](../../examples/metal/filters.blood) reconstructs the values with a shift and `std.f32.from_bits`. The example below multiplies a 2×3 activation matrix by two rows of weights. The value 16256 is the BF16 representation of 1.
+
+```sh
+grad metal run examples/metal/filters.blood examples/metal/statistics.blood \
+  --kernel matmul_bfloat --size 2x2 \
+  --input '{"lhs":[1,2,3,4,5,6],"w":[16256,0,16256,0,16256,0],"dims":[3,2]}'
+# [4,2,10,5]
+```
+
 ## Four simultaneous reductions
 
 A `reduce_` kernel returning `[f32;4]` issues a vector SIMD sum. Component `c` lands at `result[(4 * sample + c) * width + row]`. This lets four independent rows share one read of the same matrix coefficients. Grad uses it for four independent policy continuations when the output width is uneven.
@@ -238,7 +251,7 @@ grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2
 
 The interactive runner accepts one JSON object with nonempty arrays named after the input buffers. It rejects duplicate bindings, trailing documents and invalid numeric values. You can reuse a file across kernels. Unused fields are ignored. The input file and the combined decoded buffers each have a 256 MiB limit. One buffer can contain at most 64 MiB. Output is limited to 16,777,216 floats.
 
-- Use `i32` for signed arithmetic, offsets and ranges. `u32` and `u64` support arithmetic and bitwise operators. Slices also accept `u8`. Scalar helpers can use booleans, `f32` math, comparisons, explicit conversions, `std.num.min`, `std.num.max` and `std.num.clamp`. Use `0.0` for float literals, `0i32` for signed literals and `0` for unsigned indices. Convert signed indices to `u32` after checking or clamping them. See [the stencil and gather examples](../../examples/metal/filters.blood).
+- Use `i32` for signed arithmetic, offsets and ranges. `u32` and `u64` support arithmetic and bitwise operators. Slices also accept `u8`, `u16` and `f16`. Widen unsigned bytes and words to `u32` for arithmetic. Scalar helpers can use booleans, `f32` math, comparisons, explicit conversions, `std.num.min`, `std.num.max` and `std.num.clamp`. Use `0.0` for float literals, `0i32` for signed literals and `0` for unsigned indices. Convert signed indices to `u32` after checking or clamping them. See [the stencil and gather examples](../../examples/metal/filters.blood).
 - Checked kernels report integer overflow and invalid shifts. Annotate a function with `@overflow(wrap)` to wrap addition, subtraction, multiplication and negation and mask shift counts. Integer division by zero and `i32.MIN / -1` or its remainder still fail. Float conversions to `i32` and `u32` saturate and map NaN to zero. Floating point contraction and reduction order can change low bits.
 - A top-level `const` can hold a typed scalar literal. The compiler resolves these across the supplied files. Use `let`, assignments, `if`/`else if`/`else`, `while`, `for i in lo..hi`, `break`, `continue`, explicit returns and final expressions. Single-expression conditional branches evaluate only the chosen arm. The compiler checks types, name resolution and return paths. Pure helpers can be defined anywhere in the supplied files. Heap objects, services, arbitrary trait implementations, recursion, implicit imports, scattered writes and general Blood programs are outside this subset.
 - The [trainer kernels](../../src/apple/lanes.blood) use target-specific scalar conversions defined for CPU use in [intrinsics.blood](../../src/apple/intrinsics.blood). `make kernels` regenerates their embedded MSL. `make check-kernels` detects a stale bundle. Bundle generation uses `metal.compile_with` with checks disabled for trusted kernels whose inputs are sized by the host. Normal compilation, checking and execution always enable the guards.
