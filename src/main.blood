@@ -3,6 +3,19 @@ namespace grad
 pub const VERSION: str = "0.1.0"
 
 pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
+    if topic == "metal" {
+        say(r#"grad metal compile FILE.blood [--emit msl|metallib|bundle] [-o FILE]
+grad metal check FILE.blood [--metallib FILE.metallib] [--json]
+grad metal run FILE.blood --kernel NAME --size N|WxH --input FILE.json|JSON
+               [--metallib FILE.metallib] [--json]
+
+  compile emits Metal source by default. Offline builds require Apple's
+  Metal toolchain and -o FILE.metallib. Keep the .json manifest beside it.
+  check and run build on the current GPU unless given a matching library.
+  Only use trusted local sources and compiled libraries. The bundle format
+  is reserved for the host-validated training kernels."#)?
+        return
+    }
     if topic == "fuse" {
         say(r#"grad fuse RUN -o DIR
 grad fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR

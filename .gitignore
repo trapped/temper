@@ -75,6 +75,7 @@ secrets*.json
 *.dylib
 *.a
 *.metallib
+*.metallib.json
 *.air
 *.tar
 *.tar.gz

@@ -20,6 +20,24 @@ grad metal run examples/metal/kernels.blood --kernel matmul_dense --size 2x2 \
 
 To use the compiler separately, add `Dep { name: "metal", source: .Path { path: "pkg/metal" } }` to a Blood package. Call `metal.compile(source)?`, get the generated code with `library.msl()` and inspect `library.kernels`. A `metal.Error` carries the source line, column and diagnostic.
 
+## Build a Metal library ahead of time
+
+With Xcode's optional Metal component installed, the same source can be compiled to an [Apple Metal IR library](https://developer.apple.com/documentation/metal/metal-libraries). Runtime compilation remains the default. A prebuilt library lets a consumer skip parsing MSL at launch. Metal still builds pipelines for the GPU.
+
+```sh
+xcodebuild -showComponent MetalToolchain
+# If missing, run xcodebuild -downloadComponent MetalToolchain
+src=examples/metal/kernels.blood
+lib=.build/demo.metallib
+grad metal compile "$src" --emit metallib -o "$lib"
+grad metal check "$src" --metallib "$lib"
+grad metal run "$src" --metallib "$lib" --kernel map_axpy --size 3 \
+  --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}'
+make verify-metallib
+```
+
+The offline compiler uses `xcrun metal` with Metal 3.2 and safe floating point math. It writes the binary and a `.metallib.json` manifest containing SHA-256 digests and binding layouts. Keep these files together. When loading a library, Grad rechecks the supplied Blood source and derives its bindings independently. It refuses to dispatch when the binary, emitted MSL or layout disagrees with the manifest. Recompile after a compiler change that affects generated code or the layout. Only load trusted code. Someone able to replace a library can also replace its manifest.
+
 ## Entry points
 
 Write scalar helpers first. All entry points take one or more immutable input slices followed by the exact index parameters below. They return `f32` unless the table specifies a vector. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.

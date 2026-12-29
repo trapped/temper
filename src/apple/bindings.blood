@@ -57,6 +57,7 @@ pub shareable extern service Apple {
     @objc("localizedDescription") fn message(err: Obj) -> Obj
     @objc("UTF8String") fn utf8(text: Obj) -> std.ffi.CStr
     @objc("newLibraryWithSource:options:error:") fn library(dev: Obj, src: Obj, opts: Obj, mut err: u64) -> Option<Obj>
+    @objc("newLibraryWithURL:error:") fn load_library(dev: Obj, url: Obj, mut err: u64) -> Option<Obj>
     @objc("newFunctionWithName:") fn function(lib: Obj, name: Obj) -> Option<Obj>
     @objc("newComputePipelineStateWithFunction:error:") fn pipeline(dev: Obj, f: Obj, err: u64) -> Option<Obj>
     @objc("threadExecutionWidth") fn group_size(pipeline: Obj) -> u64

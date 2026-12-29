@@ -411,3 +411,30 @@ verify-access: $(GRAD)
 	find "$$GRAD_HOME" "$$d/checkpoint" -exec stat -f '%Lp' {} + >"$$d/modes"; \
 	test -s "$$d/modes"; if grep -Evq '00$$' "$$d/modes"; then echo 'Found a non-private output'; exit 1; fi; \
 	echo "Passed loopback, browser isolation, streaming, metadata and private file checks."
+
+.PHONY: verify-metallib
+# This gate requires Xcode's optional Metal component. The ordinary runtime
+# compilation path and the unit suite have no such dependency.
+verify-metallib: $(GRAD)
+	@set -eu; command -v jq >/dev/null; mkdir -p .build; \
+	d=$$(mktemp -d "$$PWD/.build/metallib.XXXXXX"); trap 'rm -rf "$$d"' EXIT; \
+	s=examples/metal/kernels.blood; out="$$d/kernels.metallib"; \
+	"$$GRAD" metal compile "$$s" --emit metallib -o "$$out" --json >"$$d/compiled.json"; \
+	test "$$(shasum -a 256 "$$out" | cut -c1-64)" = "$$(jq -er '.data.library_sha256' "$$d/compiled.json")"; \
+	"$$GRAD" metal check "$$s" --metallib "$$out" --json >"$$d/checked.json"; \
+	jq -e --slurpfile checked "$$d/checked.json" '.format == "grad.metallib.v1" and .kernels == $$checked[0].data and (.kernels|length) >= 17' "$$out.json" >/dev/null; \
+	sample() { "$$GRAD" metal run "$$s" --kernel map_axpy --size 3 --json \
+	  --input '{"x":[1,2,3],"y":[4,5,6],"scale":[2]}' "$$@"; }; \
+	sample >"$$d/runtime.json"; sample --metallib "$$out" >"$$d/offline.json"; \
+	cmp "$$d/runtime.json" "$$d/offline.json"; jq -e '.data == [6,9,12]' "$$d/offline.json" >/dev/null; \
+	"$$GRAD" metal run "$$s" --kernel matmul_dense --size 2x2 --metallib "$$out" --json \
+	  --input '{"lhs":[1,2,3,4,5,6],"w":[1,0,1,0,1,0],"dims":[3,2]}' >"$$d/mm.json"; \
+	jq -e '.data == [4,2,10,5]' "$$d/mm.json" >/dev/null; \
+	if "$$GRAD" metal check examples/metal/kernels.blood --metallib "$$d/absent" >"$$d/fail" 2>&1; then exit 1; fi; \
+	printf 'fn map_other(x: [f32], index: u32) -> f32 { x[index] }\n' >"$$d/changed.blood"; \
+	reject() { if "$$GRAD" metal check "$$1" --metallib "$$out" >"$$d/fail" 2>&1; then exit 1; fi; \
+	  grep -Fq 'Metal library and checked source disagree' "$$d/fail"; }; \
+	reject "$$d/changed.blood"; \
+	cp "$$out.json" "$$d/good"; jq '.kernels[0].output=29' "$$d/good" >"$$out.json"; reject "$$s"; \
+	cp "$$d/good" "$$out.json"; printf x >>"$$out"; reject "$$s"; \
+	echo "Passed offline pipeline creation, runtime parity and stale library rejection."

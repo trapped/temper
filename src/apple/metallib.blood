@@ -1,0 +1,99 @@
+namespace grad
+
+// The host always derives the binding layout from the checked Blood source.
+// A sidecar guards against mixing builds. It is not a signature.
+@derive(std.Json)
+priv struct MetalManifest {
+    format: str, msl_sha256: str, library_sha256: str,
+    kernels: Vec<metal.Kernel>,
+}
+
+priv fn kernel_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlock) ?? fail bad("Cannot open $path")
+    defer std.sys.Fs.close(move fd) ?? ()
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot inspect $path")
+    if stat.kind != .File || stat.len > limit { fail bad("Expected a regular file of at most $limit bytes at $path") }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= limit {
+        let n = std.sys.Fs.read_some_max(fd,mut bytes,limit+1-bytes.len()) ?? fail bad("Cannot read $path")
+        if n == 0 { return bytes }
+    }
+    fail bad("File exceeds $limit bytes")
+}
+
+priv fn kernel_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = kernel_file(path,limit)?
+    data.to_str() ?? fail bad("Expected a UTF-8 file at $path")
+}
+
+priv fn metal_manifest(lib: metal.Library, bytes: [u8]) -> MetalManifest {
+    MetalManifest { format: "grad.metallib.v1", msl_sha256: digest(lib.msl()), library_sha256: digest(bytes), kernels: lib.kernels.clone() }
+}
+
+priv fn verify_metallib(lib: metal.Library, bytes: [u8], meta: str) fails { Problem } {
+    if bytes.len < 4 || bytes[0] != 'M' || bytes[1] != 'T' || bytes[2] != 'L' || bytes[3] != 'B' { fail bad("Expected an Apple Metal library") }
+    let actual = std.json.decode<MetalManifest>(meta) ?? fail bad("Invalid Metal library manifest")
+    let expected = metal_manifest(lib,bytes)
+    if actual.format != expected.format || actual.msl_sha256 != expected.msl_sha256 ||
+        actual.library_sha256 != expected.library_sha256 || std.json.encode(actual.kernels) != std.json.encode(expected.kernels) {
+        fail bad("Metal library and checked source disagree. Rebuild with --emit metallib.")
+    }
+}
+
+// Use a fixed argument vector and names in a private directory. Only the
+// checked MSL emitted by this compiler is passed to Apple's offline tools.
+priv fn emit_metallib(lib: metal.Library, output: str) -> MetalManifest needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if !output.ends_with(".metallib") { fail bad("Use -o FILE.metallib for an offline build") }
+    let tmp = std.r#test.TempDir.with_prefix("grad-metal") ?? fail bad("Cannot prepare the Metal build directory")
+    defer tmp.close() ?? ()
+    atom("${tmp.path()}/kernels.metal",lib.msl())?
+    let cmd = std.sys.command("/usr/bin/xcrun")
+    std.sys.in_dir(mut cmd,tmp.path())
+    for arg in ["-sdk","macosx","metal","-std=metal3.2","-fmetal-math-mode=safe","-o","kernels.metallib","kernels.metal"] {
+        std.sys.arg(mut cmd,arg)
+    }
+    std.sys.timeout(mut cmd,180_000_000_000)
+    let result = std.sys.Process.run(cmd) ?? fail bad("Cannot run Xcode's Metal toolchain with xcrun")
+    if result.timed_out { fail bad("Metal build exceeded three minutes") }
+    if result.status != .Code(0) {
+        let why = if result.stderr.len() < 4096 { clean(result.stderr) } else { "Compiler diagnostics exceeded 4 KiB" }
+        fail bad("Apple Metal build failed. Check xcodebuild -showComponent MetalToolchain.\n$why")
+    }
+    let bytes = kernel_file("${tmp.path()}/kernels.metallib",67108864)?
+    let meta = metal_manifest(lib,bytes)
+    let json = std.json.encode(meta)
+    verify_metallib(lib,bytes,json)?
+    atom(output,bytes)?
+    atom("$output.json","$json\n")?
+    move meta
+}
+
+priv fn load_metallib(device: Obj, lib: metal.Library, path: str) -> Obj needs { Apple, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let bytes = kernel_file(path,67108864)?
+    let json = kernel_text("$path.json",8388608)?
+    verify_metallib(lib,bytes,json)?
+    // Give the driver the exact bytes that passed validation even if a
+    // concurrent build replaces the original between validation and load.
+    let tmp = std.r#test.TempDir.with_prefix("grad-library") ?? fail bad("Cannot stage the checked Metal library")
+    defer tmp.close() ?? ()
+    let file = "${tmp.path()}/kernels.metallib"
+    atom(file,bytes)?
+    let url = Apple.url(Apple.urls(),ns_string(file)?)
+    let code: u64 = 0
+    if Apple.load_library(device,url,mut code) is .Some(module) { return module }
+    if code != 0 {
+        let detail = Apple.utf8(Apple.message(Obj { raw: code })).to_str() ?? "Incompatible Metal library"
+        fail bad("Metal loader  ${clean(detail)}")
+    }
+    fail bad("Metal could not load the compiled library")
+}
+
+priv fn check_kernel_output(input: str, dest: str) needs { std.sys.Fs } fails { Problem } {
+    if dest.is_empty() || !exists(dest) { return }
+    let from = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input)) ?? fail bad("Cannot inspect the kernel source")
+    let to = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest)) ?? fail bad("Cannot inspect the output")
+    if from.dev == to.dev && from.inode == to.inode && from.inode_hi == to.inode_hi {
+        fail bad("Choose an output path distinct from the Blood source")
+    }
+    if to.kind != .File { fail bad("Expected a regular file for kernel output") }
+}
