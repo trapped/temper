@@ -108,3 +108,12 @@ test "LFM3 deferred tool references share a masked block and cannot declare an u
     row.context.tools = "[]"
     assert (try prepare(t,row,512,false)).is_err()
 }
+
+test "LFM3 splits letter numbers and combining vowel signs from runs of letters" {
+    // All four scalars have Unicode Alphabetic, but only the first two
+    // are in general category Letter. U+2162 is Nl, U+093E is Mc.
+    for c in "AकⅢा".chars() { assert std.text.is_alphabetic(c) }
+    assert lfm3_alphabetic_kind(0x41) == 3 && lfm3_alphabetic_kind(0x0915) == 3
+    assert lfm3_alphabetic_kind(0x2162) == 4 && lfm3_alphabetic_kind(0x093e) == 7
+    assert lfm3_alphabetic_kind(0x2183) == 3 && lfm3_alphabetic_kind(0x2185) == 4
+}
