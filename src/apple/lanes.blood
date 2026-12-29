@@ -295,12 +295,54 @@ pub fn matmul_transposed_f16mma_nf(data: [u8], dims: [u32], scales: [u8], lut: [
     nf_quad(data,scales,lut,k,row,dims[1],dims[2],dims[3])
 }
 
-pub fn matmul_wide_f16mma_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
-    nf_quad(data,scales,lut,row,k,dims[0],dims[2],dims[3])
+// A wide tile consumes eight consecutive columns. The eight-way
+// alignment keeps all low bits in one slab and all high bits in one
+// byte, even when the last word ends on a scale group boundary.
+pub fn nf_label(lo: u32, hi: u32, width: u32, i: u32) -> u32 {
+    ((lo >> (width*i)) & ((1 << width)-1)) | (((hi >> i)&1) << width)
 }
 
-pub fn matmul_transposed_wide_f16mma_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
-    nf_quad(data,scales,lut,k,row,dims[1],dims[2],dims[3])
+pub fn nf_eight(data: [u8], scales: [u8], lut: [f32], row: u32, at: u32, d: u32, bits: u32) -> [f32;8] {
+    let size: u32 = 128
+    if bits == 5 { size = 64 }
+    let group = (row/32)*(d/size) + at/size
+    let r = row%32
+    let factor = gpu_scalar(scales,3,group*32+r)
+    let j = at%size
+    let lo: u32 = 0
+    let hi: u32 = 0
+    let width: u32 = 4
+    if bits == 3 {
+        let start = group*1536
+        let i = start+j/64*512+r*16+j%64/4
+        lo = as_uint(data[i]) | (as_uint(data[i+1]) << 8)
+        hi = as_uint(data[start+1024+r*16+j/8])
+        width = 2
+    } else {
+        let start = group*2048
+        if bits == 5 {
+            start = group*1280
+            hi = as_uint(data[start+1024+r*8+j/8])
+        }
+        let i = start+j/32*512+r*16+j%32/2
+        lo = as_uint(data[i]) | (as_uint(data[i+1]) << 8) | (as_uint(data[i+2]) << 16) | (as_uint(data[i+3]) << 24)
+        if bits == 4 {
+            return [lut[lo&15]*factor, lut[(lo>>4)&15]*factor, lut[(lo>>8)&15]*factor, lut[(lo>>12)&15]*factor,
+                    lut[(lo>>16)&15]*factor, lut[(lo>>20)&15]*factor, lut[(lo>>24)&15]*factor, lut[lo>>28]*factor]
+        }
+    }
+    return [lut[nf_label(lo,hi,width,0)]*factor, lut[nf_label(lo,hi,width,1)]*factor,
+            lut[nf_label(lo,hi,width,2)]*factor, lut[nf_label(lo,hi,width,3)]*factor,
+            lut[nf_label(lo,hi,width,4)]*factor, lut[nf_label(lo,hi,width,5)]*factor,
+            lut[nf_label(lo,hi,width,6)]*factor, lut[nf_label(lo,hi,width,7)]*factor]
+}
+
+pub fn matmul_wide_f16mma_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;8] {
+    nf_eight(data,scales,lut,row,k,dims[0],dims[2])
+}
+
+pub fn matmul_transposed_wide_f16mma_nf(data: [u8], dims: [u32], scales: [u8], lut: [f32], k: u32, row: u32) -> [f32;8] {
+    nf_eight(data,scales,lut,k,row,dims[1],dims[2])
 }
 
 pub fn matmul_f16mma_trellis(data: [u8], dims: [u32], alpha: [u8], lut: [f32], k: u32, row: u32) -> [f32;4] {
