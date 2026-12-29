@@ -93,7 +93,7 @@ priv struct InkDeltas {
 // by the forward pass. Only the continuous mixture weights are
 // differentiated, including the sigmoid and selection normalization.
 priv fn ink_layer_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, store: InkStorage,
-                     x: Binding, blocks: [Binding], prior: Option<InkPrior>, banks: Vec<Bank>,
+                     x: Binding, blocks: [Binding], prior: Option<InkPrior>, routes: RouteTable,
                      dy: Binding, mut factors: FactorBatch) -> InkDeltas needs { Apple } fails { Problem } {
     let d = s.hidden
     let p = "layers.$layer"
@@ -107,7 +107,7 @@ priv fn ink_layer_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, store:
     let logits = ink_router(mut b,w,s,layer,y,all,prior,input)?
     let mlp = metal_vector(mut b,w,ink_key(w,"$p.mlp_sconv.weight","$p.mlp_sconv.conv.weight","$p.post_mlp_convolution.conv1d.weight"),4*d)?
     let upstream = encode_ink_conv_dx(mut b,dy,mlp,d)?
-    let de = encode_experts_dx(mut b,w,s,layer,input,upstream,logits,banks,mut factors)?
+    let de = routed_pull(mut b,routes,w,s,layer,input,upstream,logits,mut factors)?
     b.retire(logits)
     b.retire(upstream)
     let db: Vec<Binding> = []

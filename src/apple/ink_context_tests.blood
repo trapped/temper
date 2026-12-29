@@ -267,3 +267,47 @@ test "repeated loop edges add into disjoint resident planes across serial submis
         assert load_stats(m)[0] == 3 && load_stats(m)[7] == 0
     }
 }
+
+test "three visits to one adapter sum on Metal before adding to pending host gradients" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let t = build_tuning(tiny_shape(),Config { rank: 4,alpha: 8.0,num_layers: 1 })?
+        let u = updates(t,37)
+        let size = factor_size(t)
+        let buffer = tape_buffer(m,64+2*size)? ?? fail bad("Missing Metal gradient buffer")
+        let sums = gradient_planes(t,buffer,64)?
+        let l = t.params[0]
+        let rng = Generator { state: 57 }
+        let a = rng.init(l.a.len(),0.05)
+        let z = rng.init(l.b.len(),0.05)
+        u.states[0].a.grad = a.clone()
+        u.states[0].b.grad = z.clone()
+        let expected_a = zeros(a.len())
+        let expected_b = zeros(z.len())
+        for pass in 0..2u64 {
+            let b = begin_metal(m)?
+            defer b.close()
+            b.recycle_layers = true
+            for _ in 0..2-pass {
+                let left = rng.init(a.len(),0.3)
+                let right = rng.init(z.len(),0.3)
+                let da = b.upload(left)?
+                let db = b.upload(right)?
+                let factors = FactorBatch { indices: [0],grads: [Pullback { dx: da,da,db }] }
+                sum_factors(mut b,t,factors,mut sums)?
+                axpy(mut expected_a.slice_mut(0,a.len()),left,l.gain())
+                axpy(mut expected_b.slice_mut(0,z.len()),right,l.gain())
+                b.end_replay_layer()
+            }
+            b.finish()?
+        }
+        assert load_stats(m)[12] == 0
+        read_gradient_sums(m,sums,mut u,true)?
+        assert load_stats(m)[12] == 4*(a.len()+z.len())
+        residual(mut a,expected_a)
+        residual(mut z,expected_b)
+        assert u.states[0].a.grad == a && u.states[0].b.grad == z
+    }
+}

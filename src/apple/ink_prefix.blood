@@ -2,26 +2,27 @@ namespace temper
 
 // Loop training keeps the two live states, first pass restart point,
 // completed blocks, previous pass message and current residuals outside
-// the temporary arena. The only synchronization inside a layer is for
-// the compact router logits and the resulting list of selected experts.
+// the temporary arena. Route tables for the trainable visits follow the
+// factors and survive scratch recycling between layers and submissions.
 @derive(Copy)
-priv struct InkStorage { buffer: Obj, plane: u64, queries: Binding }
+priv struct InkStorage { buffer: Obj, plane: u64, queries: Binding, routes: u64 = 0 }
 
 priv fn ink_plane(store: InkStorage, i: u64) -> Binding {
     assert (i+1)*store.plane <= store.queries.offset
     Binding { buffer: store.buffer,offset: store.plane*i,bytes: store.plane }
 }
 
-priv fn ink_storage(m: Metal, w: Weights, s: Shape, x: [f32], queries: [f32], planes: u64 = 11, factors: u64 = 0)
+priv fn ink_storage(m: Metal, w: Weights, s: Shape, x: [f32], queries: [f32], planes: u64 = 11, factors: u64 = 0, visits: u64 = 0)
     -> Option<InkStorage> needs { Apple } fails { Problem } {
     let n = x.len/s.hidden
-    if !can_route(w,s,n,false) || s.hd != 128 || s.heads != 24 || s.kv != 8 { return .None }
+    if !can_route(w,s,n,false) || s.hd != 128 || s.heads != 24 || s.kv != 8 || !resident_banks(w,s)? { return .None }
     let plane = 4*x.len
     if n*s.hidden != x.len || queries.len != 48*s.hidden { fail bad("Invalid Inkling prefix") }
-    let bytes = planes*plane+4*queries.len+factors
+    let routes = planes*plane+4*queries.len+factors
+    let bytes = routes+visits*route_bytes(s,n)+(if visits > 0 { 2*factors } else { 0u64 })
     if bytes > (activation_budget(w)/4)*3 { return .None }
     let buffer = tape_buffer(m,bytes)? ?? return .None
-    let store = InkStorage { buffer,plane,queries: Binding { buffer,offset: planes*plane,bytes: 4*queries.len } }
+    let store = InkStorage { buffer,plane,routes,queries: Binding { buffer,offset: planes*plane,bytes: 4*queries.len } }
     write_plane(ink_plane(store,0),x)?
     write_plane(store.queries,queries)?
     let stats = load_stats(m)
@@ -31,14 +32,10 @@ priv fn ink_storage(m: Metal, w: Weights, s: Shape, x: [f32], queries: [f32], pl
     .Some(store)
 }
 
-// Complete the previous layer before encoding the next attention block.
-// The saved residual and the input to the experts are disjoint from all
-// scratch allocations, including between the two command buffers.
 priv fn ink_complete(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, store: InkStorage,
-                     banks: Vec<Bank>, dest: Binding) -> Binding needs { Apple } fails { Problem } {
+                     r: RouteTable, dest: Binding) -> Binding needs { Apple } fails { Problem } {
     let d = s.hidden
     let p = "layers.$layer"
-    let r = route_table(mut b,banks,store.plane/(4*d),s.top)?
     let t = routed_forward(mut b,r,w,s,layer,ink_plane(store,10))?
     let expert = route_scatter(mut b,r,t.y,true)?
     for view in [t.both,t.mid,t.y] { b.retire(view) }
@@ -72,17 +69,31 @@ priv fn ink_frozen(m: Metal, w: Weights, s: Shape, store: InkStorage, stop: u64)
     ink_walk(m,w,s,store,0,stop,[],[],mut empty)?
 }
 
+priv fn ink_routes(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, logits: Binding,
+                   saved: Option<RouteTable>) -> RouteTable needs { Apple } fails { Problem } {
+    let p = "layers.$layer.mlp"
+    let bias = if w.pack.is_empty() {
+        metal_vector(mut b,w,ink_key(w,"$p.gate.bias","$p.e_score_correction_bias",""),s.experts)?
+    } else {
+        let all = metal_vector(mut b,w,"router_bias",s.layers*s.experts)?
+        float_slice(all,layer*s.experts,s.experts)?
+    }
+    device_routes(mut b,s,logits,.Some(bias),saved)?
+}
+
+// Bound dispatch work for long sequences. Only the persistent planes,
+// block references and route tables cross a layer boundary.
+priv fn ink_limit(n: u64, reverse: bool) -> u64 {
+    let budget = if reverse { 512u64 } else { 2304u64 }
+    std.num.max(1u64,std.num.min(if reverse { 6u64 } else { 16u64 },budget/n))
+}
+
 priv fn ink_walk(m: Metal, w: Weights, s: Shape, store: InkStorage, start: u64, stop: u64,
                  base: [Binding], factors: [Binding], mut tape: Checkpoints)
     -> Prefix needs { Apple } fails { Problem } {
     if stop <= start || stop > 48 || (stop > 6 && stop < 42) || (start > 6 && start < 42) {
         fail bad("Cannot split a recurrent pass")
     }
-    let bias: Vec<f32> = []
-    if w.pack.is_empty() {
-        for i in 0..s.layers { bias.append_copy(ink_bias(w,s,i)?) }
-    } else { bias = w.vector("router_bias",s.layers*s.experts)? }
-    let banks: Vec<Bank> = []
     let blocks = base.to_vec()
     let prior: Option<InkPrior> = .None
     let x = ink_plane(store,0)
@@ -92,68 +103,77 @@ priv fn ink_walk(m: Metal, w: Weights, s: Shape, store: InkStorage, start: u64, 
     let dynamic: Vec<u64> = []
     let initial_ids: Vec<u64> = []
     let prior_ids: Vec<u64> = []
-    for slot in start..stop+1 {
+    let n = store.plane/(4*s.hidden)
+    let limit = ink_limit(n,false)
+    let slot = start
+    while slot < stop {
         let b = begin_metal(m)?
         defer b.close()
         b.replay = start > 0 || tape.record
         b.factors = factors.to_vec()
-        if slot > start {
-            let next = if tape.record { 10+slot-start } else if start == 6 { 1+slot%2 }
-                else if slot == 6 { 2u64 } else { (slot-start)%2 }
-            x = ink_complete(mut b,w,s,physical(slot-1),store,banks,ink_plane(store,next))?
-            if tape.record { tape.routes.push(move banks); banks = [] }
-            current = slot-start
-        }
-        if slot == stop {
-            if slot == 48 {
-                let key = ink_key(w,"attn_res.output_query","final_input.query","final_input.query")
-                let query = metal_vector(mut b,w,key,s.hidden)?
-                let partial = encode_ink_norm(mut b,x,s.hidden,0.000001)?
-                let result = encode_mix(mut b,blocks,partial,query,s.hidden)?
-                b.finish()?
-                tape.final_blocks = move dynamic
-                return Prefix { x: read_result(b,result)? }
+        b.recycle_layers = true
+        let end = std.num.min(stop,slot+limit)
+        while slot < end && b.extra.is_empty() {
+            if slot == 6 { initial = x; initial_id = current; initial_ids = dynamic.clone() }
+            if slot == 18 || slot == 30 {
+                let msg = encode_ink_norm(mut b,x,s.hidden,0.000001,.None,0.0,false,.Some(ink_plane(store,8)))?
+                prior = .Some(InkPrior { complete: blocks[2],partial: msg,queries: store.queries })
+                if tape.record { prior_ids = [dynamic[dynamic.len()-1],current] }
+                x = initial
+                current = initial_id
+                dynamic = initial_ids.clone()
+                let first = blocks[0]
+                blocks.clear()
+                blocks.push(first)
             }
+            if slot == 42 { prior = .None; prior_ids.clear() }
+            let layer = physical(slot)
+            if tape.record {
+                tape.frames.push(InkFrame { layer,input: current,blocks: dynamic.clone(),prior: prior_ids.clone() })
+                if layer%6 == 0 { dynamic.push(current) }
+            }
+            // The middle loop alternates two slots for the completed state
+            // read by the next pass. It must survive the new block at layer 12.
+            let save: Option<Binding> = .None
+            if layer%6 == 0 {
+                let i = if layer == 0 { 3u64 } else if layer == 6 { 4u64 } else if layer == 18 { 7u64 }
+                    else if slot == 24 { 6u64 } else { 5u64 }
+                save = .Some(ink_plane(store,i))
+            }
+            let pass = ink_block_attention(mut b,w,s,layer,x,blocks,prior,save,ink_plane(store,9))?
+            let y = pass.y
+            retire_block(mut b,pass)
+            if save is .Some(block) { blocks.push(block) }
+            let gate = ink_router(mut b,w,s,layer,y,blocks,prior,ink_plane(store,10))?
+            let saved: Option<RouteTable> = if tape.record {
+                .Some(saved_routes(s,n,store.buffer,store.routes+(slot-start)*route_bytes(s,n))?)
+            } else { .None }
+            let r = ink_routes(mut b,w,s,layer,gate,saved)?
+            slot += 1
+            current = slot-start
+            let next = if tape.record { 10+current } else if start == 6 { 1+slot%2 }
+                else if slot == 6 { 2u64 } else { current%2 }
+            x = ink_complete(mut b,w,s,layer,store,r,ink_plane(store,next))?
+            b.end_replay_layer()
+        }
+        if slot == 48 {
+            let key = ink_key(w,"attn_res.output_query","final_input.query","final_input.query")
+            let query = metal_vector(mut b,w,key,s.hidden)?
+            let partial = encode_ink_norm(mut b,x,s.hidden,0.000001)?
+            let result = encode_mix(mut b,blocks,partial,query,s.hidden)?
             b.finish()?
+            tape.final_blocks = move dynamic
+            return Prefix { x: read_result(b,result)? }
+        }
+        if slot == stop && x.offset != 0 {
+            x = metal_add(mut b,x,x,0.0,.Some(ink_plane(store,0)))?
+        }
+        b.finish()?
+        if slot == stop {
             let prefix = Prefix { x: read_result(b,x)? }
             for block in blocks { prefix.blocks.push(read_result(b,block)?) }
             return move prefix
         }
-        if slot == 6 { initial = x; initial_id = current; initial_ids = dynamic.clone() }
-        if slot == 18 || slot == 30 {
-            let msg = encode_ink_norm(mut b,x,s.hidden,0.000001,.None,0.0,false,.Some(ink_plane(store,8)))?
-            prior = .Some(InkPrior { complete: blocks[2],partial: msg,queries: store.queries })
-            if tape.record { prior_ids = [dynamic[dynamic.len()-1],current] }
-            x = initial
-            current = initial_id
-            dynamic = initial_ids.clone()
-            let first = blocks[0]
-            blocks.clear()
-            blocks.push(first)
-        }
-        if slot == 42 { prior = .None; prior_ids.clear() }
-        let layer = physical(slot)
-        if tape.record {
-            tape.frames.push(InkFrame { layer,input: current,blocks: dynamic.clone(),prior: prior_ids.clone() })
-            if layer%6 == 0 { dynamic.push(current) }
-        }
-        // The middle loop alternates two slots for the completed state
-        // read by the next pass. It must survive the new block at layer 12.
-        let save: Option<Binding> = .None
-        if layer%6 == 0 {
-            let i = if layer == 0 { 3u64 } else if layer == 6 { 4u64 } else if layer == 18 { 7u64 }
-                else if slot == 24 { 6u64 } else { 5u64 }
-            save = .Some(ink_plane(store,i))
-        }
-        let pass = ink_block_attention(mut b,w,s,layer,x,blocks,prior,save,ink_plane(store,9))?
-        let y = pass.y
-        retire_block(mut b,pass)
-        if save is .Some(block) { blocks.push(block) }
-        let gate = ink_router(mut b,w,s,layer,y,blocks,prior,ink_plane(store,10))?
-        b.finish()?
-        let logits = read_result(b,gate)?
-        let at = layer*s.experts
-        banks = route(logits,bias.view_of()[at..at+s.experts],s.experts,s.top,8.0,true)
     }
     fail bad("Incomplete recurrent prefix")
 }

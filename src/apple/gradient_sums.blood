@@ -24,15 +24,26 @@ priv fn begin_gradient_sums(w: Weights, s: Shape, mut u: Updates) needs { Apple 
             Apple.drop_obj(b)
             b
         }
-    let at: u64 = 0
-    for l in w.tuning.params {
+    u.sums = gradient_planes(w.tuning,buffer,0)?
+}
+
+// Loop replay can also reserve a pair of gradient planes beside its
+// checkpoints. Each physical adapter has one pair, regardless of visits.
+priv fn gradient_planes(t: Tuning, buffer: Obj, start: u64) -> GradientSums needs { Apple } fails { Problem } {
+    let sums = GradientSums {}
+    let bytes = factor_size(t)
+    if bytes == 0 { return move sums }
+    if start+2*bytes > Apple.buffer_length(buffer) { fail bad("Insufficient Metal gradient storage") }
+    let at = start
+    for l in t.params {
         for size in [4*l.a.len(),4*l.b.len()] {
-            u.sums.active.push(Binding { buffer,offset: at,bytes: size })
-            u.sums.spare.push(Binding { buffer,offset: bytes+at,bytes: size })
-            u.sums.used.push(false)
+            sums.active.push(Binding { buffer,offset: at,bytes: size })
+            sums.spare.push(Binding { buffer,offset: bytes+at,bytes: size })
+            sums.used.push(false)
             at += size
         }
     }
+    move sums
 }
 
 priv fn sum_factor(mut b: MetalBatch, mut sums: GradientSums, slot: u64, x: Binding, gain: f32)
@@ -71,6 +82,21 @@ priv fn finish_gradient_sums(w: Weights, mut u: Updates) needs { Apple } fails {
     if u.sums.active.is_empty() { return }
     let .Metal(m) = w.backend else { fail bad("Missing Metal device for accumulated gradients") }
     let sums = std.mem.replace(mut u.sums,GradientSums {})
+    read_gradient_sums(m,sums,mut u,false)?
+}
+
+priv fn read_factor(v: Binding, mut dst: [f32], add: bool) needs { Apple } fails { Problem } {
+    if v.bytes != 4*dst.len { fail bad("Invalid accumulated gradient") }
+    let ptr = Apple.contents(v.buffer)+v.offset
+    if !add { return copy_floats(ptr,mut dst)? }
+    // A previous example, restored microbatch or preference branch may
+    // have contributed to the host optimizer before this replay began.
+    let values = zeros(dst.len)
+    copy_floats(ptr,mut values.slice_mut(0,dst.len))?
+    axpy(mut dst,values,1.0)
+}
+
+priv fn read_gradient_sums(m: Metal, sums: GradientSums, mut u: Updates, add: bool) needs { Apple } fails { Problem } {
     let stats = load_stats(m)
     for i in 0..sums.active.len() {
         if !sums.used[i] { continue }
@@ -78,10 +104,10 @@ priv fn finish_gradient_sums(w: Weights, mut u: Updates) needs { Apple } fails {
         let count = v.bytes/4
         if i%2 == 0 {
             if count != u.states[i/2].a.grad.len() { fail bad("Invalid accumulated A gradient") }
-            copy_floats(Apple.contents(v.buffer)+v.offset,mut u.states[i/2].a.grad.slice_mut(0,count))?
+            read_factor(v,mut u.states[i/2].a.grad.slice_mut(0,count),add)?
         } else {
             if count != u.states[i/2].b.grad.len() { fail bad("Invalid accumulated B gradient") }
-            copy_floats(Apple.contents(v.buffer)+v.offset,mut u.states[i/2].b.grad.slice_mut(0,count))?
+            read_factor(v,mut u.states[i/2].b.grad.slice_mut(0,count),add)?
         }
         stats[5] += v.bytes
         stats[12] += v.bytes

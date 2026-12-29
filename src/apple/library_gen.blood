@@ -293,15 +293,14 @@ inline uint b_trellis_code(device const uchar *v_data, uint v_base, uint v_rate,
     uint v_high = b_trellis_word(v_data, v_prev, v_rate, v_r, (v_index - 1u));
     return ((((v_high << 16u) | v_low) >> ((16u - (v_end % 16u)) % 16u)) & 65535u);
 }
-inline float b_reduce_trellis(device const float *v_x, device const uchar *v_data, device const uint *v_dims, device const uchar *v_alpha, device const float *v_lut, uint v_row, uint v_sample, uint v_lane) {
+inline float b_trellis_dot(device const float *v_x, device const uchar *v_data, device const uint *v_dims, device const uchar *v_alpha, device const float *v_lut, uint v_row, uint v_sample, uint v_lane, uint v_rate, uint v_offset, uint v_first) {
     uint v_width = v_dims[0u];
-    uint v_rate = v_dims[2u];
-    float v_scale = (b_gpu_scalar(v_alpha, 3u, v_row) / 32.0f);
+    float v_scale = (b_gpu_scalar(v_alpha, 3u, (v_first + v_row)) / 32.0f);
     uint v_i = (v_lane * 4u);
     float v_acc = 0.0f;
     while ((v_i < v_width)) {
         uint v_tile = (((v_row / 32u) * (v_width / 576u)) + (v_i / 576u));
-        uint v_base = ((v_tile * 576u) * v_rate);
+        uint v_base = (v_offset + ((v_tile * 576u) * v_rate));
         uint v_code = (b_trellis_code(v_data, v_base, v_rate, (v_row % 32u), ((v_i % 576u) / 4u)) * 4u);
         uint v_start = ((v_sample * v_width) + v_i);
         v_acc = fma(v_x[v_start], (v_lut[v_code] * v_scale), v_acc);
@@ -311,6 +310,9 @@ inline float b_reduce_trellis(device const float *v_x, device const uchar *v_dat
         v_i = (v_i + 128u);
     }
     return v_acc;
+}
+inline float b_reduce_trellis(device const float *v_x, device const uchar *v_data, device const uint *v_dims, device const uchar *v_alpha, device const float *v_lut, uint v_row, uint v_sample, uint v_lane) {
+    return b_trellis_dot(v_x, v_data, v_dims, v_alpha, v_lut, v_row, v_sample, v_lane, v_dims[2u], 0u, 0u);
 }
 kernel void blood_reduce_trellis(
     device const float *v_x [[buffer(0)]],
@@ -322,6 +324,26 @@ kernel void blood_reduce_trellis(
     uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     float value = b_reduce_trellis(v_x, v_data, v_dims, v_alpha, v_lut, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_reduce_routed_trellis(device const float *v_x, device const uchar *v_data, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, device const uint *v_routes, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_expert = v_routes[((4u * v_sample) + 2u)];
+    uint v_i = ((v_expert * 4u) + v_dims[2u]);
+    return b_trellis_dot(v_x, v_data, v_dims, v_alpha, v_lut, v_row, v_sample, v_lane, v_meta[v_i], v_meta[(v_i + 2u)], (v_expert * 2304u));
+}
+kernel void blood_reduce_routed_trellis(
+    device const float *v_x [[buffer(0)]],
+    device const uchar *v_data [[buffer(1)]],
+    device const uchar *v_alpha [[buffer(3)]],
+    device const float *v_lut [[buffer(4)]],
+    device const uint *v_meta [[buffer(5)]],
+    device const uint *v_routes [[buffer(6)]],
+    device const uint *v_dims [[buffer(7)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_routed_trellis(v_x, v_data, v_alpha, v_lut, v_meta, v_routes, v_dims, pos.x, pos.y, lane);
     float sum = simd_sum(value);
     if (lane == 0) result[pos.y * size.x + pos.x] = sum;
 }
@@ -354,21 +376,23 @@ kernel void blood_reduce_nf_dx(
     float sum = simd_sum(value);
     if (lane == 0) result[pos.y * size.x + pos.x] = sum;
 }
-inline float b_reduce_trellis_dx(device const float *v_dy, device const uchar *v_data, device const uint *v_dims, device const uchar *v_alpha, device const float *v_lut, uint v_row, uint v_sample, uint v_lane) {
+inline float b_trellis_dx_dot(device const float *v_dy, device const uchar *v_data, device const uint *v_dims, device const uchar *v_alpha, device const float *v_lut, uint v_row, uint v_sample, uint v_lane, uint v_rate, uint v_offset, uint v_first) {
     uint v_count = v_dims[0u];
     uint v_width = v_dims[1u];
-    uint v_rate = v_dims[2u];
     uint v_i = v_lane;
     float v_acc = 0.0f;
     while ((v_i < v_count)) {
-        float v_scale = (b_gpu_scalar(v_alpha, 3u, v_i) / 32.0f);
+        float v_scale = (b_gpu_scalar(v_alpha, 3u, (v_first + v_i)) / 32.0f);
         uint v_tile = (((v_i / 32u) * (v_width / 576u)) + (v_row / 576u));
-        uint v_base = ((v_tile * 576u) * v_rate);
+        uint v_base = (v_offset + ((v_tile * 576u) * v_rate));
         uint v_code = ((b_trellis_code(v_data, v_base, v_rate, (v_i % 32u), ((v_row % 576u) / 4u)) * 4u) + (v_row % 4u));
         v_acc = fma(v_dy[((v_sample * v_count) + v_i)], (v_lut[v_code] * v_scale), v_acc);
         v_i = (v_i + 32u);
     }
     return v_acc;
+}
+inline float b_reduce_trellis_dx(device const float *v_dy, device const uchar *v_data, device const uint *v_dims, device const uchar *v_alpha, device const float *v_lut, uint v_row, uint v_sample, uint v_lane) {
+    return b_trellis_dx_dot(v_dy, v_data, v_dims, v_alpha, v_lut, v_row, v_sample, v_lane, v_dims[2u], 0u, 0u);
 }
 kernel void blood_reduce_trellis_dx(
     device const float *v_dy [[buffer(0)]],
@@ -380,6 +404,26 @@ kernel void blood_reduce_trellis_dx(
     uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     float value = b_reduce_trellis_dx(v_dy, v_data, v_dims, v_alpha, v_lut, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_reduce_routed_trellis_dx(device const float *v_dy, device const uchar *v_data, device const uchar *v_alpha, device const float *v_lut, device const uint *v_meta, device const uint *v_routes, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_expert = v_routes[((4u * v_sample) + 2u)];
+    uint v_i = ((v_expert * 4u) + v_dims[2u]);
+    return b_trellis_dx_dot(v_dy, v_data, v_dims, v_alpha, v_lut, v_row, v_sample, v_lane, v_meta[v_i], v_meta[(v_i + 2u)], (v_expert * 2304u));
+}
+kernel void blood_reduce_routed_trellis_dx(
+    device const float *v_dy [[buffer(0)]],
+    device const uchar *v_data [[buffer(1)]],
+    device const uchar *v_alpha [[buffer(3)]],
+    device const float *v_lut [[buffer(4)]],
+    device const uint *v_meta [[buffer(5)]],
+    device const uint *v_routes [[buffer(6)]],
+    device const uint *v_dims [[buffer(7)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_routed_trellis_dx(v_dy, v_data, v_alpha, v_lut, v_meta, v_routes, v_dims, pos.x, pos.y, lane);
     float sum = simd_sum(value);
     if (lane == 0) result[pos.y * size.x + pos.x] = sum;
 }
@@ -11594,4 +11638,4 @@ kernel void blood_map_route_dx(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 142
+pub const METAL_KERNEL_COUNT: u64 = 144

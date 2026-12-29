@@ -17,21 +17,30 @@ priv fn reserve_ink(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, record
     if n > s.context { fail bad("Invalid loop model context length") }
     let start = if first >= 18 { first+24 } else { std.num.min(first,6u64) }
     let queries = ink_queries(w,s.hidden)?
-    if prefix.x.is_empty() { prefix = ink_prefix(w,s,ids,start,queries)? }
-    if prefix.x.len() != n*s.hidden || prefix.blocks.len() > 4 { fail bad("Invalid loop prefix checkpoint") }
+    let fresh = prefix.x.is_empty()
+    if !fresh && prefix.x.len() != n*s.hidden { fail bad("Invalid loop prefix length") }
+    let seed = if fresh { ink_prefix(w,s,ids,0,queries)? } else { Prefix {} }
     let planes = if record { 12+2*(48-start) } else { 11u64 }
     let bytes = factor_size(w.tuning)
-    let storage = ink_storage(m,w,s,prefix.x,queries,planes,bytes)? ?? return .None
+    let visits = if record { 48-start } else { 0u64 }
+    let storage = if fresh { ink_storage(m,w,s,seed.x,queries,planes,bytes,visits)? }
+        else { ink_storage(m,w,s,prefix.x,queries,planes,bytes,visits)? }
+    let .Some(storage) = storage else { return .None }
+    // Keep the reusable host prefix for subsequent epochs. The first
+    // suffix already has these planes in place in the same tape.
+    if fresh { prefix = if start > 0 { ink_frozen(m,w,s,storage,start)? } else { move seed } }
+    if prefix.x.len() != n*s.hidden || prefix.blocks.len() > 4 { fail bad("Invalid loop prefix checkpoint") }
     let state = InkTape { device: m,storage,start }
     for i in 0..prefix.blocks.len() {
         let block = ink_plane(storage,if i == 3 { 7u64 } else { i+3 })
-        write_plane(block,prefix.blocks[i])?
+        if !fresh { write_plane(block,prefix.blocks[i])? }
         state.frozen.push(block)
     }
     state.factors = stage_factors(w.tuning,storage.buffer,storage.queries.offset+storage.queries.bytes)?
     let stats = load_stats(m)
     stats[11] += bytes
-    stats[4] += storage.plane*state.frozen.len()+bytes
+    stats[4] += bytes
+    if !fresh { stats[4] += storage.plane*state.frozen.len() }
     save_stats(m,stats)
     .Some(move state)
 }
@@ -83,11 +92,9 @@ priv fn block_edges(mut b: MetalBatch, state: InkTape, ids: [u64], grad: [Bindin
     }
 }
 
-priv fn ink_output_dx(state: InkTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut sums: InkSums)
+priv fn ink_output_dx(mut b: MetalBatch, state: InkTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut sums: InkSums)
     needs { Apple } fails { Problem } {
     let d = s.hidden
-    let b = begin_metal(state.device)?
-    defer b.close()
     let last = tape.frames.len()
     let x = ink_checkpoint(state,last)
     let blocks = replay_blocks(mut b,state,tape.final_blocks,d)?
@@ -99,41 +106,56 @@ priv fn ink_output_dx(state: InkTape, w: Weights, s: Shape, tape: Checkpoints, d
     let dx = encode_ink_norm_dx(mut b,x,dp,d,0.000001)?
     add_edge(mut b,mut sums,last,dx)?
     block_edges(mut b,state,tape.final_blocks,db,d,mut sums)?
-    b.finish()?
 }
 
 priv fn ink_train_reverse(state: InkTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut u: Updates)
     needs { Apple } fails { Problem } {
     let n = tape.frames.len()
-    if n != 48-state.start || n != tape.routes.len() || !tape.record { fail bad("Incomplete loop replay tape") }
+    if n != 48-state.start || !tape.record { fail bad("Incomplete loop replay tape") }
     let d = s.hidden
     let store = state.storage
     let sums = InkSums { seen: Vec.filled(n+1,false),spare: ink_plane(store,1) }
     for i in 0..n+1 { sums.adj.push(ink_plane(store,11+n+i)) }
-    ink_output_dx(state,w,s,tape,dy,mut sums)?
+    let tokens = store.plane/(4*d)
+    let stride = route_bytes(s,tokens)
+    let gradients = gradient_planes(w.tuning,store.buffer,store.routes+n*stride)?
+    let limit = ink_limit(tokens,true)
     let slot = n
     while slot > 0 {
-        if !sums.seen[slot] { fail bad("Unconnected recurrent layer $slot") }
-        let upstream = sums.adj[slot]
-        slot -= 1
         let b = begin_metal(state.device)?
         defer b.close()
         b.factors = state.factors.clone()
-        let f = tape.frames[slot]
-        let factors = FactorBatch {}
-        let blocks = replay_blocks(mut b,state,f.blocks,d)?
-        let prior: Option<InkPrior> = .None
-        if !f.prior.is_empty() {
-            let complete = encode_ink_norm(mut b,ink_checkpoint(state,f.prior[0]),d,0.000001)?
-            let partial = encode_ink_norm(mut b,ink_checkpoint(state,f.prior[1]),d,0.000001)?
-            prior = .Some(InkPrior { complete,partial,queries: store.queries })
+        b.recycle_layers = true
+        b.replay = true
+        if slot == n {
+            ink_output_dx(mut b,state,w,s,tape,dy,mut sums)?
+            b.end_replay_layer()
         }
-        let deltas = ink_layer_dx(mut b,w,s,f.layer,store,ink_checkpoint(state,f.input),blocks,prior,
-                                  tape.routes[slot],upstream,mut factors)?
-        add_edge(mut b,mut sums,f.input,deltas.input)?
-        block_edges(mut b,state,f.blocks,deltas.blocks,d,mut sums)?
-        block_edges(mut b,state,f.prior,deltas.messages,d,mut sums)?
+        let first = slot
+        let end = sub(slot,limit)
+        while slot > end && (slot == first || b.extra.is_empty()) {
+            if !sums.seen[slot] { fail bad("Unconnected recurrent layer $slot") }
+            let upstream = sums.adj[slot]
+            slot -= 1
+            let f = tape.frames[slot]
+            let factors = FactorBatch {}
+            let blocks = replay_blocks(mut b,state,f.blocks,d)?
+            let prior: Option<InkPrior> = .None
+            if !f.prior.is_empty() {
+                let complete = encode_ink_norm(mut b,ink_checkpoint(state,f.prior[0]),d,0.000001)?
+                let partial = encode_ink_norm(mut b,ink_checkpoint(state,f.prior[1]),d,0.000001)?
+                prior = .Some(InkPrior { complete,partial,queries: store.queries })
+            }
+            let routes = saved_routes(s,tokens,store.buffer,store.routes+slot*stride)?
+            let deltas = ink_layer_dx(mut b,w,s,f.layer,store,ink_checkpoint(state,f.input),blocks,prior,
+                                      routes,upstream,mut factors)?
+            add_edge(mut b,mut sums,f.input,deltas.input)?
+            block_edges(mut b,state,f.blocks,deltas.blocks,d,mut sums)?
+            block_edges(mut b,state,f.prior,deltas.messages,d,mut sums)?
+            sum_factors(mut b,w.tuning,factors,mut gradients)?
+            b.end_replay_layer()
+        }
         b.finish()?
-        finish_factors(b,w,factors,mut u)?
     }
+    read_gradient_sums(state.device,gradients,mut u,true)?
 }

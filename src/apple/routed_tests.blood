@@ -187,3 +187,42 @@ test "device routing preserves expert order, local dropout indices, ties and nor
         }
     }
 }
+
+test "short device-selected Trellis products preserve sparse reduction order in both directions" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = tiny_shape()
+        s.family = "neutrino"
+        s.layers = 1
+        s.hidden = 2304
+        s.inter = 1152
+        s.top = 8
+        s.experts = 128
+        let rng = Generator { state: 661 }
+        let w = routed_fixture(s,mut rng)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let n: u64 = 3
+        let scores = rng.init(n*s.experts,0.6)
+        let bias = w.vector("router_bias",s.experts)?
+        let banks = route(scores,bias,s.experts,s.top,8.0,true)
+        for down in [false,true] {
+            for reverse in [false,true] {
+                let b = begin_metal(m)?
+                defer b.close()
+                let logits = b.upload(scores)?
+                let weights = b.upload(bias)?
+                let device = device_routes(mut b,s,logits,.Some(weights))?
+                let sparse = route_table(mut b,banks,n,s.top)?
+                let d = if down && !reverse { s.inter } else { s.hidden }
+                let rows = if down || reverse { n*s.top } else { n }
+                let input = b.upload(rng.init(rows*d,0.2))?
+                let a = routed_weights(mut b,sparse,w,s,0,input,down,reverse)?
+                let z = routed_weights(mut b,device,w,s,0,input,down,reverse)?
+                b.finish()?
+                assert read_result(b,a)? == read_result(b,z)?
+            }
+        }
+    }
+}

@@ -82,6 +82,13 @@ priv fn encode_bank(mut b: MetalBatch, r: RouteTable, w: Weights, bank: CodeBank
     let lut = code_table(mut b,w,layout)?
     let meta = b.pages(w,bank.meta)?
     let dims: [u32;3] = [d.to_u32(),rows.to_u32(),if bank.down { 1 } else { 0 }]
+    // A few tokens rarely share an expert. Use one SIMD group per
+    // selected row instead of decoding a whole tile of padded samples.
+    if r.starts.is_empty() && r.tokens < 4 {
+        let mv = if backward { b.m.bank_mv_dx } else { b.m.bank_mv }
+        let _ = dispatch_fields(mut b,mv,[x,data,scales,lut,meta,r.table],dims,rows,n,1,2,true,.Some(y))?
+        return
+    }
     let pipeline = if compact { if backward { b.m.bank_compact_dx } else { b.m.bank_compact } }
         else if backward { b.m.bank_dx } else { b.m.bank_mm }
     dispatch_bank(mut b,r,pipeline,x,data,y,dims,[scales,lut,meta])?

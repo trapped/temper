@@ -193,15 +193,15 @@ priv fn trellis_code(data: [u8], base: u32, rate: u32, r: u32, label: u32) -> u3
     (((high << 16) | low) >> ((16-end%16)%16)) & 65535
 }
 
-pub fn reduce_trellis(x: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+priv fn trellis_dot(x: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32,
+                          sample: u32, lane: u32, rate: u32, offset: u32, first: u32) -> f32 {
     let width = dims[0]
-    let rate = dims[2]
-    let scale = gpu_scalar(alpha,3,row)/32.0
+    let scale = gpu_scalar(alpha,3,first+row)/32.0
     let i = lane*4
     let acc: f32 = 0.0
     while i < width {
         let tile = row/32*(width/576) + i/576
-        let base = tile*576*rate
+        let base = offset+tile*576*rate
         let code = trellis_code(data,base,rate,row%32,i%576/4)*4
         let start = sample*width + i
         acc = mul_add(x[start],lut[code]*scale,acc)
@@ -211,6 +211,17 @@ pub fn reduce_trellis(x: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32]
         i += 128
     }
     return acc
+}
+
+pub fn reduce_trellis(x: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+    trellis_dot(x,data,dims,alpha,lut,row,sample,lane,dims[2],0,0)
+}
+
+pub fn reduce_routed_trellis(x: [f32], data: [u8], alpha: [u8], lut: [f32], meta: [u32],
+                                 routes: [u32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let expert = routes[4*sample+2]
+    let i = expert*4+dims[2]
+    trellis_dot(x,data,dims,alpha,lut,row,sample,lane,meta[i],meta[i+2],expert*2304)
 }
 
 pub fn reduce_nf_dx(dy: [f32], data: [u8], dims: [u32], scales: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
@@ -230,21 +241,32 @@ pub fn reduce_nf_dx(dy: [f32], data: [u8], dims: [u32], scales: [u8], lut: [f32]
     return acc
 }
 
-pub fn reduce_trellis_dx(dy: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+priv fn trellis_dx_dot(dy: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32,
+                          sample: u32, lane: u32, rate: u32, offset: u32, first: u32) -> f32 {
     let count = dims[0]
     let width = dims[1]
-    let rate = dims[2]
     let i = lane
     let acc: f32 = 0.0
     while i < count {
-        let scale = gpu_scalar(alpha,3,i)/32.0
+        let scale = gpu_scalar(alpha,3,first+i)/32.0
         let tile = i/32*(width/576) + row/576
-        let base = tile*576*rate
+        let base = offset+tile*576*rate
         let code = trellis_code(data,base,rate,i%32,row%576/4)*4 + row%4
         acc = mul_add(dy[sample*count+i],lut[code]*scale,acc)
         i += 32
     }
     return acc
+}
+
+pub fn reduce_trellis_dx(dy: [f32], data: [u8], dims: [u32], alpha: [u8], lut: [f32], row: u32, sample: u32, lane: u32) -> f32 {
+    trellis_dx_dot(dy,data,dims,alpha,lut,row,sample,lane,dims[2],0,0)
+}
+
+pub fn reduce_routed_trellis_dx(dy: [f32], data: [u8], alpha: [u8], lut: [f32], meta: [u32],
+                                 routes: [u32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let expert = routes[4*sample+2]
+    let i = expert*4+dims[2]
+    trellis_dx_dot(dy,data,dims,alpha,lut,row,sample,lane,meta[i],meta[i+2],expert*2304)
 }
 
 // Each four-coefficient group belongs to one normal-float scale or
