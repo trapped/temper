@@ -1,0 +1,290 @@
+namespace metal
+
+// One Blood predicate defines the visible subset of a causal window for
+// all three passes. An 8-row query tile owns the output in the forward
+// and dQ passes. The transposed pass owns 8 keys and sums its query heads
+// locally, so dK and dV need neither atomics nor a partial per query head.
+priv fn emit_flash(mut p: Parser, sig: Signature) -> str fails { Error } {
+    let name = sig.name
+    let h = if name.starts_with("flash_128_") { 128u64 }
+        else if name.starts_with("flash_256_") { 256u64 }
+        else { fail err(p,"Use flash_128_ or flash_256_ for a tiled attention mask") }
+    if sig.kind != "bool" || sig.params.len() != 3 {
+        fail err(p,"$name must return bool and take dims, query and key")
+    }
+    for i in 0..3u64 {
+        let v = sig.params[i]
+        let label = if i == 0 { "dims" } else if i == 1 { "query" } else { "key" }
+        if v.name != label || v.kind != "u32" || v.slice != (i == 0) || v.count != 0 {
+            fail err(p,"Expected dims: [u32], query: u32, key: u32")
+        }
+    }
+    let source = ""
+    for mode in 0..3u64 {
+        let tag = if mode == 0 { "" } else if mode == 1 { "dq_" } else { "dkv_" }
+        let entry = "$tag$name"
+        let kind = if mode == 0 { "flash" } else if mode == 1 { "flash_q" } else { "flash_kv" }
+        let width = if mode == 0 { h+2 } else if mode == 1 { h+1 } else { h*2 }
+        let args: Vec<str> = ["q","k","v"]
+        if mode > 0 {
+            args.push("dy")
+            args.push("stats")
+            args.push(if mode == 1 { "context" } else { "delta" })
+        }
+        args.push("dims")
+        let kernel = Kernel {
+            name: entry.clone(), symbol: "blood_$entry", kind, tile: h, tile_samples: 8,
+            checked: p.checked, lanes: 32, output: args.len(), output_width: width,
+        }
+        source.push("kernel void blood_$entry(\n")
+        for i in 0..args.len() {
+            let field = args[i]
+            let element = if field == "dims" { "u32" } else { "f32" }
+            source.push("    device const ${msl_type(element)} *$field [[buffer($i)]],\n")
+            kernel.inputs.push(Binding { name: field.clone(),element,slot: i })
+        }
+        if p.checked { source.push("    constant uint *limits [[buffer(30)]],\n    uint2 grid [[threadgroups_per_grid]],\n") }
+        source.push("    device float *result [[buffer(${args.len()})]],\n")
+        source.push("    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n")
+        source.push("    constexpr uint H = $h, D = H/8, B = 4;\n")
+        if p.checked { source.push(flash_check(mode)) }
+        let mask = if p.checked { "b_$name(dims, limits[${args.len()-1}], qi, ki, fault, fuel)" }
+            else { "b_$name(dims, qi, ki)" }
+        source.push(flash_body(mode,mask,p.checked))
+        p.kernels.push(move kernel)
+    }
+    move source
+}
+
+priv fn flash_check(mode: u64) -> str {
+    let at = if mode == 0 { 3u64 } else { 6u64 }
+    let grid = if mode == 2 { "dims[1]" } else { "dims[0]" }
+    let out = r#"    bool fault = false;
+    uint fuel = 1048576u;
+"#
+    out.push("    if (limits[$at] < 7 || dims[0] == 0 || dims[1] == 0 || dims[0]%dims[1] != 0 || dims[2] != H ||\n")
+    out.push("        grid.x != $grid || dims[6] == 0 || grid.y != (dims[6]-1)/8+1 || dims[5] < dims[6] ||\n")
+    out.push(r#"        dims[6] > limits[0]/H/dims[0] || dims[5] > min(limits[1],limits[2])/H/dims[1]"#)
+    if mode > 0 {
+        out.push(" ||\n        dims[5] != dims[6] || dims[6] > limits[3]/H/dims[0] || dims[6] > limits[4]/2/dims[0] ||\n")
+        let channels = if mode == 1 { "H" } else { "1" }
+        out.push("        dims[6] > limits[5]/$channels/dims[0]")
+    }
+    out.push(r#") {
+        if (lane == 0) result[tile.y*grid.x+tile.x] = as_type<float>(0x7fc00000u);
+        return;
+    }
+"#)
+    move out
+}
+
+// Apple 8x8 matrix fragments give each lane two adjacent columns.
+// Lanes differing in bits 0 and 3 cover the other pairs of the same row.
+// The column loop streams 32 keys (or queries for dKV) through registers.
+priv fn flash_body(mode: u64, mask: str, checked: bool) -> str {
+    let forward = mode == 0
+    let kv = mode == 2
+    let out = r#"    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+"#
+    if kv {
+        out.push(r#"    const uint bank = tile.x, first = base;
+    const uint end = window == 0 ? n : min(n, base + 7 + window);
+    const uint anchor = pos * ks + bank * H;
+    Frag dv[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) dv[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint head = bank * group; head < (bank + 1) * group; ++head) {
+"#)
+    } else {
+        out.push(r#"    const uint head = tile.x, bank = head / group;
+    const uint prefix = total - n, lower = prefix + base + 1;
+    const uint first = window && lower > window ? lower - window : 0;
+    const uint end = prefix + min(n, base + 8);
+    const uint anchor = pos * qs + head * H;
+    const uint sample = pos * heads + head;
+"#)
+        if forward {
+            out.push("    float peak = -3.4e38f, mass = 0.f;\n")
+        } else {
+            out.push(r#"    const float peak = stats[sample], norm = stats[n * heads + sample];
+    float2 dotg = 0.f;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8 * d + col;
+        dotg = fma(float2(context[at], context[at+1]), float2(dy[at], dy[at+1]), dotg);
+    }
+    float dotRow = dotg.x + dotg.y;
+    dotRow += simd_shuffle_xor(dotRow, 1);
+    dotRow += simd_shuffle_xor(dotRow, 8);
+    if (base + row < n && col == 0) result[n * qs + sample] = dotRow;
+"#)
+        }
+    }
+    let stride = if kv { "qs" } else { "ks" }
+    let channel = if kv { "head" } else { "bank" }
+    let limit = if kv { "n" } else { "total" }
+    let lhs = if kv { "k" } else { "q" }
+    let rhs = if kv { "q" } else { "k" }
+    let g = if kv { "v" } else { "dy" }
+    let value = if kv { "dy" } else { "v" }
+    out.push("    const uint stride = $stride, offset = $channel * H, count = $limit;\n")
+    out.push(r#"    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+"#)
+    if !forward { out.push("        Frag deriv[B];\n") }
+    out.push(r#"        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+"#)
+    if !forward { out.push("            deriv[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);\n") }
+    out.push(r#"        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+"#)
+    out.push("            a.thread_elements()[0] = $lhs[at]; a.thread_elements()[1] = $lhs[at+1];\n")
+    if !forward { out.push("            Frag da;\n            da.thread_elements()[0] = $g[at]; da.thread_elements()[1] = $g[at+1];\n") }
+    out.push(r#"            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+"#)
+    out.push("                b.thread_elements()[0] = $rhs[l]; b.thread_elements()[1] = $rhs[r];\n")
+    out.push("                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);\n")
+    if !forward {
+        out.push("                Frag db;\n                db.thread_elements()[0] = $value[l]; db.thread_elements()[1] = $value[r];\n")
+        out.push("                simdgroup_multiply_accumulate(deriv[j], da, db, deriv[j]);\n")
+    }
+    out.push("            }\n        }\n")
+    out.push(flash_softmax(mode,mask))
+    let source = if forward { "v" } else { rhs }
+    let wt = if forward { "scores" } else { "deriv" }
+    out.push(r#"        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+"#)
+    out.push("                b.thread_elements()[0] = $source[at]; b.thread_elements()[1] = $source[at+1];\n")
+    out.push("                simdgroup_multiply_accumulate(acc[d], $wt[j], b, acc[d]);\n")
+    if kv {
+        out.push(r#"                Frag db;
+                db.thread_elements()[0] = dy[at]; db.thread_elements()[1] = dy[at+1];
+                simdgroup_multiply_accumulate(dv[d], scores[j], db, dv[d]);
+"#)
+    }
+    out.push("            }\n        }\n    }\n")
+    if kv { out.push("    }\n") }
+    if checked { out.push("    fault = simd_any(fault);\n") }
+    out.push("    if (base + row >= n) return;\n")
+    if forward {
+        out.push(r#"    const float norm = mass > 0.f ? 1.f / mass : 0.f;
+    if (col == 0) {
+        result[n * qs + sample] = peak;
+        result[n * (qs + heads) + sample] = norm;
+    }
+"#)
+    }
+    out.push(r#"    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+"#)
+    if forward { out.push("        pair *= norm;\n") }
+    if checked { out.push("        if (fault) pair = as_type<float>(0x7fc00000u);\n") }
+    out.push("        result[at] = pair.x; result[at+1] = pair.y;\n")
+    if kv {
+        out.push("        pair = float2(dv[d].thread_elements()[0], dv[d].thread_elements()[1]);\n        result[n*ks+at] = pair.x; result[n*ks+at+1] = pair.y;\n")
+    }
+    out.push("    }\n}\n")
+    move out
+}
+
+// Running maximum and unnormalized row sum are stored separately. Replay
+// never subtracts a rounded log-sum-exp from a large scaled logit.
+priv fn flash_softmax(mode: u64, mask: str) -> str {
+    let out = ""
+    if mode == 0 { out.push("        float next = peak;\n") }
+    out.push(r#"        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+"#)
+    if mode == 2 { out.push("                uint qi = idx, ki = pos;\n") }
+    else { out.push("                uint qi = prefix + pos, ki = idx;\n") }
+    out.push("                bool active = idx < end && $mask;\n")
+    out.push("                float logit = scores[j].thread_elements()[f] * logScale;\n")
+    if mode == 0 {
+        out.push(r#"                float x = active ? logit : -3.4e38f;
+                next = max(next, x);
+                scores[j].thread_elements()[f] = x;
+"#)
+    } else {
+        if mode == 2 {
+            out.push(r#"                uint sample = min(qi,n-1) * heads + head;
+                float peak = stats[sample], norm = stats[n * heads + sample];
+                float dotRow = delta[sample];
+"#)
+        }
+        out.push(r#"                float p = active && norm > 0.f ? exp2(logit - peak) * norm : 0.f;
+                scores[j].thread_elements()[f] = p;
+                deriv[j].thread_elements()[f] = scale * p * (deriv[j].thread_elements()[f] - dotRow);
+"#)
+    }
+    out.push("            }\n        }\n")
+    if mode == 0 {
+        out.push(r#"        next = max(next, simd_shuffle_xor(next, 1));
+        next = max(next, simd_shuffle_xor(next, 8));
+        float correction = exp2(peak - next);
+        float2 localMass = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            float2 x = float2(scores[j].thread_elements()[0], scores[j].thread_elements()[1]);
+            float2 p = select(float2(0.f), exp2(x - next), x > -3.4e38f);
+            scores[j].thread_elements()[0] = p.x; scores[j].thread_elements()[1] = p.y;
+            localMass += p;
+        }
+        float sum = localMass.x + localMass.y;
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        peak = next;
+        mass = fma(mass,correction,sum);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            acc[d].thread_elements()[0] *= correction;
+            acc[d].thread_elements()[1] *= correction;
+        }
+"#)
+    }
+    move out
+}
+
+test "one checked attention predicate lowers to matching tiled forward, query and grouped key passes" {
+    let source = "fn flash_256_segments(dims:[u32],query:u32,key:u32)->bool { key <= query && dims[7+key] == dims[7+query] }"
+    let lib = compile(source)?
+    assert lib.kernels.len() == 3 && lib.kernels[0].output_width == 258 && lib.kernels[1].output_width == 257
+    assert lib.kernels[2].output_width == 512 && lib.kernels[2].kind == "flash_kv"
+    for k in lib.kernels { assert k.checked && k.tile_samples == 8 && k.tile == 256 && k.lanes == 32 }
+    assert lib.msl().contains("simdgroup_multiply_accumulate(deriv[j]") && lib.msl().contains("simd_any(fault)")
+    assert lib.msl().contains("b_flash_256_segments(dims, limits[6], qi, ki, fault, fuel)")
+    for bad in ["fn flash_64_bad(dims:[u32],query:u32,key:u32)->bool { true }",
+                "fn flash_128_bad(dims:[u32],key:u32,query:u32)->bool { true }",
+                "fn flash_128_bad(dims:[u32],query:u32,key:u32)->f32 { 0.0 }"] {
+        assert (try compile(bad)).is_err()
+    }
+}

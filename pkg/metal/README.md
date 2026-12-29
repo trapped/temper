@@ -247,6 +247,26 @@ grad metal run examples/metal/kernels.blood --kernel matmul_wide_quad --size 2x2
   --input '{"lhs":[1,2,3,4,0,1,2,3],"w":[2,0,1,1,3,2,4,1],"dims":[4,2]}'
 ```
 
+## Tiled attention
+
+A function named `flash_128_NAME` or `flash_256_NAME` supplies the predicate shared by forward, query-gradient and key/value-gradient kernels. A training pass holds one tile of scores at a time. Rows use absolute positions, including any query prefix. The scheduler skips whole blocks outside the causal window. The predicate applies the exact row boundaries and can also keep different segments separate.
+
+```blood
+fn flash_128_causal(dims: [u32], query: u32, key: u32) -> bool {
+    key <= query && (dims[3] == 0 || query-key < dims[3])
+}
+```
+
+Use token-major FP32 buffers with adjacent head channels. Bind `dims` as `[query_heads, kv_heads, width, window, scale_bits, key_count, query_count]`. A zero window means full causal attention. Launch one 32-lane SIMD group per head and eight rows. For `metal run` pass the logical size `heads×query_count` with a lowercase ASCII x. Backward requires equal lengths.
+
+| Entry | Inputs in addition to q, k, v, dims | Output planes |
+| --- | --- | --- |
+| `flash_128_causal` | None | Context, base-2 maximum and inverse mass per row |
+| `dq_flash_128_causal` | dy, stats, context | dQ, then one dot product per row |
+| `dkv_flash_128_causal` | dy, stats, delta | dK, then dV, using the KV head count |
+
+Supply the final two planes of the forward result together as `stats` and the trailing plane of the query derivative as `delta`. The 256-wide family has the same layout. Every query head sharing a key contributes to a single deterministic dK/dV accumulator.
+
 ## Language and limits
 
 The interactive runner accepts one JSON object with nonempty arrays named after the input buffers. It rejects duplicate bindings, trailing documents and invalid numeric values. You can reuse a file across kernels. Unused fields are ignored. The input file and the combined decoded buffers each have a 256 MiB limit. One buffer can contain at most 64 MiB. Output is limited to 16,777,216 floats.

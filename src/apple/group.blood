@@ -84,7 +84,8 @@ priv fn group_context(mut b: MetalBatch, s: Shape, q: Binding, k: Binding, v: Bi
         // Prompt entries are consecutive. Restrict each query to its own
         // causal prefix, including all earlier chunks in the same buffer.
         let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),(prior+n).to_u32(),n.to_u32()]
-        return dispatch_fields(mut b,b.m.attend,[q,page.keys,page.values],dims,s.heads,n,128,4)?
+        let result = encode_context(mut b,s,q,page.keys,page.values,dims)?
+        return result.value
     }
     let dims: [u32;9] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),
                          (page.prefix+page.step+1).to_u32(),0,page.prefix.to_u32(),n.to_u32()]

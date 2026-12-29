@@ -41,26 +41,94 @@ priv fn attention_dims(s: Shape, q: [f32], k: [f32], v: [f32], window: u64) -> [
     [s.heads.to_u32(),s.kv.to_u32(),s.hd.to_u32(),window.to_u32(),scale.to_bits(),total.to_u32(),n.to_u32()]
 }
 
+// Forward and dQ each append row statistics to a token-major matrix.
+// Keep the peak and reciprocal partition separate. Together they cost
+// two floats per head and spare the backward pass another QK contraction.
+priv struct AttentionContext { value: Binding, stats: Option<Binding> = .None }
+
+priv fn flash_extent(s: Shape, n: u64) -> bool {
+    n >= 16 && (s.hd == 128 || s.hd == 256) && n*s.heads*(s.hd+2)*4 <= ARENA_BYTES &&
+        2*n*s.kv*s.hd*4 <= ARENA_BYTES
+}
+
+priv fn flash_dispatch(mut b: MetalBatch, pipe: Obj, inputs: [Binding], dims: [u32],
+                       heads: u64, width: u64) -> Binding needs { Apple } fails { Problem } {
+    let n = dims[6].to_u64()
+    let bytes = n*heads*width*4
+    if b.closed || bytes == 0 || bytes > ARENA_BYTES { fail bad("Invalid tiled attention extent") }
+    let y = b.scratch(bytes)?
+    let e = b.encoder
+    Apple.bind(e,pipe)
+    for i in 0..inputs.len { Apple.bind_buffer(e,inputs[i].buffer,inputs[i].offset,i) }
+    Apple.bind_bytes(e,dims,dims.len*4,inputs.len)
+    Apple.bind_buffer(e,y.buffer,y.offset,inputs.len+1)
+    Apple.dispatch(e,Grid { x: heads,y: (n+7)/8,z: 1 },Grid { x: 32,y: 1,z: 1 })
+    b.dispatches += 1
+    y
+}
+
+priv fn attention_split(b: Binding, bytes: u64) -> (Binding,Binding) {
+    (Binding { buffer: b.buffer,offset: b.offset,bytes },
+     Binding { buffer: b.buffer,offset: b.offset+bytes,bytes: b.bytes-bytes })
+}
+
+priv fn encode_context(mut b: MetalBatch, s: Shape, q: Binding, k: Binding, v: Binding,
+                       dims: [u32]) -> AttentionContext needs { Apple } fails { Problem } {
+    let n = dims[6].to_u64()
+    let keys = dims[5].to_u64()
+    if keys < n || s.kv == 0 || s.heads%s.kv != 0 || q.bytes != n*s.heads*s.hd*4 ||
+       k.bytes < keys*s.kv*s.hd*4 || k.bytes != v.bytes { fail bad("Invalid grouped attention buffers") }
+    if !flash_extent(s,n) {
+        let value = dispatch_fields(mut b,b.m.attend,[q,k,v],dims,s.heads*s.hd/128,n,128,4)?
+        return AttentionContext { value }
+    }
+    let pipe = if s.hd == 128 { b.m.flash128 } else { b.m.flash256 }
+    let result = flash_dispatch(mut b,pipe,[q,k,v],dims,s.heads,s.hd+2)?
+    let (value,stats) = attention_split(result,q.bytes)
+    AttentionContext { value, stats: .Some(stats) }
+}
+
+priv fn flash_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Binding, k: Binding,
+                   v: Binding, ctx: Binding, g: Binding, saved: Option<Binding>)
+    -> AttentionBuffers needs { Apple } fails { Problem } {
+    // A trace imported from the CPU has only the context. Rebuild the
+    // normalizers with the same tiled forward used by resident decoders.
+    let stats = if saved is .Some(view) { view } else {
+        let pass = encode_context(mut b,s,q,k,v,dims)?
+        pass.stats ?? fail bad("Missing tiled attention statistics")
+    }
+    if stats.bytes != dims[6].to_u64()*s.heads*8 { fail bad("Invalid tiled attention statistics") }
+    let qp = if s.hd == 128 { b.m.flash128_q } else { b.m.flash256_q }
+    let kp = if s.hd == 128 { b.m.flash128_kv } else { b.m.flash256_kv }
+    let result = flash_dispatch(mut b,qp,[q,k,v,g,stats,ctx],dims,s.heads,s.hd+1)?
+    let (dq,delta) = attention_split(result,q.bytes)
+    let pair = flash_dispatch(mut b,kp,[q,k,v,g,stats,delta],dims,s.kv,2*s.hd)?
+    let (dk,dv) = attention_split(pair,k.bytes)
+    AttentionBuffers { q: dq,k: dk,v: dv }
+}
+
 priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window: u64)
     -> Vec<f32> needs { Apple } fails { Problem } {
     let dims = attention_dims(s,q,k,v,window)?
     let b = begin_metal(m)?
     defer b.close()
     let inputs: [Binding;3] = [b.upload(q)?,b.upload(k)?,b.upload(v)?]
-    let y = dispatch_fields(mut b,m.attend,inputs,dims,s.heads*s.hd/128,dims[6].to_u64(),128,4)?
+    let pass = encode_context(mut b,s,inputs[0],inputs[1],inputs[2],dims)?
     b.finish()?
     let out = zeros(q.len)
-    b.download(y,mut out.slice_mut(0,out.len()))?
+    b.download(pass.value,mut out.slice_mut(0,out.len()))?
     move out
 }
 
 priv struct AttentionBuffers { q: Binding, k: Binding, v: Binding }
 
 priv fn encode_attention_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Binding, k: Binding,
-                               v: Binding, ctx: Binding, g: Binding) -> AttentionBuffers needs { Apple } fails { Problem } {
+                               v: Binding, ctx: Binding, g: Binding, saved: Option<Binding> = .None)
+    -> AttentionBuffers needs { Apple } fails { Problem } {
     let n = dims[6].to_u64()
     if dims[5] != dims[6] || q.bytes != n*s.heads*s.hd*4 || k.bytes != n*s.kv*s.hd*4 ||
        v.bytes != k.bytes || ctx.bytes != q.bytes || g.bytes != q.bytes { fail bad("Invalid attention gradient buffers") }
+    if flash_extent(s,n) { return flash_grad(mut b,s,dims,q,k,v,ctx,g,saved)? }
     let stats = dispatch_fields(mut b,b.m.partition,[q,k,ctx,g],dims,s.heads*2,n,1,2)?
     let partial = dispatch_fields(mut b,b.m.attn_dx,[q,k,v,g,stats],dims,s.heads*s.hd/128,n*3,128,6)?
     let kv = dispatch_fields(mut b,b.m.collect,[partial],dims,2*k.bytes/4,1,1,2,false)?

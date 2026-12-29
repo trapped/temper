@@ -4,7 +4,7 @@ namespace grad
 // A separately bound output may persist across submissions.
 priv struct MusePass {
     input: Binding, raw_q: Binding, raw_k: Binding, q: Binding, k: Binding, v: Binding,
-    gate: Binding, context: Binding, gated: Binding, attention: Binding, mid: Binding,
+    stats: Option<Binding> = .None, gate: Binding, context: Binding, gated: Binding, attention: Binding, mid: Binding,
     pre: Binding, left: Binding, right: Binding, product: Binding, mlp: Binding, result: Binding,
 }
 
@@ -97,14 +97,15 @@ priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     let q = dispatch_fields(mut b,b.m.head_norm,[raw_q,angles],[s.heads.to_u32(),s.eps.to_bits(),rope],s.heads,n,128,3)?
     let k = dispatch_fields(mut b,b.m.head_norm,[raw_k,angles],[s.kv.to_u32(),s.eps.to_bits(),rope],s.kv,n,128,3)?
     let scale = s.qscale/s.hd.to_f32().sqrt()
-    let context = if group is .Some(kv) {
-        group_context(mut b,s,q,k,v,kv,window,n,scale)?
+    let pass = if group is .Some(kv) {
+        AttentionContext { value: group_context(mut b,s,q,k,v,kv,window,n,scale)? }
     } else {
         let keys = encode_previous(mut b,state.keys,k)?
         let values = encode_previous(mut b,state.values,v)?
         let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),(prior+n).to_u32(),n.to_u32()]
-        dispatch_fields(mut b,b.m.attend,[q,keys,values],dims,s.heads,n,128,4)?
+        encode_context(mut b,s,q,keys,values,dims)?
     }
+    let context = pass.value
     let gated = dispatch_fields(mut b,b.m.gate,[context,gate],[],qd*n,1,1,2,false)?
     let attention = encode_projection(mut b,w,"$a.o_proj",gated,qd,d,offset)?
     let mid = encode_centered(mut b,w,"$p.post_attention_layernorm.weight",attention,d,s.post_eps,.Some(x))?
@@ -114,7 +115,7 @@ priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     let product = dispatch_fields(mut b,b.m.swiglu,[left,right],[],n*s.inter,1,1,2,false)?
     let mlp = encode_projection(mut b,w,"$p.mlp.down_proj",product,s.inter,d,offset)?
     let result = encode_centered(mut b,w,"$p.post_feedforward_layernorm.weight",mlp,d,s.post_eps,.Some(mid),destination)?
-    MusePass { input,raw_q,raw_k,q,k,v,gate,context,gated,attention,mid,pre,left,right,product,mlp,result }
+    MusePass { input,raw_q,raw_k,q,k,v,gate,stats: pass.stats,context,gated,attention,mid,pre,left,right,product,mlp,result }
 }
 
 priv fn trace_slice(b: MetalBatch, from: Binding, mut values: Vec<f32>, n: u64, step: u64, at: u64)

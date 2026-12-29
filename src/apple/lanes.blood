@@ -685,6 +685,16 @@ pub fn attention_start(visible: u32, window: u32) -> u32 {
     return 0
 }
 
+// All three tiled passes share this predicate. Positions are absolute,
+// including a cached prefix. Keep segment constraints here when packing.
+pub fn flash_128_causal(dims: [u32], query: u32, key: u32) -> bool {
+    key <= query && key >= attention_start(query+1,dims[3])
+}
+
+pub fn flash_256_causal(dims: [u32], query: u32, key: u32) -> bool {
+    flash_128_causal(dims,query,key)
+}
+
 pub fn simd_context(q: [f32], k: [f32], v: [f32], dims: [u32],
                     row: u32, sample: u32, lane: u32) -> [f32;4] {
     let heads = dims[0]

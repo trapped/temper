@@ -4024,6 +4024,626 @@ inline uint b_attention_start(uint v_visible, uint v_window) {
     }
     return 0u;
 }
+inline bool b_flash_128_causal(device const uint *v_dims, uint v_query, uint v_key) {
+    return ((v_key <= v_query) && (v_key >= b_attention_start((v_query + 1u), v_dims[3u])));
+}
+kernel void blood_flash_128_causal(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const uint *dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128, D = H/8, B = 4;
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    const uint head = tile.x, bank = head / group;
+    const uint prefix = total - n, lower = prefix + base + 1;
+    const uint first = window && lower > window ? lower - window : 0;
+    const uint end = prefix + min(n, base + 8);
+    const uint anchor = pos * qs + head * H;
+    const uint sample = pos * heads + head;
+    float peak = -3.4e38f, mass = 0.f;
+    const uint stride = ks, offset = bank * H, count = total;
+    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+            a.thread_elements()[0] = q[at]; a.thread_elements()[1] = q[at+1];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+                b.thread_elements()[0] = k[l]; b.thread_elements()[1] = k[r];
+                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);
+            }
+        }
+        float next = peak;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+                uint qi = prefix + pos, ki = idx;
+                bool active = idx < end && b_flash_128_causal(dims, qi, ki);
+                float logit = scores[j].thread_elements()[f] * logScale;
+                float x = active ? logit : -3.4e38f;
+                next = max(next, x);
+                scores[j].thread_elements()[f] = x;
+            }
+        }
+        next = max(next, simd_shuffle_xor(next, 1));
+        next = max(next, simd_shuffle_xor(next, 8));
+        float correction = exp2(peak - next);
+        float2 localMass = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            float2 x = float2(scores[j].thread_elements()[0], scores[j].thread_elements()[1]);
+            float2 p = select(float2(0.f), exp2(x - next), x > -3.4e38f);
+            scores[j].thread_elements()[0] = p.x; scores[j].thread_elements()[1] = p.y;
+            localMass += p;
+        }
+        float sum = localMass.x + localMass.y;
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        peak = next;
+        mass = fma(mass,correction,sum);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            acc[d].thread_elements()[0] *= correction;
+            acc[d].thread_elements()[1] *= correction;
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+                b.thread_elements()[0] = v[at]; b.thread_elements()[1] = v[at+1];
+                simdgroup_multiply_accumulate(acc[d], scores[j], b, acc[d]);
+            }
+        }
+    }
+    if (base + row >= n) return;
+    const float norm = mass > 0.f ? 1.f / mass : 0.f;
+    if (col == 0) {
+        result[n * qs + sample] = peak;
+        result[n * (qs + heads) + sample] = norm;
+    }
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+        pair *= norm;
+        result[at] = pair.x; result[at+1] = pair.y;
+    }
+}
+kernel void blood_dq_flash_128_causal(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *dy [[buffer(3)]],
+    device const float *stats [[buffer(4)]],
+    device const float *context [[buffer(5)]],
+    device const uint *dims [[buffer(6)]],
+    device float *result [[buffer(7)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128, D = H/8, B = 4;
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    const uint head = tile.x, bank = head / group;
+    const uint prefix = total - n, lower = prefix + base + 1;
+    const uint first = window && lower > window ? lower - window : 0;
+    const uint end = prefix + min(n, base + 8);
+    const uint anchor = pos * qs + head * H;
+    const uint sample = pos * heads + head;
+    const float peak = stats[sample], norm = stats[n * heads + sample];
+    float2 dotg = 0.f;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8 * d + col;
+        dotg = fma(float2(context[at], context[at+1]), float2(dy[at], dy[at+1]), dotg);
+    }
+    float dotRow = dotg.x + dotg.y;
+    dotRow += simd_shuffle_xor(dotRow, 1);
+    dotRow += simd_shuffle_xor(dotRow, 8);
+    if (base + row < n && col == 0) result[n * qs + sample] = dotRow;
+    const uint stride = ks, offset = bank * H, count = total;
+    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+        Frag deriv[B];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            deriv[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+            a.thread_elements()[0] = q[at]; a.thread_elements()[1] = q[at+1];
+            Frag da;
+            da.thread_elements()[0] = dy[at]; da.thread_elements()[1] = dy[at+1];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+                b.thread_elements()[0] = k[l]; b.thread_elements()[1] = k[r];
+                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);
+                Frag db;
+                db.thread_elements()[0] = v[l]; db.thread_elements()[1] = v[r];
+                simdgroup_multiply_accumulate(deriv[j], da, db, deriv[j]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+                uint qi = prefix + pos, ki = idx;
+                bool active = idx < end && b_flash_128_causal(dims, qi, ki);
+                float logit = scores[j].thread_elements()[f] * logScale;
+                float p = active && norm > 0.f ? exp2(logit - peak) * norm : 0.f;
+                scores[j].thread_elements()[f] = p;
+                deriv[j].thread_elements()[f] = scale * p * (deriv[j].thread_elements()[f] - dotRow);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+                b.thread_elements()[0] = k[at]; b.thread_elements()[1] = k[at+1];
+                simdgroup_multiply_accumulate(acc[d], deriv[j], b, acc[d]);
+            }
+        }
+    }
+    if (base + row >= n) return;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+        result[at] = pair.x; result[at+1] = pair.y;
+    }
+}
+kernel void blood_dkv_flash_128_causal(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *dy [[buffer(3)]],
+    device const float *stats [[buffer(4)]],
+    device const float *delta [[buffer(5)]],
+    device const uint *dims [[buffer(6)]],
+    device float *result [[buffer(7)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128, D = H/8, B = 4;
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    const uint bank = tile.x, first = base;
+    const uint end = window == 0 ? n : min(n, base + 7 + window);
+    const uint anchor = pos * ks + bank * H;
+    Frag dv[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) dv[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint head = bank * group; head < (bank + 1) * group; ++head) {
+    const uint stride = qs, offset = head * H, count = n;
+    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+        Frag deriv[B];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            deriv[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+            a.thread_elements()[0] = k[at]; a.thread_elements()[1] = k[at+1];
+            Frag da;
+            da.thread_elements()[0] = v[at]; da.thread_elements()[1] = v[at+1];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+                b.thread_elements()[0] = q[l]; b.thread_elements()[1] = q[r];
+                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);
+                Frag db;
+                db.thread_elements()[0] = dy[l]; db.thread_elements()[1] = dy[r];
+                simdgroup_multiply_accumulate(deriv[j], da, db, deriv[j]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+                uint qi = idx, ki = pos;
+                bool active = idx < end && b_flash_128_causal(dims, qi, ki);
+                float logit = scores[j].thread_elements()[f] * logScale;
+                uint sample = min(qi,n-1) * heads + head;
+                float peak = stats[sample], norm = stats[n * heads + sample];
+                float dotRow = delta[sample];
+                float p = active && norm > 0.f ? exp2(logit - peak) * norm : 0.f;
+                scores[j].thread_elements()[f] = p;
+                deriv[j].thread_elements()[f] = scale * p * (deriv[j].thread_elements()[f] - dotRow);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+                b.thread_elements()[0] = q[at]; b.thread_elements()[1] = q[at+1];
+                simdgroup_multiply_accumulate(acc[d], deriv[j], b, acc[d]);
+                Frag db;
+                db.thread_elements()[0] = dy[at]; db.thread_elements()[1] = dy[at+1];
+                simdgroup_multiply_accumulate(dv[d], scores[j], db, dv[d]);
+            }
+        }
+    }
+    }
+    if (base + row >= n) return;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+        result[at] = pair.x; result[at+1] = pair.y;
+        pair = float2(dv[d].thread_elements()[0], dv[d].thread_elements()[1]);
+        result[n*ks+at] = pair.x; result[n*ks+at+1] = pair.y;
+    }
+}
+inline bool b_flash_256_causal(device const uint *v_dims, uint v_query, uint v_key) {
+    return b_flash_128_causal(v_dims, v_query, v_key);
+}
+kernel void blood_flash_256_causal(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const uint *dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 256, D = H/8, B = 4;
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    const uint head = tile.x, bank = head / group;
+    const uint prefix = total - n, lower = prefix + base + 1;
+    const uint first = window && lower > window ? lower - window : 0;
+    const uint end = prefix + min(n, base + 8);
+    const uint anchor = pos * qs + head * H;
+    const uint sample = pos * heads + head;
+    float peak = -3.4e38f, mass = 0.f;
+    const uint stride = ks, offset = bank * H, count = total;
+    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+            a.thread_elements()[0] = q[at]; a.thread_elements()[1] = q[at+1];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+                b.thread_elements()[0] = k[l]; b.thread_elements()[1] = k[r];
+                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);
+            }
+        }
+        float next = peak;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+                uint qi = prefix + pos, ki = idx;
+                bool active = idx < end && b_flash_256_causal(dims, qi, ki);
+                float logit = scores[j].thread_elements()[f] * logScale;
+                float x = active ? logit : -3.4e38f;
+                next = max(next, x);
+                scores[j].thread_elements()[f] = x;
+            }
+        }
+        next = max(next, simd_shuffle_xor(next, 1));
+        next = max(next, simd_shuffle_xor(next, 8));
+        float correction = exp2(peak - next);
+        float2 localMass = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            float2 x = float2(scores[j].thread_elements()[0], scores[j].thread_elements()[1]);
+            float2 p = select(float2(0.f), exp2(x - next), x > -3.4e38f);
+            scores[j].thread_elements()[0] = p.x; scores[j].thread_elements()[1] = p.y;
+            localMass += p;
+        }
+        float sum = localMass.x + localMass.y;
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        peak = next;
+        mass = fma(mass,correction,sum);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            acc[d].thread_elements()[0] *= correction;
+            acc[d].thread_elements()[1] *= correction;
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+                b.thread_elements()[0] = v[at]; b.thread_elements()[1] = v[at+1];
+                simdgroup_multiply_accumulate(acc[d], scores[j], b, acc[d]);
+            }
+        }
+    }
+    if (base + row >= n) return;
+    const float norm = mass > 0.f ? 1.f / mass : 0.f;
+    if (col == 0) {
+        result[n * qs + sample] = peak;
+        result[n * (qs + heads) + sample] = norm;
+    }
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+        pair *= norm;
+        result[at] = pair.x; result[at+1] = pair.y;
+    }
+}
+kernel void blood_dq_flash_256_causal(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *dy [[buffer(3)]],
+    device const float *stats [[buffer(4)]],
+    device const float *context [[buffer(5)]],
+    device const uint *dims [[buffer(6)]],
+    device float *result [[buffer(7)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 256, D = H/8, B = 4;
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    const uint head = tile.x, bank = head / group;
+    const uint prefix = total - n, lower = prefix + base + 1;
+    const uint first = window && lower > window ? lower - window : 0;
+    const uint end = prefix + min(n, base + 8);
+    const uint anchor = pos * qs + head * H;
+    const uint sample = pos * heads + head;
+    const float peak = stats[sample], norm = stats[n * heads + sample];
+    float2 dotg = 0.f;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8 * d + col;
+        dotg = fma(float2(context[at], context[at+1]), float2(dy[at], dy[at+1]), dotg);
+    }
+    float dotRow = dotg.x + dotg.y;
+    dotRow += simd_shuffle_xor(dotRow, 1);
+    dotRow += simd_shuffle_xor(dotRow, 8);
+    if (base + row < n && col == 0) result[n * qs + sample] = dotRow;
+    const uint stride = ks, offset = bank * H, count = total;
+    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+        Frag deriv[B];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            deriv[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+            a.thread_elements()[0] = q[at]; a.thread_elements()[1] = q[at+1];
+            Frag da;
+            da.thread_elements()[0] = dy[at]; da.thread_elements()[1] = dy[at+1];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+                b.thread_elements()[0] = k[l]; b.thread_elements()[1] = k[r];
+                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);
+                Frag db;
+                db.thread_elements()[0] = v[l]; db.thread_elements()[1] = v[r];
+                simdgroup_multiply_accumulate(deriv[j], da, db, deriv[j]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+                uint qi = prefix + pos, ki = idx;
+                bool active = idx < end && b_flash_256_causal(dims, qi, ki);
+                float logit = scores[j].thread_elements()[f] * logScale;
+                float p = active && norm > 0.f ? exp2(logit - peak) * norm : 0.f;
+                scores[j].thread_elements()[f] = p;
+                deriv[j].thread_elements()[f] = scale * p * (deriv[j].thread_elements()[f] - dotRow);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+                b.thread_elements()[0] = k[at]; b.thread_elements()[1] = k[at+1];
+                simdgroup_multiply_accumulate(acc[d], deriv[j], b, acc[d]);
+            }
+        }
+    }
+    if (base + row >= n) return;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+        result[at] = pair.x; result[at+1] = pair.y;
+    }
+}
+kernel void blood_dkv_flash_256_causal(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *dy [[buffer(3)]],
+    device const float *stats [[buffer(4)]],
+    device const float *delta [[buffer(5)]],
+    device const uint *dims [[buffer(6)]],
+    device float *result [[buffer(7)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 256, D = H/8, B = 4;
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint heads = dims[0], banks = dims[1], window = dims[3], total = dims[5], n = dims[6];
+    const uint qs = H * heads, ks = H * banks, group = heads / banks;
+    const float scale = as_type<float>(dims[4]), logScale = scale * 1.4426950408889634f;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint base = 8 * tile.y, pos = min(n - 1, base + row);
+    Frag acc[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) acc[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    const uint bank = tile.x, first = base;
+    const uint end = window == 0 ? n : min(n, base + 7 + window);
+    const uint anchor = pos * ks + bank * H;
+    Frag dv[D];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) dv[d] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint head = bank * group; head < (bank + 1) * group; ++head) {
+    const uint stride = qs, offset = head * H, count = n;
+    for (uint start = first; start < end; start += 8*B) {
+        Frag scores[B];
+        Frag deriv[B];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            scores[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            deriv[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D; ++d) {
+            uint at = anchor + 8*d + col;
+            Frag a;
+            a.thread_elements()[0] = k[at]; a.thread_elements()[1] = k[at+1];
+            Frag da;
+            da.thread_elements()[0] = v[at]; da.thread_elements()[1] = v[at+1];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < B; ++j) {
+                uint idx = start + 8*j + col;
+                uint l = min(idx, count-1) * stride + offset + 8*d + row;
+                uint r = min(idx+1, count-1) * stride + offset + 8*d + row;
+                Frag b;
+                b.thread_elements()[0] = q[l]; b.thread_elements()[1] = q[r];
+                simdgroup_multiply_accumulate(scores[j], a, b, scores[j]);
+                Frag db;
+                db.thread_elements()[0] = dy[l]; db.thread_elements()[1] = dy[r];
+                simdgroup_multiply_accumulate(deriv[j], da, db, deriv[j]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                uint idx = start + 8*j + col + f;
+                uint qi = idx, ki = pos;
+                bool active = idx < end && b_flash_256_causal(dims, qi, ki);
+                float logit = scores[j].thread_elements()[f] * logScale;
+                uint sample = min(qi,n-1) * heads + head;
+                float peak = stats[sample], norm = stats[n * heads + sample];
+                float dotRow = delta[sample];
+                float p = active && norm > 0.f ? exp2(logit - peak) * norm : 0.f;
+                scores[j].thread_elements()[f] = p;
+                deriv[j].thread_elements()[f] = scale * p * (deriv[j].thread_elements()[f] - dotRow);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < B; ++j) {
+            uint off = min(start + 8*j + row, count-1) * stride + offset + col;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < D; ++d) {
+                uint at = off + 8*d;
+                Frag b;
+                b.thread_elements()[0] = q[at]; b.thread_elements()[1] = q[at+1];
+                simdgroup_multiply_accumulate(acc[d], deriv[j], b, acc[d]);
+                Frag db;
+                db.thread_elements()[0] = dy[at]; db.thread_elements()[1] = dy[at+1];
+                simdgroup_multiply_accumulate(dv[d], scores[j], db, dv[d]);
+            }
+        }
+    }
+    }
+    if (base + row >= n) return;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D; ++d) {
+        uint at = anchor + 8*d + col;
+        float2 pair = float2(acc[d].thread_elements()[0], acc[d].thread_elements()[1]);
+        result[at] = pair.x; result[at+1] = pair.y;
+        pair = float2(dv[d].thread_elements()[0], dv[d].thread_elements()[1]);
+        result[n*ks+at] = pair.x; result[n*ks+at+1] = pair.y;
+    }
+}
 inline float4 b_simd_context(device const float *v_q, device const float *v_k, device const float *v_v, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
     uint v_heads = v_dims[0u];
     uint v_kv = v_dims[1u];
@@ -6576,4 +7196,4 @@ kernel void blood_map_route_dx(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 120
+pub const METAL_KERNEL_COUNT: u64 = 126

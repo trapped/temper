@@ -29,3 +29,69 @@ test "cooperative Metal attention matches CPU for GQA, causal prefixes, window e
         }
     }
 }
+
+test "tiled replay reuses row normalizers across partial tiles and a nonaligned causal window" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 913 }
+        let n: u64 = 79
+        for width in [128u64,256u64] {
+            let s = tiny_shape()
+            s.heads = 4; s.kv = 2; s.hd = width; s.qscale = 2.0
+            let t = AttentionTrace {
+                q: rng.init(n*s.heads*width,1.0), k: rng.init(n*s.kv*width,1.0), v: rng.init(n*s.kv*width,1.0),
+            }
+            let dy = rng.init(t.q.len(),0.15)
+            for win in [0u64,37u64] {
+                let b = begin_metal(m)?
+                defer b.close()
+                let dims = attention_dims(s,t.q,t.k,t.v,win)?
+                let q = b.upload(t.q)?
+                let k = b.upload(t.k)?
+                let v = b.upload(t.v)?
+                let g = b.upload(dy)?
+                let ctx = encode_context(mut b,s,q,k,v,dims)?
+                assert ctx.stats is .Some(_)
+                let dx = encode_attention_grad(mut b,s,dims,q,k,v,ctx.value,g,ctx.stats)?
+                assert b.dispatches == 3
+                b.finish()?
+                t.context = attend(s,t.q,t.k,t.v,win)
+                let ref = attention_adjoint(s,t,dy,win,BiasTerms {})
+                assert max_difference(t.context,read_result(b,ctx.value)?) < 0.00001
+                assert max_difference(ref.q,read_result(b,dx.q)?) < 0.00001
+                assert max_difference(ref.k,read_result(b,dx.k)?) < 0.00001
+                assert max_difference(ref.v,read_result(b,dx.v)?) < 0.00001
+                let tail = t.q.view_of()[41*s.heads*width..]
+                let prefix = metal_attention(m,s,tail,t.k,t.v,win)?
+                assert max_difference(t.context.view_of()[41*s.heads*width..],prefix) < 0.00001
+            }
+        }
+    }
+}
+
+test "checked tiled attention applies a custom segment mask and rejects a short table or grid" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let source = "fn flash_128_segments(dims:[u32],query:u32,key:u32)->bool { key<=query && dims[7+query]==dims[7+key] }"
+        let lib = metal.compile(source)?
+        let pool = Apple.push_pool()
+        defer Apple.pop_pool(pool)
+        let device = Apple.default_device() ?? fail bad("Missing Metal GPU")
+        defer Apple.drop_obj(device)
+        let module = build_library(device,lib.msl(),true)?
+        defer Apple.drop_obj(module)
+        let a = std.json.encode(zeros(128*3))
+        let v = zeros(128*3)
+        v[0] = 4.0; v[128] = 8.0; v[256] = 2.0
+        let input = r#"{"q":"#
+        input.push(a)
+        input.push(",\"k\":$a,\"v\":${std.json.encode(v)},\"dims\":[1,1,128,0,1065353216,3,3,0,0,1]}")
+        let got = execute_example(device,module,lib,"flash_128_segments",input,"1x3")?
+        assert got.len() == 390 && got[0] == 4.0 && got[128] == 6.0 && got[256] == 2.0
+        assert (try execute_example(device,module,lib,"flash_128_segments",input,"1x2")).is_err()
+        let short = std.text.replace(input,",3,3,0,0,1]",",3,3,0,0]")
+        assert (try execute_example(device,module,lib,"flash_128_segments",short,"1x3")).is_err()
+    }
+}

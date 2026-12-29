@@ -46,6 +46,7 @@ priv fn emit_entry(mut p: Parser, sig: Signature) -> str fails { Error } {
     let tails: Vec<str> = []
     let dispatch = ""
     if name.starts_with("update_") { return emit_update(mut p,sig)? }
+    if name.starts_with("flash_") { return emit_flash(mut p,sig)? }
     if name.starts_with("matmul_") { return emit_matmul(mut p,sig)? }
     let packed = name.starts_with("pack_")
     if name.starts_with("pack_grid_") {

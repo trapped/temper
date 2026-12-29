@@ -102,8 +102,10 @@ priv fn muse_attention_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, t
     let (dy,dg) = paired_grad(mut b,b.m.gate_dx,t.context,t.gate,dc)?
     b.retire(dc)
     b.retire(t.gate)
-    let grads = encode_attention_grad(mut b,s,dims,t.q,t.k,t.v,t.context,dy)?
-    b.retire(t.context)
+    let grads = encode_attention_grad(mut b,s,dims,t.q,t.k,t.v,t.context,dy,t.stats)?
+    let ctx = t.context
+    if t.stats is .Some(view) { ctx.bytes += view.bytes }
+    b.retire(ctx)
     b.retire(t.v)
     let dq = dispatch_fields(mut b,b.m.head_dx,[t.raw_q,t.q,grads.q,angles],[s.heads.to_u32(),s.eps.to_bits(),rope],s.heads,n,128,5)?
     let dk = dispatch_fields(mut b,b.m.head_dx,[t.raw_k,t.k,grads.k,angles],[s.kv.to_u32(),s.eps.to_bits(),rope],s.kv,n,128,5)?
