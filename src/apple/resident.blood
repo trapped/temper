@@ -121,7 +121,9 @@ priv fn resident_chain(store: MuseTape, w: Weights, s: Shape, start: u64, end: u
     // Bound a single command's work on large models. Every next block
     // reuses the same scratch outputs, with no CPU write to those outputs.
     let width = s.hidden*(3*s.inter+3*s.heads*s.hd+2*s.kv*s.hd)
-    let limit = std.num.max(1u64,std.num.min(16u64,1800000000000/(width*n)))
+    let streamed = w.mapped_bytes > store.device.working_set
+    let work = if streamed { 1800000000000u64 } else { 5000000000000u64 }
+    let limit = std.num.max(1u64,std.num.min(16u64,work/(width*n)))
     while i < end {
         let b = begin_metal(store.device)?
         defer b.close()
@@ -173,8 +175,10 @@ priv fn resident_forward(store: MuseTape, w: Weights, s: Shape, ids: [u64], mut 
 // Limit each command by work and, for streamed weights, mapped file pages.
 priv fn reverse_limit(w: Weights, s: Shape, n: u64) -> u64 {
     let width = s.hidden*(3*s.inter+3*s.heads*s.hd+2*s.kv*s.hd)
-    let layers = if w.backend is .Metal(m) && w.mapped_bytes > m.working_set { 4u64 } else { 16u64 }
-    std.num.max(1u64,std.num.min(layers,900000000000/(width*n)))
+    if w.backend is .Metal(m) && w.mapped_bytes > m.working_set {
+        return std.num.max(1u64,std.num.min(4u64,900000000000/(width*n)))
+    }
+    std.num.max(1u64,std.num.min(16u64,3300000000000/(width*n)))
 }
 
 priv fn resident_reverse(store: MuseTape, w: Weights, s: Shape, tape: Checkpoints, dy: [f32],

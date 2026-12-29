@@ -190,8 +190,9 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
         // Keep one live factor copy and a pair of gradient planes for the
         // whole update. On resume the partial gradients already live in
         // the host optimizer, so finish that group with host accumulation.
-        if !legacy && !policy && (c.recipe == "sft" || c.recipe == "cpt" || c.recipe == "decision") &&
-           (end > run.microbatch+1 || c.batch_size > 1) {
+        // Even a single example can replay several layers in one command
+        // once the gradients have destinations outside the scratch arena.
+        if !legacy && !policy && (c.recipe == "sft" || c.recipe == "cpt" || c.recipe == "decision") {
             pin_factors(w.backend,s,mut w.tuning)?
             if o.pending == 0 { begin_gradient_sums(w,s,mut o)? }
         }
