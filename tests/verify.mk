@@ -583,9 +583,19 @@ verify-lfm3 verify-lfm3-q4: $(TEMPER)
 	jq -es --arg kind "$$kind" --arg platform "$$platform" --arg binary "$$binary" --slurpfile ref "$$ref" \
 	  -f tests/lfm3-forward.jq "$$dir"/prompt-?.json "$$dir"/cpu-?.json "$$dir"/metal-?.json >"$$dir/parity.json"; \
 	jq -c '.backends[]|{device,worst:([.cases[].max_abs_logit_difference]|max)}' "$$dir/parity.json"; \
-	"$$TEMPER" doctor --gradients --model "$$model" --num-layers 4 --device metal \
-	  --token-ids 124894,35808,11,101,1819,0 --json >"$$dir/gradients.json"; \
-	jq -e --argjson count 52 --argjson layers 4 -f tests/derivatives.jq "$$dir/gradients.json"; \
+	check_lfm3() { \
+	  "$$TEMPER" doctor --gradients --model "$$model" --num-layers 4 --device metal \
+	    --token-ids "$$1" --json >"$$dir/$$2.json"; \
+	  jq -e --argjson count 52 --argjson layers 4 -f tests/derivatives.jq "$$dir/$$2.json"; \
+	}; \
+	check_lfm3 124894,35808,11,101,1819,0 gradients; \
+	jq -e --argjson count 52 --argjson layers 4 -f tests/direct-pairs.jq "$$dir/gradients.json"; \
+	ids=$$(jq -er --arg kind "$$kind" '.cases[1] | (.prompt_ids + [.[$$kind].greedy[0]]) | join(",")' "$$ref"); \
+	check_lfm3 "$$ids" attention-gradients; \
+	jq -se '.[0].data as $$a | .[1].data as $$b | $$a.paired_forward and $$b.paired_forward and \
+	  ($$b.tokens|length) == 19 and $$a.model == $$b.model and \
+	  [$$a.checks[]|[.module,.factor,.elements]] == [$$b.checks[]|[.module,.factor,.elements]]' \
+	  "$$dir/gradients.json" "$$dir/attention-gradients.json" >/dev/null; \
 	prompt='Return the routing code for order support.'; \
 	jq -cn --arg prompt "$$prompt" '{prompt:$$prompt,completion:"ORD"}' >"$$dir/sft.jsonl"; \
 	train_lfm3() { \
@@ -604,5 +614,15 @@ verify-lfm3 verify-lfm3-q4: $(TEMPER)
 	jq -es --arg sha "$$sha" --arg platform "$$platform" -f tests/lfm3-sft.jq "$$dir/gradients.json" \
 	  "$$dir/cpu-run.json" "$$dir/cpu-metrics.json" "$$dir/metal-run.json" "$$dir/metal-metrics.json" \
 	  "$$adapter/adapter_config.json" "$$dir/fusion.json" "$$dir/live.json" "$$dir/merged.json" >"$$dir/timing.json"; \
-	cat "$$dir/timing.json"; (cd "$$model" && shasum -a 256 -c "$$dir/base.sha256"); \
+	cat "$$dir/timing.json"; \
+	if [ "$$kind" = q4 ]; then \
+	  "$$TEMPER" fuse --model "$$model" --adapter-path "$$adapter" --dtype source -o "$$dir/affine" --json >"$$dir/affine.json"; \
+	  jq -e --arg sha "$$sha" '.ok and (.data | .adapter_sha256 == $$sha and .effective_dtype == "source" and \
+	    .promoted == 0 and .mlx_affine == 26 and .output_tensor_bytes == .source_tensor_bytes and \
+	    ([.affine_sources[]|[.bits,.group_size,.projections]]|sort) == [[4,64,13],[8,64,13]])' "$$dir/affine.json" >/dev/null; \
+	  probe "$$dir/affine" >"$$dir/affine-reload.json"; \
+	  jq -e '.ok and (.data | .ids == [15737] and .finish_reason == "stop" and .completion_tokens == 2)' \
+	    "$$dir/affine-reload.json" >/dev/null; \
+	fi; \
+	(cd "$$model" && shasum -a 256 -c "$$dir/base.sha256"); \
 	echo "Passed LFM3 $$kind chat, forward, derivatives, SFT and fusion. Receipts in $$dir"

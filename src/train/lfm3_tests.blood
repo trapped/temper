@@ -99,8 +99,19 @@ test "LFM3 analytical adjoints match both central slopes on every convolution, a
         let c = Config { model: "liquidai/lfm3-1.7b", num_layers: 4, rank: 4, alpha: 8.0 }
         let ids: Vec<u64> = [8,2,6,15,51,177,49,81,3]
         let report = verify_derivatives(mut w,s,c,ids)?
-        assert report.device == "cpu" && report.checks.len() == 52
+        assert report.device == "cpu" && report.paired_forward && report.checks.len() == 52
         for d in report.checks {
+            // Keep the original raw-loss gate in addition to the more
+            // precise paired forward. Neither can hide a failed first pair.
+            let raw: Vec<f64> = []
+            for v in d.losses {
+                assert (v.plus-v.direct_plus).abs() < 0.00001
+                assert (v.minus-v.direct_minus).abs() < 0.00001
+                raw.push((v.direct_plus-v.direct_minus)/(2.0*v.h))
+            }
+            assert raw.len() == d.central_differences.len()
+            assert (raw[0]/d.analytic.to_f64()-1.0).abs() <= 0.01
+            assert (central_slope(raw)/d.analytic.to_f64()-1.0).abs() <= 0.01
             let first = (d.central_differences[0]/d.analytic.to_f64()-1.0).abs()
             if d.relative_error > 0.01 || first > 0.01 { fail bad("${d.module}.${d.factor}: first $first fitted ${d.relative_error}") }
         }

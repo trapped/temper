@@ -1,6 +1,6 @@
 namespace temper
 
-// Independent numerical forward for dense Qwen3.5. Both halves of a buffer
+// Independent numerical forward for Qwen3.5 and LFM3. Both halves of a buffer
 // represent actual parameter settings (+h, -h). Frozen linear maps project
 // their midpoint and half-difference in the same backend batch. This keeps
 // roundoff in a small change proportional to the change, even on Metal
@@ -61,12 +61,16 @@ priv fn probe_norm(mut x: [f64], gain: [f32], eps: f32, bias: f32) {
     }
 }
 
-priv fn probe_rotary(mut x: [f64], n: u64, heads: u64, s: Shape) {
-    let r = s.rotary/2
+priv fn probe_rotary(mut x: [f64], n: u64, heads: u64, s: Shape, sliding: bool) {
+    // LFM3 zeroes frequencies without changing the half-head split.
+    let lfm = s.family == "lfm3"
+    let r = if lfm { s.hd/2 } else { s.rotary/2 }
+    let count = if lfm && sliding { r } else { s.rotary/2 }
+    let theta = if lfm && sliding { 10000.0f64 } else { s.theta.to_f64() }
     for a in 0..2*n*heads {
         let start = a*s.hd
-        for j in 0..r {
-            let phi = ((a/heads)%n).to_f64()*s.theta.to_f64().pow(-j.to_f64()/r.to_f64())
+        for j in 0..count {
+            let phi = ((a/heads)%n).to_f64()*theta.pow(-j.to_f64()/r.to_f64())
             let u = x[start+j]
             let v = x[start+r+j]
             x[start+j] = u*phi.cos()-v*phi.sin()
@@ -84,16 +88,19 @@ priv fn probe_attention(w: Weights, s: Shape, p: ProbePair, name: str, x: [f64],
     let n = x.len/(2*d)
     let qd = h*s.heads
     let kd = h*s.kv
-    let raw = probe_project(w,p,"$name.q_proj",x,d,2*qd)?
+    let lfm = s.family == "lfm3"
+    let raw = probe_project(w,p,"$name.q_proj",x,d,if lfm { qd } else { 2*qd })?
+    let gate: Vec<f64> = if lfm { probe_project(w,p,"$name.gate_proj",x,d,s.heads)? } else { [] }
     let k = probe_project(w,p,"$name.k_proj",x,d,kd)?
     let v = probe_project(w,p,"$name.v_proj",x,d,kd)?
     let q: Vec<f64> = Vec.filled(2*n*qd,0.0)
-    for i in 0..2*n*s.heads { for j in 0..h { q[i*h+j] = raw[2*i*h+j] } }
+    let stride = if lfm { h } else { 2*h }
+    for i in 0..2*n*s.heads { for j in 0..h { q[i*h+j] = raw[i*stride+j] } }
     let bias = decoder_bias(w,s)
     probe_norm(mut q.slice_mut(0,q.len()),w.vector("$name.q_norm.weight",h)?,s.eps,bias)
     probe_norm(mut k.slice_mut(0,k.len()),w.vector("$name.k_norm.weight",h)?,s.eps,bias)
-    probe_rotary(mut q.slice_mut(0,q.len()),n,s.heads,s)
-    probe_rotary(mut k.slice_mut(0,k.len()),n,s.kv,s)
+    probe_rotary(mut q.slice_mut(0,q.len()),n,s.heads,s,window > 0)
+    probe_rotary(mut k.slice_mut(0,k.len()),n,s.kv,s,window > 0)
     let scores: Vec<f64> = Vec.filled(n,0.0)
     let out: Vec<f64> = Vec.filled(2*n*qd,0.0)
     for t in 0..2*n {
@@ -114,7 +121,10 @@ priv fn probe_attention(w: Weights, s: Shape, p: ProbePair, name: str, x: [f64],
             for i in 0..count {
                 for j in 0..h { out[at+j] += scores[i]*v[key+i*kd+j] }
             }
-            for j in 0..h { out[at+j] *= probe_sigmoid(raw[2*at+h+j])/z }
+            if lfm {
+                let scale = probe_sigmoid(gate[t*s.heads+a])/z
+                for j in 0..h { out[at+j] *= scale }
+            } else { for j in 0..h { out[at+j] *= probe_sigmoid(raw[2*at+h+j])/z } }
         }
     }
     probe_project(w,p,"$name.o_proj",out,qd,d)?
@@ -206,27 +216,37 @@ priv fn paired_losses(w: Weights, s: Shape, p: ProbePair, prefix: Prefix, label:
     -> (f64,f64) needs { Apple } fails { Problem } {
     let d = s.hidden
     let len = prefix.x.len()
-    if s.family != "qwen3.5" || len == 0 || len%d != 0 || label >= s.vocab { fail bad("Invalid paired Qwen probe") }
+    if (s.family != "qwen3.5" && s.family != "lfm3") || len == 0 || len%d != 0 || label >= s.vocab {
+        fail bad("Invalid paired decoder probe")
+    }
+    let names = dense_layout(s)
     let x: Vec<f64> = Vec.filled(2*len,0.0)
     for i in 0..len { x[i] = prefix.x[i].to_f64(); x[len+i] = x[i] }
     let bias = decoder_bias(w,s)
     for i in w.tuning.first..s.layers {
         let key = "layers.$i"
         let v = x.clone()
-        probe_norm(mut v.slice_mut(0,v.len()),w.vector("$key.input_layernorm.weight",d)?,s.eps,bias)
+        probe_norm(mut v.slice_mut(0,v.len()),w.vector("$key.${names.input}.weight",d)?,s.eps,bias)
         let a = if s.kinds[i] == "linear_attention" { probe_delta(w,s,p,"$key.linear_attn",v)? }
+            else if s.kinds[i] == "conv" { probe_lfm3_conv(w,s,p,"$key.conv",v)? }
             else { probe_attention(w,s,p,"$key.self_attn",v,if s.kinds[i] == "sliding_attention" { s.window } else { 0 })? }
+        if !names.post.is_empty() {
+            probe_norm(mut a.slice_mut(0,a.len()),w.vector("$key.${names.post}.weight",d)?,s.post_eps,bias)
+        }
         for j in 0..x.len() { x[j] += a[j]; v[j] = x[j] }
-        probe_norm(mut v.slice_mut(0,v.len()),w.vector("$key.post_attention_layernorm.weight",d)?,s.eps,bias)
-        let g = probe_project(w,p,"$key.mlp.gate_proj",v,d,s.inter)?
-        let u = probe_project(w,p,"$key.mlp.up_proj",v,d,s.inter)?
+        probe_norm(mut v.slice_mut(0,v.len()),w.vector("$key.${names.mid}.weight",d)?,s.eps,bias)
+        let g = probe_project(w,p,"$key.${names.gate}",v,d,s.inter)?
+        let u = probe_project(w,p,"$key.${names.up}",v,d,s.inter)?
         for j in 0..g.len() { g[j] *= probe_sigmoid(g[j])*u[j] }
-        let down = probe_project(w,p,"$key.mlp.down_proj",g,s.inter,d)?
+        let down = probe_project(w,p,"$key.${names.down}",g,s.inter,d)?
+        if !names.post_ffn.is_empty() {
+            probe_norm(mut down.slice_mut(0,down.len()),w.vector("$key.${names.post_ffn}.weight",d)?,s.post_eps,bias)
+        }
         for j in 0..x.len() { x[j] += down[j] }
     }
     let last: Vec<f64> = Vec.filled(2*d,0.0)
     for j in 0..d { last[j] = x[len-d+j]; last[d+j] = x[2*len-d+j] }
-    probe_norm(mut last.slice_mut(0,2*d),w.vector("norm.weight",d)?,s.eps,bias)
+    probe_norm(mut last.slice_mut(0,2*d),w.vector(final_norm(s),d)?,s.eps,final_bias(w,s))
     let head = if w.has("unembed.weight") { "unembed" } else if s.tied { "embed_tokens" } else { "lm_head" }
     let scores = probe_project(w,p,head,last,d,s.vocab)?
     for j in 0..scores.len() {
