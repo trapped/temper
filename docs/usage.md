@@ -2,6 +2,8 @@
 
 `temper` uses the directory `.temper` under the current working directory. To reuse a registry and run history across projects, set `TEMPER_HOME` to an absolute path in your shell. Keep workspaces private. They contain input snapshots, saved conversations, optimizer state and generated outputs. `--home PATH` overrides the environment for a command.
 
+Use `--json` for a single result on stdout, including errors. `temper chat --json` takes `--prompt TEXT` or piped input. Foreground `serve` and `server` return `"stopped"` on graceful shutdown. `--quiet` hides progress and keeps errors visible. Use `--progress-jsonl` on training commands for a stream of events. With `--json` the [DiLoCo coordinator](../src/dist/diloco.md) reports its listening address on stderr and reserves stdout for the final outcome. In scripts, put options before `--` to pass the remaining arguments literally.
+
 ## Devices
 
 Run `temper doctor` to check local backends. On macOS, `--device auto` prefers Metal. Choose `--device mlx` for the MLX GPU stream, `--device ane` for Core ML projections with a verified Neural Engine plan, or `--device cpu` for host kernels. Core ML controls final placement. The CPU also handles control flow and operations outside the selected accelerator path.
@@ -28,6 +30,8 @@ Pulls use [pinned public Hub snapshots](../src/hub/revisions.blood). Inspect the
 
 Use `temper datasets import hf OWNER/NAME --split train` to fetch a public JSONL-compatible split. A local push creates a version under the chosen dataset name. `temper datasets validate` checks record structure. `temper train --preflight` additionally verifies the selected tokenizer, prompt masks and model context limits.
 
+`validate` and `inspect` check the whole dataset. Use `--limit` with `preview`, `view` or `tokenize` to limit the displayed rows. SimPO uses the DPO pair schema. Online distillation uses the RLVR prompt schema. For `--recipe embedding`, the tokenizer preview shows the query, positive and negatives separately.
+
 In LFM3, Inkling, Neutrino and both Qwen families, a checkpoint control token quoted in assistant text or `reasoning_content` receives its native ID. The same spelling in user, system or tool input stays literal. Temper builds the training mask from message roles so quoted delimiters cannot move the prompt boundary. Inspect the IDs, `first_label` and `mask` with `temper datasets tokenize FILE --model PATH --thinking on --mask-prompt --json`.
 
 ## Keep experiments organized
@@ -53,7 +57,7 @@ For a chart you plan to share, `--redact` removes the run name, identifier, crea
 
 An explicit `--project NAME` overrides `TEMPER_PROJECT` and a linked `temper.toml`. If there are multiple projects, select one before submitting. Use `temper projects move RUN NAME` to move a run, and `temper runs list --all-projects` to search across them. Run IDs identify one job. A name resolves to the newest run by that name. `NAME@latest` picks its newest successful artifact.
 
-`--plain` writes line-oriented progress and `--progress-jsonl` writes structured events. `--json` returns one JSON result. `temper runs view RUN` attaches even to a completed run. The chart plots training and evaluation loss, or reward for policy runs. The metrics tab includes learning rate, gradient norm, throughput and worker timings. On Metal it also includes GPU timestamps, submissions, scratch usage and transfers. In `runs metrics --json`, `metal_factor_upload` and `metal_factor_readback` give the adapter weights and gradients in bytes. They are included in `metal_upload` and `metal_readback`. The live and frozen Muse policies can each keep their own weights on the GPU. AdamW invalidates the live copy after an update. `NO_COLOR=1` disables the color palette in the interactive terminal.
+`--plain` writes line-oriented progress. `temper runs view RUN` attaches even to a completed run. The chart plots training and evaluation loss, or reward for policy runs. The metrics tab includes learning rate, gradient norm, throughput and worker timings. On Metal it also includes GPU timestamps, submissions, scratch usage and transfers. In `runs metrics --json`, `metal_factor_upload` and `metal_factor_readback` give the adapter weights and gradients in bytes. They are included in `metal_upload` and `metal_readback`. The live and frozen Muse policies can each keep their own weights on the GPU. AdamW invalidates the live copy after an update. `NO_COLOR=1` disables the color palette in the interactive terminal.
 
 `temper ui [RUN]` starts a read-only dashboard on `127.0.0.1:18786` and opens a browser. Use `--no-open` for the URL, `--port` for a different port or `temper ui --stop` to shut it down. The pages display your local runs, reports, events, models, projects, datasets and artifacts. They serve local data to clients that can reach the loopback port.
 
@@ -80,7 +84,9 @@ temper chat --resume
 temper chat tickets --ephemeral
 ```
 
-Inference accepts a model name, a checkpoint directory or a finished run. Use `--adapter DIR` on a base model to load MLX or PEFT weights. `--raw` bypasses chat formatting. `--json` includes generated IDs, finish reason, token counts, answer and separate `reasoning_content`. Use a larger generation budget on reasoning models. `--thinking off` selects the low-effort protocol where applicable. Muse may still generate a self message.
+Inference accepts a model name, a checkpoint directory or a finished run. Use `--adapter DIR` on a base model to load MLX or PEFT weights. `--raw` bypasses chat formatting and excludes `--system`. With `--token-ids`, omit the text prompt and `--system`. In `infer` and `chat`, `--stop TEXT` ends generation before the matching text. On `ui`, `--stop` shuts down the dashboard.
+
+`--json` includes generated IDs, finish reason, token counts, answer and separate `reasoning_content`. Use a larger generation budget on reasoning models. `--thinking off` selects the low-effort protocol where applicable. Muse may still generate a self message.
 
 The current text frontend accepts up to 8,192 tokens within the checkpoint context and up to 4,096 generated tokens. Greedy generation is the default. `--temperature`, `--top-p`, `--top-k`, `--seed` and `--stop` control sampling. Tool execution and multimodal payloads are unsupported.
 
