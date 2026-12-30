@@ -56,7 +56,7 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 **Reference.** [Numeric state control](control-models.md) covers a sensor MLP, fixed KV and short-convolution history, factored policy and value heads, PPO, DAgger and PFSP. The student drives a deterministic synthetic plant. Held-out tracking and label quality improved in that fixture.
 
-**Next** — evaluate unseen dynamics and delayed sensors. Measure tail tick latency, resets and observation-to-action delay before integrating a larger pretrained backbone or simulator.
+**Stress results.** A frozen policy ran against three plants with 0, 1, 2 and 4 ticks of sensor delay. The 49,152 measured M1 ticks allocated nothing on the hot path. Nominal tracking MSE increased from 0.1125 to 0.8498 at four ticks. Next, evaluate delay-aware training and a larger simulator.
 
 ## 8. Distributed training and verification
 
@@ -70,10 +70,14 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 **Measured.** The [matched-compute FineWeb-Edu runs](metal-ablation-results.md#cross-layer-kv) scored 2.110793 BPB without sharing, 2.095861 and 2.089437 with adjacent-layer [CLA](https://arxiv.org/abs/2405.12981), 2.085646 with midpoint [YOCO](https://arxiv.org/abs/2405.05254), and 2.198363 and 2.218159 with last-layer [LCKV](https://arxiv.org/abs/2405.10637).
 
-**Next** — test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969). At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
+**Reference.** [CPU cache operations](../src/engine/kv_compress.blood) cover grouped E2M1 storage with E4M3 scales, bounded sliding-window replay, pre-RoPE key scoring with [TriAttention](https://arxiv.org/abs/2604.04921), joint cross-layer SVD with [xKV](https://arxiv.org/abs/2503.18893) and a shared [CLSA](https://arxiv.org/abs/2606.06467) routing index. Sparse decode reads only the selected rows. Standard CLI generation still uses its existing cache.
+
+**[CPU measurements](../src/engine/kv_compress_tests.blood).** A key or value row of width `d` uses `9 ceil(d/16)` payload bytes. On 96 tiny-decoder tokens, keys and values together used 36 B/token versus 96 B/token in FP16. Reconstruction SNR was 20.92 dB and 20.82 dB respectively. Sliding replay matched persistent attention over 512 ticks. It reprojects up to `W−1` prior hidden inputs per tick, which can cost more memory than KV with grouped queries. A synthetic four-layer rank-two cache used 3,584 bytes of FP32 factors versus 49,152 dense FP16 bytes, excluding SVD workspace. Real savings depend on rank.
+
+The training runs and CPU cache tests measure different paths. Neither measures [CSA2 with FP4](https://arxiv.org/abs/2609.19969) decode throughput on a deployed model.
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 
-**Planned.** Export each edit as a standalone checkpoint. Test directional abliteration by orthogonalizing residual writes against a measured direction. For thinkingless generation, suppress chain-of-thought triggers and compare with an orthogonal control direction. For surgical capability removal (“lobotomization”), project each weight update into the null space of the retain set’s activation matrix.
+**CLI.** [Weight-space editing](editing.md) projects residual writers against measured contrast directions. Reasoning suppression includes an orthogonal control matched by update norm. Targeted edits protect a retain subspace and must pass both target and retain checks on reloaded checkpoints before publication.
 
-**Next** — require two independent checks after reloading the export. Target performance must drop by a predeclared amount, and unrelated retain canaries must stay within their regression limits. Reject the edit if either check fails.
+**Next** — measure behavior on independent held-out tasks and track collateral regressions across layers and ranks.

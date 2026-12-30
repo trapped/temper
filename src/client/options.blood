@@ -75,7 +75,7 @@ priv fn unknown_option(cmd: str, key: str, valid: [str]) -> Problem {
 priv fn check_action(a: Args) fails { Problem } {
     let cmd = a.word(0)
     match cmd {
-        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" => {
+        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" | "edit" => {
             let sub = a.word(1)
             let choices = std.text.split_whitespace(command_actions(cmd))
             if !sub.is_empty() && !choices.contains(sub) {
@@ -112,8 +112,9 @@ pub fn Args.accept(a: Args, count: u64, keys: str) fails { Problem } {
     if a.pos.len() > count { fail bad("Unexpected argument ${a.pos[count]}") }
 }
 
-priv fn option_name(raw: str) -> str {
+priv fn option_name(raw: str, cmd: str = "") -> str {
     let key = std.text.replace(raw,"_","-")
+    if cmd == "edit" && (key == "layers" || key == "direct" || key == "alpha") { return move key }
     match key {
         "models" => "candidates"
         "config" => "file"
@@ -151,7 +152,8 @@ priv fn option_name(raw: str) -> str {
 priv fn flag(key: str, cmd: str = "") -> bool {
     match key {
         "quiet" => true
-        "verify" => cmd == "quantize"
+        "verify" => cmd == "quantize" || cmd == "edit"
+        "preserve-norm" => cmd == "edit"
         "version" | "help" | "preflight" | "gradients" | "metal-profile" | "wait" | "detach" | "plain" | "json" | "plan" | "no-color" | "no-tui" |
         "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "stop" | "raw" |
         "metrics" | "redact" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
@@ -175,7 +177,7 @@ priv fn short_key(word: str) -> str {
 }
 
 pub fn Args.put(mut a: Args, key: str, value: str) fails { Problem } {
-    let name = option_name(key)
+    let name = option_name(key,a.word(0))
     if a.has(name) { fail bad("Duplicate option --$name") }
     if name.is_empty() || value.is_empty() { fail bad("Expected a value for --$name") }
     a.names.push(name.clone())
@@ -193,19 +195,19 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
         if positional || !word.starts_with("-") || word == "-" { a.pos.push(word.clone()); continue }
         let raw = if word.starts_with("--") { word[2..].clone() } else { short_key(word) }
         if raw.is_empty() { fail bad("Unknown option $word. See temper --help.") }
-        if raw == "no-thinking" { a.put("thinking","off")?; continue }
+        if raw == "no-thinking" && a.word(0) != "edit" { a.put("thinking","off")?; continue }
         if raw.contains("=") {
             let pair = std.text.split_once(raw,"=") ?? fail bad("Invalid option")
-            if flag(option_name(pair.before),a.word(0)) { fail bad("Flag --${pair.before} takes no value") }
-            if pair.after.is_empty() { fail missing_value(a,option_name(pair.before)) }
+            if flag(option_name(pair.before,a.word(0)),a.word(0)) { fail bad("Flag --${pair.before} takes no value") }
+            if pair.after.is_empty() { fail missing_value(a,option_name(pair.before,a.word(0))) }
             a.put(pair.before,pair.after)?
         } else if a.word(0) == "chat" && raw == "resume" && (i == argv.len() || argv[i].starts_with("-")) {
             a.put("resume","latest")?
-        } else if flag(option_name(raw),a.word(0)) {
+        } else if flag(option_name(raw,a.word(0)),a.word(0)) {
             a.put(raw,"true")?
         } else {
             if i >= argv.len() || argv[i].starts_with("--") || !short_key(argv[i]).is_empty() {
-                fail missing_value(a,option_name(raw))
+                fail missing_value(a,option_name(raw,a.word(0)))
             }
             a.put(raw,argv[i])?
             i += 1
@@ -238,6 +240,12 @@ priv fn command_keys(cmd: str, action: str) -> str {
             _ => TRAIN_CLI_KEYS
         }
         "quantize" => "output bits group-size format dtype plan verify force"
+        "edit" => match action {
+            "abliterate" => "output layers alpha positive negative rank preserve-norm retain plan verify force"
+            "thinkingless" => "output layers alpha thinking direct control-out retain plan verify force"
+            "lobotomize" => "output layers alpha forget retain retain-rank min-drop max-retain-delta plan verify force"
+            _ => ""
+        }
         "fuse" => "model model-dir adapter adapter-path output save-path dtype plan verify-against"
         "runs" => match action {
             "create" => "$TRAIN_CLI_KEYS resume step"

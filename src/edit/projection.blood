@@ -1,0 +1,111 @@
+namespace temper
+
+priv struct WriterProjection {
+    // Tall U and C are stored as lists of columns. Store only UᵀW and
+    // CᵀW in addition to the current unpacked row and output tiles.
+    target: Vec<f64>, control: Vec<f64>, rescale: f64 = 1.0, control_strength: f64 = 0.0,
+}
+
+priv fn project_writer(w: Weights, m: Matrix, first: u64, d: u64, dir: Directions, alpha: f64, preserve: bool)
+    -> WriterProjection fails { Problem } {
+    let n = m.cols
+    let row = zeros(n)
+    let target = Vec.filled(dir.target.len()*n,0.0f64)
+    let control = Vec.filled(dir.control.len()*n,0.0f64)
+    let energy = 0.0f64
+    for i in 0..d {
+        unpack(w,m,first+i,mut row.slice_mut(0,n))
+        for x in row { energy += x.to_f64()*x.to_f64() }
+        for k in 0..dir.target.len() {
+            let gain = dir.target[k][i]
+            for j in 0..n { target[k*n+j] += gain*row[j].to_f64() }
+        }
+        for k in 0..dir.control.len() {
+            let gain = dir.control[k][i]
+            for j in 0..n { control[k*n+j] += gain*row[j].to_f64() }
+        }
+    }
+    let projected = basis_dot(target,target)
+    if !energy.is_finite() || !projected.is_finite() { fail bad("Nonfinite residual writer") }
+    let rescale = 1.0f64
+    let control_strength = 0.0f64
+    if preserve && energy > 0.0 {
+        let remaining = energy-alpha*(2.0-alpha)*projected
+        if remaining <= 1e-14*energy { fail bad("Cannot preserve the norm of an annihilated writer") }
+        rescale = (energy/remaining).sqrt()
+    }
+    if !control.is_empty() && projected > 0.0 {
+        let other = basis_dot(control,control)
+        if !(other > 0.0) { fail bad("A control projection vanished") }
+        // Match the actual edit size in weight space, per physical matrix.
+        control_strength = alpha*(projected/other).sqrt()
+    }
+    WriterProjection { target,control,rescale,control_strength }
+}
+
+@derive(Copy)
+priv struct EditDistance { target: f64 = 0.0, control: f64 = 0.0, dot: f64 = 0.0 }
+
+priv fn writer_delta(mut tile: std.bytes.Bytes, mut ctrl: std.bytes.Bytes, row: [f32], i: u64,
+                     dir: Directions, proj: WriterProjection, alpha: f64, mut distance: EditDistance) fails { Problem } {
+    for j in 0..row.len {
+        let x = row[j].to_f64()
+        let correction = 0.0f64
+        for k in 0..dir.target.len() { correction += dir.target[k][i]*proj.target[k*row.len+j] }
+        let y = ((x-alpha*correction)*proj.rescale).to_f32()
+        if !y.is_finite() { fail bad("Edited writer exceeds FP32 range") }
+        tile.push_u32_le(y.to_bits())
+        let dy = y.to_f64()-x
+        distance.target += dy*dy
+        if !dir.control.is_empty() {
+            let c = (x-proj.control_strength*dir.control[0][i]*proj.control[j]).to_f32()
+            if !c.is_finite() { fail bad("Control writer exceeds FP32 range") }
+            ctrl.push_u32_le(c.to_bits())
+            let dc = c.to_f64()-x
+            distance.control += dc*dc
+            distance.dot += dy*dc
+        }
+    }
+}
+
+priv fn edit_weight(w: Weights, dest: Weights, paths: Vec<str>, ctrl_paths: Vec<str>, p: Patch, dir: Directions,
+                    alpha: f64, preserve: bool, mut dist: EditDistance) needs { std.sys.Fs } fails { Problem } {
+    let m = matrix(w,p.key,p.input)?
+    let out = matrix(dest,p.key,p.input)?
+    if out.kind != 1 || out.rows != m.rows || dir.control.len() > 1 || (ctrl_paths.is_empty() != dir.control.is_empty()) {
+        fail bad("Invalid writer layout for ${p.key}")
+    }
+    let n = p.input
+    let d = p.output
+    let row = zeros(n)
+    for expert in 0..p.experts {
+        let first = expert*d
+        let projection = project_writer(w,m,first,d,dir,alpha,preserve)?
+        let start = 0u64
+        while start < d {
+            let count = std.num.min(d-start,std.num.max(1u64,1048576/n))
+            let tile = std.bytes.Bytes.with_capacity(4*count*n)
+            let ctrl = std.bytes.Bytes.with_capacity(if ctrl_paths.is_empty() { 0u64 } else { 4*count*n })
+            for i in start..start+count {
+                unpack(w,m,first+i,mut row.slice_mut(0,n))
+                writer_delta(mut tile,mut ctrl,row,i,dir,projection,alpha,mut dist)?
+            }
+            let span_out = row_span(out.data,first+start,count,m.rows)
+            write_span(paths,span_out,tile.view_of())?
+            if !ctrl_paths.is_empty() { write_span(ctrl_paths,span_out,ctrl.view_of())? }
+            start += count
+        }
+    }
+}
+
+priv fn edit_distance(dist: EditDistance, mut r: EditReport) fails { Problem } {
+    r.delta_norm = dist.target.sqrt()
+    if !(r.delta_norm > 0.0 && r.delta_norm.is_finite()) { fail bad("The entire edit vanished at FP32 precision") }
+    if r.mode == "abliterate" { return }
+    r.control_delta_norm = dist.control.sqrt()
+    if !(r.control_delta_norm > 0.0 && r.control_delta_norm.is_finite()) { fail bad("Invalid control norm") }
+    r.delta_cosine = (dist.dot/(r.delta_norm*r.control_delta_norm)).abs()
+    if r.delta_cosine >= 1e-4 || (r.control_delta_norm/r.delta_norm-1.0).abs() >= 1e-4 {
+        fail bad("Stored FP32 deltas failed the equal-norm orthogonal control check")
+    }
+}

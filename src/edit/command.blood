@@ -1,0 +1,108 @@
+namespace temper
+
+priv const EDIT_HELP: str = r#"temper edit
+
+  temper edit abliterate MODEL -o DIR --positive POS.jsonl --negative NEG.jsonl
+    --rank K          Mean difference for 1, paired SVD for K > 1
+    --preserve-norm   Restore each writer's Frobenius norm after projection
+
+  temper edit thinkingless MODEL -o DIR --thinking THINK.jsonl --direct DIRECT.jsonl
+    --control-out DIR  Also publish the orthogonal, equal-update-norm control
+
+  temper edit lobotomize MODEL -o DIR --forget FORGET.jsonl --retain RETAIN.jsonl
+    --retain-rank K       Protect K right singular vectors of retain activations (1)
+    --min-drop F          Minimum increase in forget NLL per token (0.01)
+    --max-retain-delta F  Maximum absolute NLL drift of any retain row (0.05)
+    Publication always requires both gates and a larger drop than the control.
+
+  Common options
+    -o, --output DIR  Standalone checkpoint with selected writers in FP32
+    --layers SPEC     Zero-based list with inclusive ranges, e.g. 0,3-5 or all
+    --alpha F         Projection strength in (0, 2], default 1
+    --retain FILE     Labeled canaries, required for lobotomize
+    --plan            Check rows, layers and tensor sizes without writing
+    --verify          Reload staged checkpoints and check finite logits
+    --force           Replace existing output atomically, retaining a backup
+    -q, --quiet       Omit progress details
+    --json            Print a machine-readable report
+
+  Use JSONL text, prompt/completion or messages. Prompt-only rows are valid
+  for contrasts. Forget and retain rows need targets. Scores are in nats."#
+
+@derive(std.Json, Copy)
+priv struct EditCanary {
+    before: f64, after: f64, max_abs_delta: f64, rows: u64,
+}
+
+@derive(std.Json, Copy)
+priv struct EditGate {
+    before: f64, after: f64, control: f64, target_drop: f64, control_drop: f64,
+    min_drop: f64, max_retain_delta: f64, target_pass: bool, retain_pass: bool,
+}
+
+@derive(std.Json)
+priv struct EditReport {
+    mode: str, planned: bool, output: str, control_output: str = "",
+    previous_output: str = "", previous_control: str = "",
+    layers: Vec<u64>, alpha: f64, rank: u64, retain_rank: u64, preserve_norm: bool,
+    positive_rows: u64, negative_rows: u64, retain_rows: u64,
+    min_drop: Option<f64> = .None, max_retain_delta: Option<f64> = .None,
+    source_tensor_bytes: u64, output_tensor_bytes: u64, writers: Vec<str> = [],
+    control_cosine: f64 = 0.0, retain_cosine: f64 = 0.0,
+    delta_norm: f64 = 0.0, control_delta_norm: f64 = 0.0, delta_cosine: f64 = 0.0,
+    verified: bool = false, canary: Option<EditCanary> = .None, gate: Option<EditGate> = .None,
+}
+
+priv fn edit_layers(spec: str, depth: u64) -> Vec<u64> fails { Problem } {
+    if spec == "all" { return Vec.from_fn(depth,{ i => i }) }
+    let chosen = Vec.filled(depth,false)
+    for part in std.text.split(spec,",") {
+        let pair = std.text.split(part.trim(),"-")
+        if pair.is_empty() || pair.len() > 2 { fail bad("Expected --layers 0,3-5 or all") }
+        let lo = std.num.parse_u64(pair[0]) ?? fail bad("Invalid --layers entry $part")
+        let hi = std.num.parse_u64(pair[pair.len()-1]) ?? fail bad("Invalid --layers entry $part")
+        if hi >= depth || lo > hi { fail bad("Layer range $part is invalid for $depth layers") }
+        for layer in lo..hi+1 {
+            if chosen[layer] { fail bad("Duplicate layer $layer") }
+            chosen[layer] = true
+        }
+    }
+    let list: Vec<u64> = []
+    for layer in 0..depth { if chosen[layer] { list.push(layer) } }
+    if list.is_empty() { fail bad("Select at least one layer") }
+    move list
+}
+
+priv fn edit_number(a: Args, key: str, fallback: str) -> f64 fails { Problem } {
+    let v = std.num.parse_f64(a.opt(key,fallback)) ?? fail bad("Expected a numeric --$key")
+    if !v.is_finite() || v < 0.0 { fail bad("Expected a finite nonnegative --$key") }
+    v
+}
+
+priv fn edit_cli(e: Endpoint, a: Args) needs {
+    std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Editing requires a local checkpoint") }
+    let r = edit_model(e.root,a)?
+    if a.has("json") { json_out(r)?; return }
+    if r.planned || a.show_status() {
+        say("${r.mode} · ${r.layers.len()} layers · ${r.writers.len()} writers · rank ${r.rank} · α ${r.alpha}")?
+        say("${r.source_tensor_bytes} → ${r.output_tensor_bytes} tensor bytes per export")?
+    }
+    if r.planned {
+        if r.min_drop is .Some(drop) && r.max_retain_delta is .Some(drift) {
+            say("Require NLL increase ≥ $drop and above control · worst retain drift ≤ $drift")?
+        }
+        say("Plan only. No weights written or outcomes measured.")?
+        return
+    }
+    if r.control_delta_norm > 0.0 { say("Orthogonal control · max |cos| ${r.control_cosine} · update norms ${r.delta_norm} / ${r.control_delta_norm}")? }
+    if r.gate is .Some(g) { say("Forget NLL increase ${g.target_drop} · control ${g.control_drop} · required ${g.min_drop}")? }
+    if r.canary is .Some(c) { say("Retain NLL ${c.before} → ${c.after} · worst row drift ${c.max_abs_delta}")? }
+    if r.verified { say("Verified checkpoint reload and finite logits")? }
+    say("Saved ${r.output}")?
+    if !r.control_output.is_empty() { say("Saved control ${r.control_output}")? }
+    for path in [r.previous_output,r.previous_control] {
+        if !path.is_empty() { say("Previous directory kept at $path")? }
+    }
+}

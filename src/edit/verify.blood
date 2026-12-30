@@ -1,0 +1,73 @@
+namespace temper
+
+priv fn edit_canary(before: EditScores, after: EditScores) -> EditCanary fails { Problem } {
+    if before.rows.is_empty() || after.rows.len() != before.rows.len() { fail bad("Missing retain scores") }
+    let peak = 0.0f64
+    for i in 0..before.rows.len() {
+        let delta = (before.rows[i]-after.rows[i]).abs()
+        if !delta.is_finite() { fail bad("Nonfinite retain drift") }
+        peak = std.num.max(peak,delta)
+    }
+    EditCanary { before: before.nll, after: after.nll, max_abs_delta: peak, rows: before.rows.len() }
+}
+
+priv fn edit_gate(before: f64, after: f64, control: f64, drift: f64, minimum: f64, maximum: f64)
+    -> EditGate fails { Problem } {
+    let drop = after-before
+    let other = control-before
+    let target_pass = drop > 0.0 && drop >= minimum && drop > other && drop.is_finite() && other.is_finite()
+    let retain_pass = drift <= maximum && drift.is_finite()
+    if !target_pass || !retain_pass {
+        fail bad("Edit rejected. Target gate $target_pass (NLL increase $drop, minimum $minimum, must beat control $other). Retain gate $retain_pass (worst absolute NLL drift $drift, maximum $maximum). No output published.")
+    }
+    EditGate { before, after, control, target_drop: drop, control_drop: other, min_drop: minimum,
+               max_retain_delta: maximum, target_pass, retain_pass }
+}
+
+priv fn edit_compare(base: Session, candidate: Session, plan: Repack, bytes: u64) needs { std.sys.Fs } fails { Problem } {
+    let w = base.weights
+    let check = candidate.weights
+    if candidate.shape.family != base.shape.family || candidate.shape.vocab != base.shape.vocab ||
+        candidate.shape.layers != base.shape.layers || candidate.shape.hidden != base.shape.hidden ||
+        tokenizer_sha256(base)? != tokenizer_sha256(candidate)? {
+        fail bad("Checkpoint configuration or tokenizer changed during editing")
+    }
+    if tensor_payload(check) != bytes || check.tensors.len()+plan.removed != w.tensors.len() {
+        fail bad("Edited tensor count or size differs from the plan")
+    }
+    for key in w.tensors.keys() {
+        let name = "${w.prefix}$key"
+        if plan.omit.contains(name) || plan.replace.contains(name) { continue }
+        let a = w.tensor(key)?
+        let b = check.tensor(key)?
+        if a.dtype != b.dtype || a.shape != b.shape || w.bytes(a) != check.bytes(b) {
+            fail bad("Frozen tensor $key changed during editing")
+        }
+    }
+}
+
+priv fn edit_verify(root: str, model: Session, data: EditInputs, plan: Repack, stage: str, ctrl: str,
+                    target: EditScores, retain: EditScores, mut r: EditReport)
+    needs { std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime } fails { Problem } {
+    let gate = r.mode == "lobotomize"
+    let primary = distill_session(root,stage)?
+    defer primary.close()
+    edit_compare(model,primary,plan,r.output_tensor_bytes)?
+    let after = edit_evidence(primary,data.positive,[],gate,true)?.scores
+    let drift = 0.0f64
+    if r.retain_rows > 0 {
+        let result = if gate { edit_evidence(primary,data.negative,[],true)? }
+            else { edit_evidence(primary,data.canaries,[],true)? }
+        let canary = edit_canary(retain,result.scores)?
+        drift = canary.max_abs_delta
+        r.canary = .Some(move canary)
+    }
+    if !ctrl.is_empty() {
+        let control = distill_session(root,ctrl)?
+        defer control.close()
+        edit_compare(model,control,plan,r.output_tensor_bytes)?
+        let reference = edit_evidence(control,data.positive,[],gate,true)?.scores
+        if gate { r.gate = .Some(edit_gate(target.nll,after.nll,reference.nll,drift,data.min_drop,data.max_retain_delta)?) }
+    } else if gate { fail bad("Missing mandatory control checkpoint") }
+    r.verified = true
+}

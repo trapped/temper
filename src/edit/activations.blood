@@ -1,0 +1,138 @@
+namespace temper
+
+priv struct EditSet {
+    examples: Vec<Sequence> = [], tokens: u64 = 0, targets: u64 = 0,
+}
+
+// Prompt-only contrasts supply a last-position activation. Never use the
+// placeholder label on those rows as evidence for either publication gate.
+priv fn edit_rows(a: Args, key: str, model: Session, labeled: bool) -> EditSet
+    needs { std.sys.Fs,std.sys.Env } fails { Problem } {
+    if !a.has(key) { fail bad("Provide --$key FILE.jsonl. See temper edit --help.") }
+    let path = expand_home(a.opt(key))
+    let st = std.sys.Fs.stat(path) ?? fail bad("Cannot find --$key dataset")
+    if st.kind != .File { fail bad("--$key requires a regular JSONL file") }
+    let fd = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open --$key dataset")
+    let reader = std.io.FdLineReader.new(move fd,path,std.io.Options.bounded(16777216))
+    defer reader.close_quiet()
+    let data = EditSet {}
+    let limit = std.num.min(model.shape.context,8192u64)
+    let line = 0u64
+    while (reader.next_line() ?? fail bad("Expected UTF-8 JSONL with at most 16 MiB per line")) is .Some(raw) {
+        line += 1
+        if raw.trim().is_empty() { continue }
+        let (seq,one) = cache_example(model.tok,raw.trim(),limit) catch {
+            Problem { message } => fail bad("--$key line $line — $message")
+        }
+        if seq.truncated { fail bad("--$key line $line exceeds the $limit token limit") }
+        if labeled && one { fail bad("--$key line $line needs text or a labeled completion for NLL") }
+        data.targets += kd_sequence_tokens(seq,model.shape)?
+        data.tokens += seq.ids.len()-1
+        if data.tokens > 1048576 { fail bad("--$key exceeds one million input tokens. Sample a smaller contrast set.") }
+        data.examples.push(move seq)
+    }
+    if data.examples.is_empty() { fail bad("Empty --$key dataset") }
+    move data
+}
+
+priv struct EditScores {
+    nll: f64 = 0.0, rows: Vec<f64> = [],
+}
+
+priv struct EditEvidence {
+    // Layer-major, then sample-major. Keep a single pooled vector per row.
+    features: Vec<Vec<f32>> = [], scores: EditScores = EditScores {},
+}
+
+priv fn edit_pool(mut rows: Vec<f32>, x: [f32], d: u64, seq: Sequence) fails { Problem } {
+    if x.len != (seq.ids.len()-1)*d { fail bad("Invalid residual shape") }
+    let pooled = Vec.filled(d,0.0f64)
+    let count = 0u64
+    for i in 1..seq.ids.len() {
+        if !seq.mask[i] { continue }
+        let v = x[(i-1)*d..i*d]
+        for j in 0..d { pooled[j] += v[j].to_f64() }
+        count += 1
+    }
+    if count == 0 { fail bad("No prediction positions to pool") }
+    for value in pooled {
+        let v = (value/count.to_f64()).to_f32()
+        if !v.is_finite() { fail bad("Nonfinite residual activation") }
+        rows.push(v)
+    }
+}
+
+// Read the residual after each selected block, before the final norm.
+// The ordinary dense path keeps only a single live layer. Attention
+// residuals, repeated layers and hyperconnections use the decoder tape.
+priv fn edit_forward(w: Weights, s: Shape, seq: Sequence, layers: Vec<u64>, mut features: Vec<Vec<f32>>)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let ids = seq.ids.view_of()[0..seq.ids.len()-1]
+    if layers.is_empty() { return decoder(w,s,ids)? }
+    let looped = s.family == "inkling" || s.family == "neutrino"
+    if !s.block_attnres && !looped && s.family != "qwen4" {
+        let x = dense_embeddings(w,s,ids)?
+        let next = 0u64
+        for layer in 0..s.layers {
+            let state = LayerState {}
+            let trace = DenseTrace {}
+            x = dense_block(w,s,layer,x,0,false,mut state,mut trace)?
+            if next < layers.len() && layers[next] == layer {
+                edit_pool(mut features[next],x,s.hidden,seq)?
+                next += 1
+            }
+        }
+        return norm(w,final_norm(s),x,s.hidden,s.eps,final_bias(w,s))?
+    }
+    let tape = Checkpoints { record: true }
+    let prefix = Prefix {}
+    let out = training_forward(w,s,ids,mut prefix,mut tape)?
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        if s.block_attnres {
+            let x = depth_read(w,s,tape.inputs,2*(layer+1))?
+            edit_pool(mut features[i],x,s.hidden,seq)?
+        } else if looped {
+            // The final physical visit to a loop layer includes earlier passes.
+            let slot = if layer >= 6 { layer+24 } else { layer }
+            edit_pool(mut features[i],tape.inputs[slot+1],s.hidden,seq)?
+        } else {
+            let streams = if layer+1 == s.layers { tape.raw.view_of() } else { tape.inputs[layer+1].view_of() }
+            let mixed = mix_streams(w,s,"hyper_connection_mixer",streams,false)?
+            edit_pool(mut features[i],mixed.hidden,s.hidden,seq)?
+        }
+    }
+    move out
+}
+
+priv fn edit_evidence(model: Session, data: EditSet, layers: Vec<u64>, score: bool, probe: bool = false)
+    -> EditEvidence needs { Apple } fails { Problem } {
+    let s = model.shape
+    let d = s.hidden
+    let result = EditEvidence {}
+    if d*layers.len()*data.examples.len() > 67108864 { fail bad("Select fewer layers or examples for the contrast basis") }
+    for _ in layers { result.features.push([]) }
+    for row in data.examples {
+        let h = edit_forward(model.weights,s,row,layers,mut result.features)?
+        if !score && !probe { continue }
+        for x in h { if !x.is_finite() { fail bad("Nonfinite decoder output") } }
+        let nll = 0.0f64
+        let count = 0u64
+        for i in 1..row.ids.len() {
+            if !row.mask[i] || (!score && i+1 < row.ids.len()) { continue }
+            let z = base_scores(model.weights,s,h.view_of()[(i-1)*d..i*d])?
+            if z.len() != s.vocab { fail bad("Unexpected vocabulary size") }
+            for x in z { if !x.is_finite() { fail bad("Nonfinite logits in checkpoint") } }
+            let v = distribution(s,mut z.slice_mut(0,s.vocab),row.ids[i],1.0,false).nll
+            if !v.is_finite() { fail bad("Nonfinite NLL in checkpoint") }
+            if !score { return move result }
+            nll += v
+            count += 1
+        }
+        if count == 0 { fail bad("No labeled tokens to evaluate") }
+        result.scores.nll += nll
+        result.scores.rows.push(nll/count.to_f64())
+    }
+    if score { result.scores.nll /= data.targets.to_f64() }
+    move result
+}

@@ -1,0 +1,101 @@
+namespace temper
+
+// Use the fuse repacker's frozen-row sentinel. Promotion removes only
+// the selected writers' old quantization planes and fixes shard offsets.
+priv fn edit_stage(model: Session, stage: str, ctrl: str, list: Vec<Patch>, mut plan: Repack)
+    needs { std.sys.Fs,Apple } fails { Problem } {
+    let paths = copy_checkpoint(model,stage)?
+    if model.base_path.is_empty() {
+        atom("$stage/config.json",pre_config(model.shape))?
+        atom("$stage/tokenizer.json",pre_tokenizer_text("",model.shape)?)?
+    } else {
+        for name in ["temper_router.json","temper_embedding.json"] {
+            let from = "${model.base_path}/$name"
+            if exists(from) { copy_checkpoint_file(from,"$stage/$name")? }
+        }
+    }
+    for i in 0..paths.len() { let _ = repack_shard(model.weights,i,paths[i],list,mut plan)? }
+    for name in ["config.json","model.safetensors.index.json"] {
+        let path = "$stage/$name"
+        if !exists(path) { continue }
+        if name == "config.json" && plan.omit.is_empty() { continue }
+        let raw = read_text(path)?
+        atom(path,rewrite_table(std.json.Cursor.new(raw),plan,"")?)?
+    }
+    if !ctrl.is_empty() {
+        // Clone the promoted, unmodified tensor store. Both outputs now
+        // have exactly the same data offsets, including sharded models.
+        checkpoint_sidecars(stage,ctrl,true)?
+        for name in ["temper_router.json","temper_embedding.json"] {
+            if exists("$stage/$name") { copy_checkpoint_file("$stage/$name","$ctrl/$name")? }
+        }
+        for path in paths {
+            let name = std.path.file_name(path) ?? fail bad("Invalid shard name")
+            copy_checkpoint_file(path,"$ctrl/$name")?
+        }
+    }
+}
+
+priv fn edit_apply(model: Session, stage: str, ctrl: str, list: Vec<Patch>, dirs: Vec<Directions>, mut r: EditReport)
+    needs { std.sys.Fs } fails { Problem } {
+    let dest = load_weights(stage)?
+    defer dest.close()
+    let ctrl_paths: Vec<str> = []
+    if !ctrl.is_empty() {
+        for path in dest.paths {
+            let name = std.path.file_name(path) ?? fail bad("Invalid shard name")
+            ctrl_paths.push("$ctrl/$name")
+        }
+    }
+    let distance = EditDistance {}
+    let count = 0u64
+    for i in 0..dirs.len() {
+        for p in list {
+            if !p.key.starts_with("layers.${r.layers[i]}.") { continue }
+            edit_weight(model.weights,dest,dest.paths,ctrl_paths,p,dirs[i],r.alpha,r.preserve_norm,mut distance)?
+            count += 1
+        }
+    }
+    if count != list.len() { fail bad("Missing edit direction") }
+    edit_distance(distance,mut r)?
+}
+
+priv fn edit_export(root: str, model: Session, data: EditInputs, list: Vec<Patch>, mut plan: Repack, force: bool, verify: bool,
+                    mut r: EditReport) needs { std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime } fails { Problem } {
+    let replace = quant_destination(model.base_path,r.output,force)?
+    let replace_ctrl = !r.control_output.is_empty() && quant_destination(model.base_path,r.control_output,force)?
+    let gate = r.mode == "lobotomize"
+    let control = r.mode != "abliterate"
+    let pos = edit_evidence(model,data.positive,r.layers,gate)?
+    let neg = edit_evidence(model,data.negative,r.layers,gate)?
+    let retain = if gate { neg.scores.clone() } else if r.retain_rows > 0 {
+        edit_evidence(model,data.canaries,[],true)?.scores
+    } else { EditScores {} }
+    let dirs: Vec<Directions> = []
+    for i in 0..r.layers.len() {
+        let dir = edit_directions(pos.features[i],neg.features[i],model.shape.hidden,r.rank,r.retain_rank,r.layers[i],control)?
+        r.control_cosine = std.num.max(r.control_cosine,dir.control_cosine)
+        r.retain_cosine = std.num.max(r.retain_cosine,dir.retain_cosine)
+        dirs.push(move dir)
+    }
+    let stage = export_stage(r.output,if replace { "previous" } else { "edit" })?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    let location = if r.control_output.is_empty() { r.output.clone() } else { r.control_output.clone() }
+    let ctrl = if control { export_stage(location,if replace_ctrl { "previous" } else { "control" })? } else { "" }
+    let discard_ctrl = control
+    errdefer { if discard_ctrl { std.sys.Fs.remove_tree(ctrl) ?? () } }
+    edit_stage(model,stage,ctrl,list,mut plan)?
+    edit_apply(model,stage,ctrl,list,dirs,mut r)?
+    if gate || verify || r.retain_rows > 0 { edit_verify(root,model,data,plan,stage,ctrl,pos.scores,retain,mut r)? }
+    if r.mode == "thinkingless" {
+        // Keep the unit axes even when the caller doesn't want to retain
+        // a second large checkpoint. No raw examples are exported.
+        let axes: Vec<Vec<f64>> = []
+        for dir in dirs { axes.push(dir.control[0].clone()) }
+        atom("$stage/temper_control.json",std.json.encode(axes))?
+    }
+    if control && r.control_output.is_empty() {
+        std.sys.Fs.remove_tree(ctrl) ?? fail bad("Cannot remove temporary control checkpoint")
+    }
+    edit_commit(stage,ctrl,replace,replace_ctrl,mut r,mut discard_ctrl)?
+}
