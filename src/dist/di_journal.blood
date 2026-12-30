@@ -112,12 +112,23 @@ priv fn di_restore(store: DiStore, p: DiProgram, mut w: Weights, move state: DiS
         sync.receipts[id] = .Some(di_contribution(p,req,saved.body.view_of()))
         sync.restored += 1
     }
+    // A kill between the journal rename and manifest rename leaves a
+    // sealed quorum. Finish exactly that update before taking new work.
+    // Recompute it from the authenticated slots and keep its original
+    // round ID so a restart cannot change the receipt chain.
+    let version = sync.state.learner.base.version
+    if exists("${store.dir}/update-$version.bin") {
+        let (sealed,_) = di_read_entry(store,p,version)?
+        if exists("${store.dir}/update-${version+1}.bin") { fail bad("DiLoCo manifest fell behind the journal") }
+        sync.round.cutoff = sync.round.started
+        let _ = di_publish(store,p,mut sync,std.sys.Clock.now(),.Some(move sealed))?
+    }
     move sync
 }
 
 // Write the update and the new weights before moving the manifest. No
 // broadcast can expose the next version until that manifest is durable.
-priv fn di_publish(store: DiStore, p: DiProgram, mut sync: DiSync, now: u64)
+priv fn di_publish(store: DiStore, p: DiProgram, mut sync: DiSync, now: u64, sealed: Option<DiEntry> = .None)
     -> DiEntry needs { std.sys.Fs,std.sys.Clock } fails { Problem } {
     let next = sync.state.clone()
     let old = sync.state.learner.base
@@ -136,10 +147,19 @@ priv fn di_publish(store: DiStore, p: DiProgram, mut sync: DiSync, now: u64)
         members,delta_sha256: digest(payload),
     }
     di_check_entry(p,entry,payload)?
+    if sealed is .Some(saved) {
+        entry.round = saved.round
+        if std.json.encode(entry) != std.json.encode(saved) {
+            fail bad("Sealed DiLoCo update differs from recovered contributions")
+        }
+    } else {
+        let path = "${store.dir}/update-${entry.version}.bin"
+        if exists(path) { fail bad("Refusing to overwrite an existing DiLoCo journal entry") }
+        let record = di_packet(store.key,DI_COMMITTED,std.json.encode(entry),payload)?
+        atom(path,record.view_of())?
+    }
     let json = std.json.encode(entry)
     next.head = digest(json)
-    let record = di_packet(store.key,DI_COMMITTED,json,payload)?
-    atom("${store.dir}/update-${entry.version}.bin",record.view_of())?
     di_save(store,mut next)?
     sync.state = move next
     sync.receipts = Vec.filled(p.job.lane.islands,.None)

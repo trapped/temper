@@ -167,8 +167,19 @@ test "diloco transport publishes ordered receipts and replays exactly once acros
                 let body = di_prove(mut w,p,local)?
                 let _ = di_dispatch(store,p,mut mutator,mut w,id,req,body.view_of())?
             }
+            let manifest = "${store.dir}/manifest.json"
+            let prior = di_text(manifest)?
             let entry = di_publish(store,p,mut mutator,std.sys.Clock.now())?
             assert entry.version == round && entry.members[0].island == 0 && entry.members[1].island == 1
+            // Recreate the crash boundary immediately before manifest
+            // publication. Both tensor slots and the sealed journal exist.
+            let expected = di_text(manifest)?
+            let path = "${store.dir}/update-$round.bin"
+            let record = di_read(path,DIST_BODY_MAX)?
+            atom(manifest,prior)?
+            let recovered = di_restore(store,p,mut w,di_load(store,p,base.clone())?,di_counters(store,3)?)?
+            assert recovered.restored == 2 && recovered.state.learner.base.version == round+1
+            assert di_text(manifest)? == expected && di_read(path,DIST_BODY_MAX)?.view_of() == record.view_of()
             let saved = di_load(store,p,base.clone())?
             assert saved.learner.base.anchor == mutator.state.learner.base.anchor
             assert saved.learner.base.velocity == mutator.state.learner.base.velocity
