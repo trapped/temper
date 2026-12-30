@@ -48,17 +48,22 @@ priv fn copy_checkpoint(session: Session, stage: str) -> Vec<str> needs { Apple,
         copy_checkpoint_file(file,path)?
         paths.push(path)
     }
+    checkpoint_sidecars(source,stage,true)?
+    move paths
+}
+
+priv fn checkpoint_sidecars(source: str, stage: str, include_tables: bool) needs { Apple, std.sys.Fs } fails { Problem } {
     for file in ["model.safetensors.index.json","config.json","generation_config.json","tokenizer.json",
                  "tokenizer_config.json","tokenizer.model","chat_template.jinja","special_tokens_map.json","added_tokens.json",
                  "vocab.json","merges.txt","preprocessor_config.json","processor_config.json","video_preprocessor_config.json",
                  "LICENSE","LICENSE.md","LICENSE.txt","LICENSE-APACHE-2.0.txt","NOTICE","USAGE_POLICY.md","README.md",
                  "tokenizer-compat/tokenizer.json","tokenizer-compat/tokenizer_config.json","tokenizer-compat/chat_template.jinja"] {
+        if !include_tables && (file == "model.safetensors.index.json" || file == "config.json") { continue }
         if exists("$source/$file") {
             if file.starts_with("tokenizer-compat/") { make_dir("$stage/tokenizer-compat")? }
             copy_checkpoint_file("$source/$file","$stage/$file")?
         }
     }
-    move paths
 }
 
 priv fn write_span(paths: Vec<str>, target: Span, bytes: [u8]) needs { std.sys.Fs } fails { Problem } {

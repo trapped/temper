@@ -1,0 +1,110 @@
+namespace temper
+
+priv const QUANTIZE_HELP: str = r#"temper quantize MODEL -o DIR [--plan] [--verify] [--json]
+
+  Convert a local model or a safetensors checkpoint directory.
+
+  --format mlx|fp8|int4    MLX affine (default), E4M3 or signed block Int4
+  --bits 4|8               MLX bit width, default 4. FP8 and Int4 fix the width.
+  --group-size 32|64|128   Values per row group, default 32
+  --dtype f16|bf16         Scale and offset precision, default f16
+  --plan                    Show tensor counts and storage without writing
+  --verify                  Reload weights, measure RMSE, max error and SNR
+                            and run a decoder probe on supported models
+  --force                   Replace an existing directory and keep it as a backup
+  --json                    Print the report as JSON
+
+  Norms, biases, embeddings, routers and rows that do not divide into
+  full groups stay in floating point. Sizes exclude headers unless labeled.
+  Example  temper quantize ./model -o ./model-q4 --group-size 64 --verify"#
+
+// All large exports are assembled beside the destination on the same
+// volume. Exclusive publication also covers two jobs racing to create it.
+priv fn export_target(raw: str) -> str needs { std.sys.Env } fails { Problem } {
+    let path = expand_home(raw)
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    let leaf = std.path.file_name(path) ?? fail bad("Expected an output directory")
+    if leaf.is_empty() || leaf == "." || leaf == ".." || path.contains("\0") { fail bad("Invalid output directory") }
+    move path
+}
+
+priv fn export_stage(dest: str, prefix: str) -> str needs { std.sys.Random, std.sys.Fs } fails { Problem } {
+    let parent = std.path.parent(dest) ?? fail bad("Invalid output path")
+    if !parent.is_empty() { make_dir(parent)? }
+    let stage = "$dest.${new_id(prefix)?}"
+    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot stage the export beside $dest")
+    move stage
+}
+
+priv fn quant_destination(source: str, path: str, force: bool) -> bool needs { std.sys.Fs } fails { Problem } {
+    if !exists(path) { return false }
+    if !force { fail bad("Output $path exists. Choose a new directory or use --force to keep a backup.") }
+    let stat = std.sys.Fs.lstat(path) ?? fail bad("Cannot inspect output directory")
+    if stat.kind != .Dir { fail bad("--force requires a directory, without a symlink") }
+    let dest = std.sys.Fs.resolve(path) ?? fail bad("Cannot resolve output directory")
+    let cwd = std.sys.Fs.resolve(".") ?? fail bad("Cannot resolve working directory")
+    if dest == "/" || source == dest || source.starts_with("$dest/") || dest == cwd || cwd.starts_with("$dest/") {
+        fail bad("Refusing to replace the input, working directory or one of its parents")
+    }
+    true
+}
+
+priv fn quant_swap(stage: str, dest: str) needs { Apple } fails { Problem } {
+    if !std.os.macos() { fail bad("Atomic --force replacement requires macOS") }
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(stage) ?? fail bad("Invalid staging path")
+        let b = std.ffi.CStr.from_str(dest) ?? fail bad("Invalid destination path")
+        // Darwin RENAME_SWAP keeps both complete directories, even if a
+        // process exits during publication. Never unlink the previous tree.
+        if Apple.publish_exclusive(a,b,2) != 0 { fail bad("Cannot swap checkpoint directories") }
+    }
+}
+
+priv fn quantize_model(root: str, a: Args) -> QuantReport needs { std.sys.Fs,std.sys.Env,std.sys.Random,Apple } fails { Problem } {
+    a.accept(2,"bits group-size format dtype output plan verify force")?
+    let model = a.required(1,"a model name or checkpoint path")?
+    let q = quant_options(a)?
+    let plan = a.has("plan")
+    if plan && a.has("verify") { fail bad("--verify needs an output checkpoint. Omit --plan.") }
+    if !plan && !a.has("output") { fail bad("Use -o DIR to save the model") }
+    let dest = if a.has("output") { export_target(a.opt("output"))? } else { "" }
+    let source = if checkpoint_path(model)? is .Some(path) { path.clone() } else { model_path(root,lookup(model)?)? }
+    let replace = if plan { false } else { quant_destination(source,dest,a.has("force"))? }
+    let cfg = if source.is_empty() { pre_config(tiny_shape()) } else { read_text("$source/config.json")? }
+    let w = if source.is_empty() { tiny_weights()? } else { load_weights(source)? }
+    defer w.close()
+    let p = quant_plan(w,cfg,q,dest)?
+    let report = p.report.clone()
+    if plan { return move report }
+    let stage = export_stage(dest,if replace { "previous" } else { "quantize" })?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    quant_write(w,source,stage,p)?
+    if a.has("verify") { verify_quantized(w,source,stage,p,mut report)? }
+    report.planned = false
+    if replace {
+        report.previous_output = stage.clone()
+        quant_swap(stage,dest)?
+    } else { publish_directory(stage,dest)? }
+    move report
+}
+
+priv fn quant_error_line(v: QuantError) -> str {
+    let snr = if v.snr_db is .Some(db) { "${fixed(db.to_f32(),2)} dB" } else { "exact" }
+    "${v.name}   RMSE ${v.rmse}   max |error| ${v.max_abs_error}   SNR $snr"
+}
+
+priv fn quantize_cli(e: Endpoint, a: Args) needs { std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,Apple } fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Quantization runs beside the checkpoint. Use a local model.") }
+    let q = quantize_model(e.root,a)?
+    if a.has("json") { json_out(q)?; return }
+    say("${q.format} · ${q.bits} bits · groups of ${q.group_size} · ${q.dtype}")?
+    say("${q.source_bytes} → ${q.quantized_bytes} tensor bytes (${fixed(q.compression_ratio.to_f32(),2)}× compression)")?
+    say("${q.quantized_tensors} quantized · ${q.kept_tensors} unchanged · ${q.restored_tensors} restored to float · ${q.unaligned_tensors} unaligned")?
+    for t in q.tensors { say(quant_error_line(t))? }
+    if q.aggregate is .Some(all) {
+        say(quant_error_line(all))?
+        say(if q.decoder_verified { "Verified tensor reload and decoder logits" } else { "Verified tensor reload. No supported decoder for this architecture." })?
+    }
+    if !q.planned { say("Saved ${q.output}")? }
+    if !q.previous_output.is_empty() { say("Previous directory kept at ${q.previous_output}")? }
+}

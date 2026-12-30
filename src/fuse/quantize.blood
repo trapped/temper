@@ -90,6 +90,11 @@ priv struct FusedTile {
 priv fn encode_affine(mut out: FusedTile, group: [f32], old: AffineGrid, kind: u64, format: u64) {
     let limit = if kind == 4 { 15u64 } else { 255u64 }
     let grid = best_grid(group,old,limit,format)
+    pack_grid(mut out,group,grid,kind,format)
+}
+
+priv fn pack_grid(mut out: FusedTile, group: [f32], grid: AffineGrid, kind: u64, format: u64) {
+    let limit = if kind == 4 { 15u64 } else { 255u64 }
     emit_float(mut out.scales,grid.scale,format)
     emit_float(mut out.biases,grid.offset,format)
     if kind == 8 {
@@ -166,7 +171,8 @@ priv fn encode_row(w: Weights, m: Matrix, row: u64, values: [f32], mut tile: Fus
         if m.kind == 4 || m.kind == 8 {
             let old = AffineGrid { scale: scalar(scales,m.scale_kind,k), offset: scalar(biases,m.scale_kind,k) }
             encode_affine(mut tile,group,old,m.kind,m.scale_kind)
-        } else { encode_micro(mut tile,group,scales[k],m.kind,factor) }
+        } else if block_format(m.kind) { encode_block(mut tile,group,m.kind,m.scale_kind)? }
+        else { encode_micro(mut tile,group,scales[k],m.kind,factor) }
     }
 }
 

@@ -59,7 +59,7 @@ priv fn append_bytes(fd: std.os.Fd, b: [u8]) needs { std.sys.Fs } fails { Proble
     let start: u64 = 0
     while start < b.len {
         let end = std.num.min(start+16777216,b.len)
-        std.sys.Fs.write_all(fd,b[start..end]) ?? fail bad("Cannot write fused shard. Check free disk space.")
+        std.sys.Fs.write_all(fd,b[start..end]) ?? fail bad("Cannot write checkpoint shard. Check free disk space.")
         start = end
     }
 }
