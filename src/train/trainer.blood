@@ -260,6 +260,7 @@ priv fn record_warning(dir: str, mut run: Run, alert: HealthWarning) needs { std
 
 priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    if p.config.recipe == "pretrain" { return pretrain_steps(root,dir,mut run,p,start)? }
     let c = p.config
     if exists("$dir/cancel") { return cancelled(dir,mut run)? }
     phase(dir,mut run,"Loading model")?
@@ -580,6 +581,11 @@ priv fn protect_best(dir: str, mut run: Run, message: str) needs { std.sys.Fs } 
     // restore the validated checkpoint, including failures mid-update
     // when the public step still equals the best step.
     let p = read_plan(dir)?
+    if p.config.recipe == "pretrain" {
+        pre_publish(dir,mut run,p)?
+        run.checkpoint = run.best_step
+        return
+    }
     let saved = build_tuning(read_shape(p.model,p.base_path)?,p.config)?
     publish_adapter(dir,mut run,p,mut saved)?
     run.checkpoint = run.best_step

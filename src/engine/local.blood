@@ -12,6 +12,7 @@ priv fn local_model(dir: str) -> Model needs { std.sys.Fs } fails { Problem } {
     let root = std.json.Cursor.new(raw)
     let c = root.field("text_config") ?? root
     let kind = get_text(c,"model_type")
+    if pre_config_source(dir,root,kind) { return pre_model(pre_shape(raw)?)? }
     if kind == "temper_test_qwen3" { return lookup("test/tiny-qwen3")? }
     let name = match kind {
         "lfm3" => "LFM3-1.7B"

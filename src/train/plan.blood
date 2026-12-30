@@ -86,7 +86,7 @@ pub fn validate_config(c: Config) fails { Problem } {
     else if reinforcement(c.recipe) { validate_policy(c)? }
     else if c.recipe == "router" { check_routing(c.router,false)? }
     else if c.recipe == "embedding" { check_retrieval(c.retrieval,1000000)? }
-    else if c.recipe != "sft" && !preference_recipe(c.recipe) && c.recipe != "decision" && c.recipe != "cpt" { fail bad("Expected recipe sft, cpt, decision, dpo, simpo, distill, embedding, router, grpo or rlvr") }
+    else if c.recipe != "pretrain" && c.recipe != "sft" && !preference_recipe(c.recipe) && c.recipe != "decision" && c.recipe != "cpt" { fail bad("Expected recipe pretrain, sft, cpt, decision, dpo, simpo, distill, embedding, router, grpo or rlvr") }
     if c.dataset.is_empty() || c.dataset.len() > 4096 { fail bad("Pass --dataset FILE or --dataset NAME") }
     if c.batch_size < 1 || c.batch_size > 4096 || c.epochs < 1 || (c.epochs > 10000 && c.iters == 0) { fail bad("Use 1–4096 records per batch and 1–10000 epochs") }
     if c.accumulation == 0 || c.accumulation > 4096 || c.iters > 10000000 || c.report_every == 0 ||
@@ -112,7 +112,7 @@ pub fn validate_config(c: Config) fails { Problem } {
 }
 
 pub fn read_shape(m: Model, dir: str) -> Shape needs { std.sys.Fs } fails { Problem } {
-    if m.family == "tiny" { return tiny_shape() }
+    if m.family == "tiny" && (dir.is_empty() || !exists("$dir/config.json")) { return tiny_shape() }
     if m.family == "neutrino" {
         let w = load_weights(dir)?
         defer w.close()
@@ -120,7 +120,11 @@ pub fn read_shape(m: Model, dir: str) -> Shape needs { std.sys.Fs } fails { Prob
         let cfg = root.field("config") ?? fail bad("Missing configuration in Neutrino-2 weights")
         return parse_shape(m,std.text.from_utf8_lossy(cfg.raw() ?? b""))?
     }
-    parse_shape(m,read_text("$dir/config.json")?)?
+    let raw = read_text("$dir/config.json")?
+    let root = std.json.Cursor.new(raw)
+    if pre_config_source(dir,root,get_text(root.field("text_config") ?? root,"model_type")) { return pre_checked_shape(m,raw)? }
+    if m.family == "tiny" { return tiny_shape() }
+    parse_shape(m,raw)?
 }
 
 pub fn weights_ready(m: Model, dir: str) -> bool needs { std.sys.Fs } {
@@ -151,6 +155,7 @@ pub fn plan_run(c: Config, raw: str, validation: str, dir: str) -> Plan needs { 
 // numbers in their paths, metrics and schedules. Only resume uses that clock.
 priv fn plan_with_clock(c: Config, raw: str, validation: str, dir: str, legacy: bool) -> Plan needs { std.sys.Fs } fails { Problem } {
     validate_config(c)?
+    if c.recipe == "pretrain" { return pre_plan(c,raw,validation,dir)? }
     let m = lookup(c.model)?
     let all = parse_dataset(raw,record_recipe(c.recipe),c.router)?
     let config = c.clone()

@@ -19,6 +19,7 @@ pub struct Metric {
     eval_accuracy: f32 = -1.0, eval_tokens: u64 = 0,
     reward: f32 = 0.0, reward_std: f32 = 0.0, kl: f32 = 0.0, kl_before_update: f32 = 0.0, clip_fraction: f32 = 0.0,
     step_ms: f32 = 0.0, metal_gpu_ms: f32 = 0.0, metal_submissions: u64 = 0, metal_dispatches: u64 = 0,
+    mfu: f32 = 0.0, peak_tflops: f32 = 0.0, model_flops: u64 = 0,
     metal_peak_scratch: u64 = 0, metal_peak_kv: u64 = 0, metal_peak_checkpoints: u64 = 0, metal_upload: u64 = 0, metal_readback: u64 = 0, metal_mapped: u64 = 0, metal_cached: u64 = 0, metal_overflow: u64 = 0,
     metal_factor_upload: u64 = 0, metal_factor_readback: u64 = 0, metal_retained: u64 = 0,
     rollout_sha256: Vec<str> = [], health: Vec<HealthWarning> = [],
@@ -113,6 +114,7 @@ pub fn create_run(root: str, p: Plan, raw: str, validation: str) -> Run needs { 
     errdefer std.sys.Fs.remove_tree(dir) ?? ()
     make_dir("$dir/checkpoints")?
     let snapshot = p.clone()
+    if p.config.recipe == "pretrain" { snapshot.base_path = pre_snapshot(dir,p)? }
     snapshot.reference_sha256 = snapshot_reference(root,dir,p)?
     atom("$dir/plan.json",std.json.encode(snapshot))?
     atom("$dir/train.jsonl",raw)?

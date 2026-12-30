@@ -362,3 +362,657 @@ priv fn pre_objective(w: Weights, s: Shape, seq: Sequence, mut model: PreModel, 
     }
     move score
 }
+
+// Config-only directories and our full exports may have widths that do
+// not occur in the model catalog. Keep the vendor checkpoint checks in
+// parse_shape for ordinary pretrained weights.
+priv fn pre_config_source(dir: str, root: std.json.Cursor, kind: str) -> bool needs { std.sys.Fs } {
+    if root.bool_or("temper_pretrained",false) ?? false { return true }
+    if kind == "transformer" { return true }
+    if kind != "qwen3_5" && kind != "qwen3_5_text" && kind != "lfm3" { return false }
+    !exists("$dir/model.safetensors") && !exists("$dir/model.safetensors.index.json")
+}
+
+priv fn pre_model(s: Shape) -> Model fails { Problem } {
+    match s.family {
+        "tiny" => lookup("test/tiny-qwen3")?
+        "lfm3" => lookup("LFM3-1.7B")?
+        "qwen3.5" => lookup("qwen3.5")?
+        _ => fail bad("Unsupported pretraining model")
+    }
+}
+
+priv fn pre_shape(raw: str) -> Shape fails { Problem } {
+    let root = std.json.Cursor.new(raw)
+    let c = root.field("text_config") ?? root
+    let family = match get_text(c,"model_type") {
+        "qwen3_5" | "qwen3_5_text" => "qwen3.5"
+        "lfm3" => "lfm3"
+        "transformer" | "temper_test_qwen3" => "tiny"
+        _ => fail bad("Pretraining supports transformer, qwen3_5 and lfm3 configurations")
+    }
+    let d = number(c,"hidden_size",0)
+    let layers = number(c,"num_hidden_layers",0)
+    let heads = number(c,"num_attention_heads",0)
+    let kv = number(c,"num_key_value_heads",heads)
+    let hd = number(c,"head_dim",d/std.num.max(heads,1u64))
+    if d == 0 || d > 32768 || layers == 0 || layers > 512 || heads == 0 || heads > 256 ||
+       kv == 0 || heads%kv != 0 || hd == 0 || hd%2 != 0 || hd > 512 ||
+       (d%heads != 0 && (c.get_field("head_dim") ?? .None) is .None) {
+        fail bad("Invalid pretraining attention dimensions")
+    }
+    let lfm = family == "lfm3"
+    let rope = c.field("rope_parameters") ?? c
+    let full = rope.field("full_attention") ?? rope
+    let frac = decimal(full,"partial_rotary_factor",if lfm { 0.5 } else { 1.0 })
+    if !frac.is_finite() || frac < 0.0 || frac > 1.0 { fail bad("Invalid fraction for rotary embeddings") }
+    let width = if family == "tiny" { 259u64 } else { 261u64 }
+    let eps = decimal(c,"rms_norm_eps",0.000001)
+    let s = Shape {
+        family: family.clone(), hidden: d, layers, heads, kv, hd,
+        vocab: number(c,"unpadded_vocab_size",number(c,"vocab_size",width)),
+        inter: number(c,"intermediate_size",4*d), context: number(c,"max_position_embeddings",4096),
+        eps: if lfm { decimal(c,"norm_eps",0.00001) } else { eps },
+        theta: decimal(full,"rope_theta",1000000.0),rotary: (hd.to_f32()*frac).to_u64(),
+        window: number(c,"sliding_window",number(c,"sliding_window_size",if lfm { 256 } else { 0 })),
+        key_heads: number(c,"linear_num_key_heads",kv),value_heads: number(c,"linear_num_value_heads",heads),
+        kd: number(c,"linear_key_head_dim",hd),vd: number(c,"linear_value_head_dim",hd),
+        kernel: if lfm { number(c,"conv_L_cache",7) } else { number(c,"linear_conv_kernel_dim",4) },
+        tied: c.bool_or("tie_word_embeddings",root.bool_or("tie_word_embeddings",lfm) ?? lfm) ?? fail bad("Invalid embedding tying"),
+    }
+    if lfm {
+        s.post_eps = s.eps
+        let sliding = rope.field("sliding_attention") ?? std.json.Cursor.new("{}")
+        if !(c.bool_or("use_sandwich_norm",true) ?? false) || (c.bool_or("conv_bias",false) ?? true) ||
+            frac != 0.5 || decimal(sliding,"rope_theta",10000.0) != 10000.0 ||
+            decimal(sliding,"partial_rotary_factor",1.0) != 1.0 {
+            fail bad("LFM3 requires sandwich norms, bias-free convolutions and the supported rotary layout")
+        }
+    }
+    if s.vocab < 256 || s.vocab > 1000000 || s.inter == 0 || s.inter > 131072 || s.context < 2 ||
+       s.rotary%2 != 0 || !s.theta.is_finite() || s.theta <= 0.0 || !s.eps.is_finite() || s.eps <= 0.0 ||
+       s.window > 1048576 || s.kernel == 0 || s.kernel > 64 || number(c,"num_experts",0) > 0 {
+        fail bad("Invalid or unsupported pretraining decoder dimensions")
+    }
+    // The byte decoder uses 0–255 for text, 256 for BOS and 257 for EOS.
+    // Larger tables are permitted for vocabulary padding.
+    if family == "tiny" && s.vocab < 258 { fail bad("The plain transformer needs 258 byte and control token entries") }
+    if (c.get_field("layer_types") ?? .None) is .Some(k) {
+        s.kinds = k.decode<Vec<str>>() ?? fail bad("Invalid layer_types")
+    } else {
+        for i in 0..layers {
+            let kind = if lfm && (i == 0 || i%2 == 1) { "conv" }
+                else if lfm && i%4 == 0 { "sliding_attention" }
+                else if family == "qwen3.5" && (i+1)%4 != 0 && i+1 != layers { "linear_attention" }
+                else { "full_attention" }
+            s.kinds.push(kind.clone())
+        }
+    }
+    if s.kinds.len() != layers { fail bad("Expected one layer type per pretraining block") }
+    for kind in s.kinds {
+        if kind == "full_attention" || (lfm && kind == "conv") || (kind == "sliding_attention" && s.window > 0) { continue }
+        if kind != "linear_attention" || family != "qwen3.5" { fail bad("Invalid pretraining layer '$kind'") }
+        if s.key_heads == 0 || s.value_heads == 0 || s.key_heads > 256 || s.value_heads > 256 ||
+           s.value_heads%s.key_heads != 0 || s.kd == 0 || s.vd == 0 || s.kd > 512 || s.vd > 512 {
+            fail bad("Invalid Gated DeltaNet dimensions")
+        }
+    }
+    move s
+}
+
+priv fn pre_checked_shape(m: Model, raw: str) -> Shape fails { Problem } {
+    let s = pre_shape(raw)?
+    if s.family != m.family { fail bad("Pretraining config and model have different architectures") }
+    move s
+}
+
+priv fn pre_source(m: Model, dir: str) -> Shape needs { std.sys.Fs } fails { Problem } {
+    if m.family == "tiny" && dir.is_empty() { return tiny_shape() }
+    pre_checked_shape(m,read_text("$dir/config.json")?)?
+}
+
+// Scan the snapshot without keeping parsed examples or token IDs for the
+// corpus. The worker resumes directly at a JSONL byte boundary.
+priv fn pre_rows(raw: str, validate: bool) -> u64 fails { Problem } {
+    let count: u64 = 0
+    let at: u64 = 0
+    for line in raw.lines() {
+        at += 1
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if validate {
+            let _ = parse_one(text,"cpt") catch { Problem { message } => fail bad("Line $at — $message") }
+        }
+        count += 1
+    }
+    if count == 0 { fail bad("No pretraining documents") }
+    count
+}
+
+priv fn pre_counts(c: Config, raw: str, validation: str, validate: bool) -> (u64,u64) fails { Problem } {
+    let count = pre_rows(raw,validate)?
+    let held: u64 = 0
+    if !validation.is_empty() {
+        if c.eval_split > 0.0 { fail bad("Choose either --eval-split or --eval-dataset") }
+        held = pre_rows(validation,validate)?
+    } else if c.eval_split > 0.0 {
+        held = std.num.max(1u64,(count.to_f32()*c.eval_split).to_u64())
+        if held >= count { fail bad("Add more rows for a held-out split") }
+        count -= held
+    }
+    (count,held)
+}
+
+priv fn pre_defaults(a: Args, mut c: Config, m: Model, raw: str, validation: str, dir: str, uma: u64)
+    -> TrainingDefaults needs { std.sys.Fs } fails { Problem } {
+    if a.has("adapter-from") { fail bad("Use runs resume to continue pretraining a full checkpoint") }
+    let s = pre_source(m,dir)?
+    let (count,_) = pre_counts(c,raw,validation,false)?
+    let (_,_,_,planned,_) = training_budget(c,count,false)
+    if !a.has("learning-rate") { c.learning_rate = std.num.max(0.0005f32,std.num.max(c.warmup_init,c.min_lr)) }
+    if !a.has("max-length") { c.max_length = std.num.min(512u64,s.context) }
+    if !a.has("schedule") { c.schedule = "wsd" }
+    if c.schedule_steps == 0 { c.schedule_steps = planned }
+    if c.schedule != "constant" {
+        if !a.has("min-lr") { c.min_lr = 0.1*c.learning_rate }
+        if !a.has("warmup-steps") && c.schedule_steps >= 4 {
+            c.warmup_steps = std.num.min(100u64,(c.schedule_steps+9)/10)
+        }
+    }
+    c.num_layers = s.layers
+    c.mask_prompt = false
+    let n = pre_count(s)?
+    let info = TrainingDefaults { uma_gib: uma,reason: "Random initialization · $n trainable parameters · Muon and AdamW" }
+    for key in ["learning-rate","max-length","schedule","warmup-steps","min-lr","schedule-steps",
+                "batch-size","accumulation",if c.iters > 0 { "iters" } else { "epochs" }] {
+        info.sources.insert(std.text.replace(key,"-","_"),if a.has(key) { "set" } else { "auto" })
+    }
+    move info
+}
+
+priv fn pre_plan(c: Config, raw: str, validation: str, dir: str) -> Plan needs { std.sys.Fs } fails { Problem } {
+    let m = lookup(c.model)?
+    let s = pre_source(m,dir)?
+    if c.dropout != 0.0 { fail bad("Adapter dropout does not apply to pretraining") }
+    if c.max_length > s.context { fail bad("--max-length exceeds the configured context") }
+    let (count,held) = pre_counts(c,raw,validation,true)?
+    let (per,group,budget,planned,steps) = training_budget(c,count,false)
+    let horizon = if c.schedule_steps == 0 { planned } else { c.schedule_steps }
+    if steps > 10000000 || c.warmup_steps >= horizon { fail bad("Check pretraining steps and warmup") }
+    let microbatches = std.num.min(budget,steps*group)
+    let config = c.clone()
+    config.schedule_steps = horizon
+    config.num_layers = s.layers
+    config.mask_prompt = false
+    if c.iters > 0 { config.epochs = (microbatches+per-1)/per }
+    Plan {
+        config: move config,model: move m,device: resolve_device(c.device)?,sha256: digest(raw),
+        eval_sha256: digest(validation),records: count,eval_records: held,steps,per_epoch: per,microbatches,
+        bytes: raw.len()+validation.len(),trainable: pre_count(s)?,weights_available: true,base_path: dir.clone(),
+    }
+}
+
+// Write only decoder settings understood by this implementation. In
+// particular, never copy a source model's quantization or shard metadata.
+@derive(std.Json)
+priv struct PreConfig {
+    temper_pretrained: bool = true, model_type: str, hidden_size: u64, intermediate_size: u64,
+    num_hidden_layers: u64, vocab_size: u64, num_attention_heads: u64, num_key_value_heads: u64,
+    head_dim: u64, max_position_embeddings: u64, layer_types: Vec<str>, sliding_window: u64,
+    rms_norm_eps: f32, norm_eps: f32, tie_word_embeddings: bool, rope_theta: f32, partial_rotary_factor: f32,
+    linear_num_key_heads: u64, linear_num_value_heads: u64, linear_key_head_dim: u64, linear_value_head_dim: u64,
+    linear_conv_kernel_dim: u64, conv_L_cache: u64, use_sandwich_norm: bool,
+}
+
+priv fn pre_config(s: Shape) -> str {
+    let kind = if s.family == "tiny" { "transformer" } else if s.family == "lfm3" { "lfm3" } else { "qwen3_5_text" }
+    std.json.encode(PreConfig {
+        model_type: kind, hidden_size: s.hidden, intermediate_size: s.inter, num_hidden_layers: s.layers, vocab_size: s.vocab,
+        num_attention_heads: s.heads,num_key_value_heads: s.kv,head_dim: s.hd,max_position_embeddings: s.context,
+        layer_types: s.kinds.clone(),sliding_window: s.window,rms_norm_eps: s.eps,norm_eps: s.eps,
+        tie_word_embeddings: s.tied,rope_theta: s.theta,partial_rotary_factor: s.rotary.to_f32()/s.hd.to_f32(),
+        linear_num_key_heads: s.key_heads,linear_num_value_heads: s.value_heads,linear_key_head_dim: s.kd,linear_value_head_dim: s.vd,
+        linear_conv_kernel_dim: s.kernel,conv_L_cache: s.kernel,use_sandwich_norm: s.family == "lfm3",
+    })
+}
+
+// A config by itself is sufficient. The fallback is a lossless byte BPE
+// with no merges and the chat/stop tokens used by the selected decoder.
+priv fn pre_tokenizer_text(dir: str, s: Shape) -> str needs { std.sys.Fs } fails { Problem } {
+    if s.family != "tiny" {
+        for name in ["tokenizer.json","tokenizer-compat/tokenizer.json"] {
+            if exists("$dir/$name") { return read_text("$dir/$name")? }
+        }
+        let minimum = if s.family == "lfm3" { 261u64 } else { 260u64 }
+        if s.vocab < minimum { fail bad("The default byte tokenizer needs $minimum vocabulary entries") }
+    }
+    let text = r#"{"model":{"type":"BPE","vocab":{"#
+    let alphabet = byte_alphabet()
+    for i in 0..256u64 {
+        if i != 0 { text.push(",") }
+        text.push("${std.json.encode(std.text.from_scalar(alphabet[i]))}:$i")
+    }
+    text.push(r#"},"merges":[]},"added_tokens":["#)
+    let extra: Vec<str> = if s.family == "tiny" { ["<|startoftext|>","<|im_end|>","<|endoftext|>"] }
+        else { ["<|im_start|>","<|im_end|>","<think>","</think>","<|startoftext|>","<|endoftext|>"] }
+    for i in 0..std.num.min(extra.len(),s.vocab-256) {
+        if i > 0 { text.push(",") }
+        text.push("{\"id\":${256+i},\"content\":${std.json.encode(extra[i])},\"special\":true}")
+    }
+    text.push("]}")
+    move text
+}
+
+priv fn pre_tokenizer(raw: str, s: Shape) -> Tokenizer fails { Problem } {
+    let t = if s.family == "tiny" { Tokenizer { family: "tiny" } } else { tokenizer_json(raw,s.family,s.vocab)? }
+    if eos(t) >= s.vocab { fail bad("Missing document terminator in pretraining tokenizer") }
+    t.mask_prompt = false
+    move t
+}
+
+// The cursor always points to the byte after a consumed line. Split a
+// long document into contexts with one input token of overlap so every
+// target (including EOS) is trained exactly once.
+priv fn pre_line(raw: [u8], mut offset: u64) -> str fails { Problem } {
+    while offset < raw.len {
+        let start = offset
+        while offset < raw.len && raw[offset] != 10 { offset += 1 }
+        let end = offset
+        if offset < raw.len { offset += 1 }
+        let line = std.bytes.to_str(raw[start..end]) ?? fail bad("Invalid UTF-8 in corpus")
+        if !line.trim().is_empty() { return move line }
+    }
+    fail bad("Unexpected end of pretraining data")
+}
+
+priv fn pre_add(mut total: PreScore, score: PreScore) {
+    total.nll += score.nll
+    total.mass += score.mass
+    total.labels += score.labels
+    total.correct += score.correct
+    total.positions += score.positions
+}
+
+priv struct PreRows { docs: Vec<Sequence> = [], weights: Vec<f32> = [] }
+
+priv fn pre_flush(w: Weights, s: Shape, c: Config, mut model: PreModel, mut rows: PreRows, backward: bool,
+                  mut score: PreScore) needs { Apple } fails { Problem } {
+    if rows.docs.is_empty() { return }
+    let bins = pack_sequences(rows.docs,c.max_length)?
+    for bin in bins { pre_add(mut score,pre_objective(w,s,bin,mut model,backward,rows.weights)?) }
+    rows = PreRows {}
+}
+
+priv fn pre_batch(w: Weights, s: Shape, c: Config, t: Tokenizer, mut model: PreModel,
+                  raw: [u8], mut offset: u64, count: u64, backward: bool) -> PreScore needs { Apple } fails { Problem } {
+    let rows = PreRows {}
+    let score = PreScore {}
+    for _ in 0..count {
+        let doc = parse_one(pre_line(raw,mut offset)?.trim(),"cpt")?
+        let seq = prepare(t,doc,std.u64.MAX,c.thinking)?
+        if seq.ids.len() < 2 { fail bad("A pretraining document needs at least one next-token target") }
+        let start: u64 = 0
+        while start+1 < seq.ids.len() {
+            let end = std.num.min(start+c.max_length,seq.ids.len())
+            rows.docs.push(Sequence { ids: seq.ids.slice(start,end),mask: seq.mask.slice(start,end) })
+            rows.weights.push(doc.weight)
+            start = end-1
+            if rows.docs.len() == c.batch_size { pre_flush(w,s,c,mut model,mut rows,backward,mut score)? }
+        }
+    }
+    pre_flush(w,s,c,mut model,mut rows,backward,mut score)?
+    move score
+}
+
+// Keep one set of forward weights for the whole accumulation group.
+// Gradients are sums until the update, with a single weighted token mass.
+priv fn pre_gradient(device: Backend, s: Shape, t: Tokenizer, p: Plan, mut model: PreModel,
+                     raw: [u8], mut offset: u64, mut micro: u64) -> PreScore needs { Apple } fails { Problem } {
+    let w = pre_weights(model,device)?
+    defer w.close()
+    let score = PreScore {}
+    let c = p.config
+    let end = std.num.min(micro+c.accumulation,p.microbatches)
+    while micro < end {
+        let seen = (micro%p.per_epoch)*c.batch_size
+        let n = std.num.min(c.batch_size,p.records-seen)
+        pre_add(mut score,pre_batch(w,s,c,t,mut model,raw,mut offset,n,true)?)
+        micro += 1
+        if micro%p.per_epoch == 0 { offset = 0 }
+    }
+    move score
+}
+
+priv fn pre_evaluate(device: Backend, s: Shape, t: Tokenizer, p: Plan, mut model: PreModel,
+                     raw: [u8], from: u64) -> PreScore needs { Apple } fails { Problem } {
+    let w = pre_weights(model,device)?
+    defer w.close()
+    let score = PreScore {}
+    let c = p.config
+    let left = if c.val_batches == 0 { p.eval_records } else { std.num.min(p.eval_records,c.val_batches*c.batch_size) }
+    let offset = from
+    while left > 0 {
+        let n = std.num.min(c.batch_size,left)
+        pre_add(mut score,pre_batch(w,s,c,t,mut model,raw,mut offset,n,false)?)
+        left -= n
+    }
+    move score
+}
+
+// A child run owns its own config and tokenizer. Resume is independent
+// of the source directory once the initial submission is snapshotted.
+priv fn pre_snapshot(dir: str, p: Plan) -> str needs { std.sys.Fs } fails { Problem } {
+    if !p.adapter_from.is_empty() || !p.initial_path.is_empty() { fail bad("Cannot initialize pretraining from an adapter") }
+    let s = pre_source(p.model,p.base_path)?
+    if pre_count(s)? != p.trainable { fail bad("Decoder changed after planning") }
+    let init = "$dir/decoder"
+    make_dir(init)?
+    atom("$init/config.json",pre_config(s))?
+    atom("$init/tokenizer.json",pre_tokenizer_text(p.base_path,s)?)?
+    move init
+}
+
+// A deterministic JSON byte tensor binds all state that affects the next
+// update to the same SHA-256 as the FP32 parameters and optimizer slots.
+// Keep wall time, run IDs and file names out of the training state.
+@derive(std.Json)
+priv struct PreState {
+    version: u64 = 1, step: u64, microbatch: u64, tokens: u64, offset: u64, rng: u64,
+    loss: f32, eval_loss: f32, guard: HealthWindow, fingerprint: str,
+}
+
+priv fn pre_fingerprint(p: Plan, s: Shape, tokenizer_text: str) -> str {
+    let c = p.config.clone()
+    c.dataset = ""; c.name = ""; c.project = ""; c.device = ""
+    c.epochs = 0; c.iters = 0; c.max_steps = 0
+    digest("${digest(std.json.encode(c))}${digest(pre_config(s))}${digest(tokenizer_text)}${p.sha256}${p.eval_sha256}")
+}
+
+priv fn pre_checkpoint_file(model: PreModel, state: PreState) -> std.bytes.Bytes {
+    let bytes: u64 = 0
+    for p in model.params { bytes += 4*(p.value.len()+p.opt.m.len()+p.opt.v.len()) }
+    let f = TensorFile { body: std.bytes.Bytes.with_capacity(bytes+4096) }
+    for p in model.params { f.put(p.name,p.dims,p.value) }
+    for param in model.params {
+        f.put("moment.${param.name}",param.dims,param.opt.m)
+        if !param.muon { f.put("variance.${param.name}",param.dims,param.opt.v) }
+    }
+    let raw = std.json.encode(state)
+    let start = f.body.len()
+    f.body.push_str(raw)
+    let entry = Entry { dtype: "U8",shape: [raw.len()],data_offsets: [start,f.body.len()] }
+    f.header.push(",\"temper.state\":${std.json.encode(entry)}")
+    f.finish()
+}
+
+priv fn pre_save(dir: str, mut run: Run, model: PreModel, offset: u64, fingerprint: str, eval_loss: f32,
+                 guard: HealthWindow) needs { std.sys.Fs } fails { Problem } {
+    if run.step == 0 || run.checkpoint == run.step { return }
+    let state = PreState { step: run.step,microbatch: run.microbatch,tokens: run.tokens,offset,rng: model.rng.state,
+                           loss: run.loss,eval_loss,guard: guard.clone(),fingerprint: fingerprint.clone() }
+    let file = pre_checkpoint_file(model,state)
+    let cp = Checkpoint { step: run.step,optimizer_step: run.step,microbatch: run.microbatch,tokens: run.tokens,
+                          rng: state.rng,loss: run.loss,eval_loss,guard: guard.clone(),elapsed_ms: run.elapsed_ms,
+                          sha256: digest(file.view_of()),size: file.len() }
+    let path = "$dir/checkpoints/step-${run.step}"
+    atom("$path.safetensors",file.view_of())?
+    atom("$path.json",std.json.encode(cp))?
+    append_line("$dir/checkpoints.jsonl",std.json.encode(cp))?
+    run.checkpoint = run.step
+    save_run(dir,run)?
+}
+
+priv fn pre_read_param(w: Weights, key: str, dims: [u64]) -> Vec<f32> fails { Problem } {
+    let t = w.tensor(key)?
+    if t.dtype != "F32" || t.shape.view_of() != dims { fail bad("Pretraining checkpoint shape or dtype mismatch for $key") }
+    let data = w.vector(key,pre_elements(dims))?
+    for x in data { if !x.is_finite() { fail bad("Nonfinite pretraining checkpoint tensor $key") } }
+    move data
+}
+
+priv fn pre_read_state(w: Weights, cp: Checkpoint, fingerprint: str) -> PreState fails { Problem } {
+    let t = w.tensor("temper.state")?
+    if t.dtype != "U8" || t.shape != [t.size] || w.files[0].view_of().len != cp.size { fail bad("Invalid pretraining state tensor") }
+    let raw = std.bytes.to_str(w.bytes(t)) ?? fail bad("Invalid pretraining state encoding")
+    let state = std.json.decode<PreState>(raw) ?? fail bad("Invalid pretraining state")
+    if state.version != 1 || state.fingerprint != fingerprint || state.step != cp.step || cp.optimizer_step != cp.step ||
+       state.microbatch != cp.microbatch || state.tokens != cp.tokens || state.rng != cp.rng || cp.pending != 0 ||
+       state.loss != cp.loss || state.eval_loss != cp.eval_loss || !state.loss.is_finite() || !state.eval_loss.is_finite() {
+        fail bad("Pretraining checkpoint metadata or input checksum mismatch")
+    }
+    move state
+}
+
+priv fn pre_restore(w: Weights, mut model: PreModel, state: PreState) fails { Problem } {
+    for i in 0..model.params.len() {
+        let key = model.params[i].name.clone()
+        let dims = model.params[i].dims.clone()
+        model.params[i].value = pre_read_param(w,key,dims)?
+        model.params[i].opt.m = pre_read_param(w,"moment.$key",dims)?
+        if !model.params[i].muon { model.params[i].opt.v = pre_read_param(w,"variance.$key",dims)? }
+        model.params[i].opt.grad = zeros(pre_elements(dims))
+    }
+    model.rng.state = state.rng
+}
+
+priv fn pre_resume(root: str, dir: str, p: Plan, mut run: Run, mut model: PreModel, mut guard: HealthWindow,
+                   fingerprint: str, raw: [u8]) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if p.resume_from.is_empty() { return 0 }
+    let source = run_dir(root,p.resume_from)?
+    let cp = read_checkpoint(source,p.resume_step)?
+    let w = load_verified("$source/checkpoints/step-${cp.step}.safetensors",cp.sha256)?
+    defer w.close()
+    let state = pre_read_state(w,cp,fingerprint)?
+    if state.step >= p.steps || state.microbatch >= p.microbatches || state.offset >= raw.len ||
+       (state.microbatch%p.per_epoch == 0) != (state.offset == 0) ||
+       (state.offset > 0 && raw[state.offset-1] != 10) { fail bad("Invalid pretraining data cursor") }
+    pre_restore(w,mut model,state)?
+    guard = state.guard.clone()
+    run.step = state.step
+    run.microbatch = state.microbatch
+    run.loss = state.loss
+    run.tokens = state.tokens
+    run.eval_loss = state.eval_loss
+    // Carry forward only a validated winner that existed at the chosen
+    // point in time. Keep that file local even after the parent is removed.
+    for old in get_checkpoints(source)? {
+        if old.step <= state.step && old.eval_loss >= 0.0 && (run.best_step == 0 || old.eval_loss < run.best_loss) {
+            run.best_loss = old.eval_loss
+            run.best_step = old.step
+        }
+    }
+    if run.best_step > 0 {
+        let best = read_checkpoint(source,run.best_step)?
+        let path = "checkpoints/step-${best.step}"
+        let saved = load_verified("$source/$path.safetensors",best.sha256)?
+        defer saved.close()
+        let prior = pre_read_state(saved,best,fingerprint)?
+        if prior.eval_loss != run.best_loss { fail bad("Invalid pretraining evaluation record") }
+        atom("$dir/$path.safetensors",saved.files[0].view_of())?
+        atom("$dir/$path.json",std.json.encode(best))?
+        append_line("$dir/checkpoints.jsonl",std.json.encode(best))?
+        run.checkpoint = best.step
+    }
+    state.offset
+}
+
+// Produce a standalone decoder with only model tensors. Neither inference
+// nor subsequent LoRA training needs access to a pretraining run.
+priv fn pre_publish(dir: str, mut run: Run, p: Plan) needs { std.sys.Fs } fails { Problem } {
+    let step = if run.best_step > 0 { run.best_step } else { run.step }
+    let cp = read_checkpoint(dir,step)?
+    let w = load_verified("$dir/checkpoints/step-$step.safetensors",cp.sha256)?
+    defer w.close()
+    let s = pre_source(p.model,p.base_path)?
+    let tokens = pre_tokenizer_text(p.base_path,s)?
+    let state = pre_read_state(w,cp,pre_fingerprint(p,s,tokens))?
+    if run.best_step > 0 && state.eval_loss != run.best_loss { fail bad("Invalid best pretraining checkpoint") }
+    let f = TensorFile { body: std.bytes.Bytes.with_capacity(4*p.trainable) }
+    for spec in pre_specs(s)? {
+        let data = pre_read_param(w,spec.name,spec.dims)?
+        f.put(spec.name,spec.dims,data)
+    }
+    let file = f.finish()
+    let out = "$dir/artifact"
+    make_dir(out)?
+    let manifest = Artifact {
+        id: "art_${run.id[4..]}",run_id: run.id.clone(),model: p.model.id.clone(),base: "",step,
+        format: "safetensors",bytes: file.len(),sha256: digest(file.view_of()),dataset_sha256: p.sha256.clone(),
+    }
+    atom("$out/model.safetensors",file.view_of())?
+    atom("$out/config.json",pre_config(s))?
+    atom("$out/tokenizer.json",tokens)?
+    atom("$out/manifest.json",std.json.encode(manifest))?
+    run.artifact = manifest.id.clone()
+    event(dir,run,"Published standalone decoder from step $step")?
+}
+
+priv fn pre_export(dir: str, dest: str, id: str) needs { Apple, std.sys.Fs } fails { Problem } {
+    let stage = "$dest.tmp-$id"
+    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot prepare model export")
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    for name in ["model.safetensors","config.json","tokenizer.json","manifest.json"] {
+        copy_checkpoint_file("$dir/artifact/$name","$stage/$name")?
+    }
+    publish_directory(stage,dest)?
+}
+
+// The GPU core count and its highest advertised performance state vary
+// within an Apple silicon family. Query the local device once per job.
+// An unavailable peak is represented by 0, never a guessed utilization.
+priv fn pre_ioreg(args: [str], key: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/ioreg")
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    std.sys.timeout(mut cmd,1_000_000_000)
+    let result = std.sys.Process.run(cmd) ?? return ""
+    for line in result.stdout.lines() {
+        let field = std.text.split_once(line.trim()," = ") ?? continue
+        if field.before == "\"$key\"" { return field.after.clone() }
+    }
+    ""
+}
+
+priv fn pre_peak(device: Backend) -> f32 needs { std.sys.Process } {
+    if !(device is .Metal(_)) { return 0.0 }
+    let count = pre_ioreg(["-r","-c","AGXAccelerator","-d","1"],"gpu-core-count")
+    let cores = std.num.parse_u64(count) ?? return 0.0
+    let table = pre_ioreg(["-p","IODeviceTree","-n","sgx","-r","-d","1"],"perf-states")
+    if !table.starts_with("<") || !table.ends_with(">") { return 0.0 }
+    let states = std.enc.hex_decode_vec(table[1..table.len()-1]) ?? return 0.0
+    if states.len()%8 != 0 { return 0.0 }
+    let hz: u64 = 0
+    // Each entry is a little-endian (frequency, voltage) pair.
+    for i in 0..states.len()/8 { hz = std.num.max(hz,le32(states.view_of(),8*i).to_u64()) }
+    if hz < 100000000 || hz > 4000000000 || cores == 0 || cores > 256 { return 0.0 }
+    // 128 FP32 lanes per GPU core, two FLOPs per fused multiply-add.
+    (cores*hz*128*2).to_f32()/1e12
+}
+
+priv fn pre_metric(run: Run, p: Plan, result: PreScore, dt: u64, norm: f32, lr: f32, peak: f32) -> Metric {
+    let seconds = dt.to_f64()*1e-9
+    let step = run.step+1
+    // Standard 6N transformer estimate per processed input position.
+    // Exclude recomputation, optimizer math and checkpoint I/O from FLOPs.
+    let flops = 6*p.trainable*result.positions
+    let rate = if peak > 0.0 { flops.to_f64()/(seconds*peak.to_f64()*1e12) } else { 0.0f64 }
+    Metric {
+        step,optimizer_step: step,microbatch: run.microbatch,epoch: run.microbatch.to_f32()/p.per_epoch.to_f32(),
+        tokens: run.tokens+result.labels,elapsed_ms: run.elapsed_ms,tok_s: (result.labels.to_f64()/seconds).to_f32(),
+        loss: (result.nll/result.mass).to_f32(),lr,grad_norm: norm,accuracy: result.correct.to_f32()/result.labels.to_f32(),
+        step_ms: dt.to_f32()/1e6,mfu: rate.to_f32(),peak_tflops: peak,model_flops: flops,
+    }
+}
+
+priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8], validation: [u8])
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    if digest(raw) != p.sha256 || digest(validation) != p.eval_sha256 { fail bad("Input snapshot checksum mismatch") }
+    let s = pre_source(p.model,p.base_path)?
+    if pre_count(s)? != p.trainable || s.layers != p.config.num_layers { fail bad("Decoder changed after planning") }
+    let text = pre_tokenizer_text(p.base_path,s)?
+    let fingerprint = pre_fingerprint(p,s,text)
+    let t = pre_tokenizer(text,s)?
+    let c = p.config
+    let model = pre_init(s,c.seed)?
+    let guard = HealthWindow {}
+    let offset = pre_resume(root,dir,p,mut run,mut model,mut guard,fingerprint,raw)?
+    let held = if validation.len == 0 { raw } else { validation }
+    let from: u64 = 0
+    if validation.len == 0 && p.eval_records > 0 {
+        for _ in 0..p.records { let _ = pre_line(raw,mut from)? }
+    }
+    let device = open_backend(p.device,dir)?
+    defer close_backend(device)
+    let peak = pre_peak(device)
+    event(dir,run,"Full decoder · ${p.trainable} parameters · Muon and AdamW")?
+    phase(dir,mut run,"Training")?
+    while run.step < p.steps {
+        if exists("$dir/cancel") {
+            pre_save(dir,mut run,model,offset,fingerprint,run.eval_loss,guard)?
+            return cancelled(dir,mut run)?
+        }
+        let tick = std.sys.Clock.now()
+        clear_stats(device)
+        let result = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
+        let lr = learning_rate(p,run.step+1)
+        let norm = pretrain_update(device,mut model.params,run.step+1,lr,result.mass.to_f32(),c.decay,c.clip)?
+        let dt = std.num.max(1u64,std.sys.Clock.now()-tick)
+        let metric = pre_metric(run,p,result,dt,norm,lr,peak)
+        step_stats(device,mut metric)
+        if !metric.loss.is_finite() || !norm.is_finite() { fail bad("Nonfinite pretraining metric") }
+        run.step = metric.step
+        run.tokens = metric.tokens
+        run.loss = metric.loss
+        run.elapsed_ms = elapsed(start)
+        metric.elapsed_ms = run.elapsed_ms
+        metric.health = training_health(mut guard,c.recipe,metric,Batch {})
+        for warning in metric.health { record_warning(dir,mut run,warning)? }
+        if !run.stop_reason.is_empty() {
+            append_line("$dir/metrics.jsonl",std.json.encode(metric))?
+            fail bad("Training stopped at step ${run.step} by ${run.stop_reason}")
+        }
+        let last = run.step == p.steps
+        if p.eval_records > 0 && (last || run.step%c.eval_every == 0) && !exists("$dir/cancel") {
+            phase(dir,mut run,"Evaluating")?
+            let eval = pre_evaluate(device,s,t,p,mut model,held,from)?
+            metric.eval_loss = (eval.nll/eval.mass).to_f32()
+            if !metric.eval_loss.is_finite() { fail bad("Nonfinite evaluation loss") }
+            metric.eval_tokens = eval.labels
+            metric.eval_accuracy = eval.correct.to_f32()/eval.labels.to_f32()
+            run.eval_loss = metric.eval_loss
+            if run.best_step == 0 || run.eval_loss < run.best_loss {
+                run.best_step = run.step
+                run.best_loss = run.eval_loss
+            }
+            run.phase = "Training"
+        }
+        append_line("$dir/metrics.jsonl",std.json.encode(metric))?
+        if last || run.best_step == run.step || run.step%c.save_every == 0 || exists("$dir/cancel") {
+            pre_save(dir,mut run,model,offset,fingerprint,metric.eval_loss,guard)?
+        } else { save_run(dir,run)? }
+        if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    }
+}
+
+priv fn pretrain_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    phase(dir,mut run,"Preparing full decoder")?
+    let train = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/train.jsonl")) ?? fail bad("Cannot map training snapshot")
+    defer train.close() ?? ()
+    let path = "$dir/eval.jsonl"
+    if checkpoint_bytes(path)? > 0 {
+        let val = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? fail bad("Cannot map validation snapshot")
+        defer val.close() ?? ()
+        pre_run(root,dir,mut run,p,start,train.view_of(),val.view_of())?
+    } else { pre_run(root,dir,mut run,p,start,train.view_of(),b"")? }
+    if run.status == "cancelled" { return }
+    phase(dir,mut run,"Exporting full decoder")?
+    pre_publish(dir,mut run,p)?
+    if !p.export_path.is_empty() {
+        pre_export(dir,p.export_path,run.id)?
+        event(dir,run,"Saved standalone decoder to ${p.export_path}")?
+    }
+    run.elapsed_ms = elapsed(start)
+    run.status = "succeeded"
+    phase(dir,mut run,"Completed")?
+}

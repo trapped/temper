@@ -1,0 +1,19 @@
+# Run with temper train -f examples/pretrain.yaml. The built-in shape
+# starts from random weights. For a larger model, pass --model DIR with
+# a config.json and optionally a byte BPE tokenizer.json. For example,
+# {"model_type":"transformer","hidden_size":512,"intermediate_size":1024,
+#  "num_hidden_layers":5,"num_attention_heads":4,"num_key_value_heads":2}
+# The plain transformer uses byte tokens. The qwen3_5 and lfm3 variants
+# accept a custom tokenizer.json or default to a byte BPE with chat tokens.
+# Use JSONL text documents or chat rows. All next tokens are supervised.
+# --adapter-path DIR publishes the standalone model to a new directory.
+name: pretrain
+model: test/tiny-qwen3
+dataset: support.jsonl
+recipe: pretrain
+batch_size: 4
+max_length: 384
+iters: 12
+save_every: 4
+schedule: wsd
+seed: 42
