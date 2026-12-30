@@ -33,12 +33,15 @@ priv fn recipe_yaml(c: Config, base: str = "", validation: str = "", initial: st
     s.push("mask_prompt: ${c.mask_prompt}\nthinking: ${c.thinking}\n")
     yaml_text(mut s,"reasoning_effort",c.reasoning_effort)
     yaml_text(mut s,"current_date",c.current_date)
-    if reinforcement(c.recipe) {
+    if on_policy(c.recipe) {
         let p = c.policy
-        s.push("verifier: ${std.json.encode(p.verifier)}\nverifier_timeout: ${p.timeout}\n")
+        if c.recipe == "distill" { yaml_text(mut s,"teacher",c.teacher) }
+        else { s.push("verifier: ${std.json.encode(p.verifier)}\nverifier_timeout: ${p.timeout}\n") }
         s.push("group_size: ${p.group_size}\nrollout_batch_size: ${p.rollout_batch_size}\nmax_new_tokens: ${p.max_new_tokens}\ntemperature: ${p.temperature}\n")
-        yaml_text(mut s,"kl_ref",p.kl_ref)
-        s.push("clip_epsilon: ${p.epsilon}\ngrpo_beta: ${p.kl}\npolicy_steps: ${p.updates}\n")
+        if reinforcement(c.recipe) {
+            yaml_text(mut s,"kl_ref",p.kl_ref)
+            s.push("clip_epsilon: ${p.epsilon}\ngrpo_beta: ${p.kl}\npolicy_steps: ${p.updates}\n")
+        }
     } else if c.beta != 0.1 || c.recipe == "dpo" { s.push("beta: ${c.beta}\n") }
     if c.recipe == "embedding" {
         let r = c.retrieval
@@ -74,7 +77,31 @@ priv fn replay_yaml(e: Endpoint, r: Run) -> str needs { std.sys.Fs } fails { Pro
     let initial = if !p.reference_sha256.is_empty() && c.rank > 0 { "$dir/reference" }
         else if !p.initial_path.is_empty() { p.initial_path.clone() } else { p.adapter_from.clone() }
     if reinforcement(c.recipe) { c.policy.kl_ref = p.config.policy.kl_ref.clone() }
+    if c.recipe == "distill" { c.teacher = p.config.teacher.clone() }
     recipe_yaml(c,base,validation,initial)
+}
+
+test "distillation YAML export keeps sampling settings and only local replay includes the teacher path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-teacher-yaml")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        make_dir("$root/frozen #1")?
+        atom("$root/frozen #1/config.json",r#"{"model_type":"temper_test_qwen3"}"#)?
+        let args = parse_args(["train","rows","--model","tiny-qwen3","--recipe","distill","--teacher","$root/frozen #1",
+                              "--group-size","3","--rollout-batch-size","2","--max-new-tokens","13","--temperature","0.87","--schedule","wsd"])?
+        let c = training_config(with_training_file(args)?)?
+        assert std.json.encode(training_config(training_file(recipe_yaml(c))?)?) == std.json.encode(c)
+        let raw = r#"{"prompt":"Count"}"#
+        let run = create_run(root,plan_run(c,raw,"","")?,raw,"")?
+        let local = training_config(training_file(replay_yaml(Endpoint { root: root.clone() },run)?)?)?
+        assert local.teacher == c.teacher && local.dataset.ends_with("/train.jsonl")
+        c.dataset = local.dataset.clone()
+        assert std.json.encode(local) == std.json.encode(c)
+        let remote = replay_yaml(Endpoint { root: root.clone(),remote: "remote" },run)?
+        assert !remote.contains(root) && !remote.contains("verifier:") && !remote.contains("policy_steps:")
+        assert training_config(training_file(remote)?)?.teacher == "test/tiny-qwen3"
+    }
 }
 
 test "YAML export preserves the exact optimizer, policy, retrieval and routing inputs" {
