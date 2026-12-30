@@ -26,6 +26,7 @@ Advanced / Compatibility Overrides
     -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
     --model-dir PATH  --project NAME  --home DIR
     --local | --remote URL  --compute local|remote
+    --peers IP:PORT[@WEIGHT],...      Distribute training across temper workers
     --wait | --detach  --timeout SECONDS  --no-tui
     --plain | --json | --progress-jsonl  --no-color
 
@@ -125,13 +126,14 @@ pub fn resume_opts(a: Args) -> Resume fails { Problem } {
     Resume { iters: a.uint("iters")?, step: a.uint("step")?, epochs: a.uint("epochs")?, max_steps: a.uint("max-steps")?, name: a.opt("name"), device: a.opt("device") }
 }
 
-pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
     if args.has("resume") {
-        args.accept(1,"resume step name epochs iters max-steps device compute local $WATCH_KEYS")?
-        let run = run_resume(e,args.opt("resume"),resume_opts(args)?)?
+        args.accept(1,"resume step name epochs iters max-steps device compute local peers $WATCH_KEYS")?
+        let run = if args.has("peers") { resume_distributed(e,args)? } else { run_resume(e,args.opt("resume"),resume_opts(args)?)? }
         return follow(e,run,args)?
     }
     let a = with_training_file(args)?
+    if a.has("peers") && !e.remote.is_empty() { fail bad("--peers requires a local coordinator") }
     a.accept(2,"$TRAIN_KEYS file local compute plan preflight yaml $WATCH_KEYS")?
     if a.has("preflight") && !a.has("plan") { a.put("plan","true")? }
     if a.has("yaml") && (!a.has("plan") || a.has("json")) { fail bad("Use --yaml with --plan, without --json") }
@@ -181,6 +183,7 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
     // the full inputs before starting an automatically sized submission.
     let verify = a.has("preflight") || (!local && !a.has("plan") && !a.has("max-length") && m.family != "tiny")
     let data = Submission { config: move cfg, raw: move raw, validation: move validation, adapter_from: move prior, preflight: verify }
+    if a.has("peers") { return distributed_cli(e,a,data,explicit,initial,dest,info)? }
     if a.has("plan") {
         let p = plan(e,data,explicit,initial,dest)?
         if a.has("yaml") {
@@ -194,7 +197,7 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
     follow(e,run,a)?
 }
 
-pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
     let cmd = a.word(1,"list")
     if cmd == "plan" || cmd == "create" {
         let options = a.clone()

@@ -1,0 +1,297 @@
+namespace temper
+
+// Largest remainders give contiguous, deterministic shards. With enough
+// work each worker gets at least one item. A singleton rotates by capacity.
+priv fn shard_sizes(peers: Vec<Peer>, n: u64, step: u64) -> Vec<u64> {
+    let count = Vec.filled(peers.len(),0u64)
+    let total: u64 = 0
+    for p in peers { total += p.weight }
+    if n < peers.len() {
+        let slot = step%total
+        let first: u64 = 0
+        while slot >= peers[first].weight { slot -= peers[first].weight; first += 1 }
+        for i in 0..n { count[(first+i)%peers.len()] = 1 }
+        return move count
+    }
+    let rest = Vec.filled(peers.len(),0u64)
+    let used: u64 = 0
+    for i in 0..peers.len() {
+        let share = n*peers[i].weight
+        count[i] = share/total
+        rest[i] = share%total
+        used += count[i]
+    }
+    for _ in used..n {
+        let best: u64 = 0
+        for i in 1..peers.len() {
+            if rest[i] > rest[best] || (rest[i] == rest[best] && count[i] < count[best]) { best = i }
+        }
+        count[best] += 1
+        rest[best] = 0
+    }
+    for i in 0..peers.len() {
+        if count[i] != 0 { continue }
+        let donor: u64 = 0
+        for j in 1..peers.len() { if count[j] > count[donor] { donor = j } }
+        count[donor] -= 1
+        count[i] = 1
+    }
+    move count
+}
+
+// The parameter layout is decoder_targets order, A then B for each
+// projection. Dense deltas have an empty A. Gradients use the same order.
+priv fn dist_floats(mut out: std.bytes.Bytes, x: [f32]) fails { Problem } {
+    if x.len > (DIST_BODY_MAX-out.len())/4 { fail bad("Distributed tensor exceeds 256 MiB") }
+    out.reserve(4*x.len)
+    for v in x {
+        if !v.is_finite() { fail bad("Nonfinite distributed tensor") }
+        out.push_u32_le(v.to_bits())
+    }
+}
+
+priv fn parameter_bytes(l: Tuning) -> std.bytes.Bytes fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    for mod in l.params {
+        dist_floats(mut out,mod.a)?
+        dist_floats(mut out,mod.b)?
+    }
+    move out
+}
+
+priv fn gradient_bytes(o: Updates) -> std.bytes.Bytes fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    for state in o.states {
+        dist_floats(mut out,state.a.grad)?
+        dist_floats(mut out,state.b.grad)?
+    }
+    move out
+}
+
+priv fn read_dist_floats(bytes: [u8], mut at: u64, mut dest: Vec<f32>, add: bool) fails { Problem } {
+    if at+4*dest.len() > bytes.len { fail bad("Truncated distributed tensor") }
+    for i in 0..dest.len() {
+        let v = single(bytes,at)
+        let result = if add { dest[i]+v } else { v }
+        if !result.is_finite() { fail bad("Nonfinite distributed tensor") }
+        dest[i] = result
+        at += 4
+    }
+}
+
+priv fn read_parameters(c: Config, s: Shape, bytes: [u8]) -> Tuning fails { Problem } {
+    let n = parameter_count(decoder_targets(s,c)?,c.rank)?
+    if bytes.len != n*4 || bytes.len > DIST_BODY_MAX { fail bad("Incorrect distributed parameter dimensions") }
+    let l = build_tuning(s,c)?
+    let at: u64 = 0
+    for i in 0..l.params.len() {
+        read_dist_floats(bytes,mut at,mut l.params[i].a,false)?
+        read_dist_floats(bytes,mut at,mut l.params[i].b,false)?
+    }
+    if at != bytes.len { fail bad("Trailing parameter data") }
+    move l
+}
+
+priv fn sum_gradient(bytes: [u8], mut o: Updates) fails { Problem } {
+    let at: u64 = 0
+    for i in 0..o.states.len() {
+        read_dist_floats(bytes,mut at,mut o.states[i].a.grad,true)?
+        read_dist_floats(bytes,mut at,mut o.states[i].b.grad,true)?
+    }
+    if at != bytes.len { fail bad("Trailing gradient data") }
+}
+
+priv fn dist_sequence(ids: Vec<u64>, mask: Vec<bool>, s: Shape, prompt: bool) -> Sequence fails { Problem } {
+    if ids.len() < (if prompt { 1u64 } else { 2u64 }) || ids.len() > std.num.min(s.context,8192u64) {
+        fail bad("Invalid worker sequence length")
+    }
+    for id in ids { if id >= s.vocab { fail bad("Invalid worker token") } }
+    if prompt {
+        if !mask.is_empty() { fail bad("Policy prompt must have no labels") }
+        return Sequence { ids: ids.clone(), mask: Vec.filled(ids.len(),false) }
+    }
+    if mask.len() != ids.len() || mask[0] || !mask.contains(true) { fail bad("Invalid worker labels") }
+    Sequence { ids: ids.clone(), mask: mask.clone() }
+}
+
+priv fn gradient_example(x: DistItem, s: Shape, c: Config) -> Example fails { Problem } {
+    if x.draws != 0 || !x.prompt.is_empty() || !x.record.is_empty() || !x.weight.is_finite() || x.weight <= 0.0 ||
+       x.weight > 10000.0 || x.divisor <= 0.0 || !x.divisor.is_finite() { fail bad("Invalid gradient item") }
+    let choice = dist_sequence(x.ids,x.mask,s,false)?
+    let other = Sequence {}
+    if preference_recipe(c.recipe) { other = dist_sequence(x.other,x.other_mask,s,false)? }
+    else if !x.other.is_empty() || !x.other_mask.is_empty() { fail bad("Unexpected preference pair") }
+    Example { choice: move choice, other: move other, weight: x.weight }
+}
+
+// No worker optimizer step. Each factor is scaled by the example weight
+// and *global microbatch* divisor before summation, never by shard size.
+priv fn gradient_shard(mut w: Weights, s: Shape, c: Config, rows: Vec<DistItem>, mut batch: Batch)
+    -> std.bytes.Bytes needs { Apple } fails { Problem } {
+    // Only the coordinator stores AdamW moments. A worker needs one
+    // gradient plane, even for the largest allowed parameter frame.
+    let u = Updates { rng: Generator { state: c.seed } }
+    for p in w.tuning.params {
+        u.states.push(Optimizer { a: Moments { grad: zeros(p.a.len()), m: [], v: [] },
+                                  b: Moments { grad: zeros(p.b.len()), m: [], v: [] } })
+    }
+    let remaining: u64 = 0
+    // A failed preference reference pass must not disable later adapters.
+    defer {
+        w.tuning.training = false
+        w.tuning.enabled = true
+    }
+    if !preference_recipe(c.recipe) {
+        pin_factors(w.backend,s,mut w.tuning)?
+        begin_gradient_sums(w,s,mut u)?
+    }
+    for row in rows {
+        let ex = gradient_example(row,s,c)?
+        u.rng.state = row.seed
+        accumulate(mut w,s,c,mut u,mut ex,mut batch,mut remaining,true,row.divisor)?
+    }
+    finish_gradient_sums(w,mut u)?
+    gradient_bytes(u)?
+}
+
+priv struct DistWork {
+    rows: Vec<DistItem> = [], units: u64 = 0, end: u64 = 0, epoch: f32 = 0.0, mass: f32 = 0.0,
+    rng: Generator, microbatches: u64 = 0,
+}
+
+priv fn assign_prompt(mut work: DistWork, ex: Example, p: Policy) {
+    work.rows.push(DistItem { index: work.units, seed: work.rng.state, weight: ex.weight,
+        ids: ex.choice.ids.clone(), record: ex.source.clone(), prompt: ex.prompt.clone(), draws: p.group_size })
+    work.units += p.group_size
+    advance_draws(mut work.rng,p.group_size*p.max_new_tokens)
+}
+
+// Compute the same shuffle, mask mass and RNG cursor as the local trainer
+// before slicing anything. A single update can cross an epoch boundary.
+priv fn round_work(p: Plan, data: Vec<Example>, cursor: u64, u: Updates) -> DistWork fails { Problem } {
+    let c = p.config
+    if p.microbatches == 0 || u.pending >= c.accumulation || cursor >= p.microbatches {
+        fail bad("Distributed training requires a current optimizer-step checkpoint")
+    }
+    let work = DistWork { rng: u.rng.clone(), end: std.num.min(p.microbatches,cursor+c.accumulation-u.pending) }
+    work.microbatches = u.pending+work.end-cursor
+    let order: Vec<u64> = []
+    for pos in cursor..work.end {
+        let pass = pos/p.per_epoch
+        let first = pos%p.per_epoch*c.batch_size
+        let last = std.num.min(first+c.batch_size,p.records)
+        if first == 0 || order.is_empty() { order = permutation(p.records,c.seed,pass) }
+        let indices = order.view_of()[first..last]
+        let policy = reinforcement(c.recipe)
+        let divisor = if policy { 1.0f32 } else { batch_divisor(c,data,indices)? }
+        if !policy { work.mass = batch_weight(c,data,indices,work.mass)? }
+        for i in indices {
+            let ex = data[i]
+            if policy { assign_prompt(mut work,ex,c.policy) }
+            else {
+                work.rows.push(DistItem { index: work.units, seed: work.rng.state, weight: ex.weight,
+                    ids: ex.choice.ids.clone(), divisor, mask: ex.choice.mask.clone(),
+                    other: ex.other.ids.clone(), other_mask: ex.other.mask.clone() })
+                work.units += 1
+                let _ = work.rng.next()
+            }
+        }
+        work.epoch = pass.to_f32()+last.to_f32()/p.records.to_f32()
+    }
+    move work
+}
+
+priv struct ShardBatch {
+    messages: Vec<str> = [], sizes: Vec<u64>, expected: Vec<Batch> = [], rows: Vec<u64> = [],
+}
+
+priv fn count_labels(mask: Vec<bool>) -> u64 {
+    let n: u64 = 0
+    for v in mask { if v { n += 1 } }
+    n
+}
+
+priv fn shard_requests(cluster: Cluster, template: DistRequest, work: DistWork) -> ShardBatch fails { Problem } {
+    let out = ShardBatch { sizes: shard_sizes(cluster.peers,work.units,template.step) }
+    let at: u64 = 0
+    let offset: u64 = 0
+    for size in out.sizes {
+        let req = template.clone()
+        let expect = Batch {}
+        let left = size
+        let bytes: u64 = 0
+        while left > 0 {
+            if at >= work.rows.len() { fail bad("Missing shard input") }
+            let item = work.rows[at].clone()
+            if item.draws > 0 {
+                let rng = Generator { state: item.seed }
+                advance_draws(mut rng,offset*template.spec.max_new_tokens)
+                item.seed = rng.state
+                item.index += offset
+                let full = item.draws
+                item.draws = std.num.min(full-offset,left)
+                offset += item.draws
+                left -= item.draws
+                if offset == full { at += 1; offset = 0 }
+            } else {
+                let labels = count_labels(item.mask)+count_labels(item.other_mask)
+                let decisions = if item.other.is_empty() { labels } else { 1u64 }
+                expect.tokens += labels
+                expect.decisions += decisions
+                expect.count += decisions.to_f32()*item.weight
+                at += 1
+                left -= 1
+            }
+            bytes += std.json.encode(item).len()+1
+            if req.items.len() >= 16384 || bytes > DIST_META_MAX { fail bad("Worker shard too large. Reduce the batch or accumulation.") }
+            req.items.push(move item)
+        }
+        out.rows.push(req.items.len())
+        out.messages.push(std.json.encode(req))
+        out.expected.push(move expect)
+    }
+    if at != work.rows.len() || offset != 0 { fail bad("Incomplete worker assignment") }
+    move out
+}
+
+// The caller owns a tentative optimizer. Failed or retried rounds never
+// add to the live gradient buffers. The reduction order is the peer list.
+priv fn gather_shards(cluster: Cluster, req: DistRequest, work: DistWork, mut u: Updates, mut batch: Batch)
+    -> Vec<DistAnswer> needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let split = shard_requests(cluster,req,work)?
+    let pending = scatter(cluster,split.messages,b"")?
+    defer close_dist_sockets(move pending)
+    let answers: Vec<DistAnswer> = []
+    for i in 0..cluster.peers.len() {
+        let frame = dist_receive(pending,i)?
+        let reply = checked_reply(frame,split.messages[i],req.op)?
+        if reply.base != req.base || reply.parameters != req.parameters || reply.rows != split.rows[i] {
+            fail bad("Worker result belongs to a different snapshot or shard")
+        }
+        if req.op == "rollout" {
+            if frame.body.len() != 0 || reply.answers.len() != split.sizes[i] { fail bad("Incomplete rollout response") }
+            for answer in reply.answers {
+                if answer.index != answers.len() { fail bad("Out-of-order worker completion") }
+                answers.push(answer.clone())
+            }
+        } else {
+            let b = reply.batch
+            let expected = split.expected[i]
+            let counters = Batch { tokens: expected.tokens, decisions: expected.decisions, count: expected.count,
+                                   correct: b.correct, loss: b.loss }
+            if !reply.answers.is_empty() || b.correct > b.decisions || !b.loss.is_finite() ||
+               std.json.encode(b) != std.json.encode(counters) {
+                fail bad("Inconsistent worker gradient statistics")
+            }
+            if reply.rows > 0 { sum_gradient(frame.body.view_of(),mut u)? }
+            else if frame.body.len() != 0 { fail bad("Unexpected gradient for empty shard") }
+            batch.loss += b.loss
+            batch.tokens += b.tokens
+            batch.decisions += b.decisions
+            batch.correct += b.correct
+        }
+    }
+    batch.count += work.mass
+    u.rng.state = work.rng.state
+    move answers
+}

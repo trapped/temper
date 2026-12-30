@@ -1,0 +1,552 @@
+namespace temper
+
+// make check builds the real CLI first. Use ephemeral loopback ports and
+// private, per-test credentials. Never inherit a developer's cluster.
+priv linear struct LoopWorker { peer: Peer, child: std.sys.IoChild }
+
+priv fn LoopWorker.close(move worker: LoopWorker) needs { std.sys.Process } {
+    let LoopWorker { child, .. } = move worker
+    child.abort()
+}
+
+priv fn worker_command(token: str) -> std.sys.Command {
+    let cmd = std.sys.command(".build/temper")
+    for arg in ["worker","--model","test/tiny-qwen3","--port","0","--device","cpu","--json"] { std.sys.arg(mut cmd,arg) }
+    let env: Vec<str> = ["TEMPER_WORKER_HOST=127.0.0.1","TEMPER_CLUSTER_TIMEOUT=10","PATH=/usr/bin:/bin"]
+    if !token.is_empty() { env.push("TEMPER_CLUSTER_TOKEN=$token") }
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+priv fn loop_worker(token: str) -> LoopWorker needs { std.sys.Process } fails { Problem } {
+    let cmd = worker_command(token)
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd,opts) ?? fail bad("Build .build/temper with make build before running distributed tests")
+    errdefer child.abort()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut buf,10_000_000_000) ?? fail bad("Worker startup deadline")
+        if n == 0 || buf.len() > 4096 { fail bad("Invalid worker startup response") }
+        if buf.view_of()[buf.len()-1] == 10 { break }
+    }
+    let response = std.json.Cursor.new(buf.view_of())
+    let data = response.field("data") ?? fail bad("Worker startup failed")
+    let info = data.decode<WorkerInfo>() ?? fail bad("Missing worker address")
+    if !info.address.starts_with("127.0.0.1:") || info.device != "cpu" || info.model != "test/tiny-qwen3" {
+        fail bad("Worker not on loopback CPU")
+    }
+    LoopWorker { peer: Peer { address: info.address.clone() }, child: move child }
+}
+
+test "distributed worker authenticates both peers before any parameter install" {
+    provide { std.sys.Host } {
+        let cmd = worker_command("")
+        std.sys.timeout(mut cmd,5_000_000_000)
+        let res = std.sys.Process.run_status(cmd)?
+        assert res.status != .Code(0) && !res.timed_out && res.stdout.contains("TEMPER_CLUSTER_TOKEN")
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let local = loop_worker(token)?
+        defer local.close()
+        let c = Config { model: "test/tiny-qwen3", device: "cpu", dataset: "rows" }
+        let cluster = Cluster { peers: [local.peer.clone()], token: "$token-wrong", timeout_ns: 5_000_000_000 }
+        assert (try probe_workers(cluster,c)).is_err()
+        cluster.token = token.clone()
+        let base = probe_workers(cluster,c)?
+        let w = tiny_weights()?
+        defer w.close()
+        assert base == cluster_base(w,tiny_shape(),"")?
+        let l = build_tuning(tiny_shape(),c)?
+        let receipt = broadcast_parameters(cluster,c,base,0,l)?
+        assert receipt == digest(parameter_bytes(l)?.view_of())
+    }
+}
+
+priv fn test_cluster(a: LoopWorker, b: LoopWorker, token: str) -> Cluster {
+    Cluster { peers: [Peer { address: a.peer.address.clone(), weight: 3 },b.peer.clone()], token: token.clone(), timeout_ns: 10_000_000_000 }
+}
+
+priv fn param_error(a: Tuning, b: Tuning) -> f32 {
+    let peak = 0.0f32
+    for i in 0..a.params.len() {
+        peak = std.num.max(peak,max_difference(a.params[i].a,b.params[i].a))
+        peak = std.num.max(peak,max_difference(a.params[i].b,b.params[i].b))
+    }
+    peak
+}
+
+priv const DIST_ROWS: str = r#"{"prompt":"a","completion":"0","weight":0.5}
+{"prompt":"abcd","completion":"a much longer answer","weight":1.25}
+{"prompt":"uv","completion":"xx","weight":2.0}
+{"prompt":"b","completion":"bbb","weight":0.75}
+{"prompt":"q","completion":"short","weight":0.3}
+{"prompt":"yyyy","completion":"different","weight":1.7}
+{"prompt":"z","completion":"ok","weight":0.8}"#
+
+test "distributed two live workers match single-node accumulated gradients and AdamW at 3 to 1" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let a = loop_worker(token)?
+        defer a.close()
+        let b = loop_worker(token)?
+        defer b.close()
+        let cluster = test_cluster(a,b,token)
+        assert shard_sizes(cluster.peers,4,0) == [3u64,1u64]
+        let s = tiny_shape()
+        let w = tiny_weights()?
+        defer w.close()
+        let base = cluster_base(w,s,"")?
+        let max_grad = 0.0f32
+        let max_param = 0.0f32
+        for accum in [1u64,2u64,4u64] {
+            let c = Config { model: "test/tiny-qwen3", dataset: "rows", device: "cpu", learning_rate: 0.0007,
+                batch_size: 4/accum, accumulation: accum, rank: 4, alpha: 6.0, dropout: 0.12, iters: 3, seed: 782 }
+            let p = plan_run(c,DIST_ROWS,"","")?
+            let t = training_tokenizer(p,s)?
+            let truncated: u64 = 0
+            let data = examples(t,p,DIST_ROWS,"",mut truncated)?
+            assert truncated == 0 && probe_workers(cluster,c)? == base
+            w.tuning = build_tuning(s,c)?
+            let init = Generator { state: 167 }
+            for i in 0..w.tuning.params.len() {
+                w.tuning.params[i].b = init.init(w.tuning.params[i].b.len(),0.07)
+            }
+            let remote = w.tuning.clone()
+            let ref = updates(w.tuning,c.seed)
+            let got = updates(remote,c.seed)
+            let hash = broadcast_parameters(cluster,c,base,0,remote)?
+            for step in 0..p.steps {
+                let left = Batch {}
+                let right = Batch {}
+                let start = step*accum
+                let work = round_work(p,data,start,got)?
+                let msg = DistRequest { op: "gradient", spec: dist_spec(c), step, base: base.clone(), parameters: hash.clone() }
+                let shards = shard_requests(cluster,msg,work)?
+                if step == 0 { assert shards.rows == [3u64,1u64] }
+                let _ = gather_shards(cluster,msg,work,mut got,mut right)?
+                let cache: u64 = 0
+                for pos in start..start+accum {
+                    let order = permutation(p.records,c.seed,pos/p.per_epoch)
+                    let first = pos%p.per_epoch*c.batch_size
+                    let ids = order.view_of()[first..std.num.min(p.records,first+c.batch_size)]
+                    let divisor = batch_divisor(c,data,ids)?
+                    for i in ids { accumulate(mut w,s,c,mut ref,mut data[i],mut left,mut cache,true,divisor)? }
+                }
+                assert ref.rng.state == got.rng.state && left.count == right.count && right.tokens == left.tokens
+                assert left.tokens > 0 && left.correct == right.correct && has_gradient(ref) && has_gradient(got)
+                max_grad = std.num.max(max_grad,packing_grad_error(ref,got))
+                let count = if accum > 1 { accum.to_f32() } else { left.count }
+                let _ = update_tuning(mut w.tuning,mut ref,c.learning_rate,count,c.decay,c.clip)?
+                let _ = update_tuning(mut remote,mut got,c.learning_rate,count,c.decay,c.clip)?
+                max_param = std.num.max(max_param,param_error(w.tuning,remote))
+                hash = broadcast_parameters(cluster,c,base,step+1,remote)?
+                assert hash == digest(parameter_bytes(remote)?.view_of())
+            }
+        }
+        say("3:1 SFT max gradient error $max_grad, updated parameter error $max_param")?
+        assert max_grad <= 0.00001 && max_param <= 0.00001
+    }
+}
+
+// The second group spans both workers. Its [53,79] answer is
+// "5O", while the first group deliberately has tied rewards.
+priv const DIST_REWARDS: str = r#"{"prompt":"a","ground_truth":"OK","weight":0.75}
+{"prompt":"b","ground_truth":"5O","weight":1.5}"#
+
+test "distributed RLVR restores prompt and seed order before the central policy update" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let a = loop_worker(token)?
+        defer a.close()
+        let b = loop_worker(token)?
+        defer b.close()
+        let cluster = test_cluster(a,b,token)
+        let tmp = std.r#test.TempDir.with_prefix("temper-rollout-parity")?
+        defer tmp.close() ?? ()
+        let raw = DIST_REWARDS
+        let c = Config { model: "test/tiny-qwen3", dataset: "rows", recipe: "rlvr", device: "cpu", seed: 891,
+            batch_size: 2, rank: 4, alpha: 6.0, policy: Policy { group_size: 4, rollout_batch_size: 4, max_new_tokens: 2,
+                verifier: [".build/temper","verify"] } }
+        let p = plan_run(c,raw,"","")?
+        let s = tiny_shape()
+        let t = training_tokenizer(p,s)?
+        let w = tiny_weights()?
+        defer w.close()
+        let local = tiny_weights()?
+        defer local.close()
+        w.tuning = build_tuning(s,c)?
+        local.tuning = w.tuning.clone()
+        let base = cluster_base(w,s,"")?
+        let hash = broadcast_parameters(cluster,c,base,0,w.tuning)?
+        let truncated: u64 = 0
+        let data = examples(t,p,raw,"",mut truncated)?
+        let ref = updates(w.tuning,c.seed)
+        let got = updates(w.tuning,c.seed)
+        let work = round_work(p,data,0,got)?
+        let req = DistRequest { op: "rollout", spec: dist_spec(c), base: base.clone(), parameters: hash.clone() }
+        let split = shard_requests(cluster,req,work)?
+        assert split.sizes == [6u64,2u64] && split.rows == [2u64,1u64]
+        let right = Batch {}
+        let answers = gather_shards(cluster,req,work,mut got,mut right)?
+        for field in ["order","seed","tokens","digest","verifier","reward"] {
+            let altered = answers.clone()
+            match field {
+                "order" => altered[0].index = 1
+                "seed" => altered[0].seed = altered[1].seed
+                "tokens" => altered[0].ids = [259]
+                "digest" => altered[0].sha256 = ""
+                "verifier" => altered[0].verifier_sha256 = ""
+                _ => altered[0].reward += 1.0
+            }
+            let scratch = Batch {}
+            assert (try verified_rollouts(t,c,work,altered,mut scratch)).is_err()
+        }
+        let remote = verified_rollouts(t,c,work,answers,mut right)?
+        let left = Batch {}
+        let expected: Vec<Rollout> = []
+        let remaining: u64 = 0
+        let order = permutation(p.records,c.seed,0)
+        let n: u64 = 0
+        for i in order {
+            let start = ref.rng.state
+            rollout_group(local,s,t,p,data[i],tmp.path(),mut ref.rng,mut expected,mut left,mut remaining)?
+            let stream = Generator { state: start }
+            for _ in 0..c.policy.group_size {
+                let part = expected[n]
+                let ids = part.seq.ids.slice(data[i].choice.ids.len(),part.seq.ids.len())
+                assert answers[n].seed == stream.state && answers[n].ids == ids
+                assert remote[n].seq.ids == part.seq.ids && remote[n].seq.mask == part.seq.mask
+                assert remote[n].reward == part.reward && remote[n].advantage == part.advantage
+                assert remote[n].ids_sha256 == part.ids_sha256 && part.ids_sha256 == digest(std.json.encode(ids))
+                advance_draws(mut stream,c.policy.max_new_tokens)
+                n += 1
+            }
+        }
+        assert n == 8 && ref.rng.state == got.rng.state && std.json.encode(left) == std.json.encode(right)
+        let x = optimize_rollouts(mut local,s,c,mut ref,c.learning_rate,mut expected,mut left)?
+        let y = optimize_rollouts(mut w,s,c,mut got,c.learning_rate,mut remote,mut right)?
+        assert right.active == 1 && right.skipped_tied == 1 && right.correct == 1
+        assert x == y && ref.policy_updates == got.policy_updates && got.policy_updates == 2
+        assert param_error(local.tuning,w.tuning) == 0.0 && std.json.encode(left) == std.json.encode(right)
+        say("RLVR $n matching prompt/seed/token/reward/SHA tuples, ${got.policy_updates} policy updates")?
+    }
+}
+
+test "distributed disconnect after reduction rolls back AdamW, retries a stale peer and preserves the checkpoint" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-cluster-replay")?
+        defer tmp.close() ?? ()
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let a = loop_worker(token)?
+        defer a.close()
+        let c = Config { model: "test/tiny-qwen3", dataset: "rows", device: "cpu", batch_size: 2,
+            rank: 4, accumulation: 2, dropout: 0.1, iters: 2, seed: 782 }
+        let p = plan_run(c,DIST_ROWS,"","")?
+        let run = create_run(tmp.path(),p,DIST_ROWS,"")?
+        let dir = run_dir(tmp.path(),run.id)?
+        let s = tiny_shape()
+        let t = training_tokenizer(p,s)?
+        let w = tiny_weights()?
+        defer w.close()
+        w.tuning = build_tuning(s,c)?
+        let u = updates(w.tuning,c.seed)
+        let truncated: u64 = 0
+        let data = examples(t,p,DIST_ROWS,"",mut truncated)?
+        let (group,work,trial,batch,answers) = {
+            let b = loop_worker(token)?
+            defer b.close()
+            let peers = test_cluster(a,b,token)
+            let base = cluster_base(w,s,"")?
+            let hash = broadcast_parameters(peers,c,base,0,w.tuning)?
+            let group = Collective { cluster: move peers, base: move base, hash: move hash }
+            let first = round_work(p,data,0,u)?
+            let _ = cluster_round(mut w,s,t,c,mut group,first,mut u,Batch {},c.learning_rate)?
+            run.step = 1
+            run.microbatch = first.end
+            save_checkpoint(dir,mut run,w.tuning,u,-1.0)?
+            let work = round_work(p,data,run.microbatch,u)?
+            let trial = u.clone()
+            let batch = Batch {}
+            let req = round_request(group,c,u.step)
+            let answers = gather_shards(group.cluster,req,work,mut trial,mut batch)?
+            (move group,move work,move trial,move batch,move answers)
+        }
+        let saved = read_checkpoint(dir,1)?
+        let state = read_text("$dir/run.json")?
+        let last = group.hash.clone()
+        let expected = w.tuning.clone()
+        let reference = trial.clone()
+        let _ = update_tuning(mut expected,mut reference,c.learning_rate,2.0,c.decay,c.clip)?
+        assert param_error(w.tuning,expected) > 0.0
+        // Peer one may install the new version before peer two goes away.
+        let failed = try commit_reduction(mut w,s,t,c,mut group,work,mut u,c.learning_rate,move trial,move batch,answers)
+        assert failed.is_err()
+        assert group.hash == last && digest(tuning_state(w.tuning,u).view_of()) == saved.sha256
+        assert (try cluster_round(mut w,s,t,c,mut group,work,mut u,Batch {},c.learning_rate)).is_err()
+        assert u.step == 1 && u.rng.state == saved.rng && digest(tuning_state(w.tuning,u).view_of()) == saved.sha256
+        assert state == read_text("$dir/run.json")? && !exists("$dir/checkpoints/step-2.json")
+        let prior = load_verified("$dir/checkpoints/step-1.safetensors",saved.sha256)?
+        defer prior.close()
+        let replacement = loop_worker(token)?
+        defer replacement.close()
+        group.cluster = test_cluster(a,replacement,token)
+        let _ = cluster_round(mut w,s,t,c,mut group,work,mut u,Batch {},c.learning_rate)?
+        assert u.step == 2 && u.rng.state == reference.rng.state
+        assert group.hash == digest(parameter_bytes(expected)?.view_of())
+        assert digest(tuning_state(w.tuning,u).view_of()) == digest(tuning_state(expected,reference).view_of())
+        assert read_checkpoint(dir,1)?.sha256 == saved.sha256
+    }
+}
+
+priv fn invalid_packet(peer: Peer, token: str, op: str, meta: str, data: [u8]) -> bool
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let fd = open_peer(peer)?
+    defer std.sys.Net.close_quiet(move fd)
+    let until = std.sys.Clock.now()+3_000_000_000
+    let key = client_handshake(fd,token,until)?
+    let h = frame_header(key,DIST_REQUEST,meta,data)?
+    if op == "size" || op == "metadata" {
+        if op == "size" { h.put_u32_le(16,(DIST_BODY_MAX+1).to_u32()) }
+        else { h.put_u32_le(12,(DIST_META_MAX+1).to_u32()) }
+        let mac = std.crypto.hmac_sha256(key,h.view_range(0,84))
+        h.truncate(84)
+        h.push_bytes(mac)
+        if (try frame_sizes(key,DIST_REQUEST,h.view_of())).is_ok() { return false }
+    } else if op == "version" { h.set(7,48) }
+    else if op == "direction" { h = frame_header(key,DIST_REPLY,meta,data)? }
+    else if op == "auth" { h.set(84,h.view_of()[84]^1) }
+    else if op == "sha" || op == "json-sha" {
+        h.push_str(meta)
+        h.push_bytes(data)
+        let at = if op == "sha" { h.len()-1 } else { DIST_HEADER }
+        h.set(at,h.view_of()[at]^1)
+    } else { fail bad("Unknown test packet") }
+    dist_write(fd,h.view_of(),until)?
+    read_frame(fd,key,DIST_REPLY,until) catch { Problem { message } => {
+        if message.starts_with("Cluster connection ") { return true }
+        fail bad(move message)
+    } }
+    false
+}
+
+test "distributed worker rejects malformed frames, bad MAC and SHA without changing the installed snapshot" {
+    provide { std.sys.Host } {
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let local = loop_worker(token)?
+        defer local.close()
+        let c = Config { model: "test/tiny-qwen3", device: "cpu", dataset: "rows" }
+        let cluster = Cluster { peers: [local.peer.clone()], token: token.clone(), timeout_ns: 5_000_000_000 }
+        let base = probe_workers(cluster,c)?
+        let l = build_tuning(tiny_shape(),c)?
+        let hash = broadcast_parameters(cluster,c,base,0,l)?
+        let data = parameter_bytes(l)?
+        let req = DistRequest { op: "parameters", spec: dist_spec(c), step: 1, base: base.clone(), parameters: hash.clone() }
+        let text = std.json.encode(req)
+        for op in ["size","metadata","version","direction","auth","sha","json-sha"] {
+            assert invalid_packet(local.peer,token,op,text,data.view_of())?
+        }
+        let duplicate = "{\"op\":\"parameters\",${text[1..]}"
+        for malformed in ["{",duplicate,"$text trailing"] {
+            assert (try wire_json<DistRequest>(malformed)).is_err()
+            let pending = scatter(cluster,[malformed.clone()],b"")?
+            defer close_dist_sockets(move pending)
+            let frame = dist_receive(pending,0)?
+            assert wire_json<DistReply>(frame.meta)?.op == "rejected" && frame.body.len() == 0
+        }
+        // Exercise the multi-read path with a valid SHA but wrong shape.
+        let large = Vec.filled(1048580u64,0u8)
+        req.parameters = digest(large.view_of())
+        let bad_shape = scatter(cluster,[std.json.encode(req)],large.view_of())?
+        defer close_dist_sockets(move bad_shape)
+        assert wire_json<DistReply>(dist_receive(bad_shape,0)?.meta)?.op == "rejected"
+        let check = DistRequest { op: "gradient", spec: dist_spec(c), base: base.clone(), parameters: hash.clone() }
+        let msg = std.json.encode(check)
+        let pending = scatter(cluster,[msg.clone()],b"")?
+        defer close_dist_sockets(move pending)
+        let reply = checked_reply(dist_receive(pending,0)?,msg,"gradient")?
+        assert reply.parameters == hash
+    }
+}
+
+test "distributed strict peer parsing, tensor lengths, finite values and I/O deadlines" {
+    provide { std.sys.Host } {
+        let p = parse_peers("localhost:18451@3, 127.0.0.1:18452")?
+        assert p.len() == 2 && p[0].address == "127.0.0.1:18451" && p[0].weight == 3 && p[1].weight == 1
+        for bad in ["","localhost:0","localhost:12@0","localhost:1@65536","localhost:1@3@4","localhost:1,127.0.0.1:1","127.0.0.1:99999"] {
+            assert (try parse_peers(bad)).is_err()
+        }
+        let c = Config { model: "test/tiny-qwen3", device: "cpu", dataset: "rows" }
+        let l = build_tuning(tiny_shape(),c)?
+        let bytes = parameter_bytes(l)?
+        let u = updates(l,c.seed)
+        let size = bytes.len()
+        assert (try sum_gradient(bytes.view_range(0,size-4),mut u)).is_err()
+        bytes.put_u32_le(0,0x7fc00000)
+        assert (try read_parameters(c,tiny_shape(),bytes.view_of())).is_err()
+        assert (try sum_gradient(bytes.view_of(),mut u)).is_err()
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let fd = open_peer(Peer { address: "127.0.0.1:$port" })?
+        defer std.sys.Net.close_quiet(move fd)
+        let started = std.sys.Clock.now()
+        let error = dist_read(fd,1,started+50_000_000) catch { Problem { message } => {
+            assert message == "Cluster I/O timed out"
+            std.bytes.Bytes.new()
+        } }
+        assert error.len() == 0 && std.sys.Clock.now()-started < 2_000_000_000
+    }
+}
+
+priv fn loop_train(root: str, token: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(".build/temper")
+    std.sys.arg(mut cmd,"train")
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    for arg in ["--device","cpu","--timeout","30","--json"] { std.sys.arg(mut cmd,arg) }
+    let env: Vec<str> = ["TEMPER_HOME=$root","TEMPER_CLUSTER_TIMEOUT=10","PATH=/usr/bin:/bin"]
+    if !token.is_empty() { env.push("TEMPER_CLUSTER_TOKEN=$token") }
+    cmd.env = .Some(move env)
+    std.sys.timeout(mut cmd,45_000_000_000)
+    let res = std.sys.Process.run_status(cmd) ?? fail bad("Cannot run loopback client")
+    if res.timed_out { fail bad("Loopback client deadline") }
+    if !token.is_empty() && (res.stdout.contains(token) || res.stderr.contains(token)) { fail bad("Credential in CLI output") }
+    move res
+}
+
+priv fn loop_run(root: str, token: str, args: Vec<str>) -> Run needs { std.sys.Process } fails { Problem } {
+    let res = loop_train(root,token,args)?
+    if res.status != .Code(0) { fail bad("Loopback training command failed") }
+    let row = std.json.Cursor.new(res.stdout)
+    let data = row.field("data") ?? fail bad("Missing run in CLI output")
+    let run = data.decode<Run>() ?? fail bad("Invalid loopback run")
+    if run.status != "succeeded" { fail bad("Loopback training did not finish") }
+    move run
+}
+
+priv fn checkpoint_parameters(root: str, run: Run, step: u64) -> Tuning needs { std.sys.Fs } fails { Problem } {
+    let dir = run_dir(root,run.id)?
+    let cp = read_checkpoint(dir,step)?
+    let file = load_verified("$dir/checkpoints/step-$step.safetensors",cp.sha256)?
+    defer file.close()
+    let l = build_tuning(tiny_shape(),run.config)?
+    restore_tuning(mut l,file)?
+    move l
+}
+
+test "distributed train CLI authenticates before creation, honors YAML, saves, evaluates and resumes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-cluster-cli")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let a = loop_worker(token)?
+        defer a.close()
+        let b = loop_worker(token)?
+        defer b.close()
+        let peers = "${a.peer.address}@3,${b.peer.address}@1"
+        let recipe = "model: test/tiny-qwen3\ndataset: rows.jsonl\npeers: [\"${a.peer.address}@3\", \"${b.peer.address}@1\"]\n"
+        atom("$root/rows.jsonl",DIST_ROWS)?
+        atom("$root/run.yaml",recipe)?
+        let args: Vec<str> = ["-f","$root/run.yaml","--batch-size","2","--accumulation","2","--iters","2",
+                    "--save-every","1","--eval-split","0.25","--eval-every","1"]
+        for wrong in ["","$token-wrong"] {
+            let res = loop_train(root,wrong,args)?
+            assert res.status != .Code(0) && res.stdout.contains("TEMPER_CLUSTER_TOKEN") && !exists("$root/runs")
+        }
+        let job = loop_run(root,token,args)?
+        let dir = run_dir(root,job.id)?
+        assert job.step == 2 && job.microbatch == 4 && job.checkpoint == 2 && job.best_step > 0
+        assert get_metrics(dir)?.len() == 2 && get_checkpoints(dir)?.len() == 2
+        let manifest = wire_json<ClusterManifest>(read_text("$dir/peers.json")?)?
+        assert manifest.peers == peers
+        let previous = ""
+        for line in read_text("$dir/shards.jsonl")?.lines() {
+            let receipt = wire_json<ShardReceipt>(line)?
+            assert receipt.op == "gradient" && receipt.shards == [3u64,1u64]
+            if !previous.is_empty() { assert previous == receipt.input_sha256 }
+            previous = receipt.parameters_sha256.clone()
+        }
+        assert previous.len() == 64
+        for file in ["peers.json","worker.log","run.json","plan.json","metrics.jsonl","events.jsonl","shards.jsonl"] {
+            assert !read_text("$dir/$file")?.contains(token)
+        }
+        let resumed = loop_run(root,token,["--resume",job.id.clone(),"--peers",peers.clone(),"--iters","3"])?
+        assert resumed.parent == job.id && resumed.step == 3 && resumed.microbatch == 6
+        let full = loop_run(root,token,["-f","$root/run.yaml","--batch-size","2","--accumulation","2","--iters","3",
+                                        "--save-every","1","--eval-split","0.25","--eval-every","1"])?
+        let cp = read_checkpoint(run_dir(root,resumed.id)?,3)?
+        let ref = read_checkpoint(run_dir(root,full.id)?,3)?
+        assert cp.sha256 == ref.sha256 && cp.rng == ref.rng && cp.eval_loss == ref.eval_loss
+        let single = loop_run(root,"",["$root/rows.jsonl","--model","test/tiny-qwen3","--batch-size","2","--accumulation","2",
+                                      "--iters","3","--save-every","1","--eval-split","0.25","--eval-every","1"])?
+        let peak: f32 = 0.0
+        for step in 1..4u64 {
+            let x = checkpoint_parameters(root,single,step)?
+            let y = checkpoint_parameters(root,full,step)?
+            peak = std.num.max(peak,param_error(x,y))
+        }
+        say("CLI three-step accumulated SFT max checkpoint weight error $peak")?
+        assert peak <= 0.00001
+    }
+}
+
+test "distributed RLVR CLI matches single-node optimizer checkpoint and held-out verification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-cluster-rlvr")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        let a = loop_worker(token)?
+        defer a.close()
+        let b = loop_worker(token)?
+        defer b.close()
+        atom("$root/rows.jsonl",DIST_REWARDS)?
+        let args: Vec<str> = ["$root/rows.jsonl","--model","test/tiny-qwen3","--recipe","rlvr","--seed","891",
+            "--group-size","4","--rollout-batch-size","4","--max-new-tokens","2","--batch-size","2","--rank","4",
+            "--lora-alpha","6","--iters","1","--eval-dataset","$root/rows.jsonl"]
+        let local = args.clone()
+        local.push("--verifier")
+        local.push(r#"[".build/temper","verify"]"#)
+        let single = loop_run(root,"",local)?
+        args.push("--peers")
+        args.push("${a.peer.address}@3,${b.peer.address}@1")
+        let fleet = loop_run(root,token,args)?
+        let left = run_dir(root,single.id)?
+        let right = run_dir(root,fleet.id)?
+        let cp = read_checkpoint(left,1)?
+        let got = read_checkpoint(right,1)?
+        assert got.policy_updates == 2 && got.sha256 == cp.sha256 && got.rng == cp.rng
+        let x = get_metrics(left)?[0]
+        let y = get_metrics(right)?[0]
+        assert y.active == 1 && y.skipped_tied == 1 && y.generations == 8
+        assert x.rollout_sha256 == y.rollout_sha256 && y.rollout_sha256.len() == 8
+        assert x.reward == y.reward && x.kl == y.kl && x.loss == y.loss && x.grad_norm == y.grad_norm
+        assert y.eval_tokens > 0 && x.eval_reward == y.eval_reward && x.eval_loss == y.eval_loss
+    }
+}
+
+test "distributed coordinator rejects a damaged gradient reply before reduction" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = open_peer(Peer { address: "127.0.0.1:$port" })?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let key = std.sys.Random.bytes(32)?
+        let until = std.sys.Clock.now()+2_000_000_000
+        let valid = std.bytes.Bytes.new()
+        valid.push_u32_le(1.0f32.to_bits())
+        let meta = std.json.encode(DistReply { op: "gradient", base: digest("tiny"), request_sha256: digest("batch") })
+        let packet = frame_header(key,DIST_REPLY,meta,valid.view_of())?
+        packet.push_str(meta)
+        packet.push_u32_le(2.0f32.to_bits())
+        dist_write(server,packet.view_of(),until)?
+        let error = ""
+        let _ = read_frame(client,key,DIST_REPLY,until) catch { Problem { message } => {
+            error = move message
+            DistFrame { meta: "", body: std.bytes.Bytes.new(), sha256: "" }
+        } }
+        assert error == "Cluster payload SHA-256 mismatch"
+    }
+}

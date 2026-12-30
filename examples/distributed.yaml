@@ -1,0 +1,7 @@
+name: support-cluster
+model: test/tiny-qwen3
+dataset: support.jsonl
+recipe: sft
+device: cpu
+batch_size: 4
+peers: ["127.0.0.1:18801@3", "127.0.0.1:18802@1"]
