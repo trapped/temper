@@ -47,7 +47,9 @@ priv fn suggestion(input: str, choices: [str], prefix: str = "") -> str {
     if input.len() < 2 || input.len() > 64 { return "" }
     let key = lower(input)
     let limit = if key.len() <= 3 { 1u64 } else if key.len() <= 8 { 2u64 } else { 3u64 }
-    let best = 2*limit+1
+    // Swaps score three. Allow one even in a short command such as zsh,
+    // where two unrelated substitutions (score four) stay out of range.
+    let best = std.num.max(2*limit+1,4u64)
     let winner = ""
     for name in choices {
         if input == name { return "" }

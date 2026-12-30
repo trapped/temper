@@ -239,6 +239,8 @@ test "shell completions cover the command tree, all training keys and the global
         assert !script.contains("__worker") && !script.contains("--startup")
     }
     assert (try completion_script("invalid")).is_err()
+    let .Err(short) = try completion_script("zhs") else { assert false; return }
+    assert short.message.contains("Did you mean zsh?")
 }
 
 test "completion options follow the selected action" {
