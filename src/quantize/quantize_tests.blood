@@ -150,3 +150,52 @@ test "quantize preserves sharded metadata and routers across affine and block co
         assert read_text("$base/config.json")? == before && exists("$base/b.safetensors")
     }
 }
+
+test "quantize rejects nonfinite copied floats without misreading integer codes" {
+    for dtype in ["F16","BF16","F32","F64","F8_E4M3","F8_E5M2","F8_E8M0"] {
+        let bytes = Vec.filled(2*elem_size(dtype),0u8)
+        quant_check_copy(bytes,dtype,"bias")?
+        bytes[bytes.len()-1] = 255
+        bytes[bytes.len()-2] = 255
+        assert (try quant_check_copy(bytes,dtype,"bias")).is_err()
+        quant_check_copy(bytes,"U8","codes")?
+    }
+    quant_check_copy([0x7e,0xfe],"F8_E4M3","finite")?
+    assert (try quant_check_copy([0,0x7c],"F16","inf")).is_err()
+    assert (try quant_check_copy([0x80,0xff],"BF16","-inf")).is_err()
+}
+
+test "quantize cannot publish a poisoned norm or unaligned matrix even without verification" {
+    provide { Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-nonfinite")?
+        defer tmp.close_quiet()
+        let input = tmp.join("input")?
+        let dest = tmp.join("output")?
+        make_dir(input)?
+        atom("$input/config.json",r#"{"model_type":"fixture"}"#)?
+        atom("$input/tokenizer.json","{}")?
+        for name in ["model.norm.weight","model.layers.0.mlp.down_proj.weight"] {
+            let f = TensorFile {}
+            f.put("model.layers.0.mlp.up_proj.weight",[1,32],zeros(32))
+            let row = zeros(33)
+            row[32] = std.f32.from_bits(0x7fc00000)
+            f.put(name,if name == "model.norm.weight" { [33u64] } else { [1u64,33] },row)
+            atom("$input/model.safetensors",f.finish().view_of())?
+            let a = parse_args(["quantize",input.clone(),"-o",dest.clone()])?
+            let result = try quantize_model(tmp.join("models")?,a)
+            assert result.is_err() && !exists(dest)
+        }
+    }
+}
+
+test "quantize keeps small Q8 ranges distinct and rejects overflowing BF16 reconstruction" {
+    let v = Vec.from_fn(32,{ i => (2.0*i.to_f32()/31.0-1.0)*0.000001 })
+    let grid = fit_affine(v,255,3)?
+    assert grid.scale > 0.0 && code(v[0],grid,255) != code(v[31],grid,255)
+    assert quant_error(v,grid,255) < 3e-14
+    assert (try fit_affine([-1.7012e38,1.7012e38],15,2)).is_err()
+    for c in [0.0f32,-2.25f32] {
+        let constant = fit_affine([c,c],15,3)?
+        assert constant.offset == c && constant.scale == 0.0
+    }
+}
