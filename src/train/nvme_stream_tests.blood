@@ -1,0 +1,184 @@
+namespace temper
+
+test "NVMe aligned buffers and kernel F_NOCACHE readback" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-fd")?
+        defer tmp.close_quiet()
+        let fd = std.sys.Fs.open(tmp.join("sample")?,.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let s = nvme_buffer(3*NVME_PAGE)?
+        assert NvmeMemory.address(mut s.bytes.slice_mut(s.start,s.start+s.size),b"x",0)%NVME_PAGE == 0
+        nvme_nocache(fd.borrow())?
+        std.sys.Fs.write_all(fd,nvme_data(s))?
+        let n = fd.pread(mut s.bytes.slice_mut(s.start,s.start+s.size),0)?
+        assert n == 3*NVME_PAGE
+        say("F_GETFL ${std.os.Libc.fcntl(fd.borrow().raw_fd(),3,0)?}")?
+    }
+}
+
+priv fn nvme_test_shard(path: str, tag: u64, count: u64)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let dst = nvme_begin(path,NVME_WEIGHTS,2*NVME_PAGE,tag)?
+    {
+        errdefer nvme_abort(move dst)
+        let buf = nvme_buffer(2*NVME_PAGE)?
+        for i in 0..count {
+            nvme_add(mut buf,"slot $i")?
+            nvme_append(mut dst,mut buf)?
+        }
+    }
+    nvme_commit(move dst)?
+}
+
+test "NVMe generation switch, abort and fd-level cache errors" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-atomic")?
+        defer tmp.close_quiet()
+        let sock = std.sys.Unix.listen(tmp.join("sock")?,1)?
+        defer std.sys.Net.close_quiet(move sock)
+        assert !(try nvme_nocache(sock.borrow())).is_ok()
+        let path = tmp.join("weights")?
+        nvme_test_shard(path,10,3)?
+        let a = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move a)
+        assert a.index.slots == 3 && a.index.bytes == 18 && a.index.shard == 10
+        assert std.sys.Fs.size(a.fd)? == 7*NVME_PAGE
+        let b = nvme_buffer(2*NVME_PAGE)?
+        nvme_read(a,2,mut b)?
+        assert std.bytes.eq(nvme_payload(b),b"slot 2")
+        {
+            let discarded = nvme_begin(path,NVME_WEIGHTS,2*NVME_PAGE,11)?
+            defer nvme_abort(move discarded)
+            nvme_append(mut discarded,mut b)?
+        }
+        let old = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move old)
+        assert old.index.generation == a.index.generation
+        nvme_test_shard(path,12,2)?
+        let latest = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move latest)
+        assert latest.index.shard == 12 && latest.index.slots == 2 && latest.index.generation != a.index.generation
+        nvme_read(a,2,mut b)?
+        assert std.bytes.eq(nvme_payload(b),b"slot 2")
+        assert !(try nvme_read(latest,2,mut b)).is_ok() && b.used == 0
+        assert !(try nvme_buffer(16385)).is_ok()
+    }
+}
+
+priv fn nvme_rejected(path: str, kind: u32) -> bool needs { std.sys.Fs, std.os.Libc, NvmeMemory } {
+    let src = nvme_open(path,kind) ?? return true
+    nvme_close(move src)
+    false
+}
+
+test "NVMe checksum covers data, metadata and padding and rejects misplaced and truncated slots" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-hash")?
+        defer tmp.close_quiet()
+        let path = tmp.join("file")?
+        nvme_test_shard(path,0,2)?
+        assert nvme_rejected(path,NVME_CORPUS)
+        let src = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move src)
+        let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        nvme_nocache(fd.borrow())?
+        let pristine = nvme_buffer(src.index.stride)?
+        let b = nvme_buffer(src.index.stride)?
+        nvme_read(src,0,mut pristine)?
+        for at in [0u64,36u64,80u64,NVME_PAGE,2*NVME_PAGE-1] {
+            let offset = pristine.start+at
+            let saved = pristine.bytes.byte(offset)
+            pristine.bytes.set(offset,saved^1)
+            nvme_write_at(fd.borrow(),0,nvme_data(pristine))?
+            pristine.bytes.set(offset,saved)
+            let result = try nvme_read(src,0,mut b)
+            let .Err(error) = result else { fail bad("Corrupt slot accepted") }
+            assert error.message.contains("SHA-256") && b.used == 0
+        }
+        nvme_write_at(fd.borrow(),0,nvme_data(pristine))?
+        nvme_read(src,0,mut b)?
+        nvme_write_at(fd.borrow(),b.size,nvme_data(pristine))?
+        assert !(try nvme_read(src,1,mut b)).is_ok() && b.used == 0
+        std.sys.Fs.truncate(fd,2*NVME_PAGE)?
+        assert nvme_rejected(path,NVME_WEIGHTS)
+        assert !(try nvme_read(src,1,mut b)).is_ok()
+        std.sys.Fs.truncate(fd,127)?
+        assert nvme_rejected(path,NVME_WEIGHTS)
+    }
+}
+
+priv struct NvmeProbe {
+    order: Vec<u64> = [], fail_after: u64 = std.u64.MAX, writes: bool = false,
+    digest: u64 = 0,
+}
+
+priv fn nvme_probe(mut p: NvmeProbe, slot: u64, mut s: NvmeSlab)
+    -> std.Result<(),Problem> {
+    if p.order.len() == p.fail_after { return .Err(bad("Interrupted update")) }
+    p.order.push(slot)
+    if p.writes { s.bytes.set(s.start+NVME_PAGE,'S') }
+    let sha = std.crypto.Sha256.new()
+    for _ in 0..32u64 { sha.update(s.bytes.view_of()[s.start+NVME_PAGE..s.start+s.size]) }
+    p.digest += le64(sha.finish(),0)%65536
+    .Ok(())
+}
+
+test "NVMe double buffer preserves order and publishes only a successful sweep" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-pass")?
+        defer tmp.close_quiet()
+        let path = tmp.join("weights")?
+        nvme_test_shard(path,1,16)?
+        let initial = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move initial)
+        let failure = try nvme_update(path,NVME_WEIGHTS,false,NvmeProbe { fail_after: 12,writes: true },nvme_probe)
+        assert !failure.is_ok()
+        let old = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move old)
+        assert old.index.generation == initial.index.generation
+        let (a,t) = nvme_update(path,NVME_WEIGHTS,true,NvmeProbe { writes: true },nvme_probe)?
+        let new = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move new)
+        let (b,u) = nvme_scan(new,false,NvmeProbe {},nvme_probe)?
+        assert new.index.generation != old.index.generation
+        assert t.slots == 16 && t.reads == 16 && t.writes == 16 && u.reads == 16 && u.writes == 0
+        assert t.staging_bytes == 2*(3*NVME_PAGE-1) && a.digest == b.digest
+        for i in 0..16u64 { assert a.order[i] == 15-i && b.order[i] == i }
+        let s = nvme_buffer(2*NVME_PAGE)?
+        nvme_read(old,6,mut s)?
+        assert std.bytes.eq(nvme_payload(s),b"slot 6")
+        nvme_read(new,6,mut s)?
+        assert std.bytes.eq(nvme_payload(s),b"Slot 6")
+        say("width ${std.tasks.Tasks.width()}, parallel ${t.parallel}, overlap ns ${t.overlap_ns}")?
+    }
+}
+
+test "NVMe late prefetch corruption leaves the published generation and earlier slots untouched" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-failure")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model")?
+        nvme_test_shard(path,1,16)?
+        let initial = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move initial)
+        let s = nvme_buffer(initial.index.stride)?
+        nvme_read(initial,13,mut s)?
+        s.bytes.set(s.start+NVME_PAGE,'X')
+        {
+            let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            nvme_nocache(fd.borrow())?
+            nvme_write_at(fd.borrow(),13*s.size,nvme_data(s))?
+        }
+        let result = try nvme_update(path,NVME_WEIGHTS,false,NvmeProbe { writes: true },nvme_probe)
+        let .Err(error) = result else { fail bad("Corrupt prefetch published") }
+        assert error.message.contains("SHA-256")
+        let current = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move current)
+        assert current.index.generation == initial.index.generation
+        nvme_read(current,0,mut s)?
+        assert std.bytes.eq(nvme_payload(s),b"slot 0")
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}

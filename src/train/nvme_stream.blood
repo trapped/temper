@@ -1,0 +1,338 @@
+namespace temper
+
+// Apple Silicon uses 16 KiB VM pages. Keep the disk format independent
+// of the size of the allocator's prefix, including for short final slabs.
+priv const NVME_PAGE: u64 = 16384
+
+@target(os: "macos")
+priv shareable extern service NvmeMemory {
+    // A zero-length memmove returns dst. Both pointers refer to live
+    // storage. No pointer is retained across a resize or an I/O call.
+    fn address(@ptr mut dst: [u8], @ptr src: [u8], n: u64) -> u64 = "memmove"
+}
+
+priv struct NvmeSlab {
+    bytes: std.bytes.Bytes, start: u64, size: u64, used: u64 = 0,
+}
+
+priv fn nvme_buffer(size: u64) -> NvmeSlab needs { NvmeMemory } fails { Problem } {
+    if size == 0 || size%NVME_PAGE != 0 || size > 536870912 { fail bad("Invalid aligned slab size") }
+    let b = std.bytes.Bytes.with_capacity(size+NVME_PAGE-1)
+    b.resize(size+NVME_PAGE-1,0)
+    let addr = NvmeMemory.address(mut b.slice_mut(0,1),b"x",0)
+    let start = (NVME_PAGE-addr%NVME_PAGE)%NVME_PAGE
+    NvmeSlab { bytes: move b,start,size }
+}
+
+priv fn nvme_data(s: NvmeSlab) -> [u8] from { s } {
+    s.bytes.view_of()[s.start..s.start+s.size]
+}
+
+
+// Check the kernel's fileglob flag after the F_NOCACHE request. A
+// silently cached descriptor would invalidate the resident-memory bound.
+priv fn nvme_nocache(fd: std.os.BorrowedFd) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    if !std.os.macos() { fail bad("NVMe streaming requires macOS F_NOCACHE") }
+    std.sys.set_file_nocache(fd,true) ?? fail bad("fcntl(F_NOCACHE) failed")
+    let flags = std.os.Libc.fcntl(fd.raw_fd(),3,0) ?? fail bad("fcntl(F_GETFL) failed")
+    if (flags&0x40000) == 0 { fail bad("Kernel did not enable F_NOCACHE ($flags)") }
+}
+
+// The file is a sequence of fixed-stride slots followed by one manifest
+// page. Both slots and the manifest start with SHA-256 over all subsequent
+// bytes, including routing metadata and zero padding. A random generation
+// binds each slot to its file even when two snapshots have equal shapes.
+priv const NVME_MAGIC: u64 = 0x31454d564e504d54
+priv const NVME_WEIGHTS: u32 = 1
+priv const NVME_TRAIN: u32 = 2
+priv const NVME_CORPUS: u32 = 3
+priv const NVME_F16: u32 = 4
+priv const NVME_BF16: u32 = 5
+
+@derive(Copy)
+priv struct NvmeIndex {
+    kind: u32, stride: u64, generation: u64, shard: u64,
+    slots: u64 = 0, bytes: u64 = 0, records: u64 = 0,
+}
+
+priv linear struct NvmeSource { fd: std.os.Fd, index: NvmeIndex }
+priv linear struct NvmeSink { file: std.sys.AtomicFile, index: NvmeIndex }
+
+priv fn nvme_close(move src: NvmeSource) needs { std.sys.Fs } {
+    let NvmeSource { fd,.. } = move src
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn nvme_abort(move dst: NvmeSink) needs { std.sys.Fs } {
+    let NvmeSink { file,.. } = move dst
+    file.abort()
+}
+
+priv fn nvme_validate(kind: u32, stride: u64) fails { Problem } {
+    if kind < NVME_WEIGHTS || kind > NVME_BF16 || stride%NVME_PAGE != 0 ||
+       stride < 2*NVME_PAGE || stride > 536870912 { fail bad("Invalid slab kind or page stride") }
+}
+
+priv fn nvme_payload(s: NvmeSlab) -> [u8] from { s } {
+    s.bytes.view_of()[s.start+NVME_PAGE..s.start+NVME_PAGE+s.used]
+}
+
+priv fn nvme_add(mut s: NvmeSlab, data: [u8]) fails { Problem } {
+    if data.len > s.size-NVME_PAGE-s.used { fail bad("Slab capacity exceeded") }
+    s.bytes.copy_from_slice(s.start+NVME_PAGE+s.used,data,0,data.len)
+    s.used += data.len
+}
+
+priv fn nvme_address(mut s: NvmeSlab) -> u64 needs { NvmeMemory } {
+    NvmeMemory.address(mut s.bytes.slice_mut(s.start,s.start+1),b"x",0)
+}
+
+priv fn nvme_aligned(mut s: NvmeSlab) needs { NvmeMemory } fails { Problem } {
+    let a = nvme_address(mut s)
+    if a%NVME_PAGE != 0 { fail bad("Unaligned NVMe buffer") }
+}
+
+priv fn nvme_read_at(fd: std.os.BorrowedFd, offset: u64, mut s: NvmeSlab)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    s.used = 0
+    nvme_aligned(mut s)?
+    let at = 0u64
+    while at < s.size {
+        let n = fd.pread(mut s.bytes.slice_mut(s.start+at,s.start+s.size),offset+at) ?? fail bad("NVMe read failed")
+        if n == 0 { fail bad("Truncated NVMe slab") }
+        at += n
+    }
+}
+
+priv fn nvme_write_at(fd: std.os.BorrowedFd, offset: u64, data: [u8]) needs { std.os.Libc } fails { Problem } {
+    let at = 0u64
+    while at < data.len {
+        let n = fd.pwrite(data[at..],offset+at) ?? fail bad("NVMe write failed. Check free disk space.")
+        if n == 0 { fail bad("Short NVMe write") }
+        at += n
+    }
+}
+
+priv fn nvme_hash(mut s: NvmeSlab) {
+    let hash = std.crypto.sha256(nvme_data(s)[32..])
+    s.bytes.copy_from_slice(s.start,hash,0,32)
+}
+
+priv fn nvme_verify(s: NvmeSlab) fails { Problem } {
+    let data = nvme_data(s)
+    if !std.bytes.eq(data[0..32],std.crypto.sha256(data[32..])) { fail bad("NVMe SHA-256 mismatch") }
+    if le64(data,32) != NVME_MAGIC || le32(data,40) != 1 { fail bad("Unknown NVMe slab format") }
+}
+
+priv fn nvme_header(mut s: NvmeSlab, index: NvmeIndex, slot: u64) {
+    let b = s.start
+    s.bytes.put_u64_le(b+32,NVME_MAGIC)
+    s.bytes.put_u32_le(b+40,1)
+    s.bytes.put_u32_le(b+44,index.kind)
+    s.bytes.put_u64_le(b+48,index.stride)
+    s.bytes.put_u64_le(b+56,index.generation)
+    s.bytes.put_u64_le(b+64,index.shard)
+    s.bytes.put_u64_le(b+72,slot)
+}
+
+priv fn nvme_open(path: str, kind: u32)
+    -> NvmeSource needs { std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail bad("Cannot open NVMe shard")
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat NVMe shard")
+    if st.kind != .File || st.len < NVME_PAGE || st.len%NVME_PAGE != 0 { fail bad("Invalid or truncated NVMe shard") }
+    nvme_nocache(fd.borrow())?
+    let page = nvme_buffer(NVME_PAGE)?
+    nvme_read_at(fd.borrow(),st.len-NVME_PAGE,mut page)?
+    nvme_verify(page)?
+    let b = nvme_data(page)
+    let index = NvmeIndex { kind: le32(b,44),stride: le64(b,48),generation: le64(b,56),shard: le64(b,64),
+                            slots: le64(b,80),bytes: le64(b,88),records: le64(b,96) }
+    nvme_validate(index.kind,index.stride)?
+    let slots = st.len-NVME_PAGE
+    if le64(b,72) != std.u64.MAX || index.kind != kind || slots%index.stride != 0 ||
+       index.slots != slots/index.stride || index.bytes > index.slots*(index.stride-NVME_PAGE) ||
+       index.records > index.bytes || index.bytes < index.slots {
+        fail bad("Invalid NVMe manifest or slot count")
+    }
+    NvmeSource { fd: move fd,index }
+}
+
+priv fn nvme_read(src: NvmeSource, slot: u64, mut s: NvmeSlab)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    nvme_fetch(src.fd.borrow(),src.index,slot,mut s)?
+}
+
+priv fn nvme_fetch(fd: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: NvmeSlab)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    s.used = 0
+    if slot >= index.slots || s.size != index.stride { fail bad("Invalid NVMe read extent") }
+    nvme_read_at(fd,slot*index.stride,mut s)?
+    nvme_verify(s)?
+    let b = nvme_data(s)
+    let used = le64(b,80)
+    if le32(b,44) != index.kind || le64(b,48) != index.stride || le64(b,56) != index.generation ||
+       le64(b,64) != index.shard || le64(b,72) != slot || used == 0 || used > s.size-NVME_PAGE {
+        fail bad("Mismatched NVMe slot, generation or length")
+    }
+    s.used = used
+}
+
+priv fn nvme_begin(path: str, kind: u32, stride: u64, shard: u64 = 0)
+    -> NvmeSink needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { Problem } {
+    nvme_validate(kind,stride)?
+    let generation = le64(std.sys.Random.bytes(8) ?? fail bad("Cannot create NVMe generation"),0)
+    let f = std.sys.AtomicFile.create(path,0o600) ?? fail bad("Cannot stage NVMe shard")
+    errdefer f.abort()
+    nvme_nocache(f.borrow_fd())?
+    NvmeSink { file: move f,index: NvmeIndex { kind,stride,generation,shard } }
+}
+
+priv fn nvme_stage(out: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: NvmeSlab)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    if s.size != index.stride || s.used == 0 || s.used > s.size-NVME_PAGE ||
+       slot >= (std.sys.MAX_FILE_LEN-NVME_PAGE)/index.stride { fail bad("Invalid NVMe write extent") }
+    s.bytes.truncate(s.start+NVME_PAGE+s.used)
+    s.bytes.resize(s.start+s.size,0)
+    nvme_aligned(mut s)?
+    nvme_header(mut s,index,slot)
+    s.bytes.put_u64_le(s.start+80,s.used)
+    nvme_hash(mut s)
+    nvme_write_at(out,slot*index.stride,nvme_data(s))?
+}
+
+priv fn nvme_append(mut dst: NvmeSink, mut s: NvmeSlab)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    nvme_stage(dst.file.borrow_fd(),dst.index,dst.index.slots,mut s)?
+    dst.index.slots += 1
+    dst.index.bytes += s.used
+    s.used = 0
+}
+
+priv fn nvme_footer(dst: NvmeSink) needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let page = nvme_buffer(NVME_PAGE)?
+    nvme_header(mut page,dst.index,std.u64.MAX)
+    page.bytes.put_u64_le(page.start+80,dst.index.slots)
+    page.bytes.put_u64_le(page.start+88,dst.index.bytes)
+    page.bytes.put_u64_le(page.start+96,dst.index.records)
+    nvme_hash(mut page)
+    nvme_write_at(dst.file.borrow_fd(),dst.index.slots*dst.index.stride,nvme_data(page))?
+}
+
+priv fn nvme_commit(move dst: NvmeSink) needs { std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    if (try nvme_footer(dst)) is .Err(e) { nvme_abort(move dst); fail e }
+    let NvmeSink { file,.. } = move dst
+    file.commit_durable(.Ordered) ?? fail bad("Cannot commit NVMe shard")
+}
+
+// With only two buffers, the I/O lane must drain the previous dirty
+// slot before it can prefetch the next into the same allocation.
+priv struct NvmeTransfer {
+    slab: NvmeSlab, started: u64, ended: u64, thread: u64,
+}
+
+@derive(Copy)
+priv struct NvmeStats {
+    slots: u64 = 0, staging_bytes: u64 = 0, parallel: u64 = 0, overlap_ns: u64 = 0,
+    reads: u64 = 0, writes: u64 = 0,
+}
+
+priv fn nvme_exchange(fd: std.os.BorrowedFd, src: NvmeIndex, out: std.os.BorrowedFd, target: Option<NvmeIndex>, pos: u64,
+                      reverse: bool, queue: std.sync.Channel<NvmeSlab>)
+    -> NvmeTransfer needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let slab = queue.recv() ?? fail bad("NVMe buffer transfer failed")
+    let started = std.perf.now_ns()
+    if target is .Some(index) && pos > 0 {
+        let old = if reverse { index.slots-pos } else { pos-1 }
+        nvme_stage(out,index,old,mut slab)?
+    }
+    if pos+1 < src.slots {
+        let next = if reverse { src.slots-pos-2 } else { pos+1 }
+        nvme_fetch(fd,src,next,mut slab)?
+    }
+    NvmeTransfer { slab: move slab,started,ended: std.perf.now_ns(),thread: std.perf.thread_id() }
+}
+
+priv fn nvme_pass<T>(src: NvmeSource, out: std.os.BorrowedFd, target: Option<NvmeIndex>,
+                     reverse: bool, mut context: T, visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>)
+    -> NvmeStats needs { std.tasks.Tasks, std.os.Libc, NvmeMemory } fails { Problem } {
+    let count = src.index.slots
+    if count == 0 { return NvmeStats {} }
+    let stride = src.index.stride
+    let stats = NvmeStats { slots: count,staging_bytes: 2*(stride+NVME_PAGE-1),reads: count }
+    let now = nvme_buffer(stride)?
+    let other = nvme_buffer(stride)?
+    let first = nvme_address(mut now)
+    let second = nvme_address(mut other)
+    if first == second { fail bad("NVMe staging buffers alias") }
+    let queue = std.sync.Channel.new<NvmeSlab>(1)
+    defer queue.release()
+    nvme_read(src,if reverse { count-1 } else { 0u64 },mut now)?
+    let total = 0u64
+    let fd = src.fd.borrow()
+    let source = src.index
+    for pos in 0..count {
+        let slot = if reverse { count-1-pos } else { pos }
+        if nvme_address(mut now) != (if pos%2 == 0 { first } else { second }) {
+            fail bad("NVMe staging buffer was reallocated")
+        }
+        if !queue.try_send(move other).is_ok() { fail bad("NVMe queue invariant") }
+        let used = now.used
+        let arrival = scope {
+            let io = fork { nvme_exchange(fd,source,out,target,pos,reverse,queue)? }
+            let start = std.perf.now_ns()
+            let status = visit(mut context,slot,mut now)
+            let end = std.perf.now_ns()
+            let result = io.join()
+            if status is .Err(e) { fail e }
+            let done = match move result { .Ok(value) => move value, .Err(e) => fail e }
+            if done.thread != std.perf.thread_id() {
+                stats.parallel += 1
+                let low = std.num.max(start,done.started)
+                let high = std.num.min(end,done.ended)
+                if high > low { stats.overlap_ns += high-low }
+            }
+            move done
+        }
+        if now.used != used || now.size != stride { fail bad("An NVMe update changed a slot extent") }
+        total += used
+        other = move now
+        now = move arrival.slab
+    }
+    if total != src.index.bytes { fail bad("NVMe payload size mismatch") }
+    if target is .Some(index) {
+        nvme_stage(out,index,if reverse { 0u64 } else { count-1 },mut other)?
+        stats.writes = count
+    }
+    stats
+}
+
+// The callback owns its working state for the duration of a sweep. A
+// failed prefetch, callback or write returns no partially updated state.
+priv fn nvme_scan<T>(src: NvmeSource, reverse: bool, move work: T,
+                     visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>)
+    -> (T,NvmeStats) needs { std.tasks.Tasks, std.os.Libc, NvmeMemory } fails { Problem } {
+    let stats = nvme_pass(src,src.fd.borrow(),.None,reverse,mut work,visit)?
+    (move work,stats)
+}
+
+priv fn nvme_update<T>(path: str, kind: u32, reverse: bool, move work: T,
+                       visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>)
+    -> (T,NvmeStats) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.os.Libc, NvmeMemory } fails { Problem } {
+    let src = nvme_open(path,kind)?
+    defer nvme_close(move src)
+    std.sys.Fs.lock(src.fd,.ExclusiveNonBlocking) ?? fail bad("Another updater owns this NVMe shard")
+    let fd = std.sys.Fs.stat_fd(src.fd) ?? fail bad("Cannot stat open NVMe shard")
+    let live = std.sys.Fs.lstat(path) ?? fail bad("Cannot stat live NVMe shard")
+    if fd.dev != live.dev || fd.inode != live.inode { fail bad("NVMe shard was replaced before locking") }
+    let dst = nvme_begin(path,kind,src.index.stride,src.index.shard)?
+    dst.index.slots = src.index.slots
+    dst.index.bytes = src.index.bytes
+    dst.index.records = src.index.records
+    let stats = {
+        errdefer nvme_abort(move dst)
+        nvme_pass(src,dst.file.borrow_fd(),.Some(dst.index),reverse,mut work,visit)?
+    }
+    nvme_commit(move dst)?
+    (move work,stats)
+}
