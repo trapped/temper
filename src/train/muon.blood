@@ -130,3 +130,103 @@ priv fn pretrain_update(device: Backend, mut params: Vec<PreParam>, step: u64, l
     }
     norm
 }
+
+// Sum deterministic blocks before the final reduction. No partial norm
+// or clipping factor needs to reach the CPU before the parameter update.
+priv fn pre_reduce(mut b: MetalBatch, x: Binding, block: u64, square: bool, dest: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let n = x.bytes/4
+    if n == 0 || block == 0 || n > 0x7fffffffu64 { fail bad("Invalid optimizer reduction") }
+    let dims: [u32;3] = [n.to_u32(),block.to_u32(),if square { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.pre.sum,[x],dims,(n+block-1)/block,1,1,2,true,dest)?
+}
+
+priv fn pre_magnitude(mut b: MetalBatch, x: Binding) -> Binding needs { Apple } fails { Problem } {
+    let terms = pre_reduce(mut b,x,1024,true)?
+    let sum = pre_reduce(mut b,terms,terms.bytes/4,false)?
+    b.retire(terms)
+    sum
+}
+
+priv fn pre_clip(mut b: MetalBatch, tensors: [PreTensor], mass: f32, clip: f32)
+    -> Binding needs { Apple } fails { Problem } {
+    if mass <= 0.0 || !mass.is_finite() { fail bad("Invalid weighted training mass") }
+    let total: u64 = 0
+    for t in tensors { total += (t.grad.bytes+4095)/4096 }
+    let blocks = b.scratch(total*4)?
+    let offset: u64 = 0
+    for t in tensors {
+        let n = (t.grad.bytes+4095)/4096
+        let _ = pre_reduce(mut b,t.grad,1024,true,.Some(float_slice(blocks,offset,n)?))?
+        offset += n
+    }
+    let sum = pre_reduce(mut b,blocks,total,false)?
+    let out = b.reserve(8)?
+    let _ = dispatch_fields(mut b,b.m.pre.clip,[sum],[mass.to_bits(),clip.to_bits()],2,1,1,2,false,.Some(out))?
+    out
+}
+
+priv fn pre_unit(mut b: MetalBatch, x: Binding, square: Binding, spectral: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let dims: [u32;1] = [if spectral { 1 } else { 0 }]
+    let y = dispatch_fields(mut b,b.m.pre.unit,[x,square],dims,x.bytes/4,1,1,3,false)?
+    b.retire(x)
+    b.retire(square)
+    y
+}
+
+// The spectral bound and polar iteration share the smaller Gram layout.
+// Every intermediate is scratch. The only persistent Muon slot is the
+// unorthogonalized FP32 momentum used to form the next Nesterov direction.
+priv fn pre_polar(mut b: MetalBatch, src: Binding, rows: u64, cols: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    let r = std.num.min(rows,cols)
+    let size = pre_magnitude(mut b,src)?
+    let unit = pre_unit(mut b,src,size,false)?
+    let g = muon_gram(mut b,unit,rows,cols)?
+    let gg = b.dense(g,g,r)?
+    let bound = pre_magnitude(mut b,gg)?
+    b.retire(g)
+    b.retire(gg)
+    let x = pre_unit(mut b,unit,bound,true)?
+    for i in 0..5u64 {
+        let (alpha,beta,gamma) = polar_coefficients(i)
+        let a = muon_gram(mut b,x,rows,cols)?
+        let aa = b.dense(a,a,r)?
+        let p = dispatch_fields(mut b,b.m.pre.polynomial,[a,aa],[beta.to_bits(),gamma.to_bits()],r*r,1,1,3,false)?
+        b.retire(a)
+        b.retire(aa)
+        let y = if rows > cols { b.dense(x,p,r)? } else { b.dense(p,x,r,true)? }
+        b.retire(p)
+        let next = metal_add(mut b,y,x,alpha)?
+        b.retire(y)
+        b.retire(x)
+        x = next
+    }
+    x
+}
+
+priv fn pre_encode_update(mut b: MetalBatch, tensors: [PreTensor], step: u64, lr: f32, mass: f32,
+                          decay: f32, clip: f32) -> Binding needs { Apple } fails { Problem } {
+    if step == 0 || tensors.len == 0 { fail bad("Invalid resident update") }
+    let scale = pre_clip(mut b,tensors,mass,clip)?
+    b.end_replay_layer()
+    let c1: f32 = 1.0/(1.0-0.9f32.pow(step.to_f32()))
+    let c2: f32 = 1.0/(1.0-0.999f32.pow(step.to_f32()))
+    let adam: [u32;4] = [lr.to_bits(),decay.to_bits(),c1.to_bits(),c2.to_bits()]
+    for t in tensors {
+        if t.v is .Some(v) {
+            pre_change(mut b,b.m.pre.moment,t.m,[t.grad,scale],[1])?
+            pre_change(mut b,b.m.pre.moment,v,[t.grad,scale],[2])?
+            pre_change(mut b,b.m.pre.adam,t.value,[t.m,v],adam)?
+        } else {
+            pre_change(mut b,b.m.pre.moment,t.m,[t.grad,scale],[0])?
+            let src = dispatch_fields(mut b,b.m.pre.direction,[t.m,t.grad,scale],[],t.grad.bytes/4,1,1,3,false)?
+            let polar = pre_polar(mut b,src,t.rows,t.cols)?
+            let gain = 0.2f32*std.num.max(t.rows,t.cols).to_f32().sqrt()
+            pre_change(mut b,b.m.pre.muon,t.value,[polar],[lr.to_bits(),decay.to_bits(),gain.to_bits()])?
+            b.end_replay_layer()
+        }
+    }
+    float_slice(scale,0,1)?
+}

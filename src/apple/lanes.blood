@@ -2327,3 +2327,165 @@ pub fn map_qwen_expand(x: [f32], dims: [u32], index: u32) -> f32 {
     let d = dims[0]
     x[index/(d*dims[1])*d+index%d]
 }
+
+// The pretraining table stores [input, target, weight bits, previous
+// occurrence] per position, then one list head per vocabulary entry.
+// Each embedding coefficient has a single writer, including tied heads.
+pub fn map_pre_embed(w: [f32], table: [u32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    return w[table[4*(index/d)]*d+index%d]
+}
+
+pub fn update_pre_embed(mut grad: [f32], dy: [f32], table: [u32], dims: [u32], index: u32) {
+    let d = dims[0]
+    let n = dims[1]
+    let t = table[4*n+index/d]
+    let acc = 0.0
+    if dims[2] == 1 { acc = grad[index] }
+    while t < n {
+        acc += dy[t*d+index%d]
+        t = table[4*t+3]
+    }
+    grad[index] = acc
+}
+
+pub fn map_pre_norm(x: [f32], weight: [f32], sums: [f32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let inv = 1.0/(sums[index/d]/as_float(d)+float_bits(dims[1])).sqrt()
+    return x[index]*inv*(weight[index%d]+float_bits(dims[2]))
+}
+
+pub fn reduce_pre_dot(x: [f32], dy: [f32], weight: [f32], dims: [u32],
+                      row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let i = lane
+    let base = (sample+row)*d
+    let dot = 0.0
+    while i < d {
+        dot = mul_add(x[base+i],dy[base+i]*(weight[i]+float_bits(dims[2])),dot)
+        i += 32
+    }
+    return dot
+}
+
+pub fn map_pre_dx(x: [f32], dy: [f32], weight: [f32], sums: [f32], dots: [f32], residual: [f32],
+                  dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let i = index/d
+    let inv = 1.0/(sums[i]/as_float(d)+float_bits(dims[1])).sqrt()
+    let proj = dots[i]*inv*inv/as_float(d)
+    let v = (dy[index]*(weight[index%d]+float_bits(dims[2]))-proj*x[index])*inv
+    if dims[3] != 0 { return v+residual[index] }
+    return v
+}
+
+pub fn reduce_pre_dw(x: [f32], dy: [f32], sums: [f32], dims: [u32],
+                     row: u32, sample: u32, lane: u32) -> f32 {
+    let d = dims[0]
+    let i = lane
+    let v = 0.0
+    while i < dims[2] {
+        let j = i*d+row+sample
+        let inv = 1.0/(sums[i]/as_float(d)+float_bits(dims[1])).sqrt()
+        v = mul_add(x[j]*inv,dy[j],v)
+        i += 32
+    }
+    return v
+}
+
+pub fn reduce_pre_logits(x: [f32], table: [u32], dims: [u32],
+                         row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let d = dims[0]
+    let base = (sample+row)*d
+    let top = simd_argmax(x,base,d,lane)
+    let hi = x[base+top]
+    let sum = 0.0
+    let j = lane
+    while j < d {
+        sum += (x[base+j]-hi).exp()
+        j += 32
+    }
+    if lane == 0 { return [hi,as_float(top),x[base+table[4*sample+1]],sum] }
+    return [0.0,0.0,0.0,sum]
+}
+
+pub fn reduce_pre_loss(stats: [f32], table: [u32], dims: [u32],
+                       row: u32, sample: u32, lane: u32) -> f32 {
+    let i = lane
+    let sum = 0.0
+    while i < dims[0] {
+        let j = i*4
+        let weight = float_bits(table[j+2])
+        if row+sample == 0 { sum += weight*((stats[j]-stats[j+2])+stats[j+3].ln()) }
+        else if weight > 0.0 && as_float(table[j+1]) == stats[j+1] { sum += 1.0 }
+        i += 32
+    }
+    return sum
+}
+
+pub fn map_pre_dlogit(x: [f32], stats: [f32], table: [u32], dims: [u32], index: u32) -> f32 {
+    let j = 4*(index/dims[0])
+    let p = (x[index]-stats[j]).exp()/stats[j+3]
+    if index%dims[0] == table[j+1] { p -= 1.0 }
+    return p*float_bits(table[j+2])
+}
+
+pub fn update_pre_accum(mut grad: [f32], dx: [f32], index: u32) {
+    grad[index] += dx[index]
+}
+
+// Deterministic two-stage reductions keep clipping, the Frobenius norm
+// and the spectral bound on the same command buffer as the update.
+pub fn reduce_pre_sum(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let base = (row+sample)*dims[1]
+    let end = std.num.min(dims[0],base+dims[1])
+    let i = base+lane
+    let sum = 0.0
+    while i < end {
+        let a = x[i]
+        if dims[2] == 1 { sum = mul_add(a,a,sum) }
+        else { sum += a }
+        i += 32
+    }
+    return sum
+}
+
+pub fn map_pre_clip(square: [f32], dims: [u32], index: u32) -> f32 {
+    let mass = float_bits(dims[0])
+    let clip = float_bits(dims[1])
+    let norm = square[0].sqrt()/mass
+    if index == 0 { return norm }
+    if clip > 0.0 && norm > clip { return (clip/norm)/mass }
+    return 1.0/mass
+}
+
+pub fn update_pre_moment(mut m: [f32], grad: [f32], clip: [f32], dims: [u32], index: u32) {
+    let g = grad[index]*clip[1]
+    if dims[0] == 0 { m[index] = 0.95*m[index]+0.05*g }
+    else if dims[0] == 1 { m[index] = 0.9*m[index]+(1.0-0.9)*g }
+    else { m[index] = 0.999*m[index]+(1.0-0.999)*g*g }
+}
+
+pub fn update_pre_adam(mut w: [f32], m: [f32], v: [f32], dims: [u32], index: u32) {
+    let u = (m[index]*float_bits(dims[2]))/((v[index]*float_bits(dims[3])).sqrt()+0.00000001)
+    w[index] -= float_bits(dims[0])*(u+float_bits(dims[1])*w[index])
+}
+
+pub fn map_pre_direction(m: [f32], grad: [f32], clip: [f32], index: u32) -> f32 {
+    return 0.95*m[index]+0.05*(clip[1]*grad[index])
+}
+
+pub fn map_pre_unit(x: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
+    let norm = square[0].sqrt()
+    if norm == 0.0 { return 0.0 }
+    if dims[0] == 1 { norm = norm.sqrt().sqrt() }
+    return x[index]/norm
+}
+
+pub fn map_pre_polynomial(a: [f32], aa: [f32], dims: [u32], index: u32) -> f32 {
+    return float_bits(dims[0])*a[index]+float_bits(dims[1])*aa[index]
+}
+
+pub fn update_pre_muon(mut w: [f32], polar: [f32], dims: [u32], index: u32) {
+    w[index] -= float_bits(dims[0])*(float_bits(dims[2])*polar[index]+float_bits(dims[1])*w[index])
+}

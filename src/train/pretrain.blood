@@ -8,6 +8,7 @@ priv struct PreSpec {
 
 priv struct PreModel {
     params: Vec<PreParam> = [], index: Map<str,u64> = Map.new(), rng: Generator,
+    resident: Vec<PreTensor> = [],
 }
 
 priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
@@ -694,30 +695,73 @@ priv fn pretrain_preflight(p: Plan, raw: str, validation: str) -> Preflight need
     move check
 }
 
-priv fn pre_flush(w: Weights, s: Shape, c: Config, mut model: PreModel, mut rows: PreRows, backward: bool,
-                  mut score: PreScore) needs { Apple } fails { Problem } {
-    if rows.docs.is_empty() { return }
-    let bins = pack_sequences(rows.docs,c.max_length)?
-    for bin in bins { pre_add(mut score,pre_objective(w,s,bin,mut model,backward,rows.weights)?) }
-    rows = PreRows {}
+priv struct PreStream {
+    left: u64, seq: Sequence = Sequence {}, start: u64 = 0, weight: f32 = 0.0,
+}
+
+// CPU and resident Metal consume identical bounded packs, including the
+// one-token overlap when a document spans multiple packs.
+priv fn pre_next(mut stream: PreStream, c: Config, t: Tokenizer, raw: [u8], mut offset: u64)
+    -> PreRows fails { Problem } {
+    let rows = PreRows {}
+    while rows.docs.len() < c.batch_size {
+        if stream.start+1 < stream.seq.ids.len() {
+            rows.docs.push(pre_fragment(stream.seq,c.max_length,mut stream.start))
+            rows.weights.push(stream.weight)
+        } else {
+            if stream.left == 0 { break }
+            let doc = parse_one(pre_line(raw,mut offset)?.trim(),"cpt")?
+            stream.seq = prepare(t,doc,std.u64.MAX,c.thinking)?
+            stream.weight = doc.weight
+            stream.start = 0
+            stream.left -= 1
+        }
+    }
+    move rows
 }
 
 priv fn pre_batch(w: Weights, s: Shape, c: Config, t: Tokenizer, mut model: PreModel,
                   raw: [u8], mut offset: u64, count: u64, backward: bool) -> PreScore needs { Apple } fails { Problem } {
-    let rows = PreRows {}
+    let stream = PreStream { left: count }
     let score = PreScore {}
-    for _ in 0..count {
-        let doc = parse_one(pre_line(raw,mut offset)?.trim(),"cpt")?
-        let seq = prepare(t,doc,std.u64.MAX,c.thinking)?
-        let start: u64 = 0
-        while start+1 < seq.ids.len() {
-            rows.docs.push(pre_fragment(seq,c.max_length,mut start))
-            rows.weights.push(doc.weight)
-            if rows.docs.len() == c.batch_size { pre_flush(w,s,c,mut model,mut rows,backward,mut score)? }
+    loop {
+        let rows = pre_next(mut stream,c,t,raw,mut offset)?
+        if rows.docs.is_empty() { break }
+        for bin in pack_sequences(rows.docs,c.max_length)? {
+            pre_add(mut score,pre_objective(w,s,bin,mut model,backward,rows.weights)?)
         }
     }
-    pre_flush(w,s,c,mut model,mut rows,backward,mut score)?
     move score
+}
+
+priv fn pre_device_step(m: Metal, s: Shape, t: Tokenizer, p: Plan, model: PreModel, raw: [u8],
+                        mut offset: u64, mut micro: u64, step: u64, lr: f32)
+    -> (PreScore,f32) needs { Apple } fails { Problem } {
+    let c = p.config
+    let group = PreGroup { backward: step != 0 }
+    let end = std.num.min(micro+c.accumulation,p.microbatches)
+    let left = if c.val_batches == 0 { p.eval_records } else { std.num.min(p.eval_records,c.val_batches*c.batch_size) }
+    let limit = pre_extent(s,c)
+    while (step != 0 && micro < end) || (step == 0 && left > 0) {
+        let available = if step == 0 { left } else { p.records-(micro%p.per_epoch)*c.batch_size }
+        let count = std.num.min(c.batch_size,available)
+        let stream = PreStream { left: count }
+        loop {
+            let rows = pre_next(mut stream,c,t,raw,mut offset)?
+            if rows.docs.is_empty() { break }
+            for bin in pack_sequences(rows.docs,c.max_length)? {
+                if group.data.ids.len()+bin.ids.len()-1 > limit { pre_submit(m,model,s,mut group,c)? }
+                pre_append(mut group.data,s,bin,rows.weights)?
+            }
+        }
+        if step == 0 { left -= count }
+        else {
+            micro += 1
+            if micro%p.per_epoch == 0 { offset = 0 }
+        }
+    }
+    pre_submit(m,model,s,mut group,c,step,lr)?
+    (group.total,group.norm)
 }
 
 // Keep one set of forward weights for the whole accumulation group.
@@ -826,7 +870,21 @@ priv fn pre_write_floats(fd: std.os.Fd, mut sha: std.crypto.Sha256, data: [f32])
     }
 }
 
-priv fn pre_checkpoint_file(path: str, model: PreModel, state: PreState) -> (str,u64) needs { std.sys.Fs } fails { Problem } {
+// The last step has completed. Stream resident state in the same tensor
+// order as CPU checkpoints, without rebuilding a second model on the host.
+priv fn pre_write_resident(fd: std.os.Fd, mut sha: std.crypto.Sha256, view: Binding)
+    needs { Apple, std.sys.Fs } fails { Problem } {
+    let offset: u64 = 0
+    let data = zeros(std.num.min(262144u64,view.bytes/4))
+    while offset < view.bytes {
+        let count = std.num.min(data.len(),(view.bytes-offset)/4)
+        copy_floats(Apple.contents(view.buffer)+view.offset+offset,mut data.slice_mut(0,count))?
+        pre_write_floats(fd,mut sha,data.view_of()[0..count])?
+        offset += 4*count
+    }
+}
+
+priv fn pre_checkpoint_file(path: str, model: PreModel, state: PreState) -> (str,u64) needs { Apple, std.sys.Fs } fails { Problem } {
     let header = PreHeader {}
     for p in model.params { pre_entry(mut header,p.name,p.dims) }
     for p in model.params {
@@ -844,10 +902,18 @@ priv fn pre_checkpoint_file(path: str, model: PreModel, state: PreState) -> (str
         let fd = std.sys.Fs.open(temp,.ReadWriteNoFollow) ?? fail bad("Cannot open pretraining checkpoint")
         defer std.sys.Fs.close(move fd) ?? ()
         pre_write(fd,mut sha,bytes.view_of())?
-        for p in model.params { pre_write_floats(fd,mut sha,p.value)? }
-        for p in model.params {
-            pre_write_floats(fd,mut sha,p.opt.m)?
-            if !p.muon { pre_write_floats(fd,mut sha,p.opt.v)? }
+        if model.resident.is_empty() {
+            for p in model.params { pre_write_floats(fd,mut sha,p.value)? }
+            for p in model.params {
+                pre_write_floats(fd,mut sha,p.opt.m)?
+                if !p.muon { pre_write_floats(fd,mut sha,p.opt.v)? }
+            }
+        } else {
+            for t in model.resident { pre_write_resident(fd,mut sha,t.value)? }
+            for t in model.resident {
+                pre_write_resident(fd,mut sha,t.m)?
+                if t.v is .Some(v) { pre_write_resident(fd,mut sha,v)? }
+            }
         }
         pre_write(fd,mut sha,raw)?
         std.sys.Fs.sync(fd,.Ordered) ?? fail bad("Cannot flush pretraining checkpoint")
@@ -858,7 +924,7 @@ priv fn pre_checkpoint_file(path: str, model: PreModel, state: PreState) -> (str
 }
 
 priv fn pre_save(dir: str, mut run: Run, model: PreModel, offset: u64, fingerprint: str, eval_loss: f32,
-                 guard: HealthWindow) needs { std.sys.Fs } fails { Problem } {
+                 guard: HealthWindow) needs { Apple, std.sys.Fs } fails { Problem } {
     if run.step == 0 || run.checkpoint == run.step { return }
     let state = PreState { step: run.step,microbatch: run.microbatch,tokens: run.tokens,offset,rng: model.rng.state,
                            loss: run.loss,eval_loss,guard: guard.clone(),fingerprint: fingerprint.clone() }
@@ -1053,6 +1119,9 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
     }
     let device = open_backend(p.device,dir)?
     defer close_backend(device)
+    let owners: Vec<Obj> = []
+    defer release_buffers(owners)
+    if device is .Metal(m) && pre_extent(s,c) > 0 { pre_resident(m,mut model,mut owners)? }
     let peak = pre_peak(device)
     event(dir,run,"Full decoder · ${p.trainable} parameters · Muon and AdamW")?
     phase(dir,mut run,"Training")?
@@ -1063,9 +1132,14 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
         }
         let tick = std.sys.Clock.now()
         clear_stats(device)
-        let result = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
         let lr = learning_rate(p,run.step+1)
-        let norm = pretrain_update(device,mut model.params,run.step+1,lr,result.mass.to_f32(),c.decay,c.clip)?
+        let (result,norm) = if device is .Metal(m) && !model.resident.is_empty() {
+            pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr)?
+        } else {
+            let score = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
+            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip)?
+            (score,value)
+        }
         let dt = std.num.max(1u64,std.sys.Clock.now()-tick)
         let metric = pre_metric(run,p,result,dt,norm,lr,peak)
         step_stats(device,mut metric)
@@ -1084,7 +1158,12 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
         let last = run.step == p.steps
         if p.eval_records > 0 && (last || run.step%c.eval_every == 0) && !exists("$dir/cancel") {
             phase(dir,mut run,"Evaluating")?
-            let eval = pre_evaluate(device,s,t,p,mut model,held,from)?
+            let eval = if device is .Metal(m) && !model.resident.is_empty() {
+                let at = from
+                let ignored: u64 = 0
+                let (score,_) = pre_device_step(m,s,t,p,model,held,mut at,mut ignored,0,0.0)?
+                score
+            } else { pre_evaluate(device,s,t,p,mut model,held,from)? }
             metric.eval_loss = (eval.nll/eval.mass).to_f32()
             if !metric.eval_loss.is_finite() { fail bad("Nonfinite evaluation loss") }
             metric.eval_tokens = eval.labels

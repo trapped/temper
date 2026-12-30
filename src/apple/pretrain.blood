@@ -1,0 +1,370 @@
+namespace temper
+
+@derive(Copy)
+pub struct PrePipelines {
+    embed: Obj,
+    scatter: Obj,
+    norm: Obj,
+    dot: Obj,
+    dx: Obj,
+    dw: Obj,
+    logits: Obj,
+    loss: Obj,
+    dlogit: Obj,
+    accum: Obj,
+    sum: Obj,
+    clip: Obj,
+    moment: Obj,
+    adam: Obj,
+    direction: Obj,
+    unit: Obj,
+    polynomial: Obj,
+    muon: Obj,
+}
+
+priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
+    PrePipelines {
+        embed: session_kernel(device,lib,cache,"blood_map_pre_embed")?,
+        scatter: session_kernel(device,lib,cache,"blood_update_pre_embed")?,
+        norm: session_kernel(device,lib,cache,"blood_map_pre_norm")?,
+        dot: session_kernel(device,lib,cache,"blood_reduce_pre_dot")?,
+        dx: session_kernel(device,lib,cache,"blood_map_pre_dx")?,
+        dw: session_kernel(device,lib,cache,"blood_reduce_pre_dw")?,
+        logits: session_kernel(device,lib,cache,"blood_reduce_pre_logits")?,
+        loss: session_kernel(device,lib,cache,"blood_reduce_pre_loss")?,
+        dlogit: session_kernel(device,lib,cache,"blood_map_pre_dlogit")?,
+        accum: session_kernel(device,lib,cache,"blood_update_pre_accum")?,
+        sum: session_kernel(device,lib,cache,"blood_reduce_pre_sum")?,
+        clip: session_kernel(device,lib,cache,"blood_map_pre_clip")?,
+        moment: session_kernel(device,lib,cache,"blood_update_pre_moment")?,
+        adam: session_kernel(device,lib,cache,"blood_update_pre_adam")?,
+        direction: session_kernel(device,lib,cache,"blood_map_pre_direction")?,
+        unit: session_kernel(device,lib,cache,"blood_map_pre_unit")?,
+        polynomial: session_kernel(device,lib,cache,"blood_map_pre_polynomial")?,
+        muon: session_kernel(device,lib,cache,"blood_update_pre_muon")?,
+    }
+}
+
+// One shared allocation per tensor. Gradients are overwritten on the
+// first backward pass of each update and summed on subsequent passes.
+// No CPU mirror of the optimizer state is kept during training.
+@derive(Copy)
+priv struct PreTensor {
+    value: Binding, grad: Binding, m: Binding, v: Option<Binding> = .None,
+    rows: u64, cols: u64,
+}
+
+priv fn pre_resident(m: Metal, mut model: PreModel, mut owners: Vec<Obj>) needs { Apple } fails { Problem } {
+    if !model.resident.is_empty() { fail bad("Pretraining state is already resident") }
+    for i in 0..model.params.len() {
+        let n = model.params[i].value.len()
+        let muon = model.params[i].muon
+        let rows = model.params[i].dims[0]
+        if n == 0 || n > 0x7fffffffu64 || n != pre_elements(model.params[i].dims) {
+            fail bad("Invalid resident parameter shape")
+        }
+        let bytes = 4*n*(if muon { 3u64 } else { 4u64 })
+        let buf = Apple.buffer(m.device,bytes,0) ?? fail bad("Cannot allocate resident optimizer state")
+        owners.push(buf)
+        let all = Binding { buffer: buf,bytes }
+        let t = PreTensor {
+            value: float_slice(all,0,n)?,grad: float_slice(all,n,n)?,m: float_slice(all,2*n,n)?,
+            rows,cols: n/rows,
+        }
+        write_plane(t.value,model.params[i].value)?
+        write_plane(t.m,model.params[i].opt.m)?
+        if !muon {
+            let v = float_slice(all,3*n,n)?
+            write_plane(v,model.params[i].opt.v)?
+            t.v = .Some(v)
+        }
+        model.resident.push(t)
+        model.params[i].value = []
+        model.params[i].opt = Moments { grad: [],m: [],v: [] }
+    }
+}
+
+priv fn pre_tensor(model: PreModel, key: str) -> PreTensor fails { Problem } {
+    model.resident[pre_id(model,"$key.weight")?]
+}
+
+priv fn pre_change(mut b: MetalBatch, pipe: Obj, dst: Binding, inputs: [Binding], dims: [u32])
+    needs { Apple } fails { Problem } {
+    let _ = dispatch_fields(mut b,pipe,inputs,dims,dst.bytes/4,1,1,0,false,.Some(dst))?
+}
+
+priv fn pre_accumulate(mut b: MetalBatch, dst: Binding, delta: Binding) needs { Apple } fails { Problem } {
+    if dst.bytes != delta.bytes { fail bad("Invalid parameter gradient extent") }
+    pre_change(mut b,b.m.pre.accum,dst,[delta],[])?
+    b.retire(delta)
+}
+
+// These three contractions share one native row-major layout throughout
+// the step. The output adjoint is the left operand in both reverse GEMMs.
+priv fn pre_project(mut b: MetalBatch, t: PreTensor, x: Binding) -> Binding needs { Apple } fails { Problem } {
+    b.dense(x,t.value,t.cols)?
+}
+
+priv fn pre_pullback(mut b: MetalBatch, t: PreTensor, x: Binding, dy: Binding, add: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let n = x.bytes/(4*t.cols)
+    if n == 0 || dy.bytes != n*t.rows*4 || x.bytes != n*t.cols*4 { fail bad("Invalid resident projection gradient") }
+    let dims: [u32;2] = [n.to_u32(),t.cols.to_u32()]
+    let dw = b.encode(b.m.outer,dy,x,dims,x,x,true,if add { .None } else { .Some(t.grad) })?
+    if add { pre_accumulate(mut b,t.grad,dw)? }
+    b.dense(dy,t.value,t.rows,true)?
+}
+
+@derive(Copy)
+priv struct PreNorm { x: Binding, y: Binding, sums: Binding, scale: PreTensor }
+
+priv fn pre_rms(mut b: MetalBatch, x: Binding, scale: PreTensor, eps: f32, bias: f32)
+    -> PreNorm needs { Apple } fails { Problem } {
+    let d = scale.value.bytes/4
+    if d == 0 || x.bytes%(4*d) != 0 { fail bad("Invalid resident RMSNorm") }
+    let sums = dispatch_fields(mut b,b.m.squares,[x],[d.to_u32()],1,x.bytes/(4*d),1,2)?
+    let dims: [u32;3] = [d.to_u32(),eps.to_bits(),bias.to_bits()]
+    let y = dispatch_fields(mut b,b.m.pre.norm,[x,scale.value,sums],dims,x.bytes/4,1,1,4,false)?
+    PreNorm { x,y,sums,scale }
+}
+
+priv fn pre_rms_back(mut b: MetalBatch, t: PreNorm, dy: Binding, eps: f32, bias: f32, add: bool,
+                     residual: Option<Binding> = .None, dest: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let d = t.scale.value.bytes/4
+    let n = t.sums.bytes/4
+    let skip = residual ?? dy
+    if dy.bytes != t.x.bytes || skip.bytes != dy.bytes { fail bad("Invalid RMSNorm adjoint") }
+    let wd: [u32;3] = [d.to_u32(),eps.to_bits(),n.to_u32()]
+    let dw = dispatch_fields(mut b,b.m.pre.dw,[t.x,dy,t.sums],wd,d,1,1,2,true,if add { .None } else { .Some(t.scale.grad) })?
+    if add { pre_accumulate(mut b,t.scale.grad,dw)? }
+    let dims: [u32;4] = [d.to_u32(),eps.to_bits(),bias.to_bits(),if residual is .Some(_) { 1 } else { 0 }]
+    let dots = dispatch_fields(mut b,b.m.pre.dot,[t.x,dy,t.scale.value],dims,1,n,1,2)?
+    dispatch_fields(mut b,b.m.pre.dx,[t.x,dy,t.scale.value,t.sums,dots,skip],dims,n*d,1,1,7,false,dest)?
+}
+
+// Joining bins concatenates input/target pairs, never an EOS to the
+// beginning of the next bin. Local positions reset at every document.
+priv struct PreTokens {
+    ids: Vec<u64> = [], targets: Vec<u64> = [], weights: Vec<f32> = [], local: Vec<u64> = [],
+    score: PreScore = PreScore {},
+}
+
+priv fn pre_append(mut inputs: PreTokens, s: Shape, seq: Sequence, weights: [f32]) fails { Problem } {
+    validate_packing(seq,s.context)?
+    for i in 0..seq.ids.len()-1 {
+        let row = seq.seq_idx[i+1]
+        if seq.ids[i] >= s.vocab || seq.ids[i+1] >= s.vocab || row >= weights.len {
+            fail bad("Invalid resident training label")
+        }
+        let weight = if seq.mask[i+1] { weights[row] } else { 0.0f32 }
+        inputs.ids.push(seq.ids[i])
+        inputs.targets.push(seq.ids[i+1])
+        inputs.weights.push(weight)
+        inputs.local.push(seq.local_pos[i])
+        inputs.score.positions += 1
+        if seq.mask[i+1] {
+            inputs.score.labels += 1
+            inputs.score.mass += weight.to_f64()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PreContext {
+    n: u64, table: Binding, angles: Binding, full: Option<Binding>, sliding: Option<Binding>,
+}
+
+priv fn pre_attention_dims(s: Shape, n: u64, window: u64) -> [u32;7] {
+    let scale = s.qscale/s.hd.to_f32().sqrt()
+    [s.heads.to_u32(),s.kv.to_u32(),s.hd.to_u32(),window.to_u32(),scale.to_bits(),n.to_u32(),n.to_u32()]
+}
+
+priv fn pre_context(mut b: MetalBatch, s: Shape, mut data: PreTokens)
+    -> PreContext needs { Apple } fails { Problem } {
+    // Short tails can use the same FlashAttention kernels. Dummy rows
+    // are independent one-position documents with zero upstream loss.
+    while data.ids.len() < 16 {
+        data.ids.push(0)
+        data.targets.push(0)
+        data.weights.push(0.0)
+        data.local.push(0)
+    }
+    let n = data.ids.len()
+    let bytes = std.bytes.Bytes.with_capacity((4*n+s.vocab)*4)
+    let heads = Vec.filled(s.vocab,n.to_u32())
+    for i in 0..n {
+        let token = data.ids[i]
+        bytes.push_u32_le(token.to_u32())
+        bytes.push_u32_le(data.targets[i].to_u32())
+        bytes.push_u32_le(data.weights[i].to_bits())
+        bytes.push_u32_le(heads[token])
+        heads[token] = i.to_u32()
+    }
+    for i in heads { bytes.push_u32_le(i) }
+    let table = b.raw(bytes)?
+    let angles = if s.rotary == 0 { table } else { b.upload(rotary_angles(s,0,n,false,data.local))? }
+    let full = packed_flash_dims(mut b,s,pre_attention_dims(s,n,0),data.local)?
+    let sliding = if s.window == 0 { full } else { packed_flash_dims(mut b,s,pre_attention_dims(s,n,s.window),data.local)? }
+    PreContext { n,table,angles,full,sliding }
+}
+
+priv fn pre_rotate(mut b: MetalBatch, s: Shape, ctx: PreContext, x: Binding, heads: u64, inverse: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    if s.rotary == 0 { return x }
+    let dims: [u32;4] = [s.hd.to_u32(),s.rotary.to_u32(),heads.to_u32(),if inverse { 1 } else { 0 }]
+    dispatch_fields(mut b,b.m.qwen_rotary,[x,ctx.angles],dims,x.bytes/4,1,1,3,false)?
+}
+
+priv struct PreBlock {
+    input: PreNorm, raw_q: PreNorm, raw_k: PreNorm, q: Binding, k: Binding, v: Binding,
+    attention: AttentionContext, mid: PreNorm, gate: Binding, up: Binding, product: Binding,
+}
+
+priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
+                    x: Binding, dest: Option<Binding>) -> PreBlock needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let a = "$p.self_attn"
+    let input = pre_rms(mut b,x,pre_tensor(model,"$p.input_layernorm")?,s.eps,0.0)?
+    let rq = pre_project(mut b,pre_tensor(model,"$a.q_proj")?,input.y)?
+    let rk = pre_project(mut b,pre_tensor(model,"$a.k_proj")?,input.y)?
+    let v = pre_project(mut b,pre_tensor(model,"$a.v_proj")?,input.y)?
+    let raw_q = pre_rms(mut b,rq,pre_tensor(model,"$a.q_norm")?,s.eps,0.0)?
+    let raw_k = pre_rms(mut b,rk,pre_tensor(model,"$a.k_norm")?,s.eps,0.0)?
+    let q = pre_rotate(mut b,s,ctx,raw_q.y,s.heads,false)?
+    let k = pre_rotate(mut b,s,ctx,raw_k.y,s.kv,false)?
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let dims = pre_attention_dims(s,ctx.n,if sliding { s.window } else { 0 })
+    let attention = encode_context(mut b,s,q,k,v,dims,if sliding { ctx.sliding } else { ctx.full })?
+    let proj = pre_project(mut b,pre_tensor(model,"$a.o_proj")?,attention.value)?
+    let y = metal_add(mut b,x,proj,1.0)?
+    let mid = pre_rms(mut b,y,pre_tensor(model,"$p.post_attention_layernorm")?,s.eps,0.0)?
+    let gate = pre_project(mut b,pre_tensor(model,"$p.mlp.gate_proj")?,mid.y)?
+    let up = pre_project(mut b,pre_tensor(model,"$p.mlp.up_proj")?,mid.y)?
+    let product = dispatch_fields(mut b,b.m.swiglu,[gate,up],[],gate.bytes/4,1,1,2,false)?
+    if dest is .Some(_) {
+        let down = pre_project(mut b,pre_tensor(model,"$p.mlp.down_proj")?,product)?
+        let _ = metal_add(mut b,y,down,1.0,dest)?
+    }
+    PreBlock { input,raw_q,raw_k,q,k,v,attention,mid,gate,up,product }
+}
+
+priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
+                     t: PreBlock, dy: Binding, dest: Binding, add: bool) needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let a = "$p.self_attn"
+    let dprod = pre_pullback(mut b,pre_tensor(model,"$p.mlp.down_proj")?,t.product,dy,add)?
+    let (dg,du) = paired_grad(mut b,b.m.swiglu_dx,t.gate,t.up,dprod)?
+    let left = pre_pullback(mut b,pre_tensor(model,"$p.mlp.gate_proj")?,t.mid.y,dg,add)?
+    let right = pre_pullback(mut b,pre_tensor(model,"$p.mlp.up_proj")?,t.mid.y,du,add)?
+    let dmid = metal_add(mut b,left,right,1.0)?
+    let branch = pre_rms_back(mut b,t.mid,dmid,s.eps,0.0,add,.Some(dy))?
+    let dc = pre_pullback(mut b,pre_tensor(model,"$a.o_proj")?,t.attention.value,branch,add)?
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let dims = pre_attention_dims(s,ctx.n,if sliding { s.window } else { 0 })
+    let g = encode_attention_grad(mut b,s,dims,t.q,t.k,t.v,t.attention.value,dc,t.attention.stats,
+                                  if sliding { ctx.sliding } else { ctx.full })?
+    let dq = pre_rotate(mut b,s,ctx,g.q,s.heads,true)?
+    let dk = pre_rotate(mut b,s,ctx,g.k,s.kv,true)?
+    let qr = pre_rms_back(mut b,t.raw_q,dq,s.eps,0.0,add)?
+    let kr = pre_rms_back(mut b,t.raw_k,dk,s.eps,0.0,add)?
+    let q = pre_pullback(mut b,pre_tensor(model,"$a.q_proj")?,t.input.y,qr,add)?
+    let k = pre_pullback(mut b,pre_tensor(model,"$a.k_proj")?,t.input.y,kr,add)?
+    let v = pre_pullback(mut b,pre_tensor(model,"$a.v_proj")?,t.input.y,g.v,add)?
+    let qk = metal_add(mut b,q,k,1.0)?
+    let qkv = metal_add(mut b,qk,v,1.0)?
+    let _ = pre_rms_back(mut b,t.input,qkv,s.eps,0.0,add,.Some(branch),.Some(dest))?
+}
+
+priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding, backward: bool, add: bool)
+    -> (Binding,Binding) needs { Apple } fails { Problem } {
+    let logits = pre_project(mut b,head,x)?
+    let width: [u32;1] = [head.rows.to_u32()]
+    let stats = dispatch_fields(mut b,b.m.pre.logits,[logits,ctx.table],width,1,ctx.n,4,2)?
+    let loss = b.reserve(8)?
+    let _ = dispatch_fields(mut b,b.m.pre.loss,[stats,ctx.table],[ctx.n.to_u32()],2,1,1,2,true,.Some(loss))?
+    if !backward { return (loss,x) }
+    let g = dispatch_fields(mut b,b.m.pre.dlogit,[logits,stats,ctx.table],width,ctx.n*head.rows,1,1,4,false)?
+    let dx = pre_pullback(mut b,head,x,g,add)?
+    (loss,dx)
+}
+
+// Inputs to checkpointed layers and the two alternating adjoints use
+// reserve, so end_replay_layer can reclaim all temporary outputs. The
+// command buffer owns this tape until the final metrics are available.
+priv fn pre_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext, backward: bool, add: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    b.recycle_layers = true
+    let embed = pre_tensor(model,"embed_tokens")?
+    let head = if s.tied { embed } else { pre_tensor(model,"lm_head")? }
+    let size = ctx.n*s.hidden*4
+    let x = b.reserve(size)?
+    let _ = dispatch_fields(mut b,b.m.pre.embed,[embed.value,ctx.table],[s.hidden.to_u32()],size/4,1,1,3,false,.Some(x))?
+    let checkpoints: Vec<Binding> = []
+    let spare = b.reserve(size)?
+    for layer in 0..s.layers {
+        let out = if backward { b.reserve(size)? } else { spare }
+        let _ = pre_forward(mut b,s,model,ctx,layer,x,.Some(out))?
+        if backward { checkpoints.push(x) } else { spare = x }
+        x = out
+        b.end_replay_layer()
+    }
+    let last = pre_rms(mut b,x,pre_tensor(model,"norm")?,s.eps,0.0)?
+    let (loss,dh) = pre_head(mut b,ctx,head,last.y,backward,add)?
+    if backward {
+        let next = b.reserve(size)?
+        let dy = pre_rms_back(mut b,last,dh,s.eps,0.0,add,.None,.Some(spare))?
+        b.end_replay_layer()
+        let i = s.layers
+        while i > 0 {
+            i -= 1
+            let t = pre_forward(mut b,s,model,ctx,i,checkpoints[i],.None)?
+            pre_backward(mut b,s,model,ctx,i,t,dy,next,add)?
+            let old = dy
+            dy = next
+            next = old
+            b.end_replay_layer()
+        }
+        let dims: [u32;3] = [s.hidden.to_u32(),ctx.n.to_u32(),if add || s.tied { 1 } else { 0 }]
+        pre_change(mut b,b.m.pre.scatter,embed.grad,[dy,ctx.table],dims)?
+    }
+    b.end_replay_layer()
+    loss
+}
+
+priv struct PreGroup {
+    data: PreTokens = PreTokens {}, total: PreScore = PreScore {},
+    backward: bool, norm: f32 = 0.0,
+}
+
+priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: Config,
+                   step: u64 = 0, lr: f32 = 0.0) needs { Apple } fails { Problem } {
+    if group.data.score.labels == 0 { fail bad("Empty resident training group") }
+    let b = begin_metal(m)?
+    defer b.close()
+    let ctx = pre_context(mut b,s,mut group.data)?
+    let loss = pre_encode(mut b,model,s,ctx,group.backward,group.total.labels > 0)?
+    let norm: Option<Binding> = .None
+    if step != 0 {
+        let mass = (group.total.mass+group.data.score.mass).to_f32()
+        norm = .Some(pre_encode_update(mut b,model.resident,step,lr,mass,c.decay,c.clip)?)
+    }
+    b.finish()?
+    let result = read_result(b,loss)?
+    if !result[0].is_finite() { fail bad("Nonfinite resident pretraining loss") }
+    group.data.score.nll = result[0].to_f64()
+    group.data.score.correct = result[1].to_u64()
+    pre_add(mut group.total,group.data.score)
+    if norm is .Some(view) { group.norm = read_result(b,view)?[0] }
+    group.data = PreTokens {}
+}
+
+// Keep independent documents together while bounding masked attention
+// work. An individual long pack must never be split inside a document.
+priv fn pre_extent(s: Shape, c: Config) -> u64 {
+    let n = std.num.max(16u64,c.max_length-1)
+    if s.family != "tiny" || !flash_extent(s,n) { return 0 }
+    let limit = std.num.max(2048u64,n)
+    while limit > n && !flash_extent(s,limit) { limit = std.num.max(n,limit/2) }
+    limit
+}

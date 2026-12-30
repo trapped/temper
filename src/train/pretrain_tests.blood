@@ -104,6 +104,11 @@ priv fn pre_differences(s: Shape, device: Backend) -> PreErrors needs { Apple } 
     defer w.close()
     let score = pre_objective(w,s,seq,mut model,true)?
     if score.labels != 17 { fail bad("Wrong packed label count") }
+    pre_probes(s,device,seq,mut model)?
+}
+
+priv fn pre_probes(s: Shape, device: Backend, seq: Sequence, mut model: PreModel)
+    -> PreErrors needs { Apple } fails { Problem } {
     let errors = PreErrors {}
     for probe in 0..2*model.params.len() {
         let i = probe/2
@@ -372,6 +377,137 @@ test "pretrain preflight shares byte tokenization, context boundaries and held-o
             assert extra.train.records == 3 && extra.train.supervised == 19 && extra.validation.prefix_checks == 1
             assert extra.validation.supervised+1 == extra.validation.total_tokens && extra.validation.truncated == 0
             assert !exists("config/tokenizer.json") && !exists("config/model.safetensors")
+        }
+    }
+}
+
+priv fn pre_read_view(view: Binding) -> Vec<f32> needs { Apple } fails { Problem } {
+    let v = zeros(view.bytes/4)
+    copy_floats(Apple.contents(view.buffer)+view.offset,mut v.slice_mut(0,v.len()))?
+    move v
+}
+
+// Use the independent, unpacked FP32 math for the perturbed objectives.
+// The analytical derivative is read from the full resident Metal tape.
+priv fn pre_resident_differences(m: Metal) -> PreErrors needs { Apple } fails { Problem } {
+    let s = pre_flash_fixture("tiny")
+    let model = pre_init(s,731)?
+    let resident = pre_init(s,731)?
+    let owners: Vec<Obj> = []
+    defer release_buffers(owners)
+    pre_resident(m,mut resident,mut owners)?
+    let bins = pack_sequences(pre_examples(),s.context)?
+    let group = PreGroup { backward: true }
+    pre_append(mut group.data,s,bins[0],[1.0,1.0])?
+    pre_submit(m,resident,s,mut group,Config {})?
+    assert group.total.labels == 17
+    for i in 0..model.params.len() { model.params[i].opt.grad = pre_read_view(resident.resident[i].grad)? }
+    pre_probes(s,.Cpu,bins[0],mut model)?
+}
+
+test "pretrain resident gradients pass independent FP32 finite differences on every tensor" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let fd = pre_resident_differences(m)?
+            assert fd.checked == 2*pre_specs(pre_flash_fixture("tiny"))?.len()
+            assert fd.first <= 0.01 && fd.fit <= 0.01
+        }
+    }
+}
+
+test "pretrain resident tape preserves masks, tied weights, accumulation, clipping and optimizer moments" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            for tied in [false,true] {
+                let s = pre_flash_fixture("tiny")
+                s.tied = tied
+                let model = pre_init(s,93)?
+                let cpu = pre_init(s,93)?
+                let owners: Vec<Obj> = []
+                defer release_buffers(owners)
+                pre_resident(m,mut model,mut owners)?
+                let rows = pre_examples()
+                let bins = pack_sequences(rows,s.context)?
+                let c = Config { clip: 0.1,decay: 0.01 }
+                let group = PreGroup { backward: true }
+                let ref = PreScore {}
+                let w = pre_weights(cpu,.Cpu)?
+                defer w.close()
+                for step in 0..2u64 {
+                    pre_add(mut ref,pre_objective(w,s,bins[0],mut cpu,true,[0.25,1.5])?)
+                    pre_append(mut group.data,s,bins[0],[0.25,1.5])?
+                    clear_stats(.Metal(m))
+                    pre_submit(m,model,s,mut group,c,step,0.001)?
+                    let stats = load_stats(m)
+                    assert stats[0] == 1 && stats[5] == 8+step*4
+                    assert (ref.nll-group.total.nll).abs() < 0.0001 && ref.correct == group.total.correct
+                    assert group.total.mass == ref.mass && group.total.labels == ref.labels
+                    for i in 0..model.params.len() {
+                        let grad = pre_read_view(model.resident[i].grad)?
+                        let err = max_difference(grad,cpu.params[i].opt.grad)
+                        if err > 0.0001 { fail bad("Resident gradient ${cpu.params[i].name} $err") }
+                    }
+                }
+                let norm = pretrain_update(.Cpu,mut cpu.params,1,0.001,ref.mass.to_f32(),c.decay,c.clip)?
+                assert (group.norm-norm).abs() < 0.0001 && norm > c.clip
+                for i in 0..model.params.len() {
+                    let p = cpu.params[i]
+                    let t = model.resident[i]
+                    assert max_difference(pre_read_view(t.m)?,p.opt.m) < 0.00001
+                    if t.v is .Some(v) { assert max_difference(pre_read_view(v)?,p.opt.v) < 0.00001 }
+                    let err = max_difference(pre_read_view(t.value)?,p.value)
+                    if err > 0.0001 { fail bad("Resident optimizer ${p.name} $err") }
+                }
+                for j in 0..rows[0].ids.len() { bins[0].mask[j] = false }
+                let first = PreGroup { backward: true }
+                pre_append(mut first.data,s,bins[0],[1.0,1.0])?
+                pre_submit(m,model,s,mut first,c)?
+                let grads: Vec<Vec<f32>> = []
+                for t in model.resident { grads.push(pre_read_view(t.grad)?) }
+                for j in 0..rows[0].ids.len() { bins[0].ids[j] = 100+j }
+                let second = PreGroup { backward: true }
+                pre_append(mut second.data,s,bins[0],[1.0,1.0])?
+                pre_submit(m,model,s,mut second,c)?
+                assert first.total.nll == second.total.nll
+                for i in 0..grads.len() { assert pre_read_view(model.resident[i].grad)? == grads[i] }
+            }
+        }
+    }
+}
+
+test "pretrain resident Metal checkpoint restores every slot and resumes with identical validation" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        if std.os.macos() {
+            let tmp = std.r#test.TempDir.with_prefix("temper-resident")?
+            defer tmp.close() ?? ()
+            let root = tmp.path()
+            let input = "$root/config"
+            make_dir(input)?
+            let s = pre_flash_fixture("tiny")
+            s.hidden = 128
+            s.inter = 256
+            atom("$input/config.json",pre_config(s))?
+            let raw = std.text.repeat("{\"text\":\"abc def ghi jklm\"}\n",8)
+            let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",seed: 43,
+                             batch_size: 2,accumulation: 2,iters: 4,max_length: 32,save_every: 2,eval_every: 2,
+                             schedule: "wsd",warmup_steps: 1,min_lr: 0.0001,learning_rate: 0.001 }
+            let p = plan_run(c,raw,raw,input)?
+            let first = create_run(root,p,raw,raw)?
+            train_worker(root,first.id)?
+            let dir = run_dir(root,first.id)?
+            let child = resume_run(root,first.id,Resume { step: 2 })?
+            train_worker(root,child.id)?
+            let resumed = run_dir(root,child.id)?
+            let metrics = get_metrics(dir)?
+            assert metrics.len() == 4 && metrics[3].loss < metrics[0].loss
+            for metric in metrics { assert metric.metal_submissions == 1 && metric.metal_readback == 12 }
+            assert metrics[3].eval_tokens == 128 && metrics[3].eval_loss > 0.0
+            assert read_checkpoint(dir,4)?.sha256 == read_checkpoint(resumed,4)?.sha256
+            assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
         }
     }
 }
