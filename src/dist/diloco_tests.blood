@@ -257,3 +257,109 @@ test "diloco four islands converge on distinct bigram shards with at least 50x l
         assert (q.loss-fp.loss).abs() <= 0.001 && (q.loss-synced).abs() <= 0.005
     }
 }
+
+test "toploc incremental greedy decoder activations verify in one prefill and fail under other weights" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let m = pre_init(s,913)?
+        let w = pre_weights(m,.Cpu)?
+        defer w.close()
+        let other = pre_init(s,914)?
+        let u = pre_weights(other,.Cpu)?
+        defer u.close()
+        let ids: Vec<u64> = [256,97,46,99,113]
+        let first = ids.len()
+        let history = History.create(s,true)
+        let y = decoder_logits(w,s,ids,mut history)?
+        let generated: Vec<f32> = []
+        for _ in 0..32u64 {
+            let id = argmax(y)
+            ids.push(id)
+            let h = forward_chunk(w,s,[id],mut history)?
+            generated.append_copy(h)
+            y = base_scores(w,s,h)?
+            finish_logits(s,mut y.slice_mut(0,s.vocab))
+        }
+        let model = std.crypto.sha256(w.files[0].view_of())
+        let trace = toploc_trace(model,ids,first,s.layers,s.hidden,64)?
+        let proof = toploc_digest(trace,generated)?
+        let replay = History.create(s,false)
+        let full = forward_chunk(w,s,ids,mut replay)?
+        let checked = toploc_verify(trace,proof.view_of(),full.view_of()[first*s.hidden..])?
+        assert checked.accepted
+        let changed = History.create(s,false)
+        let wrong = forward_chunk(u,s,ids,mut changed)?
+        let forged = toploc_verify(trace,proof.view_of(),wrong.view_of()[first*s.hidden..])?
+        assert !forged.accepted && forged.reason == "activation exponent or support mismatch"
+        let swapped = toploc_trace(std.crypto.sha256(u.files[0].view_of()),ids,first,s.layers,s.hidden,64)?
+        assert toploc_verify(swapped,proof.view_of(),generated)?.reason == "model fingerprint mismatch"
+        ids[0] += 1
+        let mismatch = toploc_trace(model,ids,first,s.layers,s.hidden,64)?
+        assert toploc_verify(mismatch,proof.view_of(),generated)?.reason == "transcript or layer mismatch"
+        say("TOPLOC incremental=32 prefill=${checked.accepted} exponents=${checked.exponents} mean=${checked.mean} wrong=${forged.reason}")?
+    }
+}
+
+test "toploc compact polynomial preserves signed BF16 and resolves folded index collisions" {
+    provide { std.sys.Host } {
+        let ids = Vec.from_fn(32,{ i => i+1 })
+        let t = toploc_trace(di_key(12),ids,0,20,4096)?
+        let rng = Generator { state: 42 }
+        let x = rng.init(t.elements,0.3)
+        for i in 0..126u64 { x[i+1] = 2.0+i.to_f32()/128.0 }
+        x[0] = -4.0
+        x[TOP_FIELD] = 5.0
+        let f = toploc_features(t,x)?
+        let proof = toploc_digest(t,x)?
+        let b = proof.view_of()
+        assert b.len == 408 && b.len*1000 < 4*t.elements
+        let m = le16(b,14).to_u64()
+        assert m < TOP_FIELD
+        let poly = Vec.from_fn(t.k,{ i => le16(b,TOP_HEADER+2*i).to_u64() })
+        for id in f.indices { assert toploc_eval(poly,id%m) == bfloat_word(x[id]).to_u64() }
+        let exact = toploc_verify(t,b,x)?
+        assert exact.accepted && exact.exponents == 0 && exact.mean == 0.0 && exact.median == 0.0
+        let near = x.clone()
+        for i in 0..near.len() { near[i] *= 1.0002 }
+        near[17] += 0.01
+        let close = toploc_verify(t,b,near)?
+        assert close.accepted && close.mean > 0.0 && close.distance > exact.distance
+        let tampered = x.clone()
+        for i in 0..32u64 { tampered[i+1] *= -1.0 }
+        let flip = toploc_verify(t,b,tampered)?
+        assert !flip.accepted && flip.reason == "activation exponent or support mismatch"
+        let scaled = x.clone()
+        for i in 1..127u64 { scaled[i] *= 1.04 }
+        let drift = toploc_verify(t,b,scaled)?
+        assert !drift.accepted && drift.reason == "activation mantissa mismatch"
+        // Preserve the polynomial and norm exactly, changing only the tail.
+        for i in 127..x.len() { if i != TOP_FIELD { x[i] = -x[i] } }
+        let tail = toploc_verify(t,b,x)?
+        assert !tail.accepted && tail.reason == "activation sketch mismatch"
+        say("TOPLOC raw=${4*t.elements} digest=${b.len} k=${t.k} m=$m exact=${exact.accepted} near=${close.accepted} mean=${close.mean} distance=${close.distance} tail=${tail.reason}")?
+    }
+}
+
+test "toploc malformed records, bad checksums, empty signals and nonfinite activations fail closed" {
+    let model = di_key(42)
+    let t = toploc_trace(model,[1,2],0,1,4,4)?
+    let x: Vec<f32> = [0.2,0.9,-1.0,-0.5,-0.8,0.02,0.45,0.2]
+    let proof = toploc_digest(t,x)?
+    let n = proof.len()
+    assert !(try toploc_trace(model,[1,2],2,1,4,4)).is_ok()
+    assert !(try toploc_trace(model,[1,2],0,1,4,9)).is_ok()
+    assert !(try toploc_digest(t,zeros(8))).is_ok()
+    assert !toploc_verify(t,proof.view_range(0,n-1),x)?.accepted
+    assert !toploc_verify(t,[],x)?.accepted
+    assert !toploc_verify(t,proof.view_of(),x.view_of()[0..7])?.accepted
+    for at in [14u64,16u64,48u64,88u64,TOP_HEADER,n-1] {
+        let before = proof.view_of()[at]
+        proof.set(at,before^1)
+        let check = toploc_verify(t,proof.view_of(),x)?
+        assert !check.accepted && check.reason == "TOPLOC checksum mismatch"
+        proof.set(at,before)
+    }
+    x[0] = std.f32.NAN
+    assert !(try toploc_digest(t,x)).is_ok()
+    assert !(try toploc_verify(t,proof.view_of(),x)).is_ok()
+}
