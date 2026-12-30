@@ -3,6 +3,9 @@ namespace temper
 // Capacity comes from the driver, in bytes. Marketing capacity is a ceiling,
 // never a substitute for the memory available to this process.
 priv const COLAB_GIB: u64 = 1073741824
+// Parameter count for the pinned HF Qwen3-MoE checkpoint, distinct from
+// Temper's hypothetical shared-expert 30B memory-planning architecture.
+priv const COLAB_MOE_BYTES: u64 = 30532122624*2
 
 @derive(std.Json)
 priv struct Accelerator {
@@ -76,7 +79,7 @@ priv fn colab_plan(hw: Accelerator, free_bytes: u64, vocab: u64 = 8192, sequence
             return ColabPlan {
                 budget_bytes: budget, estimated_bytes: states+b*sample, parameters: params,
                 hidden: d, layers, sequence, microbatch: b, accumulation: 16384/(sequence*b),
-                allow_30b: hw.runtime == "G4" && free >= 30485198848*2+16*COLAB_GIB,
+                allow_30b: hw.runtime == "G4" && free >= COLAB_MOE_BYTES+16*COLAB_GIB,
             }
         }
         d -= 256

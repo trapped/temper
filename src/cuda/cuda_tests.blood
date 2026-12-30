@@ -26,6 +26,8 @@ test "cuda G4, A100 and L4 size for usable bytes, native precision and exact opt
         assert_colab_size(l,420166400,1280,8,19210799104)?
         let busy = colab_plan(g,23*COLAB_GIB)?
         assert !busy.allow_30b && busy.hidden < 2048
+        let floor = 61064245248u64+16*COLAB_GIB
+        assert colab_plan(g,floor)?.allow_30b && !colab_plan(g,floor-1)?.allow_30b
         let actual = colab_plan(l,96*COLAB_GIB,8192,2048)?
         assert actual.budget_bytes == l.bytes*4/5 && actual.microbatch == 4
         assert (try colab_plan(b,0)).is_err()
