@@ -276,3 +276,205 @@ test "scale30 NorMuon preserves polar norm, learns per-row statistics and trains
         }
     }
 }
+
+test "scale30 QAT signed nibbles, finite E4M3 subnormals, tails and zero groups" {
+    let r = Generator { state: 43 }
+    let ints: Vec<f32> = [-7.0,-1.0,0.0,1.0,7.0,0.0,0.0,0.0,0.0,0.0,0.25]
+    let q = qat_pack(ints,.Int4,5,false,mut r)?
+    assert q.peaks == [7.0,0.0,0.25] && q.data == [0xf9,0x10,0x07,0,0,0x07]
+    assert qat_unpack(q) == ints
+    let tiny: Vec<f32> = [448.0,-448.0,0.001953125,-0.013671875,0.015625,1.0,-0.5]
+    let f = qat_pack(tiny,.E4M3,7,false,mut r)?
+    assert f.data == [126,254,1,135,8,56,176]
+    assert max_difference(qat_unpack(f),tiny) < 0.000001
+    for i in 1..127u64 {
+        for sign in [0u8,128u8] {
+            let code = i.to_u8()|sign
+            assert qat_code(fp8_e4m3(code)/448.0,.E4M3,false,mut r) == code
+        }
+    }
+    assert !(try qat_pack([1.0],.Int4,0,false,mut r)).is_ok()
+    assert !(try qat_pack([std.f32.from_bits(0x7f800000)],.E4M3,1,false,mut r)).is_ok()
+}
+
+test "scale30 stochastic QAT is seeded and interpolates adjacent levels in expectation" {
+    for format in [QatFormat.Int4,QatFormat.E4M3] {
+        let r = Generator { state: 399 }
+        let same = Generator { state: 399 }
+        let values: Vec<f32> = if format is .Int4 { [7.0,1.25,-2.5] } else { [448.0,1.03125,-0.0009765625] }
+        let a = qat_pack(values,format,3,true,mut r)?
+        let b = qat_pack(values,format,3,true,mut same)?
+        assert a.data == b.data
+        let up = 0u64
+        let down = 0u64
+        for _ in 0..32768u64 {
+            let x = qat_code(values[1]/values[0],format,true,mut r)
+            let y = qat_code(values[2]/values[0],format,true,mut r)
+            if format is .Int4 {
+                assert (x == 1 || x == 2) && (y == 14 || y == 13)
+                if x == 2 { up += 1 }
+                if y == 13 { down += 1 }
+            } else {
+                assert (x == 56 || x == 57) && (y == 0 || y == 129)
+                if x == 57 { up += 1 }
+                if y == 129 { down += 1 }
+            }
+        }
+        assert (up.to_f64()/32768.0-0.25).abs() < 0.01 && (down.to_f64()/32768.0-0.5).abs() < 0.01
+    }
+}
+
+test "scale30 QAT identity STE and fixed-error proxy FD on all decoder matrices and tied head" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let batch = scale_batch(2)?
+        for format in [QatFormat.Int4,QatFormat.E4M3] {
+            let model = scale_lm_init(s,false)?
+            let r = Generator { state: 671 }
+            let copy = Generator { state: 671 }
+            let proxy = qat_view(model,format,64,true,mut copy)?
+            let score = qat_objective(mut model,s,batch,format,64,true,mut r)?
+            let check = scale_lm_score(s,mut proxy,batch,true)?
+            assert score.nll == check.nll && r.state == copy.state
+            let report = ScaleFd {}
+            for i in 0..model.params.len() {
+                let grad = model.params[i].opt.grad.clone()
+                assert grad == proxy.params[i].opt.grad
+                if model.params[i].dims.len() != 2 { continue }
+                let base = proxy.params[i].value.clone()
+                assert base != model.params[i].value
+                let norm = scale_probe(grad,grad).sqrt()
+                assert norm > 0.0
+                let slopes: Vec<f64> = []
+                for j in 1..3u64 {
+                    // Hold Q(W0)-W0 constant and differentiate the actual
+                    // autoregressive loss at Q(W0) in the gradient direction.
+                    let h = j.to_f64()*0.001
+                    let a = pre_shift(s,mut proxy,batch,i,base,grad,(h/norm).to_f32(),.Cpu)?
+                    let b = pre_shift(s,mut proxy,batch,i,base,grad,(-h/norm).to_f32(),.Cpu)?
+                    slopes.push((a-b)/(2.0*h))
+                }
+                proxy.params[i].value = move base
+                scale_fd(mut report,model.params[i].name,norm,slopes)?
+            }
+            let label = if format is .Int4 { "INT4" } else { "E4M3" }
+            say("QAT $label n=${report.checks} first=${report.first} fit=${report.fit}")?
+            assert report.checks == 15
+        }
+    }
+}
+
+test "scale30 stochastic Int4 and E4M3 training lower held-out LM loss with 8-bit AdamW" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let held = scale_batch(7)?
+        for format in [QatFormat.Int4,QatFormat.E4M3] {
+            let model = scale_lm_init(s,false)?
+            let opt = opt8_init(mut model.params,256,false)?
+            let rng = Generator { state: 531 }
+            let start = qat_objective(mut model,s,held,format,64,false,mut rng)?
+            for step in 1..81u64 {
+                let seq = scale_batch((step*3)%7)?
+                let score = qat_objective(mut model,s,seq,format,64,true,mut rng)?
+                let lr = 0.009f32*std.num.min(1.0f32,(81-step).to_f32()/20.0)
+                let _ = opt8_update(mut model.params,mut opt,step,lr,score.mass.to_f32(),0.01,1.0)?
+            }
+            let end = qat_objective(mut model,s,held,format,64,false,mut rng)?
+            let label = if format is .Int4 { "INT4" } else { "E4M3" }
+            say("QAT $label+AdamW8 ${start.nll/start.mass} -> ${end.nll/end.mass}")?
+            assert end.mass == start.mass && end.nll < 0.5*start.nll
+        }
+    }
+}
+
+test "scale30 ReLoRA respects alpha over rank, reset cadence and partial magnitude pruning" {
+    let l = adapter(2,2,2,3.0,0.0,912)
+    l.a = [1.0,2.0,-1.0,3.0]
+    l.b = [2.0,1.0,0.0,1.0]
+    let opt = optimizer(l)
+    opt.a.m = [0.1,-0.5,-0.3,0.2]
+    opt.a.v = [7.0,5.0,2.0,4.0]
+    opt.b.m = [-2.0,2.0,2.0,2.0]
+    opt.b.v = [2.0,3.0,0.5,1.0]
+    opt.a.grad = [1.0,4.0,2.0,8.0]
+    let a = l.a.clone()
+    let base: Vec<f32> = [0.25,1.0,-0.25,0.0]
+    let rng = Generator { state: 441 }
+    assert !relora_merge(mut base,mut l,mut opt,1,2,0.5,mut rng)?
+    assert rng.state == 441 && l.a == a && base[0] == 0.25
+    assert !(try relora_merge(mut base,mut l,mut opt,2,2,1.01,mut rng)).is_ok()
+    assert relora_merge(mut base,mut l,mut opt,2,2,0.5,mut rng)?
+    assert base == [1.75,11.5,-1.75,4.5] && l.a != a && l.b == zeros(4)
+    assert opt.a.m == [0.0,-0.5,-0.3,0.0] && opt.a.v == [7.0,5.0,0.0,0.0]
+    assert opt.b.m == [0.0,0.0,2.0,2.0] && opt.b.v == [2.0,3.0,0.0,0.0]
+    assert opt.a.grad == zeros(4) && opt.b.grad == zeros(4)
+    let values = Vec.from_fn(100,{ i => (i+1).to_f32() })
+    relora_prune(mut values,0.99)
+    assert values.slice(0,99) == zeros(99) && values[99] == 100.0
+}
+
+// Report a pivoted numerical rank and the spectral participation ratio,
+// (sum sigma^2)^2 / sum sigma^4. A cloud of rounding noise cannot produce
+// a large participation ratio.
+priv fn scale_rank(x: [f32], d: u64) -> (u64,f64) {
+    let gram = matmul(x,x,d,d)
+    let energy = scale_probe(x,x)
+    let a = Vec.from_fn(x.len,{ i => x[i].to_f64() })
+    let rank = 0u64
+    for j in 0..d {
+        let pivot = rank
+        for i in rank..d { if a[i*d+j].abs() > a[pivot*d+j].abs() { pivot = i } }
+        if a[pivot*d+j].abs() < 0.0001*energy.sqrt() { continue }
+        for k in j..d { a.swap(rank*d+k,pivot*d+k) }
+        for i in rank+1..d {
+            let ratio = a[i*d+j]/a[rank*d+j]
+            for k in j..d { a[i*d+k] -= ratio*a[rank*d+k] }
+        }
+        rank += 1
+    }
+    (rank,energy*energy/scale_probe(gram,gram))
+}
+
+priv fn scale_relora(period: u64) -> (u64,f64,u64,f32) needs { Apple } fails { Problem } {
+    let d = 8u64
+    let l = adapter(d,d,2,3.0,0.0,52)
+    let opt = optimizer(l)
+    let base = zeros(d*d)
+    let eye = zeros(d*d)
+    for i in 0..d { eye[i*d+i] = 1.0 }
+    let rng = Generator { state: 416 }
+    let gap = 0.0f32
+    let merged = 0u64
+    for step in 1..241u64 {
+        let y = matmul(eye,base,d,d)
+        let z = adapter_forward(.Cpu,l,eye,mut y)?
+        for i in 0..y.len() { y[i] -= eye[i] }
+        adapter_backward(.Cpu,l,mut opt,eye,z,y)?
+        let t = (step-1)%period+1
+        adamw(mut l.a,mut opt.a,t,0.04,1.0,0.0)
+        adamw(mut l.b,mut opt.b,t,0.04,1.0,0.0)
+        let before = matmul(eye,base,d,d)
+        let _ = adapter_forward(.Cpu,l,eye,mut before)?
+        if relora_merge(mut base,mut l,mut opt,step,period,1.0,mut rng)? {
+            merged += 1
+            if opt.a.m != zeros(d*2) || opt.b.v != zeros(d*2) { fail bad("Stale optimizer state") }
+            gap = std.num.max(gap,max_difference(before,matmul(eye,base,d,d)))
+        }
+    }
+    if merged != 240/period { fail bad("Wrong number of ReLoRA merges") }
+    let y = matmul(eye,base,d,d)
+    let _ = adapter_forward(.Cpu,l,eye,mut y)?
+    let (rank,effective) = scale_rank(y,d)
+    let bytes = 4*(base.len()+l.a.len()+l.b.len()+opt.a.m.len()+opt.a.v.len()+opt.a.grad.len()+
+                   opt.b.m.len()+opt.b.v.len()+opt.b.grad.len())
+    (rank,effective,bytes,gap)
+}
+
+test "scale30 four trained ReLoRA cycles exceed fixed rank at equal steps and state bytes" {
+    provide { Apple, std.sys.Host } {
+        let (a,ra,na,_) = scale_relora(241)?
+        let (b,rb,nb,gap) = scale_relora(60)?
+        say("ReLoRA fixed rank $a ($ra) -> $b ($rb) bytes=$na/$nb max merge difference=$gap")?
+        assert a == 2 && b > a && rb > 2.0 && rb > ra && na == nb && gap <= 0.000001
+    }
+}
