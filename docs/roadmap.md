@@ -68,9 +68,11 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 ## 9. KV cache compression and cross-layer / last-layer KV
 
-**Planned.** Compare adjacent-layer KV sharing in [CLA](https://arxiv.org/abs/2405.12981), a shared global cache in [YOCO](https://arxiv.org/abs/2405.05254) and last-layer keys and values in [LCKV](https://arxiv.org/abs/2405.10637). Test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969).
+**Reference.** [CPU cache operations](../src/engine/kv_compress.blood) cover grouped E2M1 storage with E4M3 scales, bounded sliding-window replay, pre-RoPE key scoring with [TriAttention](https://arxiv.org/abs/2604.04921), joint cross-layer SVD with [xKV](https://arxiv.org/abs/2503.18893) and a shared [CLSA](https://arxiv.org/abs/2606.06467) routing index. Sparse decode reads only the selected rows. Standard CLI generation still uses its existing cache.
 
-**Next** — ablate CLA, YOCO and LCKV separately on FineWeb-Edu at matched compute. Score BPB on identical held-out bytes. At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
+**[CPU measurements](../src/engine/kv_compress_tests.blood).** A key or value row of width `d` uses `9 ceil(d/16)` payload bytes. On 96 tiny-decoder tokens, keys and values together used 36 B/token versus 96 B/token in FP16. Reconstruction SNR was 20.92 dB and 20.82 dB respectively. Sliding replay matched persistent attention over 512 ticks. It reprojects up to `W−1` prior hidden inputs per tick, which can cost more memory than KV with grouped queries. A synthetic four-layer rank-two cache used 3,584 bytes of FP32 factors versus 49,152 dense FP16 bytes, excluding SVD workspace. Real savings depend on rank.
+
+**Next** — measure held-out quality and decode throughput at fixed context lengths. Compare adjacent-layer sharing in [CLA](https://arxiv.org/abs/2405.12981), a global cache in [YOCO](https://arxiv.org/abs/2405.05254), [last-layer KV](https://arxiv.org/abs/2405.10637) and [CSA2 with FP4](https://arxiv.org/abs/2609.19969).
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 

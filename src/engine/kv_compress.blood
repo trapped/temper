@@ -1,0 +1,499 @@
+namespace temper
+
+// Package-local CPU inference primitives. A row is one token, with the KV heads
+// concatenated. Each row is independently addressable for sparse decode.
+priv struct KvFp4 {
+    width: u64, tokens: u64 = 0, keys: Vec<u8> = [], values: Vec<u8> = [],
+}
+
+priv fn kv_finite(x: [f32]) fails { Problem } {
+    for v in x { if !v.is_finite() { fail bad("Expected finite KV inputs") } }
+}
+
+priv fn kv_width(width: u64) fails { Problem } {
+    if width == 0 || width > 1048576 { fail bad("Invalid KV row width") }
+}
+
+// One positive E4M3FN scale and eight low-nibble-first E2M1 bytes.
+// Pad only the last group of a row. A zero scale denotes a zero group.
+priv fn fp4_stride(width: u64) -> u64 { 9*((width+15)/16) }
+
+priv fn kv_fp4_nibble(row: [f32], j: u64, scale: f32) -> u8 {
+    if j >= row.len || scale == 0.0 { return 0 }
+    let v = row[j]
+    if v == 0.0 && v.to_bits() >> 31 != 0 { return 8 }
+    e2m1_code(v/scale)
+}
+
+priv fn kv_pack_row(mut data: Vec<u8>, row: [f32]) {
+    for group in 0..(row.len+15)/16 {
+        let start = 16*group
+        let peak = 0.0f32
+        for j in start..std.num.min(row.len,start+16) { peak = std.num.max(peak,row[j].abs()) }
+        let code = if peak == 0.0 { 0u8 } else { std.num.max(1u8,e4m3_code(peak/6.0)) }
+        let scale = fp8_e4m3(code)
+        data.push(code)
+        for i in 0..8u64 {
+            let at = start+2*i
+            data.push(kv_fp4_nibble(row,at,scale) | (kv_fp4_nibble(row,at+1,scale)<<4))
+        }
+    }
+}
+
+priv fn kv_fp4_append(mut cache: KvFp4, k: [f32], v: [f32]) fails { Problem } {
+    kv_width(cache.width)?
+    let stride = fp4_stride(cache.width)
+    if k.len != cache.width || v.len != cache.width || cache.keys.len() != cache.values.len() ||
+       cache.keys.len()%stride != 0 || cache.keys.len()/stride != cache.tokens { fail bad("Invalid FP4 cache extent") }
+    // Both rows must validate before either plane advances.
+    kv_finite(k)?
+    kv_finite(v)?
+    kv_pack_row(mut cache.keys,k)
+    kv_pack_row(mut cache.values,v)
+    cache.tokens += 1
+}
+
+priv fn kv_unpack_row(data: [u8], token: u64, mut out: [f32]) fails { Problem } {
+    let stride = fp4_stride(out.len)
+    if stride == 0 || data.len%stride != 0 || token >= data.len/stride { fail bad("Invalid FP4 cache row") }
+    for g in 0..stride/9 {
+        let offset = token*stride+g*9
+        let code = data[offset]
+        if code > 126 { fail bad("Invalid E4M3 group scale") }
+        let scale = fp8_e4m3(code)
+        for i in 0..16u64 {
+            let j = 16*g+i
+            let byte = data[offset+1+i/2]
+            let nibble = if i%2 == 0 { byte&15 } else { byte>>4 }
+            if (j >= out.len || code == 0) && nibble != 0 { fail bad("Noncanonical FP4 padding or zero group") }
+            if j < out.len { out[j] = scale*fp4(nibble) }
+        }
+    }
+}
+
+priv fn kv_fp4_read(cache: KvFp4, token: u64, mut k: [f32], mut v: [f32]) fails { Problem } {
+    kv_width(cache.width)?
+    if token >= cache.tokens || k.len != cache.width || v.len != cache.width { fail bad("Invalid FP4 cache read") }
+    kv_unpack_row(cache.keys,token,mut k)?
+    kv_unpack_row(cache.values,token,mut v)?
+}
+
+@derive(Copy)
+priv struct KvQuality { rmse: f64, snr_db: f64, max_abs: f64, exact: bool }
+
+priv fn kv_quality(reference: [f32], restored: [f32]) -> KvQuality fails { Problem } {
+    if reference.len == 0 || reference.len != restored.len { fail bad("Mismatched KV samples") }
+    kv_finite(reference)?
+    kv_finite(restored)?
+    let signal = 0.0f64
+    let noise = 0.0f64
+    let peak = 0.0f64
+    for i in 0..reference.len {
+        let x = reference[i].to_f64()
+        let delta = x-restored[i].to_f64()
+        signal += x*x
+        noise += delta*delta
+        peak = std.num.max(peak,delta.abs())
+    }
+    // Keep reports finite even for an all-zero cache. Use exact to
+    // distinguish lossless reconstruction from a very high measured SNR.
+    let snr = if noise == 0.0 { 300.0f64 } else if signal == 0.0 { -300.0f64 } else { 10.0*(signal/noise).log10() }
+    KvQuality { rmse: (noise/reference.len.to_f64()).sqrt(), snr_db: snr, max_abs: peak, exact: noise == 0.0 }
+}
+
+@derive(Copy)
+priv struct KvSpace { payload_bytes: u64, fp16_bytes: u64, bytes_per_token: f64 }
+
+priv fn kv_fp4_space(cache: KvFp4) -> KvSpace fails { Problem } {
+    kv_width(cache.width)?
+    let stride = fp4_stride(cache.width)
+    if cache.keys.len() != cache.values.len() || cache.keys.len()%stride != 0 || cache.keys.len()/stride != cache.tokens {
+        fail bad("Invalid FP4 plane size")
+    }
+    KvSpace { payload_bytes: 2*cache.keys.len(), fp16_bytes: 4*cache.width*cache.tokens, bytes_per_token: 2.0*stride.to_f64() }
+}
+
+// Store only the W-1 prior normalized inputs to a sliding attention
+// operator. Re-project K/V at their original absolute positions per tick.
+// The tradeoff depends on hidden width versus twice the KV width.
+priv struct SwaReplay {
+    layer: u64, window: u64, hidden: u64, position: u64 = 0, inputs: Vec<f32>,
+}
+
+priv fn swa_replay(s: Shape, layer: u64) -> SwaReplay fails { Problem } {
+    kv_width(s.hidden)?
+    if layer >= s.layers || layer >= s.kinds.len() || s.kinds[layer] != "sliding_attention" ||
+       s.window == 0 || s.window > s.context || s.window > 67108864/s.hidden {
+        fail bad("Expected a bounded sliding attention layer")
+    }
+    SwaReplay { layer,window: s.window,hidden: s.hidden,inputs: zeros((s.window-1)*s.hidden) }
+}
+
+priv fn swa_replay_reset(mut replay: SwaReplay) {
+    replay.position = 0
+    for i in 0..replay.inputs.len() { replay.inputs[i] = 0.0 }
+}
+
+priv fn swa_history(replay: SwaReplay, w: Weights, s: Shape) -> LayerState needs { Apple } fails { Problem } {
+    let count = std.num.min(replay.position,replay.window-1)
+    if count == 0 { return LayerState {} }
+    let d = s.hidden
+    let h = s.hd
+    let kd = s.kv*h
+    let first = replay.position-count
+    let history = zeros(count*d)
+    for t in 0..count {
+        let start = (first+t)%(replay.window-1)*d
+        for j in 0..d { history[t*d+j] = replay.inputs[start+j] }
+    }
+    let p = "layers.${replay.layer}.self_attn"
+    let projections = siblings(w,["$p.k_proj","$p.v_proj"],history,d,[kd,kd])?
+    let k = take_projection(mut projections)?
+    let v = take_projection(mut projections)?
+    let knorm: Vec<f32> = if s.family == "muse" { [] } else { w.vector("$p.k_norm.weight",h)? }
+    let bias = decoder_bias(w,s)
+    for i in 0..count*s.kv {
+        let pos = first+i/s.kv
+        let key = k.slice_mut(i*h,i*h+h)
+        rms(mut key,knorm,s.eps,bias)
+        if s.family == "lfm3" { lfm3_rotary(mut key,s,true,pos,false) }
+        else { rotary(mut key,pos,s.rotary,s.theta) }
+    }
+    LayerState { keys: move k, values: move v }
+}
+
+priv fn swa_replay_tick(mut replay: SwaReplay, w: Weights, s: Shape, x: [f32]) -> Vec<f32>
+    needs { Apple } fails { Problem } {
+    if replay.layer >= s.kinds.len() || s.kinds[replay.layer] != "sliding_attention" ||
+       s.window == 0 || replay.window != s.window || replay.hidden != s.hidden || x.len != s.hidden ||
+       replay.position >= s.context || replay.inputs.len() != (s.window-1)*s.hidden {
+        fail bad("Sliding replay state does not match the model or context")
+    }
+    kv_finite(x)?
+    let state = swa_history(replay,w,s)?
+    let y = attention(w,s,replay.layer,x,replay.position,false,mut state)?
+    kv_finite(y)?
+    if s.window > 1 {
+        let start = replay.position%(s.window-1)*s.hidden
+        for j in 0..s.hidden { replay.inputs[start+j] = x[j] }
+    }
+    replay.position += 1
+    move y
+}
+
+// CLSA: one routing query per token. Independent decoder queries then
+// read the same ordered cache positions. The index cannot see future keys.
+priv struct KvRoute { start: u64, visible: u64, ids: Vec<u64> }
+
+@derive(Copy)
+priv struct KvCandidate { id: u64, score: f64 }
+
+priv fn kv_worse(a: KvCandidate, b: KvCandidate) -> bool {
+    a.score < b.score || (a.score == b.score && a.id > b.id)
+}
+
+// Keep the weakest selected candidate on top. Do not round near ties
+// to FP32 or allocate a score for every position in a long context.
+priv fn kv_offer(mut heap: Vec<KvCandidate>, k: u64, id: u64, score: f64) fails { Problem } {
+    if !score.is_finite() { fail bad("Nonfinite KV selection score") }
+    let c = KvCandidate { id,score }
+    if heap.len() < k {
+        let i = heap.len()
+        heap.push(c)
+        while i > 0 && kv_worse(c,heap[(i-1)/2]) {
+            heap.swap(i,(i-1)/2)
+            i = (i-1)/2
+        }
+    } else if kv_worse(heap[0],c) {
+        heap[0] = c
+        let i = 0u64
+        while i*2+1 < k {
+            let j = i*2+1
+            if j+1 < k && kv_worse(heap[j+1],heap[j]) { j += 1 }
+            if !kv_worse(heap[j],c) { break }
+            heap.swap(i,j)
+            i = j
+        }
+    }
+}
+
+priv fn kv_selected(heap: Vec<KvCandidate>, start: u64, visible: u64) -> KvRoute {
+    let ids = Vec.from_fn(heap.len(),{ i => heap[i].id })
+    ids.sort()
+    KvRoute { start,visible,ids }
+}
+
+priv fn kv_route(scores: [f64], visible: u64, k: u64, window: u64 = 0) -> KvRoute fails { Problem } {
+    if visible == 0 || visible > scores.len || k == 0 { fail bad("Invalid KV route bounds") }
+    let start = if window == 0 || window >= visible { 0u64 } else { visible-window }
+    if k >= visible-start {
+        for i in start..visible { if !scores[i].is_finite() { fail bad("Nonfinite KV selection score") } }
+        return KvRoute { start,visible,ids: Vec.from_fn(visible-start,{ i => start+i }) }
+    }
+    let heap: Vec<KvCandidate> = []
+    for i in start..visible { kv_offer(mut heap,k,i,scores[i])? }
+    kv_selected(heap,start,visible)
+}
+
+priv fn clsa_index(query: [f32], keys: [f32], visible: u64, k: u64, window: u64 = 0) -> KvRoute fails { Problem } {
+    let d = query.len
+    kv_width(d)?
+    if k == 0 || visible == 0 || keys.len%d != 0 || visible > keys.len/d { fail bad("Invalid indexer key matrix") }
+    kv_finite(query)?
+    let heap: Vec<KvCandidate> = []
+    let start = if window == 0 || window >= visible { 0u64 } else { visible-window }
+    for i in start..visible {
+        let v = keys[i*d..(i+1)*d]
+        let sum = 0.0f64
+        for j in 0..d { sum += query[j].to_f64()*v[j].to_f64() }
+        kv_offer(mut heap,k,i,sum)?
+    }
+    kv_selected(heap,start,visible)
+}
+
+// Online softmax reads one selected row at a time, regardless of the
+// physical cache layout. Only the output and two scalars per head persist.
+priv struct KvSum { max: Vec<f64>, denom: Vec<f64>, output: Vec<f64> }
+
+priv fn kv_begin(s: Shape, q: [f32], width: u64, tokens: u64, route: KvRoute) -> KvSum fails { Problem } {
+    kv_width(width)?
+    if s.kv == 0 || s.heads == 0 || s.hd == 0 || s.heads%s.kv != 0 || width%s.hd != 0 || width/s.hd != s.kv ||
+       q.len%s.hd != 0 || q.len/s.hd != s.heads || !s.qscale.is_finite() { fail bad("Invalid grouped KV attention dimensions") }
+    kv_finite(q)?
+    if route.visible > tokens || route.start >= route.visible || route.ids.is_empty() { fail bad("Empty or stale KV route") }
+    let next = route.start
+    for id in route.ids {
+        if id < next || id >= route.visible { fail bad("KV route must be causal and strictly increasing") }
+        next = id+1
+    }
+    KvSum { max: Vec.filled(s.heads,0.0f64),denom: Vec.filled(s.heads,0.0f64),output: Vec.filled(q.len,0.0f64) }
+}
+
+priv fn kv_accumulate(mut state: KvSum, s: Shape, q: [f32], k: [f32], v: [f32]) fails { Problem } {
+    kv_finite(k)?
+    kv_finite(v)?
+    let d = s.hd
+    let scale = s.qscale.to_f64()/d.to_f64().sqrt()
+    for head in 0..s.heads {
+        let x = head*d
+        let y = head/(s.heads/s.kv)*d
+        let score = 0.0f64
+        for j in 0..d { score += q[x+j].to_f64()*k[y+j].to_f64() }
+        score *= scale
+        let empty = state.denom[head] == 0.0
+        let peak = if empty { score } else { std.num.max(score,state.max[head]) }
+        let old = if empty { 0.0f64 } else { (state.max[head]-peak).exp() }
+        let new = (score-peak).exp()
+        for j in 0..d { state.output[x+j] = old*state.output[x+j]+new*v[y+j].to_f64() }
+        state.denom[head] = old*state.denom[head]+new
+        state.max[head] = peak
+    }
+}
+
+priv fn kv_finish(state: KvSum, d: u64) -> Vec<f32> fails { Problem } {
+    let y = Vec.from_fn(state.output.len(),{ i => (state.output[i]/state.denom[i/d]).to_f32() })
+    kv_finite(y)?
+    move y
+}
+
+priv fn clsa_attention(s: Shape, q: [f32], keys: [f32], values: [f32], route: KvRoute) -> Vec<f32> fails { Problem } {
+    let d = s.kv*s.hd
+    kv_width(d)?
+    if keys.len%d != 0 || keys.len != values.len { fail bad("Mismatched cache planes") }
+    let state = kv_begin(s,q,d,keys.len/d,route)?
+    for id in route.ids {
+        kv_accumulate(mut state,s,q,keys[id*d..(id+1)*d],values[id*d..(id+1)*d])?
+    }
+    kv_finish(state,s.hd)?
+}
+
+priv fn kv_fp4_attention(cache: KvFp4, s: Shape, q: [f32], route: KvRoute) -> Vec<f32> fails { Problem } {
+    let d = cache.width
+    let state = kv_begin(s,q,d,cache.tokens,route)?
+    let k = zeros(d)
+    let v = zeros(d)
+    for id in route.ids {
+        kv_fp4_read(cache,id,mut k.slice_mut(0,d),mut v.slice_mut(0,d))?
+        kv_accumulate(mut state,s,q,k,v)?
+    }
+    kv_finish(state,s.hd)?
+}
+
+// Pre-RoPE statistics for the query heads sharing a single KV head.
+// A split-half pair carries both its mean vector and mean magnitude.
+priv struct TriQueries {
+    width: u64, heads: u64, count: u64 = 0, mean: Vec<f64>, magnitude: Vec<f64>,
+}
+
+priv fn tri_queries(width: u64, heads: u64) -> TriQueries fails { Problem } {
+    kv_width(width)?
+    if width%2 != 0 || heads == 0 || heads > 1048576/width { fail bad("Invalid rotary head dimensions") }
+    TriQueries { width,heads,mean: Vec.filled(width*heads,0.0f64),magnitude: Vec.filled(width*heads/2,0.0f64) }
+}
+
+priv fn tri_observe(mut stats: TriQueries, q: [f32]) fails { Problem } {
+    if q.len != stats.heads*stats.width || q.len != stats.mean.len() || stats.magnitude.len()*2 != q.len {
+        fail bad("Invalid pre-RoPE query")
+    }
+    kv_finite(q)?
+    let half = stats.width/2
+    stats.count += 1
+    let n = stats.count.to_f64()
+    for h in 0..stats.heads {
+        for j in 0..half {
+            let at = h*stats.width+j
+            let band = h*half+j
+            let a = q[at].to_f64()
+            let b = q[at+half].to_f64()
+            stats.mean[at] += (a-stats.mean[at])/n
+            stats.mean[at+half] += (b-stats.mean[at+half])/n
+            stats.magnitude[band] += (a.hypot(b)-stats.magnitude[band])/n
+        }
+    }
+}
+
+// Average R(delta) over offsets 1,2,...,2^powers once per frequency.
+// Composing with R(current-key_position) gives the future score without
+// a separate pass over the cache for every offset.
+priv fn tri_head(stats: TriQueries, head: u64, k: [f32], positions: [u64], current: u64,
+                 theta: f64, powers: u64) -> Vec<f64> {
+    let d = stats.width
+    let half = d/2
+    let scores = Vec.filled(positions.len,0.0f64)
+    for j in 0..half {
+        let omega = theta.pow(-j.to_f64()/half.to_f64())
+        let cos = 0.0f64
+        let sin = 0.0f64
+        let offset = omega
+        for _ in 0..powers+1 { cos += offset.cos(); sin += offset.sin(); offset *= 2.0 }
+        let a = stats.mean[head*d+j]
+        let b = stats.mean[head*d+j+half]
+        let u = (a*cos-b*sin)/(powers+1).to_f64()
+        let v = (a*sin+b*cos)/(powers+1).to_f64()
+        // E||q|| - ||E q|| remains well defined for a zero or cancelling head.
+        let spread = std.num.max(0.0f64,stats.magnitude[head*half+j]-a.hypot(b))
+        for t in 0..positions.len {
+            let theta_t = (current-positions[t]).to_f64()*omega
+            let (s,c) = theta_t.sin_cos()
+            let x = k[t*d+j].to_f64()
+            let y = k[t*d+j+half].to_f64()
+            scores[t] += (u*c-v*s)*x+(u*s+v*c)*y+spread*x.hypot(y)
+        }
+    }
+    move scores
+}
+
+priv fn tri_scores(stats: TriQueries, k: [f32], positions: [u64], current: u64,
+                         theta: f64, powers: u64 = 16) -> Vec<f64> fails { Problem } {
+    if stats.count == 0 || positions.len == 0 || stats.width == 0 || k.len%stats.width != 0 ||
+       k.len/stats.width != positions.len || !(theta >= 1.0 && theta.is_finite()) || powers > 30 {
+        fail bad("Invalid TriAttention scoring request")
+    }
+    for i in 0..positions.len {
+        if positions[i] > current || (i > 0 && positions[i-1] >= positions[i]) {
+            fail bad("Expected ordered causal key positions")
+        }
+    }
+    kv_finite(k)?
+    if stats.heads == 1 { return tri_head(stats,0,k,positions,current,theta,powers) }
+    // Normalize within each query head, then take the maximum evidence
+    // for a key across the group. A constant head has a zero z-score.
+    let all = Vec.filled(positions.len,0.0f64)
+    for h in 0..stats.heads {
+        let raw = tri_head(stats,h,k,positions,current,theta,powers)
+        let mean = 0.0f64
+        for value in raw { mean += value }
+        mean /= positions.len.to_f64()
+        let sum = 0.0f64
+        for value in raw { sum += (value-mean)*(value-mean) }
+        let sd = (sum/positions.len.to_f64()).sqrt()
+        for i in 0..positions.len {
+            let score = if sd == 0.0 { 0.0f64 } else { (raw[i]-mean)/sd }
+            if h == 0 || score > all[i] { all[i] = score }
+        }
+    }
+    move all
+}
+
+// xKV. Jointly factor [X_0 | ... | X_{L-1}] for a group of layers.
+// A = X V is the sole token table. B = Vᵀ is sliced by layer on read.
+// K and V use independent factorizations and can have different ranks.
+priv struct XkvPlane { rank: u64, a: Vec<f32>, b: Vec<f32> }
+priv struct XkvGroup { tokens: u64, layers: u64, width: u64, keys: XkvPlane, values: XkvPlane }
+
+priv fn xkv_fit(rows: Vec<Vec<f32>>, tokens: u64, width: u64, rank: u64) -> XkvPlane fails { Problem } {
+    let columns = rows.len()*width
+    for layer in rows {
+        if layer.len() != tokens*width { fail bad("Unaligned cross-layer cache extent") }
+    }
+    let joint = zeros(tokens*columns)
+    for layer in 0..rows.len() {
+        for t in 0..tokens {
+            let at = t*columns+layer*width
+            for j in 0..width { joint[at+j] = rows[layer][t*width+j] }
+        }
+    }
+    let vectors = thin_right(joint,columns,rank)?
+    let r = vectors.len()
+    let a = zeros(tokens*r)
+    let b = zeros(columns*r)
+    for i in 0..r {
+        let v = vectors[i]
+        for j in 0..columns { b[i*columns+j] = v[j].to_f32() }
+        let coeff = svd_multiply(joint,columns,v,false)
+        for t in 0..tokens { a[t*r+i] = coeff[t].to_f32() }
+    }
+    kv_finite(a)?
+    XkvPlane { rank: r,a,b }
+}
+
+priv fn xkv_group(keys: Vec<Vec<f32>>, values: Vec<Vec<f32>>, width: u64, rank: u64) -> XkvGroup fails { Problem } {
+    kv_width(width)?
+    let layers = keys.len()
+    if layers == 0 || layers != values.len() || keys[0].is_empty() || keys[0].len()%width != 0 {
+        fail bad("Expected paired KV layers with whole token rows")
+    }
+    let tokens = keys[0].len()/width
+    if rank == 0 || rank > 128 || rank > tokens || rank > width*layers { fail bad("Invalid cross-layer SVD rank") }
+    XkvGroup { tokens,layers,width,keys: xkv_fit(keys,tokens,width,rank)?,values: xkv_fit(values,tokens,width,rank)? }
+}
+
+priv fn xkv_row(plane: XkvPlane, tokens: u64, columns: u64, layer: u64, t: u64, mut out: [f32]) fails { Problem } {
+    let r = plane.rank
+    if plane.a.len() != tokens*r || plane.b.len() != columns*r { fail bad("Invalid xKV factors") }
+    for j in 0..out.len {
+        let at = layer*out.len+j
+        let v = 0.0f64
+        for i in 0..r { v += plane.a[t*r+i].to_f64()*plane.b[i*columns+at].to_f64() }
+        out[j] = v.to_f32()
+    }
+    kv_finite(out)?
+}
+
+priv fn xkv_read(group: XkvGroup, layer: u64, t: u64, mut k: [f32], mut v: [f32]) fails { Problem } {
+    if layer >= group.layers || t >= group.tokens || k.len != group.width || v.len != group.width {
+        fail bad("Invalid cross-layer KV row")
+    }
+    xkv_row(group.keys,group.tokens,group.layers*group.width,layer,t,mut k)?
+    xkv_row(group.values,group.tokens,group.layers*group.width,layer,t,mut v)?
+}
+
+priv fn xkv_space(group: XkvGroup) -> KvSpace fails { Problem } {
+    if group.tokens == 0 { fail bad("No xKV tokens") }
+    let words = group.keys.a.len()+group.keys.b.len()+group.values.a.len()+group.values.b.len()
+    KvSpace { payload_bytes: 4*words,fp16_bytes: 4*group.tokens*group.layers*group.width,
+              bytes_per_token: (4*words).to_f64()/group.tokens.to_f64() }
+}
+
+priv fn xkv_attention(group: XkvGroup, layer: u64, s: Shape, q: [f32], route: KvRoute)
+    -> Vec<f32> fails { Problem } {
+    let d = group.width
+    let state = kv_begin(s,q,d,group.tokens,route)?
+    let k = zeros(d)
+    let v = zeros(d)
+    for id in route.ids {
+        xkv_read(group,layer,id,mut k.slice_mut(0,d),mut v.slice_mut(0,d))?
+        kv_accumulate(mut state,s,q,k,v)?
+    }
+    kv_finish(state,s.hd)?
+}
