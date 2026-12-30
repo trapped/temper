@@ -1,0 +1,366 @@
+namespace temper
+
+// Use the same two independent 1% gates as the sparse pretraining tests.
+priv fn post_fd(label: str, stats: ScaleFd) needs { std.sys.Stdio } fails { Problem } {
+    if stats.checks == 0 { fail bad("Missing post-training gradient checks") }
+    say("FD $label n=${stats.checks} first=${stats.first} fit=${stats.fit}")?
+}
+
+test "posttrain cached KL and Jensen-Shannon differentiate every selected and tail logit" {
+    provide { std.sys.Host } {
+        let teacher: Vec<f32> = [1.25,2.0,-0.5,-1.0,1.25,-0.25,0.5]
+        let row = kd_teacher_row(teacher,5,3,1.3)?
+        assert row.top_k_ids == [1,0,4]
+        let student: Vec<f32> = [-1.25,0.25,1.75,0.625,-0.5,0.375,-2.0]
+        let mixes = [KdMix {},KdMix { forward: 0.0,reverse: 1.0 },KdMix { forward: 0.0,js: 1.0 },
+                     KdMix { forward: 0.3,reverse: 0.2,js: 0.5 }]
+        let names = ["forward-KL","reverse-KL","JSD","mixed"]
+        let tail = ScaleFd {}
+        for j in 0..4u64 {
+            let stats = ScaleFd {}
+            let result = kd_loss(row,student,mixes[j],1.3)?
+            assert result.teacher_tail > 0.0 && result.student_tail > result.teacher_tail
+            let sum = 0.0f64
+            for i in 0..student.len() {
+                let x = student[i]
+                let slopes: Vec<f64> = []
+                for h in [0.00048828125f32,0.0009765625f32] {
+                    student[i] = x+h
+                    let hi = kd_loss(row,student,mixes[j],1.3)?
+                    student[i] = x-h
+                    let lo = kd_loss(row,student,mixes[j],1.3)?
+                    student[i] = x
+                    slopes.push((hi.loss-lo.loss)/(2.0*h.to_f64()))
+                }
+                let g = result.gradient[i].to_f64()
+                sum += g
+                let label = "$j/$i"
+                if i == 0 || i == 1 || i == 4 { scale_fd(mut stats,label,g,slopes)? }
+                else { scale_fd(mut tail,label,g,slopes)? }
+            }
+            assert sum.abs() < 1e-7
+            post_fd(names[j],stats)?
+        }
+        post_fd("off-support",tail)?
+        // Isolate -P_tail log Q_tail, retaining the normalizer derivative.
+        let term = ScaleFd {}
+        let v = kd_loss(row,student,KdMix {},1.3)?
+        for i in 0..student.len() {
+            let x = student[i]
+            let slopes: Vec<f64> = []
+            for h in [0.00048828125f32,0.0009765625f32] {
+                student[i] = x+h
+                let hi = kd_loss(row,student,KdMix {},1.3)?.student_tail
+                student[i] = x-h
+                let lo = kd_loss(row,student,KdMix {},1.3)?.student_tail
+                student[i] = x
+                slopes.push(-v.teacher_tail*(hi.ln()-lo.ln())/(2.0*h.to_f64()))
+            }
+            let normalizer = 0.0f64
+            for y in student { normalizer += (y.to_f64()/1.3).exp() }
+            let prob = (x.to_f64()/1.3).exp()/normalizer
+            let inside = if i == 0 || i == 1 || i == 4 { 0.0f64 } else { prob/v.student_tail }
+            scale_fd(mut term,"tail-$i",v.teacher_tail*(prob-inside)/1.3,slopes)?
+        }
+        post_fd("tail-term",term)?
+    }
+}
+
+test "posttrain hidden-state cosine and MSE check input and every projection weight" {
+    provide { std.sys.Host } {
+        let x: Vec<f32> = [0.375,-0.75,0.625,0.875]
+        let w: Vec<f32> = [0.25,0.5,0.75,0.25,-0.125,-0.25,0.5,0.375,0.875,-0.5,-0.25,0.25]
+        let target: Vec<f32> = [0.25,-0.625,0.75]
+        for kind in 0..3u64 {
+            let cosine = if kind == 1 { 0.0f64 } else { 0.7f64 }
+            let mse = if kind == 0 { 0.0f64 } else { 0.4f64 }
+            let map = kd_projection(w.clone(),cosine,mse)?
+            let dx = zeros(4)
+            let base = kd_hidden(mut map,x,target,mut dx.slice_mut(0,4))?
+            assert base > 0.0
+            let stats = ScaleFd {}
+            for i in 0..16u64 {
+                let slopes: Vec<f64> = []
+                let g = if i < 4 { dx[i] } else { map.opt.grad[i-4] }
+                for h in [0.000244140625f32,0.00048828125f32] {
+                    if i < 4 { x[i] += h } else { map.weight[i-4] += h }
+                    let hi = kd_hidden(mut map,x,target,mut dx.slice_mut(0,4),0.0)?
+                    if i < 4 { x[i] -= 2.0*h } else { map.weight[i-4] -= 2.0*h }
+                    let lo = kd_hidden(mut map,x,target,mut dx.slice_mut(0,4),0.0)?
+                    if i < 4 { x[i] += h } else { map.weight[i-4] += h }
+                    slopes.push((hi-lo)/(2.0*h.to_f64()))
+                }
+                scale_fd(mut stats,"projection $kind/$i",g.to_f64(),slopes)?
+            }
+            let names = ["cosine","MSE","cosine+MSE"]
+            post_fd(names[kind],stats)?
+            assert kd_hidden(mut map,zeros(4),zeros(3),mut dx.slice_mut(0,4))?.is_finite()
+        }
+    }
+}
+
+priv fn post_sequences() -> Vec<Sequence> fails { Problem } {
+    let t = Tokenizer { family: "tiny" }
+    let seqs: Vec<Sequence> = []
+    for a in ["ABCABCABCABCABCABC","BCABCABCABCABCABCA","CABCABCABCABCABCAB"] {
+        seqs.push(prepare(t,pair_record("Repeat",a),64,false)?)
+    }
+    move seqs
+}
+
+// Teacher and optimizer are destroyed before the student is allocated.
+priv fn post_teacher(path: str, seqs: [Sequence], kind: u32, hidden: bool)
+    -> KdShard needs { Apple, std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let teacher = tiny_weights()?
+    defer teacher.close()
+    let s = tiny_shape()
+    teacher.tuning = build_tuning(s,Config { rank: 4,num_layers: 2,alpha: 8.0 })?
+    let opt = updates(teacher.tuning,733)
+    for _ in 0..10u64 {
+        let count = 0u64
+        for seq in seqs {
+            let prefix = Prefix {}
+            count += decoder_objective(teacher,s,seq,mut prefix,mut opt,1.0)?.tokens
+        }
+        let _ = update_tuning(mut teacher.tuning,mut opt,0.004,count.to_f32(),0.0,1.0)?
+    }
+    kd_export(path,teacher,s,seqs,KdFormat { kind,ordinal: 3,k: 64,stride: 2*NVME_PAGE,temperature: 1.25,hidden })?
+}
+
+test "posttrain cached student uses real decoder LoRA after releasing teacher and rejects mismatched shards" {
+    provide { Apple, std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-kd-decoder")?
+        defer tmp.close_quiet()
+        let path = tmp.join("cache")?
+        let seqs = post_sequences()?
+        for kind in [NVME_F16,NVME_BF16] {
+            let hidden = kind == NVME_BF16
+            let manifest = std.json.encode(post_teacher(path,seqs,kind,hidden)?)
+            let cache = std.json.decode<KdShard>(manifest)?
+            let w = tiny_weights()?
+            defer w.close()
+            let s = tiny_shape()
+            w.tuning = build_tuning(s,Config { rank: 4,num_layers: 2,alpha: 8.0 })?
+            let u = updates(w.tuning,733)
+            let kd = KdStudent { mix: KdMix { forward: 0.6,reverse: 0.2,js: 0.2 } }
+            if hidden {
+                let identity = zeros(s.hidden*s.hidden)
+                for i in 0..s.hidden { identity[i*s.hidden+i] = 1.0 }
+                kd.projection = kd_projection(move identity,0.1,0.025)?
+            }
+            let initial = kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.0)?
+            assert initial.tokens == cache.tokens && initial.slots >= 2 && u.step == 0
+            let bad_cache = cache.clone()
+            bad_cache.generation ^= 1
+            assert !(try kd_step(path,bad_cache,seqs,mut w,s,mut u,mut kd,0.002)).is_ok()
+            let swapped = seqs.clone()
+            swapped[0].ids[0] = 3
+            assert !(try kd_step(path,cache,swapped,mut w,s,mut u,mut kd,0.002)).is_ok()
+            assert u.step == 0 && !has_gradient(u)
+            for _ in 0..18u64 {
+                let update = kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.002)?
+                assert update.grad_norm > 0.0 && update.tokens == initial.tokens
+            }
+            let final = kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.0)?
+            say("KD kind=$kind tokens=${final.tokens} slots=${final.slots} staging=${final.staging_bytes} loss=${initial.loss}->${final.loss} hidden=${initial.hidden}->${final.hidden}")?
+            assert u.step == 18 && final.loss < initial.loss*0.5 && final.logits < initial.logits
+            if hidden { assert final.hidden < initial.hidden && kd.projection.weight[0] != 1.0 }
+            for l in w.tuning.params { assert dot(l.b,l.b) > 0.0 }
+            // Slot two fails after the first two sequences produced gradients.
+            let before = digest(tuning_state(w.tuning,u).view_of())
+            {
+                let src = nvme_open(path,kind)?
+                defer nvme_close(move src)
+                let slab = nvme_buffer(src.index.stride)?
+                nvme_read(src,1,mut slab)?
+                let pos = slab.start+NVME_PAGE
+                slab.bytes.set(pos,slab.bytes.byte(pos)^1)
+                let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                nvme_nocache(fd.borrow())?
+                nvme_write_at(fd.borrow(),slab.size,mut slab)?
+            }
+            let .Err(e) = try kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.002) else { fail bad("Corrupt targets accepted") }
+            assert e.message.contains("SHA-256") && !has_gradient(u) && u.step == 18
+            assert digest(tuning_state(w.tuning,u).view_of()) == before
+            for value in kd.projection.opt.grad { assert value == 0.0 }
+        }
+    }
+}
+
+// Independent reference: softmax each original dense vocabulary FIRST,
+// then sum the omitted probabilities. No cache normalization or heap.
+priv fn post_probs(z: [f32], t: f64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    let sum = 0.0f64
+    for x in z { let p = (x.to_f64()/t).exp(); sum += p; v.push(p) }
+    for i in 0..v.len() { v[i] /= sum }
+    move v
+}
+
+priv fn post_dense(a: [f32], b: [f32], ids: [u64], t: f64) -> Vec<f64> {
+    let p = post_probs(a,t)
+    let q = post_probs(b,t)
+    let picked = Vec.filled(a.len,false)
+    for i in ids { picked[i] = true }
+    let off_p = 0.0f64
+    let off_q = 0.0f64
+    for i in 0..a.len {
+        if !picked[i] { off_p += p[i]; off_q += q[i] }
+    }
+    let result: Vec<f64> = [0.0,0.0,0.0,off_p,off_q]
+    for j in 0..ids.len+1 {
+        if j == ids.len && off_p == 0.0 { continue }
+        let x = if j < ids.len { p[ids[j]] } else { off_p }
+        let y = if j < ids.len { q[ids[j]] } else { off_q }
+        let m = (x+y)/2.0
+        result[0] += x*(x/y).ln()
+        result[1] += y*(y/x).ln()
+        result[2] += 0.5*(x*(x/m).ln()+y*(y/m).ln())
+    }
+    move result
+}
+
+priv fn post_pair(i: u64) -> (Vec<f32>,Vec<f32>,u64) {
+    let rng = Generator { state: i+79125 }
+    let z = rng.init(193,2.0)
+    let y = rng.init(193,2.0)
+    let k = if i%3 == 2 { 193u64 } else { 64u64 }
+    if i%3 == 1 {
+        // The entire complement has the same conditional distribution.
+        for j in 0..64u64 { z[j] += 4.25 }
+        for j in 64..193u64 { y[j] = z[j] }
+    }
+    (move z,move y,k)
+}
+
+priv fn post_dense_cache(path: str, kind: u32) needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory }
+    fails { Problem } {
+    let buf = nvme_buffer(2*NVME_PAGE)?
+    let dst = nvme_begin(path,kind,buf.size)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..60u64 {
+            let (z,_,k) = post_pair(i)
+            nvme_teacher_push(mut dst,mut buf,kd_teacher_row(z,i,k,1.3)?)?
+        }
+    }
+    nvme_finish(move dst,mut buf)?
+}
+
+test "posttrain cached top-64 matches independently reduced dense logits and exact full-support cases" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-kd-parity")?
+        defer tmp.close_quiet()
+        let path = tmp.join("rows")?
+        for kind in [NVME_F16,NVME_BF16] {
+            post_dense_cache(path,kind)?
+            let src = nvme_open(path,kind)?
+            defer nvme_close(move src)
+            let cursor = nvme_cursor(src,0)?
+            let maximum = Vec.filled(5,0.0f64)
+            let raw = 0.0f64
+            for i in 0..60u64 {
+                let (z,y,k) = post_pair(i)
+                let row = nvme_teacher_next(src,mut cursor)? ?? fail bad("Teacher cache missing a row")
+                assert row.token_id.to_u64() == i
+                let ids = top_k(z,k)
+                for j in 0..k { assert row.top_k_ids[j].to_u64() == ids[j] }
+                let exact = post_dense(z,y,ids,1.3)
+                let full = post_dense(z,y,top_k(z,z.len()),1.3)
+                for j in 0..3u64 {
+                    if i%3 == 0 { assert exact[j] < full[j] }
+                    else { assert (full[j]-exact[j]).abs() < 1e-12 }
+                }
+                let v = kd_loss(row,y,KdMix {},1.3)?
+                let f = kd_loss(kd_teacher_row(z,i,k,1.3)?,y,KdMix {},1.3)?
+                let reduced = [v.forward,v.reverse,v.js,v.teacher_tail,v.student_tail]
+                let original = [f.forward,f.reverse,f.js,f.teacher_tail,f.student_tail]
+                for j in 0..5u64 {
+                    raw = std.num.max(raw,(original[j]-exact[j]).abs())
+                    maximum[j] = std.num.max(maximum[j],(reduced[j]-exact[j]).abs())
+                }
+            }
+            assert nvme_teacher_next(src,mut cursor)? is .None
+            say("Dense kind=$kind FP32=$raw errors=${std.json.encode(maximum)}")?
+            assert raw < 0.000001 && maximum[4] < 1e-12
+            for e in maximum { assert e < (if kind == NVME_F16 { 0.001f64 } else { 0.008f64 }) }
+        }
+        let tiny_tail = kd_teacher_row([100.0f32,1.0,0.0],0,1)?
+        let v = kd_loss(tiny_tail,[99.0f32,1.0,0.0],KdMix {})?
+        assert v.teacher_tail > 0.0 && v.teacher_tail < 1e-40 && v.student_tail > v.teacher_tail
+        assert !(try kd_loss(tiny_tail,[1.0f32],KdMix {})).is_ok()
+        assert !(try kd_loss(tiny_tail,[1.0f32,2.0],KdMix { forward: 0.0 })).is_ok()
+        assert !(try kd_teacher_row([1.0f32],1,1)).is_ok()
+    }
+}
+
+// Larger storage exercise. The writer emits 8 distinct conditional
+// distributions per shard. Only the reader, a small bigram student and
+// its AdamW buffers live across the 4 training passes.
+priv fn post_stream_cache(path: str, shard: u64, count: u64)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let rng = Generator { state: 771+shard }
+    let table: Vec<TeacherTopK> = []
+    for i in 0..8u64 {
+        let v = rng.init(131,1.8)
+        v[i] += 3.5
+        table.push(kd_teacher_row(v,i,64)?)
+    }
+    let buf = nvme_buffer(5*NVME_PAGE)?
+    let dst = nvme_begin(path,NVME_F16,buf.size,shard)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..count { nvme_teacher_push(mut dst,mut buf,table[i%8])? }
+    }
+    nvme_finish(move dst,mut buf)?
+}
+
+test "posttrain bounded multi-epoch top-k distillation streams two shards without a teacher" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-kd-stream")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+        let count = if large { 32768u64 } else { 512u64 }
+        for i in 0..2u64 { post_stream_cache("$root/cache-$i",i,count)? }
+        let initial = std.perf.peak_rss_bytes() ?? 0
+        let z = zeros(16*131)
+        let opt = moments(z.len())
+        let updates = 0u64
+        let losses: Vec<f64> = []
+        let viewed = 0u64
+        let reads = 0u64
+        for epoch in 0..4u64 {
+            let avg = 0.0f64
+            for i in 0..2u64 {
+                let src = nvme_open("$root/cache-$i",NVME_F16)?
+                defer nvme_close(move src)
+                let c = nvme_cursor(src,i)?
+                let addr = nvme_address(mut c.slab)
+                while nvme_teacher_next(src,mut c)? is .Some(row) {
+                    let context = (c.records-1)%8
+                    assert row.token_id.to_u64() == context
+                    let from = (8*i+context)*131
+                    let v = kd_loss(row,z.view_of()[from..from+131],KdMix { forward: 0.7,reverse: 0.2,js: 0.1 })?
+                    avg += v.loss
+                    for j in 0..131u64 { opt.grad[from+j] += v.gradient[j] }
+                    if c.records%(count/8) == 0 {
+                        updates += 1
+                        adamw(mut z,mut opt,updates,0.09,8.0/count.to_f32(),0.0)
+                    }
+                    assert nvme_address(mut c.slab) == addr
+                }
+                assert c.records == count && c.bytes == count*396
+                reads += c.next
+                viewed += c.records
+            }
+            losses.push(avg/(2*count).to_f64())
+            if epoch > 0 { assert losses[epoch] < losses[epoch-1] }
+        }
+        let peak = std.perf.peak_rss_bytes() ?? 0
+        say("KD stream bytes=${2*count*396} rows=$viewed slots=$reads steps=$updates initial=$initial peak=$peak losses=${std.json.encode(losses)}")?
+        assert losses[3] < 0.15*losses[0] && viewed == 8*count && updates == 64
+        if large { assert initial > 0 && peak >= initial && peak-initial < 4194304 && reads > 1500 }
+    }
+}

@@ -1,0 +1,458 @@
+namespace temper
+
+// Offline knowledge distillation. Teacher logits are centered and divided
+// by the export temperature BEFORE computing the omitted log-partition.
+// Re-tempering that one scalar later would change the distribution.
+@derive(Copy)
+priv struct KdMix { forward: f64 = 1.0, reverse: f64 = 0.0, js: f64 = 0.0 }
+
+priv struct KdLoss {
+    loss: f64, forward: f64, reverse: f64, js: f64,
+    teacher_tail: f64, student_tail: f64, gradient: Vec<f32>,
+}
+
+priv fn kd_temperature(t: f64) fails { Problem } {
+    if !(t >= 0.01 && t <= 100.0) { fail bad("Invalid teacher-cache temperature") }
+}
+
+// A worst-first heap keeps selection O(V log k) with lower token IDs
+// winning ties, even when a tie straddles the support boundary.
+priv fn kd_worse(z: [f32], i: u64, j: u64) -> bool {
+    z[i] < z[j] || (z[i] == z[j] && i > j)
+}
+
+priv fn kd_sift(z: [f32], mut heap: Vec<u64>, n: u64) {
+    let i = 0u64
+    while 2*i+1 < n {
+        let j = 2*i+1
+        if j+1 < n && kd_worse(z,heap[j+1],heap[j]) { j += 1 }
+        if !kd_worse(z,heap[j],heap[i]) { break }
+        let tmp = heap[i]
+        heap[i] = heap[j]
+        heap[j] = tmp
+        i = j
+    }
+}
+
+priv fn kd_support(z: [f32], k: u64) -> Vec<u64> fails { Problem } {
+    if k == 0 || k > 65536 || k > z.len || z.len > 4294967296 { fail bad("Invalid teacher top-k size") }
+    let heap: Vec<u64> = []
+    for i in 0..z.len {
+        if !z[i].is_finite() { fail bad("Nonfinite teacher logit") }
+        if i < k {
+            heap.push(i)
+            let j = i
+            while j > 0 && kd_worse(z,i,heap[(j-1)/2]) {
+                heap[j] = heap[(j-1)/2]
+                j = (j-1)/2
+            }
+            heap[j] = i
+        } else if kd_worse(z,heap[0],i) {
+            heap[0] = i
+            kd_sift(z,mut heap,k)
+        }
+    }
+    let left = k
+    while left > 1 {
+        left -= 1
+        let last = heap[0]
+        heap[0] = heap[left]
+        heap[left] = last
+        kd_sift(z,mut heap,left)
+    }
+    move heap
+}
+
+// Reduce the omitted logits directly. Subtracting two nearly equal
+// partitions or rounding 1 - sum(top probabilities) loses small tails.
+priv fn kd_tail(z: [f32], selected: [bool], t: f64) -> (f64,f64) {
+    let peak = -3.5e38f64
+    for i in 0..z.len { if !selected[i] { peak = std.num.max(peak,z[i].to_f64()) } }
+    let sum = 0.0f64
+    for i in 0..z.len { if !selected[i] { sum += ((z[i].to_f64()-peak)/t).exp() } }
+    (peak,sum.ln())
+}
+
+priv fn kd_teacher_row(z: [f32], label: u64, k: u64, temperature: f64 = 1.0)
+    -> TeacherTopK fails { Problem } {
+    kd_temperature(temperature)?
+    if label >= z.len { fail bad("Teacher label outside vocabulary") }
+    let ids = kd_support(z,k)?
+    let peak = z[ids[0]].to_f64()
+    let selected = Vec.filled(z.len,false)
+    let row = TeacherTopK { token_id: label.to_u32(),top_k_ids: [],top_k_logits: [],
+                            tail_logsumexp: std.f32.from_bits(0xff800000) }
+    for id in ids {
+        selected[id] = true
+        row.top_k_ids.push(id.to_u32())
+        let value = ((z[id].to_f64()-peak)/temperature).to_f32()
+        if !value.is_finite() { fail bad("Unrepresentable teacher logit") }
+        row.top_k_logits.push(value)
+    }
+    if k < z.len {
+        let (high,log_sum) = kd_tail(z,selected,temperature)
+        row.tail_logsumexp = ((high-peak)/temperature+log_sum).to_f32()
+        if !row.tail_logsumexp.is_finite() { fail bad("Unrepresentable teacher tail") }
+    }
+    move row
+}
+
+priv fn kd_log_softmax(mut v: Vec<f64>) {
+    let peak = v[0]
+    for x in v { peak = std.num.max(peak,x) }
+    let total = 0.0f64
+    for x in v { total += (x-peak).exp() }
+    let normalizer = total.ln()
+    for i in 0..v.len() { v[i] = (v[i]-peak)-normalizer }
+}
+
+priv fn kd_log_mid(a: f64, b: f64) -> f64 {
+    std.num.max(a,b)+((-(a-b).abs()).exp().log1p()-0.6931471805599453)
+}
+
+// P is the cached teacher and Q the student. The final bin is the
+// complement of the teacher IDs, even if the student's own top k differ.
+// KL(P||Q), KL(Q||P) and symmetric JS are exact on this partition.
+priv fn kd_loss(row: TeacherTopK, z: [f32], mix: KdMix, temperature: f64 = 1.0)
+    -> KdLoss fails { Problem } {
+    kd_temperature(temperature)?
+    let total = mix.forward+mix.reverse+mix.js
+    if !(total > 0.0 && total.is_finite()) || mix.forward < 0.0 || mix.reverse < 0.0 || mix.js < 0.0 {
+        fail bad("Invalid distillation mixture")
+    }
+    let k = row.top_k_ids.len()
+    let tail = k < z.len
+    if k == 0 || k > z.len || k > 65536 || k != row.top_k_logits.len() || row.token_id.to_u64() >= z.len ||
+       (tail && !row.tail_logsumexp.is_finite()) || (!tail && row.tail_logsumexp.to_bits() != 0xff800000) {
+        fail bad("Inconsistent teacher vocabulary, support or tail")
+    }
+    let peak = z[0].to_f64()
+    for x in z {
+        if !x.is_finite() { fail bad("Nonfinite student logit") }
+        peak = std.num.max(peak,x.to_f64())
+    }
+    let selected = Vec.filled(z.len,false)
+    let p: Vec<f64> = []
+    let q: Vec<f64> = []
+    for j in 0..k {
+        let id = row.top_k_ids[j].to_u64()
+        if id >= z.len || selected[id] || !row.top_k_logits[j].is_finite() { fail bad("Invalid teacher support") }
+        selected[id] = true
+        p.push(row.top_k_logits[j].to_f64())
+        q.push((z[id].to_f64()-peak)/temperature)
+    }
+    let (high,log_sum) = if tail { kd_tail(z,selected,temperature) } else { (0.0f64,0.0f64) }
+    if tail {
+        p.push(row.tail_logsumexp.to_f64())
+        q.push((high-peak)/temperature+log_sum)
+    }
+    kd_log_softmax(mut p)
+    kd_log_softmax(mut q)
+    let forward = 0.0f64
+    let reverse = 0.0f64
+    let pm = 0.0f64
+    let qm = 0.0f64
+    for j in 0..p.len() {
+        let mid = kd_log_mid(p[j],q[j])
+        forward += p[j].exp()*(p[j]-q[j])
+        reverse += q[j].exp()*(q[j]-p[j])
+        pm += p[j].exp()*(p[j]-mid)
+        qm += q[j].exp()*(q[j]-mid)
+    }
+    let js = 0.5*(pm+qm)
+    let a = mix.forward/total
+    let b = mix.reverse/total
+    let c = mix.js/total
+    let loss = a*forward+b*reverse+c*js
+    let gradient = zeros(z.len)
+    for j in 0..p.len() {
+        let prob = q[j].exp()
+        // The derivative of JS through the shared mixture cancels.
+        let df = prob-p[j].exp()
+        let dr = prob*(q[j]-p[j]-reverse)
+        let dj = 0.5*prob*(q[j]-kd_log_mid(p[j],q[j])-qm)
+        let g = (a*df+b*dr+c*dj)/temperature
+        if !g.to_f32().is_finite() { fail bad("Nonfinite distillation gradient") }
+        if j < k { gradient[row.top_k_ids[j].to_u64()] = g.to_f32() }
+        else {
+            // Differentiate the student's tail logsumexp. The tail
+            // adjoint goes to every omitted logit, not a single class.
+            for i in 0..z.len {
+                if !selected[i] { gradient[i] = (g*(((z[i].to_f64()-high)/temperature)-log_sum).exp()).to_f32() }
+            }
+        }
+    }
+    KdLoss { loss,forward,reverse,js,teacher_tail: if tail { p[k].exp() } else { 0.0 },
+             student_tail: if tail { q[k].exp() } else { 0.0 },gradient: move gradient }
+}
+
+// Optional trainable row-major map from student width to teacher width.
+// Accumulate its outer product in the existing optimizer buffer. The
+// teacher state is a read-only target and receives no adjoint.
+priv struct KdProjection {
+    weight: Vec<f32>, opt: Moments, cosine: f64, mse: f64,
+}
+
+priv fn kd_projection(move weight: Vec<f32>, cosine: f64, mse: f64) -> KdProjection fails { Problem } {
+    if weight.is_empty() || !(cosine >= 0.0 && mse >= 0.0 && (cosine+mse).is_finite() && cosine+mse > 0.0) {
+        fail bad("Invalid hidden supervision weights")
+    }
+    let opt = moments(weight.len())
+    KdProjection { weight: move weight,opt: move opt,cosine,mse }
+}
+
+priv fn kd_hidden(mut map: KdProjection, x: [f32], target: [f32], mut dx: [f32], scale: f32 = 1.0)
+    -> f64 fails { Problem } {
+    if x.len == 0 || target.len == 0 || dx.len != x.len || map.weight.len() != x.len*target.len ||
+       map.opt.grad.len() != map.weight.len() || !scale.is_finite() { fail bad("Invalid hidden projection dimensions") }
+    let y: Vec<f64> = []
+    let xy = 0.0f64
+    let yy = 1e-12f64
+    let tt = 1e-12f64
+    let error = 0.0f64
+    for i in 0..target.len {
+        let v = 0.0f64
+        for j in 0..x.len { v += map.weight[i*x.len+j].to_f64()*x[j].to_f64() }
+        y.push(v)
+        let t = target[i].to_f64()
+        xy += v*t
+        yy += v*v
+        tt += t*t
+        error += (v-t)*(v-t)
+    }
+    let norm = yy.sqrt()*tt.sqrt()
+    let cosine = xy/norm
+    let mse = map.mse/target.len.to_f64()
+    let loss = map.cosine*(1.0-cosine)+mse*error
+    if !loss.is_finite() { fail bad("Nonfinite hidden alignment") }
+    if scale == 0.0 { return loss }
+    for i in 0..target.len {
+        let t = target[i].to_f64()
+        let dy = (map.cosine*(cosine*y[i]/yy-t/norm)+2.0*mse*(y[i]-t))*scale.to_f64()
+        for j in 0..x.len {
+            let at = i*x.len+j
+            map.opt.grad[at] += (dy*x[j].to_f64()).to_f32()
+            dx[j] += (dy*map.weight[at].to_f64()).to_f32()
+            if !dx[j].is_finite() || !map.opt.grad[at].is_finite() { fail bad("Nonfinite hidden gradient") }
+        }
+    }
+    loss
+}
+
+// Keep this descriptor with the ordered sequences for one bounded shard.
+// Its fingerprint covers the complete token stream, including the masked
+// prompt. Checking next-token IDs alone cannot detect a changed prefix.
+@derive(std.Json)
+priv struct KdShard {
+    ordinal: u64, generation: u64, kind: u32, k: u64, temperature: f64,
+    vocab: u64, tokens: u64, alignment: str, hidden: u64 = 0, hidden_generation: u64 = 0,
+}
+
+@derive(Copy)
+priv struct KdFormat {
+    ordinal: u64 = 0, kind: u32 = NVME_F16, k: u64 = 64, temperature: f64 = 1.0,
+    stride: u64 = 1048576, hidden: bool = false,
+}
+
+priv fn kd_alignment(seqs: [Sequence], s: Shape) -> (str,u64) fails { Problem } {
+    let sha = std.crypto.Sha256.new()
+    let tokens = 0u64
+    for seq in seqs {
+        let n = seq.ids.len()
+        if n < 2 || n-1 > s.context || seq.mask.len() != n || !seq.classes.is_empty() ||
+           !seq.seq_idx.is_empty() || !seq.local_pos.is_empty() { fail bad("Expected an unpacked distillation sequence") }
+        let count = 0u64
+        for i in 0..n {
+            if seq.ids[i] >= s.vocab { fail bad("Invalid distillation token") }
+            if i > 0 && seq.mask[i] { count += 1 }
+        }
+        if count == 0 { fail bad("No labels in distillation sequence") }
+        sha.update(std.json.encode(seq.ids))
+        sha.update(std.json.encode(seq.mask))
+        tokens += count
+    }
+    if tokens == 0 { fail bad("Empty distillation shard") }
+    (std.enc.hex_str(sha.finish()),tokens)
+}
+
+priv fn kd_push_hidden(mut dst: NvmeSink, mut buf: NvmeSlab, x: [f32])
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let width = x.len*4
+    if width == 0 || width > buf.size-NVME_PAGE { fail bad("Teacher hidden state exceeds the slab") }
+    if buf.used+width > buf.size-NVME_PAGE { nvme_append(mut dst,mut buf)? }
+    let at = buf.used
+    buf.used += width
+    nvme_floats(mut buf,at,x)?
+}
+
+// Run once, while the teacher exists. Stream one vocabulary row at a
+// time and optionally save normalized final states in a second shard.
+// A generation mismatch in either file invalidates the descriptor.
+priv fn kd_export(path: str, teacher: Weights, s: Shape, seqs: [Sequence], fmt: KdFormat)
+    -> KdShard needs { Apple, std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let (alignment,tokens) = kd_alignment(seqs,s)?
+    kd_temperature(fmt.temperature)?
+    if teacher.tuning.training || (fmt.kind != NVME_F16 && fmt.kind != NVME_BF16) || fmt.k == 0 ||
+       fmt.k > s.vocab || fmt.k > 65536 || fmt.stride < NVME_PAGE+12+6*fmt.k {
+        fail bad("Expected a frozen teacher and valid cache format")
+    }
+    let sinks = Vec.new_linear<NvmeSink>()
+    defer sinks.drain_with { move dst => nvme_abort(move dst) }
+    sinks.push_linear(nvme_begin(path,fmt.kind,fmt.stride,fmt.ordinal)?)
+    let buffers: Vec<NvmeSlab> = [nvme_buffer(fmt.stride)?]
+    let cache = KdShard { ordinal: fmt.ordinal,generation: sinks[0].index.generation,kind: fmt.kind,
+                          k: fmt.k,temperature: fmt.temperature,vocab: s.vocab,tokens,alignment: move alignment }
+    if fmt.hidden {
+        sinks.push_linear(nvme_begin("$path.hidden",NVME_WEIGHTS,fmt.stride,fmt.ordinal)?)
+        buffers.push(nvme_buffer(fmt.stride)?)
+        cache.hidden = s.hidden
+        cache.hidden_generation = sinks[1].index.generation
+    }
+    for seq in seqs {
+        let n = seq.ids.len()-1
+        let h = decoder(teacher,s,seq.ids.view_of()[0..n])?
+        for i in 0..n {
+            if !seq.mask[i+1] { continue }
+            let x = h.view_of()[i*s.hidden..(i+1)*s.hidden]
+            let z = base_scores(teacher,s,x)?
+            finish_logits(s,mut z.slice_mut(0,s.vocab))
+            let row = kd_teacher_row(z,seq.ids[i+1],fmt.k,fmt.temperature)?
+            nvme_teacher_push(mut sinks[0],mut buffers[0],row)?
+            if fmt.hidden { kd_push_hidden(mut sinks[1],mut buffers[1],x)? }
+        }
+    }
+    if sinks[0].index.records != tokens { fail bad("Incomplete teacher export") }
+    while !sinks.is_empty() {
+        let i = sinks.len()-1
+        let dst = sinks.pop_linear() ?? fail bad("Missing teacher output")
+        nvme_finish(move dst,mut buffers[i])?
+    }
+    move cache
+}
+
+priv fn kd_next_hidden(src: NvmeSource, mut c: NvmeCursor, width: u64)
+    -> Vec<f32> needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    if c.offset == c.slab.used && !nvme_chunk(src,mut c)? { fail bad("Missing teacher hidden state") }
+    let h = nvme_values(nvme_payload(c.slab),c.offset,width)?
+    c.offset += 4*width
+    move h
+}
+
+priv struct KdStudent {
+    mix: KdMix = KdMix {},
+    projection: KdProjection = KdProjection { weight: [],opt: Moments { grad: [],m: [],v: [] },cosine: 0.0,mse: 0.0 },
+}
+
+@derive(Copy)
+priv struct KdReport {
+    loss: f64 = 0.0, logits: f64 = 0.0, hidden: f64 = 0.0, tokens: u64 = 0,
+    slots: u64 = 0, staging_bytes: u64 = 0, grad_norm: f32 = 0.0,
+}
+
+priv fn kd_sequence(w: Weights, s: Shape, seq: Sequence, cache: KdShard, sources: Vec<NvmeSource>,
+                    mut cursors: Vec<NvmeCursor>, mut student: KdStudent, mut u: Updates,
+                    train: bool, mut report: KdReport)
+    needs { Apple, std.os.Libc, NvmeMemory } fails { Problem } {
+    let n = seq.ids.len()-1
+    let ids = seq.ids.view_of()[0..n]
+    let prefix = Prefix {}
+    let tape = Checkpoints { record: train }
+    let h = training_forward(w,s,ids,mut prefix,mut tape)?
+    let dh = zeros(h.len())
+    for i in 0..n {
+        if !seq.mask[i+1] { continue }
+        let row = nvme_teacher_next(sources[0],mut cursors[0])? ?? fail bad("Teacher cache ended early")
+        if row.token_id.to_u64() != seq.ids[i+1] || row.top_k_ids.len() != cache.k {
+            fail bad("Mismatched teacher token or top-k width")
+        }
+        let at = i*s.hidden
+        let x = h.view_of()[at..at+s.hidden]
+        let z = base_scores(w,s,x)?
+        finish_logits(s,mut z.slice_mut(0,s.vocab))
+        let score = kd_loss(row,z,student.mix,cache.temperature)?
+        report.logits += score.loss
+        report.tokens += 1
+        if train {
+            for j in 0..s.vocab {
+                let cap = if s.softcap > 0.0 { z[j]/s.softcap } else { 0.0f32 }
+                score.gradient[j] *= (1.0-cap*cap)*s.logit_scale
+            }
+            let dx = head_adjoint(w,s,score.gradient)?
+            for j in 0..s.hidden { dh[at+j] = dx[j] }
+        }
+        if !student.projection.weight.is_empty() {
+            let target = kd_next_hidden(sources[1],mut cursors[1],cache.hidden)?
+            let scale = if train { 1.0f32 } else { 0.0f32 }
+            report.hidden += kd_hidden(mut student.projection,x,target,mut dh.slice_mut(at,at+s.hidden),scale)?
+        }
+    }
+    if train { training_reverse(w,s,ids,prefix,tape,dh,mut u)? }
+}
+
+priv fn kd_discard(mut u: Updates, mut student: KdStudent) {
+    for i in 0..u.states.len() {
+        for j in 0..u.states[i].a.grad.len() { u.states[i].a.grad[j] = 0.0 }
+        for j in 0..u.states[i].b.grad.len() { u.states[i].b.grad[j] = 0.0 }
+    }
+    if !student.projection.weight.is_empty() {
+        for j in 0..student.projection.opt.grad.len() { student.projection.opt.grad[j] = 0.0 }
+    }
+}
+
+// One complete shard = one token-mean AdamW step. Use lr=0 to evaluate.
+// Never update weights or moments before verifying the last cache row.
+// This interface has no teacher handle and no vocabulary-by-time tensor.
+priv fn kd_step(path: str, cache: KdShard, seqs: [Sequence], mut w: Weights, s: Shape,
+                mut u: Updates, mut student: KdStudent, lr: f32)
+    -> KdReport needs { Apple, std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let (alignment,tokens) = kd_alignment(seqs,s)?
+    let train = lr > 0.0
+    if !(w.backend is .Cpu) || !(lr >= 0.0 && lr.is_finite()) || !w.tuning.enabled || u.pending != 0 ||
+       (train && (u.states.is_empty() || u.states.len() != w.tuning.params.len())) ||
+       alignment != cache.alignment || cache.vocab != s.vocab || cache.tokens != tokens ||
+       (cache.kind != NVME_F16 && cache.kind != NVME_BF16) { fail bad("Incompatible cached student batch") }
+    if train && has_gradient(u) { fail bad("Cached distillation requires an empty gradient accumulator") }
+    let sources = Vec.new_linear<NvmeSource>()
+    defer sources.drain_with { move src => nvme_close(move src) }
+    sources.push_linear(nvme_open(path,cache.kind)?)
+    if sources[0].index.generation != cache.generation || sources[0].index.records != tokens {
+        fail bad("Stale or incomplete teacher cache")
+    }
+    if !student.projection.weight.is_empty() {
+        if cache.hidden == 0 || cache.hidden > 536870912/4 || student.projection.weight.len() != cache.hidden*s.hidden {
+            fail bad("Missing or incompatible hidden-state projection")
+        }
+        sources.push_linear(nvme_open("$path.hidden",NVME_WEIGHTS)?)
+        if sources[1].index.generation != cache.hidden_generation || sources[1].index.bytes != tokens*cache.hidden*4 {
+            fail bad("Stale or incomplete teacher hidden states")
+        }
+    }
+    let cursors: Vec<NvmeCursor> = []
+    let report = KdReport {}
+    for i in 0..sources.len() {
+        cursors.push(nvme_cursor(sources[i],cache.ordinal)?)
+        report.staging_bytes += sources[i].index.stride+NVME_PAGE-1
+    }
+    errdefer { if train { kd_discard(mut u,mut student) } }
+    for seq in seqs { kd_sequence(w,s,seq,cache,sources,mut cursors,mut student,mut u,train,mut report)? }
+    if report.tokens != tokens || nvme_teacher_next(sources[0],mut cursors[0])? is .Some(_) {
+        fail bad("Unexpected trailing teacher targets")
+    }
+    for i in 0..cursors.len() {
+        if cursors[i].offset != cursors[i].slab.used || cursors[i].bytes != sources[i].index.bytes {
+            fail bad("Unconsumed teacher cache bytes")
+        }
+        report.slots += cursors[i].next
+    }
+    report.logits /= tokens.to_f64()
+    report.hidden /= tokens.to_f64()
+    report.loss = report.logits+report.hidden
+    if !report.loss.is_finite() { fail bad("Nonfinite cached training loss") }
+    if train {
+        report.grad_norm = update_tuning(mut w.tuning,mut u,lr,tokens.to_f32(),0.0,1.0)?
+        if !student.projection.weight.is_empty() {
+            adamw(mut student.projection.weight,mut student.projection.opt,u.step,lr,1.0/tokens.to_f32(),0.0)
+        }
+    }
+    report
+}
