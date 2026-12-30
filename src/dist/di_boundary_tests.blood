@@ -54,6 +54,7 @@ test "diloco boundary incomplete local messages close cleanly without descriptor
         let port = std.sys.Net.local_port(server)?
         let poll = std.sys.Poll.open()?
         defer std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Poll.register_fd(mut poll,server.borrow(),std.sys.Token { raw: 0 },std.sys.Interest.of(.Readable))?
         let links = Vec.new_linear<std.os.Fd>()
         defer links.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
         let channels: Vec<DiSocket> = []
@@ -63,6 +64,8 @@ test "diloco boundary incomplete local messages close cleanly without descriptor
             let client = open_peer(Peer { address: "127.0.0.1:$port" })?
             {
                 defer std.sys.Net.close_quiet(move client)
+                // A local connect can return before the listener's accept queue is ready.
+                dist_wait(mut poll,std.sys.Clock.now()+1_000_000_000)?
                 di_accept(server,mut links,mut channels,mut poll,mut wire,1)
                 assert links.len() == 1 && channels.len() == 1
                 if i%2 == 0 { dist_write(client,b"TMP",std.sys.Clock.now()+1_000_000_000)? }
