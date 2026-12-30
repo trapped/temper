@@ -75,7 +75,8 @@ priv fn unknown_option(cmd: str, key: str, valid: [str]) -> Problem {
 priv fn check_action(a: Args) fails { Problem } {
     let cmd = a.word(0)
     match cmd {
-        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" | "edit" | "draft" => {
+        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" |
+        "edit" | "draft" | "worker" => {
             let sub = a.word(1)
             let choices = std.text.split_whitespace(command_actions(cmd))
             if !sub.is_empty() && !choices.contains(sub) {
@@ -301,7 +302,8 @@ priv fn command_keys(cmd: str, action: str) -> str {
         "ps" | "logs" | "stop" => "all port local"
         "ui" => "port no-open stop local"
         "server" => "port verifier verifier-args"
-        "worker" => "port model model-dir device verifier verifier-args verifier-timeout"
+        "worker" => if action == "diloco" { "port model device" }
+            else { "port model model-dir device verifier verifier-args verifier-timeout" }
         "doctor" => "device gradients model model-dir rank num-layers target-modules token-ids metal-profile layer projection lengths repeats baseline"
         "metal" => match action {
             "compile" => "output emit"

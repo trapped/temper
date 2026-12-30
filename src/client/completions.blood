@@ -82,7 +82,7 @@ priv const SH_CONTEXT: str = r#"
     case "$cmd:$sub" in
 @rules@    esac
     if [[ -n $key ]]; then
-        case "$cmd:$key" in
+        case "$cmd:$sub:$key" in
 @values@        esac
     elif [[ $cur == -* ]]; then choices=$opts
     elif [[ -z $more ]]; then choices=$verbs
@@ -145,7 +145,7 @@ priv const FISH_SCRIPT: str = r#"function __temper_candidates
     switch "$cmd:$sub"
 @rules@    end
     if test -n "$key"
-        switch "$cmd:$key"
+        switch "$cmd:$sub:$key"
 @values@        end
     else if string match -q -- '-*' "$cur"
         set choices "$opts"
@@ -162,28 +162,30 @@ complete -c temper -f -a '(__temper_candidates)'"#
 
 priv fn completion_values(fish: bool) -> str {
     let cases: Vec<(str,str)> = [
-        ("draft:--device","auto cpu metal"),
-        ("draft:--arch","eagle dflash standalone"),
-        ("draft:--layers","1 2 4"),
-        ("draft:--lookahead","4 8"),
-        ("draft:--loss","forward-kl reverse-kl js"),
-        ("*:--device","auto cpu metal mlx ane"),
-        ("distill:--recipe","distill"),
-        ("*:--recipe","sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"),
-        ("*:--schedule","constant cosine linear wsd"),
-        ("edit:--thinking",""),
-        ("*:--thinking","on off"),
-        ("*:--compute","local remote"),
-        ("quantize:--bits","4 8"),
-        ("quantize:--group-size","32 64 128"),
-        ("quantize:--format","mlx fp8 int4"),
-        ("quantize:--dtype","f16 bf16"),
-        ("distill:--loss","forward-kl reverse-kl js"),
-        ("artifacts:--format","dir mlx peft-dir archive"),
-        ("fuse:--dtype","auto source f16 bf16 f32"),
-        ("eval:--metric","loss exact retrieval router reward"),
-        ("tokenize:--mode","superbpe bpe"),
-        ("metal:--emit","msl metallib bundle embedded"),
+        ("worker:diloco:--device","cpu"),
+        ("distill:train:--device","auto cpu metal"),
+        ("draft:*:--device","auto cpu metal"),
+        ("draft:*:--arch","eagle dflash standalone"),
+        ("draft:*:--layers","1 2 4"),
+        ("draft:*:--lookahead","4 8"),
+        ("draft:*:--loss","forward-kl reverse-kl js"),
+        ("*:*:--device","auto cpu metal mlx ane"),
+        ("distill:*:--recipe","distill"),
+        ("*:*:--recipe","sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"),
+        ("*:*:--schedule","constant cosine linear wsd"),
+        ("edit:*:--thinking",""),
+        ("*:*:--thinking","on off"),
+        ("*:*:--compute","local remote"),
+        ("quantize:*:--bits","4 8"),
+        ("quantize:*:--group-size","32 64 128"),
+        ("quantize:*:--format","mlx fp8 int4"),
+        ("quantize:*:--dtype","f16 bf16"),
+        ("distill:*:--loss","forward-kl reverse-kl js"),
+        ("artifacts:*:--format","dir mlx peft-dir archive"),
+        ("fuse:*:--dtype","auto source f16 bf16 f32"),
+        ("eval:*:--metric","loss exact retrieval router reward"),
+        ("tokenize:*:--mode","superbpe bpe"),
+        ("metal:*:--emit","msl metallib bundle embedded"),
     ]
     let out = ""
     for item in cases {
@@ -268,4 +270,22 @@ test "quantize and offline distill help cover their accepted flags" {
     assert typo.message.contains("Did you mean cache?")
     let online = online_distill_args(parse_args(["distill","cahce","-m","student","-t","teacher","-q"])?)?
     assert online.word(1) == "cahce" && online.has("quiet")
+}
+
+test "CLI guides and options distinguish DiLoCo and draft commands from ordinary workers and adapters" {
+    let node = parse_args(["worker","diloco","node.json","-q","--device=cpu","--port","0"])?
+    check_action(node)?
+    node.accept(3,command_keys("worker","diloco"))?
+    assert !node.show_status() && command_keys("worker","").contains("verifier")
+    let wrong = parse_args(["worker","diloco","node.json","--verifier","file"])?
+    assert (try wrong.accept(3,command_keys("worker","diloco"))).is_err()
+    let .Err(p) = try check_action(parse_args(["worker","dilcoo"])?) else { assert false; return }
+    assert p.message.contains("Did you mean diloco?")
+    for cmd in ["worker","draft","edit"] {
+        for verb in std.text.split_whitespace(command_actions(cmd)) {
+            let guide = help_text(cmd,verb)?
+            assert guide.contains("temper $cmd $verb") && guide.contains("--quiet") && guide.contains("--json")
+            for key in std.text.split_whitespace(command_keys(cmd,verb)) { assert guide.contains("--$key") }
+        }
+    }
 }

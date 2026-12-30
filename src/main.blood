@@ -12,7 +12,8 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     if a.has("version") || (cmd == "version" && !a.has("help")) { say("temper $VERSION")?; return 0 }
     if cmd.is_empty() { a.accept(0,"")? }
     if cmd.is_empty() || cmd == "help" || a.has("help") {
-        help(if cmd == "help" && !a.has("help") { a.word(1) } else { cmd })?
+        let topic = if cmd == "help" && !a.has("help") { 1u64 } else { 0u64 }
+        help(a.word(topic),a.word(topic+1))?
         return 0
     }
     check_action(a)?

@@ -142,7 +142,7 @@ priv fn di_export_adapter(store: DiStore, p: DiProgram, state: DiState, model: M
 priv fn di_node_cli(e: Endpoint, args: Args)
     needs { std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Signals,std.sys.Random,std.sys.Stdio,
             std.sys.Fs,std.sys.Env,std.sys.Process,Apple,objc.BlockRuntime } fails { Problem } {
-    args.accept(3,"port model device")?
+    args.accept(3,command_keys("worker","diloco"))?
     if args.opt("device","cpu") != "cpu" { fail bad("DiLoCo decoder fragments currently require --device cpu") }
     let path = expand_home(args.required(2,"a DiLoCo node JSON file")?)
     let raw = std.sys.Fs.read_regular_bounded(path,1048576) ?? fail bad("Cannot read DiLoCo node configuration")
@@ -191,8 +191,8 @@ priv fn di_node_cli(e: Endpoint, args: Args)
     }
     atom("${store.dir}/result.json",std.json.encode(result))?
     if args.has("json") { json_out(result)? }
-    else if args.show_status() {
+    else {
         say("DiLoCo · ${result.version} outer steps · ${result.parameters} parameters · ${result.anchor}")?
-        if owner == n { say("TCP bytes · ${result.socket.received} received · ${result.socket.sent} sent")? }
+        if owner == n && args.show_status() { say("TCP bytes · ${result.socket.received} received · ${result.socket.sent} sent")? }
     }
 }

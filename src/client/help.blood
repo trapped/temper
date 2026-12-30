@@ -7,6 +7,7 @@ priv const CLI_COMMANDS: str = "train distill draft runs projects worker quantiz
 priv fn command_actions(cmd: str) -> str {
     match cmd {
         "draft" => "cache train eval"
+        "worker" => "diloco"
         "distill" => "cache train"
         "edit" => "abliterate thinkingless lobotomize"
         "runs" => "plan create list counts get watch wait view cancel resume metrics checkpoints logs events"
@@ -74,6 +75,8 @@ priv fn example_hint(a: Args, key: str = "") -> str {
             else { "temper doctor --gradients -m test/tiny-qwen3" }
         "projects" => if action == "move" { "temper projects move support-sft support" } else { "temper projects $action support" }
         "metal" => if action.is_empty() { "temper metal info" } else { "temper metal check examples/metal/kernels.blood" }
+        "worker" => if action == "diloco" { "temper worker diloco NODE.json --model test/tiny-qwen3" }
+            else { "temper worker --model test/tiny-qwen3 --port 18788" }
         "completions" => "temper completions zsh"
         "sandbox" => "temper sandbox shell 'echo hello'"
         "" => return "See temper --help."
@@ -95,7 +98,7 @@ Train & Distill
   draft       Cache target features, train a draft and verify greedy decoding
   runs        Plan, watch, resume or inspect training runs
   projects    Organize runs and link the current directory
-  worker      Serve a distributed training shard
+  worker      Serve a training shard or run a DiLoCo coordinator or island
 
 Quantize & Fuse
   quantize    Export MLX Q4/Q8, FP8 or signed block Int4 weights
@@ -138,7 +141,7 @@ Use temper COMMAND --help for examples and options.
 Use -q, --quiet for results only, --plain for logs or --json for scripts.
 Set TEMPER_HOME or pass --home DIR to change the local .temper directory."#
 
-priv fn help_text(topic: str) -> str fails { Problem } {
+priv fn help_text(topic: str, action: str = "") -> str fails { Problem } {
     match topic {
         "" => OVERVIEW
         "help" => "temper help [COMMAND]\n\n  Show the command list or the same guide as temper COMMAND --help."
@@ -235,7 +238,7 @@ temper ui --stop
   Start the local dashboard. Use --no-open to print its URL without a browser."#
         "metal" => METAL_HELP
         "sandbox" => SANDBOX_HELP
-        "worker" => worker_help()
+        "worker" => if action == "diloco" { DILOCO_HELP } else { worker_help() }
         "doctor" => r#"temper doctor [--device auto|cpu|metal|mlx|ane]
 temper doctor --gradients -m MODEL [--num-layers 2] [--rank N]
 temper doctor --metal-profile -m MODEL [--projection gate] [--lengths 512,1024,1536]
@@ -245,6 +248,7 @@ temper doctor --metal-profile -m MODEL [--projection gate] [--lengths 512,1024,1
         "verify" => "temper verify\n\n  Read a verifier request from stdin and write the exact or numeric reward as JSON."
         "completions" => r#"temper completions zsh|bash|fish
 
+  Write the script to stdout. Use --json to wrap it or --quiet for the script alone.
   Load completions in your current shell
     zsh    source <(temper completions zsh)    # after compinit
     bash   source <(temper completions bash)
@@ -253,8 +257,8 @@ temper doctor --metal-profile -m MODEL [--projection gate] [--lengths 512,1024,1
     }
 }
 
-pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
-    say(help_text(topic)?)?
+pub fn help(topic: str, action: str = "") needs { std.sys.Stdio } fails { Problem } {
+    say(help_text(topic,action)?)?
 }
 
 test "every public command has a specific guide and appears in the overview" {

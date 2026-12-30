@@ -13,6 +13,7 @@ priv const DRAFT_HELP: str = r#"temper draft   ·   train and verify speculative
   temper draft eval DRAFT_DIR --target MODEL --dataset DATA.jsonl
       [--lookahead 4|8] [--max-tokens 64] [--json]
 
+  Use -o, --output for a new directory and -q, --quiet for results only.
   Cache text, assistant responses or prompts once. Select zero-based
   post-layer states with --tap-layers 0,7,last (default low, middle, last).
   Replay checks the cache hashes and needs no target checkpoint.
