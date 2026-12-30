@@ -29,6 +29,7 @@ pub struct PrePipelines {
     f32_forward: Obj,
     f32_dx: Obj,
     f32_dw: Obj,
+    merge: Obj,
 }
 
 priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
@@ -41,7 +42,7 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         dw: session_kernel(device,lib,cache,"blood_reduce_pre_dw")?,
         logits: session_kernel(device,lib,cache,"blood_reduce_pre_logits")?,
         loss: session_kernel(device,lib,cache,"blood_reduce_pre_loss")?,
-        dlogit: session_kernel(device,lib,cache,"blood_map_pre_dlogit")?,
+        dlogit: session_kernel(device,lib,cache,"blood_update_pre_dlogit")?,
         accum: session_kernel(device,lib,cache,"blood_update_pre_accum")?,
         sum: session_kernel(device,lib,cache,"blood_reduce_pre_sum")?,
         clip: session_kernel(device,lib,cache,"blood_map_pre_clip")?,
@@ -60,6 +61,7 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         f32_forward: session_kernel(device,lib,cache,"blood_matmul_epilogue_train_linear")?,
         f32_dx: session_kernel(device,lib,cache,"blood_matmul_transposed_epilogue_train_linear")?,
         f32_dw: session_kernel(device,lib,cache,"blood_matmul_outer_epilogue_train_linear")?,
+        merge: session_kernel(device,lib,cache,"blood_pack_pre_merge")?,
     }
 }
 
@@ -69,7 +71,7 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
 @derive(Copy)
 priv struct PreTensor {
     value: Binding, grad: Binding, m: Binding, v: Option<Binding> = .None,
-    rows: u64, cols: u64,
+    rows: u64, cols: u64, precision: PrePrecision = .Half,
 }
 
 priv fn pre_resident(m: Metal, mut model: PreModel, mut owners: Vec<Obj>) needs { Apple } fails { Problem } {
@@ -87,7 +89,7 @@ priv fn pre_resident(m: Metal, mut model: PreModel, mut owners: Vec<Obj>) needs 
         let all = Binding { buffer: buf,bytes }
         let t = PreTensor {
             value: float_slice(all,0,n)?,grad: float_slice(all,n,n)?,m: float_slice(all,2*n,n)?,
-            rows,cols: n/rows,
+            rows,cols: n/rows,precision: model.math.precision,
         }
         write_plane(t.value,model.params[i].value)?
         write_plane(t.m,model.params[i].opt.m)?
@@ -159,16 +161,16 @@ priv fn pre_gemm(mut b: MetalBatch, left: Binding, right: Binding, depth: u64, o
 }
 
 priv fn pre_project(mut b: MetalBatch, t: PreTensor, x: Binding) -> Binding needs { Apple } fails { Problem } {
-    pre_gemm(mut b,x,t.value,t.cols,.Forward)?
+    pre_gemm(mut b,x,t.value,t.cols,.Forward,.None,t.precision)?
 }
 
 priv fn pre_pullback(mut b: MetalBatch, t: PreTensor, x: Binding, dy: Binding, add: bool)
     -> Binding needs { Apple } fails { Problem } {
     let n = x.bytes/(4*t.cols)
     if n == 0 || dy.bytes != n*t.rows*4 || x.bytes != n*t.cols*4 { fail bad("Invalid resident projection gradient") }
-    let dw = pre_gemm(mut b,dy,x,n,.Weight,if add { .None } else { .Some(t.grad) })?
+    let dw = pre_gemm(mut b,dy,x,n,.Weight,if add { .None } else { .Some(t.grad) },t.precision)?
     if add { pre_accumulate(mut b,t.grad,dw)? }
-    pre_gemm(mut b,dy,t.value,t.rows,.Input)?
+    pre_gemm(mut b,dy,t.value,t.rows,.Input,.None,t.precision)?
 }
 
 @derive(Copy)
@@ -332,16 +334,58 @@ priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreConte
     let _ = pre_rms_back(mut b,t.input,qkv,s.eps,0.0,add,.Some(branch),.Some(dest))?
 }
 
-priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding, backward: bool, add: bool)
+// Cut cross-entropy over contiguous vocabulary panels. The first pass
+// merges stable row statistics, and the reverse sweep reuses the same
+// storage for logits and their derivatives. Even a tied vocabulary writes
+// its parameter gradient directly to the corresponding rows of the table.
+priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding, backward: bool, add: bool,
+                 scale: f32, cap: f32, z_loss: f32)
     -> (Binding,Binding) needs { Apple } fails { Problem } {
-    let logits = pre_project(mut b,head,x)?
-    let width: [u32;1] = [head.rows.to_u32()]
-    let stats = dispatch_fields(mut b,b.m.pre.logits,[logits,ctx.table],width,1,ctx.n,4,2)?
+    let d = head.cols
+    let n = ctx.n
+    if n == 0 || head.rows < 2 || x.bytes != n*d*4 || head.value.bytes != head.rows*d*4 {
+        fail bad("Invalid cut cross-entropy shape")
+    }
+    let limit = std.num.min(1024u64,std.num.max(32u64,(8388608/n/32)*32))
+    let width = std.num.min(limit,std.num.max(1u64,(head.rows-1)/32*32))
+    let stats = b.scratch(16*n)?
+    let first: u64 = 0
+    while first < head.rows {
+        let count = std.num.min(width,head.rows-first)
+        let w = float_slice(head.value,first*d,count*d)?
+        let logits = pre_gemm(mut b,x,w,d,.Forward,.None,.Float)?
+        let dims: [u32;4] = [count.to_u32(),first.to_u32(),scale.to_bits(),cap.to_bits()]
+        let dest: Option<Binding> = if first == 0 { .Some(stats) } else { .None }
+        let part = dispatch_fields(mut b,b.m.pre.logits,[logits,ctx.table],dims,1,n,4,2,true,dest)?
+        b.retire(logits)
+        if first != 0 {
+            let merged = dispatch_fields(mut b,b.m.pre.merge,[stats,part],[],n,1,4,2,false)?
+            b.retire(stats)
+            b.retire(part)
+            stats = merged
+        }
+        first += count
+    }
     let loss = b.reserve(8)?
-    let _ = dispatch_fields(mut b,b.m.pre.loss,[stats,ctx.table],[ctx.n.to_u32()],2,1,1,2,true,.Some(loss))?
+    let _ = dispatch_fields(mut b,b.m.pre.loss,[stats,ctx.table],[n.to_u32(),z_loss.to_bits()],2,1,1,2,true,.Some(loss))?
     if !backward { return (loss,x) }
-    let g = dispatch_fields(mut b,b.m.pre.dlogit,[logits,stats,ctx.table],width,ctx.n*head.rows,1,1,4,false)?
-    let dx = pre_pullback(mut b,head,x,g,add)?
+    let dx = b.scratch(x.bytes)?
+    first = 0
+    while first < head.rows {
+        let count = std.num.min(width,head.rows-first)
+        let w = float_slice(head.value,first*d,count*d)?
+        let grad = float_slice(head.grad,first*d,count*d)?
+        let g = pre_gemm(mut b,x,w,d,.Forward,.None,.Float)?
+        let dims: [u32;5] = [count.to_u32(),first.to_u32(),scale.to_bits(),cap.to_bits(),z_loss.to_bits()]
+        pre_change(mut b,b.m.pre.dlogit,g,[stats,ctx.table],dims)?
+        let dw = pre_gemm(mut b,g,x,n,.Weight,if add { .None } else { .Some(grad) },.Float)?
+        if add { pre_accumulate(mut b,grad,dw)? }
+        let part = pre_gemm(mut b,g,w,count,.Input,if first == 0 { .Some(dx) } else { .None },.Float)?
+        if first != 0 { pre_accumulate(mut b,dx,part)? }
+        b.retire(g)
+        first += count
+    }
+    b.retire(stats)
     (loss,dx)
 }
 
@@ -366,7 +410,7 @@ priv fn pre_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext
         b.end_replay_layer()
     }
     let last = pre_rms(mut b,x,pre_tensor(model,"norm")?,s.eps,0.0)?
-    let (loss,dh) = pre_head(mut b,ctx,head,last.y,backward,add)?
+    let (loss,dh) = pre_head(mut b,ctx,head,last.y,backward,add,s.logit_scale,s.softcap,model.math.z_loss)?
     if backward {
         let next = b.reserve(size)?
         let dy = pre_rms_back(mut b,last,dh,s.eps,0.0,add,.None,.Some(spare))?

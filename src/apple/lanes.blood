@@ -2393,20 +2393,44 @@ pub fn reduce_pre_dw(x: [f32], dy: [f32], sums: [f32], dims: [u32],
     return v
 }
 
+// Online cross-entropy keeps a maximum, the first winning index, the
+// target logit and the tail excluding the winner. Only one vocabulary
+// panel is live. Subtracting the maximum before exp avoids overflow.
 pub fn reduce_pre_logits(x: [f32], table: [u32], dims: [u32],
                          row: u32, sample: u32, lane: u32) -> [f32;4] {
     let d = dims[0]
     let base = (sample+row)*d
     let top = simd_argmax(x,base,d,lane)
-    let hi = x[base+top]
+    let hi = gpu_cap(x[base+top],dims)
     let sum = 0.0
     let j = lane
     while j < d {
-        sum += (x[base+j]-hi).exp()
+        if j != top { sum += (gpu_cap(x[base+j],dims)-hi).exp() }
         j += 32
     }
-    if lane == 0 { return [hi,as_float(top),x[base+table[4*sample+1]],sum] }
+    if lane == 0 {
+        let label = table[4*sample+1]
+        let target = 0.0
+        if label >= dims[1] && label < dims[1]+d { target = gpu_cap(x[base+label-dims[1]],dims) }
+        return [hi,as_float(dims[1]+top),target,sum]
+    }
     return [0.0,0.0,0.0,sum]
+}
+
+pub fn pack_pre_merge(a: [f32], b: [f32], index: u32) -> [f32;4] {
+    let t = index*4
+    let label = a[t+2]+b[t+2]
+    if b[t] > a[t] {
+        let tail = b[t+3]+(1.0+a[t+3])*(a[t]-b[t]).exp()
+        return [b[t],b[t+1],label,tail]
+    }
+    let tail = a[t+3]+(1.0+b[t+3])*(b[t]-a[t]).exp()
+    return [a[t],a[t+1],label,tail]
+}
+
+priv fn gpu_pre_log_tail(tail: f32) -> f32 {
+    if tail < 0.0001 { return tail*(1.0-0.5*tail) }
+    return (1.0+tail).ln()
 }
 
 pub fn reduce_pre_loss(stats: [f32], table: [u32], dims: [u32],
@@ -2416,18 +2440,36 @@ pub fn reduce_pre_loss(stats: [f32], table: [u32], dims: [u32],
     while i < dims[0] {
         let j = i*4
         let weight = float_bits(table[j+2])
-        if row+sample == 0 { sum += weight*((stats[j]-stats[j+2])+stats[j+3].ln()) }
+        if row+sample == 0 {
+            let log_tail = gpu_pre_log_tail(stats[j+3])
+            let z = stats[j]+log_tail
+            sum += weight*((stats[j]-stats[j+2])+log_tail+float_bits(dims[1])*z*z)
+        }
         else if weight > 0.0 && as_float(table[j+1]) == stats[j+1] { sum += 1.0 }
         i += 32
     }
     return sum
 }
 
-pub fn map_pre_dlogit(x: [f32], stats: [f32], table: [u32], dims: [u32], index: u32) -> f32 {
+// Recomputed logits become gradients in place. The two GEMMs consume
+// this same tile for dX and dW before the next panel overwrites it.
+pub fn update_pre_dlogit(mut x: [f32], stats: [f32], table: [u32], dims: [u32], index: u32) {
     let j = 4*(index/dims[0])
-    let p = (x[index]-stats[j]).exp()/stats[j+3]
-    if index%dims[0] == table[j+1] { p -= 1.0 }
-    return p*float_bits(table[j+2])
+    let logit = gpu_cap(x[index],dims)
+    let tail = stats[j+3]
+    let p = (logit-stats[j]).exp()/(1.0+tail)
+    let g = p
+    if dims[1]+index%dims[0] == table[j+1] {
+        if logit == stats[j] { g = -tail/(1.0+tail) }
+        else { g -= 1.0 }
+    }
+    if dims[4] != 0 { g += 2.0*float_bits(dims[4])*(stats[j]+gpu_pre_log_tail(tail))*p }
+    let cap = float_bits(dims[3])
+    if cap > 0.0 {
+        let t = logit/cap
+        g *= 1.0-t*t
+    }
+    x[index] = g*float_bits(table[j+2])*float_bits(dims[2])
 }
 
 pub fn update_pre_accum(mut grad: [f32], dx: [f32], index: u32) {

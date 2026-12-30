@@ -594,3 +594,107 @@ test "pretrain FP32 resident polar iteration stays orthogonal on native tall and
         }
     }
 }
+
+@derive(std.Json)
+priv struct CutErrors {
+    loss: f64, dx: f32, dw: f32, dense_bytes: u64, scratch_bytes: u64,
+}
+
+// Compare the full vocabulary and both derivatives, including masked
+// rows and unequal token weights. Charge all additional arena allocations
+// to the cut path, including its inputs and token metadata. The dense
+// lower bound charges only the single in-place logits/derivative matrix.
+priv fn pre_cut_errors(m: Metal, vocab: u64, cap: f32, penalty: f32)
+    -> CutErrors needs { Apple } fails { Problem } {
+    let n: u64 = 64
+    let d: u64 = 64
+    let s = pre_flash_fixture("tiny")
+    s.hidden = d
+    s.vocab = vocab
+    s.softcap = cap
+    s.logit_scale = if cap == 0.0 { 1.0 } else { 1.25 }
+    let r = Generator { state: 29731 }
+    let x = r.init(n*d,0.6)
+    let w = r.init(s.vocab*d,0.35)
+    let logits = mm(.Cpu,x,w,d)?
+    let data = PreTokens {}
+    let nll = 0.0f64
+    let correct: u64 = 0
+    for i in 0..n {
+        let start = i*s.vocab
+        let peak = argmax(logits.view_of()[start..start+s.vocab])
+        let target = if i == 1 { s.vocab-1 } else if i%5 == 0 { peak } else { (i*1193)%s.vocab }
+        let weight = if i%7 == 0 { 0.0f32 } else if i%3 == 0 { 0.25f32 } else { 1.5f32 }
+        if weight != 0.0 && peak == target { correct += 1 }
+        data.ids.push(i)
+        data.local.push(i)
+        data.targets.push(target)
+        data.weights.push(weight)
+        nll += pre_loss(s,mut logits.slice_mut(start,start+s.vocab),target,weight,true,penalty)
+    }
+    let ref_x = mm(.Cpu,logits,transpose(w,d),vocab)?
+    let ref_w = mm(.Cpu,transpose(logits,vocab),transpose(x,d),n)?
+    let b = begin_metal(m)?
+    defer b.close()
+    let weights = b.upload(w)?
+    let grad = b.reserve(weights.bytes)?
+    let head = PreTensor { value: weights,grad,m: weights,rows: vocab,cols: d }
+    let params = b.cursor
+    let ctx = pre_context(mut b,s,mut data)?
+    let input = b.upload(x)?
+    let (stats,g) = pre_head(mut b,ctx,head,input,true,false,s.logit_scale,cap,penalty)?
+    let scratch = b.cursor-params+b.overflow_bytes
+    b.finish()?
+    let loss = read_result(b,stats)?
+    assert loss[1].to_u64() == correct
+    CutErrors {
+        loss: (loss[0].to_f64()-nll).abs(),dx: max_difference(read_result(b,g)?,ref_x),
+        dw: max_difference(read_result(b,grad)?,ref_w),dense_bytes: 4*logits.len(),scratch_bytes: scratch,
+    }
+}
+
+test "pretrain cut cross-entropy matches dense FP32 derivatives and bounds vocabulary activation memory" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            for e in [pre_cut_errors(m,32768,0.0,0.0)?,pre_cut_errors(m,32771,1.5,0.001)?] {
+                if !(e.loss <= 0.0001 && e.dx <= 0.0001 && e.dw <= 0.0001 && e.dense_bytes >= 5*e.scratch_bytes) {
+                    fail bad("Cut cross-entropy error ${std.json.encode(e)}")
+                }
+            }
+        }
+    }
+}
+
+test "pretrain logit settings survive snapshots and capped z-loss differentiates the whole network" {
+    provide { Apple } {
+        let s = pre_flash_fixture("tiny")
+        s.softcap = 1.5
+        s.logit_scale = 1.25
+        let math = PreMath { z_loss: 0.001,precision: .BFloat }
+        let raw = pre_config(s,math)
+        let opts = pre_math(std.json.Cursor.new(raw))?
+        assert opts.z_loss == math.z_loss && opts.precision is .BFloat
+        assert pre_config(pre_shape(raw)?,opts) == raw
+        assert (try pre_shape(std.text.replace(raw,"\"z_loss\":0.001","\"z_loss\":-1"))).is_err()
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let bins = pack_sequences(pre_examples(),s.context)?
+            let model = pre_init(s,731)?
+            model.math = math
+            let resident = pre_init(s,731)?
+            resident.math = math
+            let owners: Vec<Obj> = []
+            defer release_buffers(owners)
+            pre_resident(m,mut resident,mut owners)?
+            let group = PreGroup { backward: true }
+            pre_append(mut group.data,s,bins[0],[1.0,1.0])?
+            pre_submit(m,resident,s,mut group,Config {})?
+            for i in 0..model.params.len() { model.params[i].opt.grad = pre_read_view(resident.resident[i].grad)? }
+            let fd = pre_probes(s,.Cpu,bins[0],mut model)?
+            assert fd.first <= 0.01 && fd.fit <= 0.01
+        }
+    }
+}

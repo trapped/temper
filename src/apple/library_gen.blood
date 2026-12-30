@@ -13131,15 +13131,22 @@ inline float4 b_reduce_pre_logits(device const float *v_x, device const uint *v_
     uint v_d = v_dims[0u];
     uint v_base = ((v_sample + v_row) * v_d);
     uint v_top = cooperative_argmax(v_x, v_base, v_d, v_lane);
-    float v_hi = v_x[(v_base + v_top)];
+    float v_hi = b_gpu_cap(v_x[(v_base + v_top)], v_dims);
     float v_sum = 0.0f;
     uint v_j = v_lane;
     while ((v_j < v_d)) {
-        v_sum = (v_sum + exp((v_x[(v_base + v_j)] - v_hi)));
+        if ((v_j != v_top)) {
+            v_sum = (v_sum + exp((b_gpu_cap(v_x[(v_base + v_j)], v_dims) - v_hi)));
+        }
         v_j = (v_j + 32u);
     }
     if ((v_lane == 0u)) {
-        return float4(v_hi, float(v_top), v_x[(v_base + v_table[((4u * v_sample) + 1u)])], v_sum);
+        uint v_label = v_table[((4u * v_sample) + 1u)];
+        float v_target = 0.0f;
+        if (((v_label >= v_dims[1u]) && (v_label < (v_dims[1u] + v_d)))) {
+            v_target = b_gpu_cap(v_x[((v_base + v_label) - v_dims[1u])], v_dims);
+        }
+        return float4(v_hi, float((v_dims[1u] + v_top)), v_target, v_sum);
     }
     return float4(0.0f, 0.0f, 0.0f, v_sum);
 }
@@ -13160,6 +13167,34 @@ kernel void blood_reduce_pre_logits(
         result[at + 3u * size.x] = sum[3];
     }
 }
+inline float4 b_pack_pre_merge(device const float *v_a, device const float *v_b, uint v_index) {
+    uint v_t = (v_index * 4u);
+    float v_label = (v_a[(v_t + 2u)] + v_b[(v_t + 2u)]);
+    if ((v_b[v_t] > v_a[v_t])) {
+        float v_tail = (v_b[(v_t + 3u)] + ((1.0f + v_a[(v_t + 3u)]) * exp((v_a[v_t] - v_b[v_t]))));
+        return float4(v_b[v_t], v_b[(v_t + 1u)], v_label, v_tail);
+    }
+    float v_tail = (v_a[(v_t + 3u)] + ((1.0f + v_b[(v_t + 3u)]) * exp((v_b[v_t] - v_a[v_t]))));
+    return float4(v_a[v_t], v_a[(v_t + 1u)], v_label, v_tail);
+}
+kernel void blood_pack_pre_merge(
+    device const float *v_a [[buffer(0)]],
+    device const float *v_b [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float4 value = b_pack_pre_merge(v_a, v_b, pos);
+    uint at = (pos) * 4u;
+    result[at + 0u] = value[0];
+    result[at + 1u] = value[1];
+    result[at + 2u] = value[2];
+    result[at + 3u] = value[3];
+}
+inline float b_gpu_pre_log_tail(float v_tail) {
+    if ((v_tail < 0.0001f)) {
+        return (v_tail * (1.0f - (0.5f * v_tail)));
+    }
+    return log((1.0f + v_tail));
+}
 inline float b_reduce_pre_loss(device const float *v_stats, device const uint *v_table, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
     uint v_i = v_lane;
     float v_sum = 0.0f;
@@ -13167,7 +13202,9 @@ inline float b_reduce_pre_loss(device const float *v_stats, device const uint *v
         uint v_j = (v_i * 4u);
         float v_weight = as_type<float>(v_table[(v_j + 2u)]);
         if (((v_row + v_sample) == 0u)) {
-            v_sum = (v_sum + (v_weight * ((v_stats[v_j] - v_stats[(v_j + 2u)]) + log(v_stats[(v_j + 3u)]))));
+            float v_log_tail = b_gpu_pre_log_tail(v_stats[(v_j + 3u)]);
+            float v_z = (v_stats[v_j] + v_log_tail);
+            v_sum = (v_sum + (v_weight * (((v_stats[v_j] - v_stats[(v_j + 2u)]) + v_log_tail) + ((as_type<float>(v_dims[1u]) * v_z) * v_z))));
         } else if (((v_weight > 0.0f) && (float(v_table[(v_j + 1u)]) == v_stats[(v_j + 1u)]))) {
             v_sum = (v_sum + 1.0f);
         }
@@ -13186,23 +13223,38 @@ kernel void blood_reduce_pre_loss(
     float sum = simd_sum(value);
     if (lane == 0) result[pos.y * size.x + pos.x] = sum;
 }
-inline float b_map_pre_dlogit(device const float *v_x, device const float *v_stats, device const uint *v_table, device const uint *v_dims, uint v_index) {
+inline void b_update_pre_dlogit(thread float &v_x, device const float *v_stats, device const uint *v_table, device const uint *v_dims, uint v_index) {
     uint v_j = (4u * (v_index / v_dims[0u]));
-    float v_p = (exp((v_x[v_index] - v_stats[v_j])) / v_stats[(v_j + 3u)]);
-    if (((v_index % v_dims[0u]) == v_table[(v_j + 1u)])) {
-        v_p = (v_p - 1.0f);
+    float v_logit = b_gpu_cap(v_x, v_dims);
+    float v_tail = v_stats[(v_j + 3u)];
+    float v_p = (exp((v_logit - v_stats[v_j])) / (1.0f + v_tail));
+    float v_g = v_p;
+    if (((v_dims[1u] + (v_index % v_dims[0u])) == v_table[(v_j + 1u)])) {
+        if ((v_logit == v_stats[v_j])) {
+            v_g = ((-v_tail) / (1.0f + v_tail));
+        } else {
+            v_g = (v_g - 1.0f);
+        }
     }
-    return (v_p * as_type<float>(v_table[(v_j + 2u)]));
+    if ((v_dims[4u] != 0u)) {
+        v_g = (v_g + (((2.0f * as_type<float>(v_dims[4u])) * (v_stats[v_j] + b_gpu_pre_log_tail(v_tail))) * v_p));
+    }
+    float v_cap = as_type<float>(v_dims[3u]);
+    if ((v_cap > 0.0f)) {
+        float v_t = (v_logit / v_cap);
+        v_g = (v_g * (1.0f - (v_t * v_t)));
+    }
+    v_x = ((v_g * as_type<float>(v_table[(v_j + 2u)])) * as_type<float>(v_dims[2u]));
 }
-kernel void blood_map_pre_dlogit(
-    device const float *v_x [[buffer(0)]],
+kernel void blood_update_pre_dlogit(
+    device float *target [[buffer(0)]],
     device const float *v_stats [[buffer(1)]],
     device const uint *v_table [[buffer(2)]],
     device const uint *v_dims [[buffer(3)]],
-    device float *result [[buffer(4)]],
     uint pos [[thread_position_in_grid]]) {
-    float value = b_map_pre_dlogit(v_x, v_stats, v_table, v_dims, pos);
-    result[pos] = value;
+    float current = target[pos];
+    b_update_pre_dlogit(current, v_stats, v_table, v_dims, pos);
+    target[pos] = current;
 }
 inline void b_update_pre_accum(thread float &v_grad, device const float *v_dx, uint v_index) {
     v_grad = (v_grad + v_dx[v_index]);
@@ -14456,4 +14508,4 @@ kernel void blood_matmul_outer_epilogue_train_linear(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 197
+pub const METAL_KERNEL_COUNT: u64 = 198
