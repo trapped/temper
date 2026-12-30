@@ -1,0 +1,502 @@
+namespace temper
+
+// A control tick is a vector of sensor readings. A two-layer MLP maps it
+// directly into the backbone. No text encoding, embedding table or LM head.
+priv struct ControlShape {
+    sensors: u64, hidden: u64, width: u64, factors: Vec<u64>,
+    window: u64 = 256, kernel: u64 = 3,
+}
+
+priv struct ControlPolicy { shape: ControlShape, weights: Vec<f64>, revision: u64 = 0 }
+
+// Row-major affine encoder and readout (bias in the last column).
+// Q/K/V/O are square linear maps, followed by [lag,channel] filter taps.
+@derive(Copy)
+priv struct ControlLayout {
+    second: u64, attention: u64, conv: u64, heads: u64, actions: u64, count: u64,
+}
+
+priv fn control_layout(s: ControlShape) -> ControlLayout fails { Problem } {
+    if s.sensors == 0 || s.sensors > 65536 || s.hidden == 0 || s.hidden > 4096 ||
+       s.width == 0 || s.width > 4096 || s.window == 0 || s.window > 65536 ||
+       s.kernel == 0 || s.kernel > s.window || s.factors.is_empty() || s.factors.len() > 64 {
+        fail bad("Invalid control encoder, context or action shape")
+    }
+    let actions = 0u64
+    for n in s.factors {
+        if n < 2 || n > 4096 { fail bad("Each action factor needs 2 to 4096 categories") }
+        actions += n
+    }
+    let second = (s.sensors+1)*s.hidden
+    let attention = second+(s.hidden+1)*s.width
+    let conv = attention+4*s.width*s.width
+    let heads = conv+s.kernel*s.width
+    let count = heads+(actions+1)*(s.width+1)
+    if count > 33554432 || s.window*(s.sensors+s.hidden+5*s.width) > 33554432 {
+        fail bad("Control CPU reference exceeds its parameter or window limit")
+    }
+    ControlLayout { second,attention,conv,heads,actions,count }
+}
+
+priv fn control_init(s: ControlShape, seed: u64) -> ControlPolicy fails { Problem } {
+    let l = control_layout(s)?
+    let w = nt_init(l.count,s.width,seed)
+    let scale = (s.width.to_f64()/s.sensors.to_f64()).sqrt()
+    for i in 0..l.second { w[i] *= scale }
+    let gain = (s.width.to_f64()/s.hidden.to_f64()).sqrt()
+    for i in l.second..l.attention { w[i] *= gain }
+    ControlPolicy { shape: s.clone(),weights: move w }
+}
+
+priv struct ControlRing {
+    // All persistent state and scratch allocated once by control_ring.
+    keys: Vec<f64>, values: Vec<f64>, short: Vec<f64>, scores: Vec<f64>,
+    hidden: Vec<f64>, x: Vec<f64>, q: Vec<f64>, attended: Vec<f64>, features: Vec<f64>,
+    logits: Vec<f64>, logp: Vec<f64>, probabilities: Vec<f64>, action: Vec<u64>,
+    value: f64 = 0.0, used: u64 = 0, next: u64 = 0, tap: u64 = 0, revision: u64 = 0,
+}
+
+priv fn control_buffers(s: ControlShape, l: ControlLayout, window: u64) -> ControlRing {
+    let d = s.width
+    ControlRing {
+        keys: nt_zero(window*d),values: nt_zero(window*d),short: nt_zero(s.kernel*d),scores: nt_zero(window),
+        hidden: nt_zero(s.hidden),x: nt_zero(d),q: nt_zero(d),attended: nt_zero(d),features: nt_zero(d),
+        logits: nt_zero(l.actions+1),logp: nt_zero(l.actions),probabilities: nt_zero(l.actions),
+        action: Vec.filled(s.factors.len(),0u64),
+    }
+}
+
+priv fn control_ring(model: ControlPolicy) -> ControlRing fails { Problem } {
+    let l = control_layout(model.shape)?
+    if model.weights.len() != l.count { fail bad("Control parameters do not match model") }
+    control_buffers(model.shape,l,model.shape.window)
+}
+
+// Old slots are invisible until overwritten. Reset between episodes and
+// after any parameter update, or replay the latest window with fresh weights.
+priv fn control_reset(mut c: ControlRing) {
+    c.used = 0
+    c.next = 0
+    c.tap = 0
+}
+
+priv fn control_encode(w: [f64], l: ControlLayout, state: [f64], mut hidden: [f64], mut x: [f64]) {
+    nt_linear(w[0..l.second],state,mut hidden)
+    for j in 0..hidden.len { hidden[j] = hidden[j].tanh() }
+    nt_linear(w[l.second..l.attention],hidden,mut x)
+    for j in 0..x.len { x[j] = x[j].tanh() }
+}
+
+priv fn control_span(c: ControlRing) -> NtSpan {
+    let n = c.scores.len()
+    NtSpan { prefix: 0,start: (c.next+n-c.used)%n,limit: n }
+}
+
+// K and V depend only on the same tick's encoded snapshot. The causal
+// short convolution runs in parallel, so evicted history cannot leak via
+// a surviving key or value. lag=0 always denotes the newest tick.
+priv fn control_output(w: [f64], s: ControlShape, l: ControlLayout, mut c: ControlRing) fails { Problem } {
+    let d = s.width
+    let m = d*d
+    nt_linear(w[l.attention..l.attention+m],c.x,mut c.q.slice_mut(0,d))
+    let span = control_span(c)
+    nt_attention(span,c.q,c.keys,c.values,mut c.scores.slice_mut(0,c.used),mut c.attended.slice_mut(0,d))
+    nt_linear(w[l.conv-m..l.conv],c.attended,mut c.features.slice_mut(0,d))
+    for j in 0..d {
+        let v = c.x[j]+c.features[j]
+        for lag in 0..std.num.min(c.used,s.kernel) {
+            let at = (c.tap+s.kernel-1-lag)%s.kernel
+            v += c.short[at*d+j]*w[l.conv+lag*d+j]
+        }
+        c.features[j] = v.tanh()
+    }
+    nt_linear(w[l.heads..l.count],c.features,mut c.logits.slice_mut(0,l.actions+1))
+    c.value = c.logits[l.actions]
+    if !c.value.is_finite() { fail bad("Nonfinite control value") }
+    let at = 0u64
+    for f in 0..s.factors.len() {
+        let end = at+s.factors[f]
+        let best = at
+        for j in at..end { if c.logits[j] > c.logits[best] { best = j } }
+        for j in at..end { c.probabilities[j] = c.logits[j]-c.logits[best] }
+        let log_z = nt_softmax(mut c.probabilities.slice_mut(at,end))
+        for j in at..end {
+            c.logp[j] = (c.logits[j]-c.logits[best])-log_z
+            if !c.logp[j].is_finite() { fail bad("Nonfinite control policy") }
+        }
+        c.action[f] = best-at
+        at = end
+    }
+}
+
+priv fn control_state(state: [f64]) fails { Problem } {
+    for x in state { if !x.is_finite() { fail bad("Invalid control sensor reading") } }
+}
+
+// The greedy action, factor distributions and value live in the ring.
+// No push, resize, shifting of history or temporary vector per tick.
+priv fn control_tick(model: ControlPolicy, mut c: ControlRing, state: [f64]) fails { Problem } {
+    let s = model.shape
+    let l = control_layout(s)?
+    let d = s.width
+    let m = d*d
+    if state.len != s.sensors || model.weights.len() != l.count || c.keys.len() != s.window*d ||
+       c.scores.len() != s.window || c.short.len() != s.kernel*d || c.hidden.len() != s.hidden ||
+       c.logits.len() != l.actions+1 || c.action.len() != s.factors.len() {
+        fail bad("Mismatched control ring or sensor width")
+    }
+    if c.used > 0 && c.revision != model.revision { fail bad("Reset stale control history after updating the policy") }
+    control_state(state)?
+    let w = model.weights.view_of()
+    control_encode(w,l,state,mut c.hidden.slice_mut(0,s.hidden),mut c.x.slice_mut(0,d))
+    let at = c.next*d
+    let k = l.attention+m
+    nt_linear(w[k..k+m],c.x,mut c.keys.slice_mut(at,at+d))
+    nt_linear(w[k+m..k+2*m],c.x,mut c.values.slice_mut(at,at+d))
+    for j in 0..d { c.short[c.tap*d+j] = c.x[j] }
+    c.revision = model.revision
+    c.next = (c.next+1)%s.window
+    c.tap = (c.tap+1)%s.kernel
+    c.used = std.num.min(c.used+1,s.window)
+    control_output(w,s,l,mut c) catch { Problem { message } => {
+        control_reset(mut c)
+        fail bad(message)
+    } }
+}
+
+// Sample each categorical factor independently. The joint behavior
+// log-probability is stored once per tick for the PPO ratio.
+priv fn control_sample(s: ControlShape, mut c: ControlRing, mut rng: Generator) -> f64 fails { Problem } {
+    let l = control_layout(s)?
+    if c.used == 0 || c.logp.len() != l.actions || c.action.len() != s.factors.len() {
+        fail bad("Expected a live policy tick to sample")
+    }
+    let total = 0.0f64
+    let at = 0u64
+    for f in 0..s.factors.len() {
+        let u = rng.uniform().to_f64()
+        let pick = s.factors[f]-1
+        for j in 0..s.factors[f] {
+            u -= c.probabilities[at+j]
+            if u < 0.0 { pick = j; break }
+        }
+        c.action[f] = pick
+        total += c.logp[at+pick]
+        at += s.factors[f]
+    }
+    total
+}
+
+// Training re-encodes raw sensor history with the current parameters.
+// Unlike the online path, K/V and all encoder inputs are in chronological
+// order. Reverse reaches every retained time step, including the oldest.
+priv struct ControlReplay { c: ControlRing, hidden: Vec<f64>, encoded: Vec<f64> }
+
+priv fn control_replay(model: ControlPolicy, states: [f64]) -> ControlReplay fails { Problem } {
+    let s = model.shape
+    let l = control_layout(s)?
+    let d = s.width
+    let n = states.len/s.sensors
+    if n == 0 || n > s.window || states.len != n*s.sensors || model.weights.len() != l.count {
+        fail bad("Expected one complete control window or shorter episode prefix")
+    }
+    control_state(states)?
+    let w = model.weights.view_of()
+    let c = control_buffers(s,l,n)
+    let hidden = nt_zero(n*s.hidden)
+    let encoded = nt_zero(n*d)
+    let m = d*d
+    let k = l.attention+m
+    for t in 0..n {
+        let at = t*d
+        control_encode(w,l,states[t*s.sensors..(t+1)*s.sensors],
+                       mut hidden.slice_mut(t*s.hidden,(t+1)*s.hidden),mut encoded.slice_mut(at,at+d))
+        let x = encoded.view_of()[at..at+d]
+        nt_linear(w[k..k+m],x,mut c.keys.slice_mut(at,at+d))
+        nt_linear(w[k+m..k+2*m],x,mut c.values.slice_mut(at,at+d))
+    }
+    for j in 0..d { c.x[j] = encoded[(n-1)*d+j] }
+    let taps = std.num.min(n,s.kernel)
+    for t in 0..taps {
+        for j in 0..d { c.short[t*d+j] = encoded[(n-taps+t)*d+j] }
+    }
+    c.used = n
+    c.tap = taps%s.kernel
+    c.revision = model.revision
+    control_output(w,s,l,mut c)?
+    ControlReplay { c: move c,hidden: move hidden,encoded: move encoded }
+}
+
+@derive(Copy)
+priv struct ControlReturn { behavior_logp: f64, advantage: f64, returns: f64 }
+
+priv struct ControlExample {
+    states: Vec<f64>, action: Vec<u64>,
+    // No return means a teacher action on a student-generated window.
+    credit: Option<ControlReturn> = .None,
+}
+
+@derive(Copy)
+priv struct ControlPpo { clip: f64 = 0.2, value_weight: f64 = 0.5, entropy_bonus: f64 = 0.01 }
+
+priv struct ControlUpdate {
+    loss: f64 = 0.0, actor: f64 = 0.0, critic: f64 = 0.0, entropy: f64 = 0.0,
+    clipped: u64 = 0, correct: u64 = 0, gradient: Vec<f64>,
+}
+
+priv fn control_action(s: ControlShape, action: [u64]) fails { Problem } {
+    if action.len != s.factors.len() { fail bad("Expected one action per factor") }
+    for i in 0..action.len {
+        if action[i] >= s.factors[i] { fail bad("Action outside factor support") }
+    }
+}
+
+// One ratio per joint action. Behavior log probabilities, advantage and
+// return targets are detached. Even if clipping removes the actor term's
+// derivative, the critic and entropy bonus retain their own gradients.
+priv fn control_objective(s: ControlShape, c: ControlRing, sample: ControlExample,
+                          rule: ControlPpo, mut result: ControlUpdate) -> Vec<f64> fails { Problem } {
+    let logp = 0.0f64
+    let at = 0u64
+    for i in 0..s.factors.len() {
+        logp += c.logp[at+sample.action[i]]
+        at += s.factors[i]
+    }
+    let dz = nt_zero(at+1)
+    let weight = -1.0f64
+    let bonus = 0.0f64
+    if sample.credit is .Some(target) {
+        if !target.behavior_logp.is_finite() || target.behavior_logp > 0.0 ||
+           !target.advantage.is_finite() || !target.returns.is_finite() {
+            fail bad("Invalid PPO behavior or return")
+        }
+        let a = target.advantage
+        let delta = logp-target.behavior_logp
+        let bound = if a > 0.0 { 1.0+rule.clip } else { 1.0-rule.clip }
+        let clipped = (a > 0.0 && delta > bound.ln()) || (a < 0.0 && delta < bound.ln())
+        if clipped {
+            result.actor -= a*bound
+            result.clipped += 1
+            weight = 0.0
+        } else {
+            weight = if a == 0.0 { 0.0f64 } else { -a*delta.exp() }
+            result.actor += weight
+        }
+        let residual = c.value-target.returns
+        dz[at] = rule.value_weight*residual
+        result.critic += 0.5*dz[at]*residual
+        bonus = rule.entropy_bonus
+    } else {
+        result.actor -= logp
+        if sample.action == c.action { result.correct += 1 }
+    }
+    at = 0
+    for f in 0..s.factors.len() {
+        let end = at+s.factors[f]
+        let entropy = 0.0f64
+        for j in at..end { entropy -= c.probabilities[j]*c.logp[j] }
+        for j in at..end {
+            dz[j] = c.probabilities[j]*(bonus*(c.logp[j]+entropy)-weight)
+        }
+        dz[at+sample.action[f]] += weight
+        if sample.credit is .Some(_) { result.entropy += entropy }
+        at = end
+    }
+    move dz
+}
+
+priv fn control_reverse(model: ControlPolicy, l: ControlLayout, states: [f64], replay: ControlReplay,
+                        dz: [f64], mut g: [f64]) {
+    let s = model.shape
+    let w = model.weights.view_of()
+    let c = replay.c
+    let d = s.width
+    let m = d*d
+    let n = c.used
+    let last = (n-1)*d
+    let dy = nt_zero(d)
+    nt_linear_back(w[l.heads..l.count],c.features,dz,mut g[l.heads..l.count],mut dy.slice_mut(0,d))
+    let dx = nt_zero(n*d)
+    for j in 0..d {
+        dy[j] *= 1.0-c.features[j]*c.features[j]
+        dx[last+j] = dy[j]
+        for lag in 0..std.num.min(n,s.kernel) {
+            let at = last-lag*d+j
+            let wi = l.conv+lag*d+j
+            dx[at] += dy[j]*w[wi]
+            g[wi] += dy[j]*replay.encoded[at]
+        }
+    }
+    let da = nt_zero(d)
+    nt_linear_back(w[l.conv-m..l.conv],c.attended,dy,mut g[l.conv-m..l.conv],mut da.slice_mut(0,d))
+    let dq = nt_zero(d)
+    let dk = nt_zero(n*d)
+    let dv = nt_zero(n*d)
+    nt_attention_back(control_span(c),c.q,c.keys,c.values,c.scores,c.attended,da,
+                      mut dq.slice_mut(0,d),mut dk.slice_mut(0,n*d),mut dv.slice_mut(0,n*d))
+    let k = l.attention+m
+    nt_linear_back(w[l.attention..k],c.x,dq,mut g[l.attention..k],mut dx.slice_mut(last,last+d))
+    let dh = nt_zero(s.hidden)
+    for t in 0..n {
+        let i = t*d
+        let x = replay.encoded.view_of()[i..i+d]
+        nt_linear_back(w[k..k+m],x,dk.view_of()[i..i+d],mut g[k..k+m],mut dx.slice_mut(i,i+d))
+        nt_linear_back(w[k+m..k+2*m],x,dv.view_of()[i..i+d],mut g[k+m..k+2*m],mut dx.slice_mut(i,i+d))
+        for j in 0..d { dx[i+j] *= 1.0-x[j]*x[j] }
+        let h = replay.hidden.view_of()[t*s.hidden..(t+1)*s.hidden]
+        std.slice.fill(mut dh.slice_mut(0,s.hidden),0.0f64)
+        nt_linear_back(w[l.second..l.attention],h,dx.view_of()[i..i+d],mut g[l.second..l.attention],
+                       mut dh.slice_mut(0,s.hidden))
+        for j in 0..s.hidden {
+            let a = dh[j]*(1.0-h[j]*h[j])
+            let row = j*(s.sensors+1)
+            for u in 0..s.sensors { g[row+u] += a*states[t*s.sensors+u] }
+            g[row+s.sensors] += a
+        }
+    }
+}
+
+priv fn control_loss(model: ControlPolicy, samples: [ControlExample], rule: ControlPpo = ControlPpo {})
+    -> ControlUpdate fails { Problem } {
+    let l = control_layout(model.shape)?
+    if samples.len == 0 || model.weights.len() != l.count || !(rule.clip > 0.0 && rule.clip < 1.0) ||
+       !(rule.entropy_bonus.is_finite() && rule.entropy_bonus >= 0.0) ||
+       !(rule.value_weight.is_finite() && rule.value_weight >= 0.0) { fail bad("Invalid control update") }
+    let out = ControlUpdate { gradient: nt_zero(l.count) }
+    for row in samples {
+        control_action(model.shape,row.action)?
+        let replay = control_replay(model,row.states)?
+        let dz = control_objective(model.shape,replay.c,row,rule,mut out)?
+        control_reverse(model,l,row.states,replay,dz,mut out.gradient.slice_mut(0,l.count))
+    }
+    let n = samples.len.to_f64()
+    out.actor /= n
+    out.critic /= n
+    out.entropy /= n
+    out.loss = out.actor+out.critic-rule.entropy_bonus*out.entropy
+    if !out.loss.is_finite() { fail bad("Nonfinite control objective") }
+    for i in 0..l.count {
+        out.gradient[i] /= n
+        if !out.gradient[i].is_finite() { fail bad("Nonfinite control gradient") }
+    }
+    move out
+}
+
+// Plain minibatch SGD. Finish validation before publishing any parameter.
+priv fn control_update(mut model: ControlPolicy, samples: [ControlExample], rate: f64,
+                       rule: ControlPpo = ControlPpo {}) -> f64 fails { Problem } {
+    if !(rate > 0.0 && rate.is_finite()) || model.revision == std.u64.MAX { fail bad("Invalid control learning rate or revision") }
+    let out = control_loss(model,samples,rule)?
+    for i in 0..model.weights.len() {
+        if !(model.weights[i]-rate*out.gradient[i]).is_finite() { fail bad("Control step would overflow") }
+    }
+    for i in 0..model.weights.len() { model.weights[i] -= rate*out.gradient[i] }
+    model.revision += 1
+    out.loss
+}
+
+// DAgger stores raw learner histories plus the oracle's labels. The
+// teacher never writes the action that the environment actually receives.
+// A bounded FIFO keeps the newest full windows even across episode resets.
+priv struct Dagger {
+    student: ControlRing, history: Vec<f64>, examples: Vec<ControlExample> = [],
+    capacity: u64, replace: u64 = 0,
+}
+
+priv fn dagger_init(model: ControlPolicy, capacity: u64) -> Dagger fails { Problem } {
+    let c = control_ring(model)?
+    let width = model.shape.sensors*model.shape.window
+    if capacity == 0 || capacity > 134217728/(width+model.shape.factors.len()) {
+        fail bad("Invalid DAgger replay capacity for this window")
+    }
+    Dagger { student: move c,history: nt_zero(width),capacity }
+}
+
+priv fn dagger_tick(model: ControlPolicy, mut data: Dagger, state: [f64],
+                    teacher: ([f64]) -> Vec<u64>) fails { Problem } {
+    let s = model.shape
+    if state.len != s.sensors || data.history.len() != s.sensors*s.window { fail bad("DAgger state width changed") }
+    control_state(state)?
+    let label = teacher(state)
+    control_action(s,label)?
+    let at = data.student.next*s.sensors
+    control_tick(model,mut data.student,state)?
+    for j in 0..s.sensors { data.history[at+j] = state[j] }
+    let span = control_span(data.student)
+    let window = nt_zero(data.student.used*s.sensors)
+    for t in 0..data.student.used {
+        let start = nt_slot(span,t)*s.sensors
+        for j in 0..s.sensors { window[t*s.sensors+j] = data.history[start+j] }
+    }
+    let row = ControlExample { states: move window,action: move label }
+    if data.examples.len() < data.capacity { data.examples.push(move row) }
+    else {
+        data.examples[data.replace] = move row
+        data.replace = (data.replace+1)%data.capacity
+    }
+}
+
+// Call at an episode boundary. Every round trains on the aggregate, never
+// on hidden vectors computed before the last model update.
+priv fn dagger_update(mut model: ControlPolicy, mut data: Dagger, rate: f64) -> f64 fails { Problem } {
+    let loss = control_update(mut model,data.examples,rate)?
+    control_reset(mut data.student)
+    loss
+}
+
+// Historical snapshot IDs identify opponents. Scores are from the
+// learner's perspective and permit half points for a draw.
+@derive(Copy)
+priv struct PfspOpponent { id: u64, games: u64 = 0, points: f64 = 0.0 }
+
+priv fn pfsp_record(mut opponent: PfspOpponent, points: f64) fails { Problem } {
+    if !(points >= 0.0 && points <= 1.0) || opponent.games == std.u64.MAX ||
+       !(opponent.points >= 0.0 && opponent.points <= opponent.games.to_f64()) {
+        fail bad("Invalid self-play result")
+    }
+    opponent.games += 1
+    opponent.points += points
+}
+
+// Squared loss rate favors opponents the student struggles against.
+// A uniform component preserves exploration, including an unbeaten pool.
+priv fn pfsp_weights(pool: [PfspOpponent], active: u64, exploration: f64 = 0.05)
+    -> Vec<f64> fails { Problem } {
+    if pool.len == 0 || !(exploration > 0.0 && exploration <= 1.0) { fail bad("Empty PFSP pool or invalid exploration") }
+    let ids: Set<u64> = Set.new()
+    let weights = nt_zero(pool.len)
+    let total = 0.0f64
+    let eligible = 0u64
+    for i in 0..pool.len {
+        let p = pool[i]
+        if !ids.insert(p.id) || !(p.points >= 0.0 && p.points <= p.games.to_f64()) {
+            fail bad("Repeated PFSP snapshot or invalid game history")
+        }
+        if p.id == active { continue }
+        eligible += 1
+        let loss = if p.games == 0 { 0.5f64 } else { 1.0-p.points/p.games.to_f64() }
+        weights[i] = loss*loss
+        total += weights[i]
+    }
+    if eligible == 0 { fail bad("PFSP needs a distinct opponent") }
+    let flat = 1.0/eligible.to_f64()
+    for i in 0..pool.len {
+        if pool[i].id == active { continue }
+        weights[i] = if total > 0.0 { (1.0-exploration)*(weights[i]/total)+exploration*flat } else { flat }
+    }
+    move weights
+}
+
+priv fn pfsp_sample(pool: [PfspOpponent], active: u64, mut rng: Generator, exploration: f64 = 0.05)
+    -> u64 fails { Problem } {
+    let weights = pfsp_weights(pool,active,exploration)?
+    let u = rng.uniform().to_f64()
+    let pick = active
+    for i in 0..pool.len {
+        if weights[i] == 0.0 { continue }
+        pick = pool[i].id
+        u -= weights[i]
+        if u < 0.0 { break }
+    }
+    pick
+}

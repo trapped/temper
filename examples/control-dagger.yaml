@@ -1,0 +1,9 @@
+# Blood fixture. Run the "nontext control DAgger example" test from the checkout.
+# Three signed actuators regulate three continuous residuals.
+window: 5
+kernel: 3
+ticks: 18
+rounds: 10
+updates_per_round: 8
+learning_rate: 0.17
+replay_capacity: 256
