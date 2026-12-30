@@ -19,7 +19,7 @@ blood --db .blood/build --frozen test --engine native --show-output -k "nontext 
 
 ### Why questions stay independent
 
-At every layer the state attends bidirectionally **only to itself**. Each question attends to the whole state and its own causal prefix. The code stores only visible scores and resets each branch's positional offsets to the same state length. All questions share one projected key/value plane. On the reverse pass all question contributions reach the shared state before the preceding layer runs. The CPU implementation batches the independent questions on one thread.
+At every layer the state attends bidirectionally **only to itself**. Each question attends to the whole state and its own causal prefix. The code stores only visible scores and resets each branch's positional offsets to the same state length. All questions share one projected key/value plane. On the reverse pass all question contributions reach the shared state before the preceding layer runs. The CPU reference uses Blood's `std.tasks.PoolTasks` at the call site. For sufficiently large packs it splits prefix rows and independent question blocks among up to eight workers. Each task owns its output rows. The reverse pass reduces in row order. Small packs skip task dispatch.
 
 For state length `S` and question lengths `qᵢ`, the number of attention pairs per layer is `S² + Σ(Sqᵢ + qᵢ(qᵢ+1)/2)`. Separate evaluation repeats `S²` for each question. Only the state work receives the full question-count multiplier.
 
@@ -38,7 +38,7 @@ Eight six-token questions shared 192 state tokens, width 16 and two attention la
 
 | Operation | Separate FLOPs | Packed FLOPs | Separate ms | Packed ms | Time ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Predict | 45,438,688 | 6,903,520 | 16.529 | 2.509 | 6.59× |
-| Forward and backward | 136,316,064 | 20,710,560 | 28.850 | 4.391 | 6.57× |
+| Predict | 45,438,688 | 6,903,520 | 6.807417 | 0.994375 | 6.85× |
+| Forward and backward | 136,316,064 | 20,710,560 | 19.257417 | 2.906625 | 6.63× |
 
-The packed and independent logits, probabilities and losses matched exactly. Maximum absolute gradient error was 2.78e−16. Six directed perturbations changed another question's content and length with zero effect on the selected output or its gradient. All 135 parameter coordinates passed both finite-difference checks. Larger packs require memory for their visible scores and saved layer inputs. These timings apply to the small CPU reference only.
+The packed and independent logits, probabilities and losses matched exactly. Maximum absolute gradient error was 2.78e−16. Six directed perturbations changed another question's content and length with zero effect on the selected output or its gradient. A separate 19-question parallel pack with uneven lengths and partial supervision also matched independent evaluation and preserved exact isolation. All 135 parameter coordinates passed both finite-difference checks. Larger packs require memory for their visible scores and saved layer inputs. These timings apply to the small CPU reference only.

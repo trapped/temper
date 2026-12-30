@@ -189,16 +189,54 @@ priv fn decision_embedding(w: [f64], pack: DecisionPack, d: u64) -> Vec<f64> {
     move x
 }
 
-priv struct DecisionLayer { input: Vec<f64>, qkv: Vec<f64>, attention: Vec<f64>, probabilities: Vec<f64> }
+priv struct DecisionTile { first: u64, end: u64, attention: Vec<f64>, probabilities: Vec<f64> }
+priv struct DecisionLayer { input: Vec<f64>, qkv: Vec<f64>, tiles: Vec<DecisionTile> }
 
 priv fn decision_span(pack: DecisionPack, t: u64) -> NtSpan {
     NtSpan { prefix: pack.prefix,start: pack.starts[t],limit: pack.ids.len() }
 }
 
+// A tile owns its attention rows. Tasks share read-only projections and
+// offsets. The score buffers together contain exactly the visible pairs.
+priv fn decision_tile(pack: DecisionPack, planes: [f64], d: u64, first: u64, end: u64)
+    -> DecisionTile {
+    let n = pack.ids.len()*d
+    let offset = pack.offsets[first]
+    let p = nt_zero(pack.offsets[end]-offset)
+    let y = nt_zero((end-first)*d)
+    for t in first..end {
+        let at = t*d
+        let dest = (t-first)*d
+        nt_attention(decision_span(pack,t),planes[at..at+d],planes[n..2*n],planes[2*n..3*n],
+                     mut p.slice_mut(pack.offsets[t]-offset,pack.offsets[t+1]-offset),mut y.slice_mut(dest,dest+d))
+    }
+    DecisionTile { first,end,attention: move y,probabilities: move p }
+}
+
+priv fn decision_tiles(pack: DecisionPack, planes: [f64], d: u64) -> Vec<DecisionTile> needs { std.tasks.Tasks } {
+    let n = pack.ids.len()
+    if pack.offsets[n]*d < 16384 { return [decision_tile(pack,planes,d,0,n)] }
+    let width = std.num.max(1u64,std.num.min(std.tasks.Tasks.width(),8u64))
+    let prefix = std.num.min(pack.prefix,width)
+    let branches = std.num.min(pack.ends.len(),width)
+    // Split state rows evenly, then put independent question blocks
+    // in separate jobs. Ordered results keep the reduction deterministic.
+    std.tasks.for_n_bounded(prefix+branches,width,{ i =>
+        if i < prefix {
+            decision_tile(pack,planes,d,i*pack.prefix/prefix,(i+1)*pack.prefix/prefix)
+        } else {
+            let a = (i-prefix)*pack.ends.len()/branches
+            let b = (i+1-prefix)*pack.ends.len()/branches
+            let first = if a == 0 { pack.prefix } else { pack.ends[a-1]+1 }
+            decision_tile(pack,planes,d,first,pack.ends[b-1]+1)
+        }
+    })
+}
+
 // Three contiguous [rows,d] planes. Project every row once, then run all
 // branches on the same K/V planes and project the attention residual.
 priv fn decision_layer(w: [f64], pack: DecisionPack, d: u64, move input: Vec<f64>, mut output: Vec<f64>)
-    -> DecisionLayer {
+    -> DecisionLayer needs { std.tasks.Tasks } {
     let n = input.len()
     let m = d*d
     let qkv = nt_zero(3*n)
@@ -208,17 +246,16 @@ priv fn decision_layer(w: [f64], pack: DecisionPack, d: u64, move input: Vec<f64
             nt_linear(w[a*m..a*m+m],input.view_of()[at..at+d],mut qkv.slice_mut(a*n+at,a*n+at+d))
         }
     }
-    let p = nt_zero(pack.offsets[pack.ids.len()])
-    let y = nt_zero(n)
-    let planes = qkv.view_of()
-    for t in 0..pack.ids.len() {
-        let at = t*d
-        nt_attention(decision_span(pack,t),planes[at..at+d],planes[n..2*n],planes[2*n..3*n],
-                     mut p.slice_mut(pack.offsets[t],pack.offsets[t+1]),mut y.slice_mut(at,at+d))
-        nt_linear(w[3*m..4*m],y.view_of()[at..at+d],mut output.slice_mut(at,at+d))
-        for j in at..at+d { output[j] = (input[j]+output[j]).tanh() }
+    let tiles = decision_tiles(pack,qkv,d)
+    for tile in tiles {
+        for t in tile.first..tile.end {
+            let at = t*d
+            let local = (t-tile.first)*d
+            nt_linear(w[3*m..4*m],tile.attention.view_of()[local..local+d],mut output.slice_mut(at,at+d))
+            for j in at..at+d { output[j] = (input[j]+output[j]).tanh() }
+        }
     }
-    DecisionLayer { input: move input,qkv: move qkv,attention: move y,probabilities: move p }
+    DecisionLayer { input: move input,qkv: move qkv,tiles: move tiles }
 }
 
 // Sum contributions from every query into the prefix dK/dV planes before
@@ -232,15 +269,19 @@ priv fn decision_reverse(w: [f64], pack: DecisionPack, d: u64, tape: DecisionLay
     let dk = nt_zero(n)
     let dv = nt_zero(n)
     let da = nt_zero(d)
-    for t in 0..pack.ids.len() {
-        let at = t*d
-        for j in at..at+d { dx[j] *= 1.0-output[j]*output[j] }
-        let y = tape.attention.view_of()[at..at+d]
-        std.slice.fill(mut da.slice_mut(0,d),0.0f64)
-        nt_linear_back(w[3*m..4*m],y,dx.view_of()[at..at+d],mut dw[3*m..4*m],mut da.slice_mut(0,d))
-        nt_attention_back(decision_span(pack,t),planes[at..at+d],planes[n..2*n],planes[2*n..3*n],
-                          tape.probabilities.view_of()[pack.offsets[t]..pack.offsets[t+1]],y,da,
-                          mut dq.slice_mut(at,at+d),mut dk.slice_mut(0,n),mut dv.slice_mut(0,n))
+    for tile in tape.tiles {
+        let offset = pack.offsets[tile.first]
+        for t in tile.first..tile.end {
+            let at = t*d
+            for j in at..at+d { dx[j] *= 1.0-output[j]*output[j] }
+            let local = (t-tile.first)*d
+            let y = tile.attention.view_of()[local..local+d]
+            let p = tile.probabilities.view_of()[pack.offsets[t]-offset..pack.offsets[t+1]-offset]
+            std.slice.fill(mut da.slice_mut(0,d),0.0f64)
+            nt_linear_back(w[3*m..4*m],y,dx.view_of()[at..at+d],mut dw[3*m..4*m],mut da.slice_mut(0,d))
+            nt_attention_back(decision_span(pack,t),planes[at..at+d],planes[n..2*n],planes[2*n..3*n],p,y,da,
+                              mut dq.slice_mut(at,at+d),mut dk.slice_mut(0,n),mut dv.slice_mut(0,n))
+        }
     }
     let grads = [move dq,move dk,move dv]
     for a in 0..3u64 {
@@ -276,7 +317,7 @@ priv fn decision_probs(logits: [f64], beta: f64) -> (Vec<f64>,u64,f64) fails { P
 // Unlabeled questions only request a prediction. A labeled subset trains
 // on its own mean cross-entropy, with no change to the attention graph.
 priv fn decision_prefill(model: DecisionModel, state: [u64], questions: [DecisionQuestion],
-                         temperature: f64 = 1.0) -> DecisionBatch fails { Problem } {
+                         temperature: f64 = 1.0) -> DecisionBatch needs { std.tasks.Tasks } fails { Problem } {
     let s = model.shape
     let d = s.width
     let w = model.weights.view_of()
