@@ -104,7 +104,12 @@ pub fn parse_dataset(text: str, recipe: str, router: Routing = Routing {}) -> Ve
     move records
 }
 
-pub struct Sequence { classes: Vec<u64> = [], ids: Vec<u64> = [], mask: Vec<bool> = [], truncated: bool = false }
+pub struct Sequence {
+    classes: Vec<u64> = [], ids: Vec<u64> = [], mask: Vec<bool> = [], truncated: bool = false,
+    // Empty for ordinary examples. Packed bins keep one entry per token,
+    // including the last target, which the decoder does not consume.
+    seq_idx: Vec<u64> = [], local_pos: Vec<u64> = [],
+}
 
 priv fn add_ids(mut seq: Sequence, ids: [u64], learn: bool) {
     for id in ids { seq.ids.push(id); seq.mask.push(learn) }

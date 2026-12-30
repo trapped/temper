@@ -45,8 +45,8 @@ priv fn lfm3_gate_adjoint(t: AttentionTrace, mut grad: Vec<f32>, h: u64) -> Vec<
     move dg
 }
 
-priv fn lfm3_unrotate(mut x: Vec<f32>, s: Shape, sliding: bool, heads: u64) {
+priv fn lfm3_unrotate(mut x: Vec<f32>, s: Shape, sliding: bool, heads: u64, local: [u64]) {
     for i in 0..x.len()/s.hd {
-        lfm3_rotary(mut x.slice_mut(i*s.hd,(i+1)*s.hd),s,sliding,i/heads,true)
+        lfm3_rotary(mut x.slice_mut(i*s.hd,(i+1)*s.hd),s,sliding,token_position(local,i/heads),true)
     }
 }

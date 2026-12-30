@@ -7214,7 +7214,7 @@ inline uint b_attention_start(uint v_visible, uint v_window) {
     return 0u;
 }
 inline bool b_flash_128_causal(device const uint *v_dims, uint v_query, uint v_key) {
-    return ((v_key <= v_query) && (v_key >= b_attention_start((v_query + 1u), v_dims[3u])));
+    return (((v_key <= v_query) && (v_key >= b_attention_start((v_query + 1u), v_dims[3u]))) && ((v_dims[7u] == 0u) || ((v_query - v_key) <= v_dims[(8u + v_query)])));
 }
 kernel void blood_flash_128_causal(
     device const float *q [[buffer(0)]],

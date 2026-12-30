@@ -51,8 +51,27 @@ priv fn flash_extent(s: Shape, n: u64) -> bool {
         2*n*s.kv*s.hd*4 <= ARENA_BYTES
 }
 
+// The flash compiler lowers a single predicate to forward, dQ and dKV.
+// A contiguous document starts at query-local_pos[query]. Ship that bound
+// in a device buffer: even a modest bin exceeds setBytes' inline limit.
+priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64])
+    -> Option<Binding> needs { Apple } fails { Problem } {
+    if local.len == 0 { return .None }
+    if dims.len != 7 || local.len != dims[6].to_u64() || dims[5] != dims[6] || !flash_extent(s,local.len) {
+        fail bad("Invalid packed attention extent")
+    }
+    let bytes = std.bytes.Bytes.new()
+    for x in dims { bytes.push_u32_le(x) }
+    bytes.push_u32_le(1)
+    for i in 0..local.len {
+        if local[i] > i { fail bad("Invalid document position") }
+        bytes.push_u32_le(local[i].to_u32())
+    }
+    .Some(b.raw(bytes)?)
+}
+
 priv fn flash_dispatch(mut b: MetalBatch, pipe: Obj, inputs: [Binding], dims: [u32],
-                       heads: u64, width: u64) -> Binding needs { Apple } fails { Problem } {
+                       heads: u64, width: u64, packed: Option<Binding>) -> Binding needs { Apple } fails { Problem } {
     let n = dims[6].to_u64()
     let bytes = n*heads*width*4
     if b.closed || bytes == 0 || bytes > ARENA_BYTES { fail bad("Invalid tiled attention extent") }
@@ -60,7 +79,13 @@ priv fn flash_dispatch(mut b: MetalBatch, pipe: Obj, inputs: [Binding], dims: [u
     let e = b.encoder
     Apple.bind(e,pipe)
     for i in 0..inputs.len { Apple.bind_buffer(e,inputs[i].buffer,inputs[i].offset,i) }
-    Apple.bind_bytes(e,dims,dims.len*4,inputs.len)
+    if packed is .Some(view) {
+        if view.bytes != (8+n)*4 || dims[5] != dims[6] { fail bad("Invalid packed flash table") }
+        Apple.bind_buffer(e,view.buffer,view.offset,inputs.len)
+    } else {
+        let header: [u32;8] = [dims[0],dims[1],dims[2],dims[3],dims[4],dims[5],dims[6],0]
+        Apple.bind_bytes(e,header,32,inputs.len)
+    }
     Apple.bind_buffer(e,y.buffer,y.offset,inputs.len+1)
     Apple.dispatch(e,Grid { x: heads,y: (n+7)/8,z: 1 },Grid { x: 32,y: 1,z: 1 })
     b.dispatches += 1
@@ -73,47 +98,49 @@ priv fn attention_split(b: Binding, bytes: u64) -> (Binding,Binding) {
 }
 
 priv fn encode_context(mut b: MetalBatch, s: Shape, q: Binding, k: Binding, v: Binding,
-                       dims: [u32]) -> AttentionContext needs { Apple } fails { Problem } {
+                       dims: [u32], packed: Option<Binding> = .None) -> AttentionContext needs { Apple } fails { Problem } {
     let n = dims[6].to_u64()
     let keys = dims[5].to_u64()
     if keys < n || s.kv == 0 || s.heads%s.kv != 0 || q.bytes != n*s.heads*s.hd*4 ||
        k.bytes < keys*s.kv*s.hd*4 || k.bytes != v.bytes { fail bad("Invalid grouped attention buffers") }
     if !flash_extent(s,n) {
+        if packed is .Some(_) { fail bad("Packed attention requires a tiled dispatch") }
         let value = dispatch_fields(mut b,b.m.attend,[q,k,v],dims,s.heads*s.hd/128,n,128,4)?
         return AttentionContext { value }
     }
     let pipe = if s.hd == 128 { b.m.flash128 } else { b.m.flash256 }
-    let result = flash_dispatch(mut b,pipe,[q,k,v],dims,s.heads,s.hd+2)?
+    let result = flash_dispatch(mut b,pipe,[q,k,v],dims,s.heads,s.hd+2,packed)?
     let (value,stats) = attention_split(result,q.bytes)
     AttentionContext { value, stats: .Some(stats) }
 }
 
 priv fn flash_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Binding, k: Binding,
-                   v: Binding, ctx: Binding, g: Binding, saved: Option<Binding>)
+                   v: Binding, ctx: Binding, g: Binding, saved: Option<Binding>, packed: Option<Binding>)
     -> AttentionBuffers needs { Apple } fails { Problem } {
     // A trace imported from the CPU has only the context. Rebuild the
     // normalizers with the same tiled forward used by resident decoders.
     let stats = if saved is .Some(view) { view } else {
-        let pass = encode_context(mut b,s,q,k,v,dims)?
+        let pass = encode_context(mut b,s,q,k,v,dims,packed)?
         pass.stats ?? fail bad("Missing tiled attention statistics")
     }
     if stats.bytes != dims[6].to_u64()*s.heads*8 { fail bad("Invalid tiled attention statistics") }
     let qp = if s.hd == 128 { b.m.flash128_q } else { b.m.flash256_q }
     let kp = if s.hd == 128 { b.m.flash128_kv } else { b.m.flash256_kv }
-    let result = flash_dispatch(mut b,qp,[q,k,v,g,stats,ctx],dims,s.heads,s.hd+1)?
+    let result = flash_dispatch(mut b,qp,[q,k,v,g,stats,ctx],dims,s.heads,s.hd+1,packed)?
     let (dq,delta) = attention_split(result,q.bytes)
-    let pair = flash_dispatch(mut b,kp,[q,k,v,g,stats,delta],dims,s.kv,2*s.hd)?
+    let pair = flash_dispatch(mut b,kp,[q,k,v,g,stats,delta],dims,s.kv,2*s.hd,packed)?
     let (dk,dv) = attention_split(pair,k.bytes)
     AttentionBuffers { q: dq,k: dk,v: dv }
 }
 
-priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window: u64)
+priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window: u64, local: [u64] = [])
     -> Vec<f32> needs { Apple } fails { Problem } {
     let dims = attention_dims(s,q,k,v,window)?
     let b = begin_metal(m)?
     defer b.close()
     let inputs: [Binding;3] = [b.upload(q)?,b.upload(k)?,b.upload(v)?]
-    let pass = encode_context(mut b,s,inputs[0],inputs[1],inputs[2],dims)?
+    let packed = packed_flash_dims(mut b,s,dims,local)?
+    let pass = encode_context(mut b,s,inputs[0],inputs[1],inputs[2],dims,packed)?
     b.finish()?
     let out = zeros(q.len)
     b.download(pass.value,mut out.slice_mut(0,out.len()))?
@@ -123,12 +150,14 @@ priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window
 priv struct AttentionBuffers { q: Binding, k: Binding, v: Binding }
 
 priv fn encode_attention_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Binding, k: Binding,
-                               v: Binding, ctx: Binding, g: Binding, saved: Option<Binding> = .None)
+                               v: Binding, ctx: Binding, g: Binding, saved: Option<Binding> = .None,
+                               packed: Option<Binding> = .None)
     -> AttentionBuffers needs { Apple } fails { Problem } {
     let n = dims[6].to_u64()
     if dims[5] != dims[6] || q.bytes != n*s.heads*s.hd*4 || k.bytes != n*s.kv*s.hd*4 ||
        v.bytes != k.bytes || ctx.bytes != q.bytes || g.bytes != q.bytes { fail bad("Invalid attention gradient buffers") }
-    if flash_extent(s,n) { return flash_grad(mut b,s,dims,q,k,v,ctx,g,saved)? }
+    if flash_extent(s,n) { return flash_grad(mut b,s,dims,q,k,v,ctx,g,saved,packed)? }
+    if packed is .Some(_) { fail bad("Packed gradients require a tiled dispatch") }
     let stats = dispatch_fields(mut b,b.m.partition,[q,k,ctx,g],dims,s.heads*2,n,1,2)?
     let partial = dispatch_fields(mut b,b.m.attn_dx,[q,k,v,g,stats],dims,s.heads*s.hd/128,n*3,128,6)?
     let kv = dispatch_fields(mut b,b.m.collect,[partial],dims,2*k.bytes/4,1,1,2,false)?
@@ -151,7 +180,58 @@ priv fn metal_attention_grad(m: Metal, s: Shape, t: AttentionTrace, dy: [f32], w
     let v = b.upload(t.v)?
     let ctx = b.upload(t.context)?
     let g = b.upload(dy)?
-    let buffers = encode_attention_grad(mut b,s,dims,q,k,v,ctx,g)?
+    let packed = packed_flash_dims(mut b,s,dims,t.local_pos)?
+    let buffers = encode_attention_grad(mut b,s,dims,q,k,v,ctx,g,.None,packed)?
     b.finish()?
     QkvGrad { q: read_result(b,buffers.q)?, k: read_result(b,buffers.k)?, v: read_result(b,buffers.v)? }
+}
+
+test "packed FlashAttention predicate matches the exact block diagonal window at both widths" {
+    let ids: [u64;9] = [7,7,7,7,4,4,1,1,1]
+    let dims: [u32;17] = [4,2,128,0,0,9,9,1,0,1,2,3,0,1,0,1,2]
+    let cached: [u32;8] = [4,2,128,3,0,9,3,0]
+    assert flash_128_causal(cached,8,6) && !flash_256_causal(cached,8,5)
+    for win in [0u64,1u64,3u64] {
+        dims[3] = win.to_u32()
+        for q in 0..ids.len {
+            for k in 0..ids.len {
+                let active = ids[q] == ids[k] && k <= q && (win == 0 || q-k < win)
+                assert flash_128_causal(dims,q.to_u32(),k.to_u32()) == active
+                assert flash_256_causal(dims,q.to_u32(),k.to_u32()) == active
+            }
+        }
+    }
+}
+
+test "Metal packed FlashAttention matches CPU across nonaligned documents and partial tiles" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 65715 }
+        let n: u64 = 79
+        for width in [128u64,256u64] {
+            let s = tiny_shape()
+            s.hd = width
+            let t = AttentionTrace {
+                q: rng.init(n*s.heads*width,1.0), k: rng.init(n*s.kv*width,1.0), v: rng.init(n*s.kv*width,1.0),
+                local_pos: Vec.from_fn(n,{ i => if i < 37 { i } else if i < 42 { i-37 } else { i-42 } }),
+            }
+            let dy = rng.init(t.q.len(),0.15)
+            for win in [0u64,11u64] {
+                let ref = attend_cached(s,t.q,t.k,t.v,win,[],[],t.local_pos)
+                t.context = metal_attention(m,s,t.q,t.k,t.v,win,t.local_pos)?
+                let cpu = attention_adjoint(s,t,dy,win,BiasTerms {})
+                let gpu = metal_attention_grad(m,s,t,dy,win)?
+                for i in 0..t.q.len() {
+                    assert (ref[i]-t.context[i]).abs() <= 0.00001
+                    assert (cpu.q[i]-gpu.q[i]).abs() <= 0.00001
+                }
+                for i in 0..t.k.len() {
+                    assert (cpu.k[i]-gpu.k[i]).abs() <= 0.00001
+                    assert (cpu.v[i]-gpu.v[i]).abs() <= 0.00001
+                }
+            }
+        }
+    }
 }

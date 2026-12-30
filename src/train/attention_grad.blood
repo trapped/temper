@@ -23,7 +23,7 @@ priv fn attention_adjoint(s: Shape, t: AttentionTrace, dy: [f32], window: u64, t
         rel: zeros(terms.relative.len()), sink: zeros(terms.sink.len()),
     }
     for i in 0..n {
-        let start = if window == 0 { 0u64 } else { sub(i+1,window) }
+        let start = causal_start(i+1,window,token_position(t.local_pos,i))
         let sparse = !t.index.is_empty() && i+1 >= 2052
         let ids: Vec<u64> = if sparse { sparse_indices(t.index.view_of()[640*i..640*i+512],t.groups,i+1,2048) } else { [] }
         let count = if sparse { ids.len() } else { i+1-start }
@@ -63,11 +63,12 @@ priv fn attention_adjoint(s: Shape, t: AttentionTrace, dy: [f32], window: u64, t
     move g
 }
 
-priv fn undo_rotary(mut x: Vec<f32>, heads: u64, h: u64, width: u64, theta: f32) {
+priv fn undo_rotary(mut x: Vec<f32>, heads: u64, h: u64, width: u64, theta: f32, local: [u64]) {
     for i in 0..x.len()/h {
         let at = i*h
+        let position = token_position(local,i/heads).to_f32()
         for j in 0..width/2 {
-            let angle = (i/heads).to_f32() * theta.pow(-2.0*j.to_f32()/width.to_f32())
+            let angle = position * theta.pow(-2.0*j.to_f32()/width.to_f32())
             let a = x[at+j]
             let b = x[at+j+width/2]
             x[at+j] = a*angle.cos()+b*angle.sin()
@@ -105,15 +106,16 @@ priv fn full_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], t: AttentionTra
         else if lfm { lfm3_gate_adjoint(t,mut dc,h) }
         else { split_output_gate(t,mut dc) }
     let n = dc.len()/qd
-    let g = if w.backend is .Metal(device) && gpu_attention_shape(s,n,n,!t.index.is_empty()) {
+    let g = if w.backend is .Metal(device) && gpu_attention_shape(s,n,n,!t.index.is_empty()) &&
+       (t.local_pos.is_empty() || flash_extent(s,n)) {
         metal_attention_grad(device,s,t,dc,window)?
     } else { attention_adjoint(s,t,dc,window,BiasTerms {}) }
     if lfm {
-        lfm3_unrotate(mut g.q,s,sliding,s.heads)
-        lfm3_unrotate(mut g.k,s,sliding,s.kv)
+        lfm3_unrotate(mut g.q,s,sliding,s.heads,t.local_pos)
+        lfm3_unrotate(mut g.k,s,sliding,s.kv,t.local_pos)
     } else {
-        undo_rotary(mut g.q,s.heads,h,width,s.theta)
-        undo_rotary(mut g.k,s.kv,h,width,s.theta)
+        undo_rotary(mut g.q,s.heads,h,width,s.theta,t.local_pos)
+        undo_rotary(mut g.k,s.kv,h,width,s.theta,t.local_pos)
     }
     let qs: Vec<f32> = if muse { [] } else { w.vector("$p.q_norm.weight",h)? }
     let ks: Vec<f32> = if muse { [] } else { w.vector("$p.k_norm.weight",h)? }

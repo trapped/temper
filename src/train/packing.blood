@@ -1,0 +1,153 @@
+namespace temper
+
+@derive(Copy)
+priv struct PackItem { index: u64, length: u64 }
+
+// Pack a microbatch of prepared SFT/CPT examples with the same loss weight.
+// Keep the original row index as the segment ID, even after sorting. A
+// max tree over remaining capacities finds the first fit in O(log rows).
+priv fn pack_sequences(rows: [Sequence], max_length: u64) -> Vec<Sequence> fails { Problem } {
+    if max_length < 2 { fail bad("Packing needs room for an input and a target") }
+    let order: Vec<PackItem> = []
+    for i in 0..rows.len {
+        let row = rows[i]
+        let n = row.ids.len()
+        if n < 2 || n > max_length || row.mask.len() != n || !row.classes.is_empty() ||
+           !row.seq_idx.is_empty() || !row.local_pos.is_empty() {
+            fail bad("Invalid document $i for sequence packing")
+        }
+        let labeled = for j in 1..n { if row.mask[j] { break true } } else { false }
+        if !labeled { fail bad("Document $i has no supervised targets") }
+        order.push(PackItem { index: i, length: n })
+    }
+    order.sort_by { a,b => if a.length == b.length { a.index.cmp(b.index) } else { b.length.cmp(a.length) } }
+    let base: u64 = 1
+    while base < rows.len { base *= 2 }
+    let room = Vec.filled(2*base,max_length)
+    let bins: Vec<Sequence> = []
+    for item in order {
+        let node: u64 = 1
+        while node < base {
+            node *= 2
+            if room[node] < item.length { node += 1 }
+        }
+        let slot = node-base
+        if slot == bins.len() { bins.push(Sequence {}) }
+        let row = rows[item.index]
+        bins[slot].ids.append_copy(row.ids)
+        if row.truncated { bins[slot].truncated = true }
+        for j in 0..item.length {
+            // mask[j] labels the target itself. No previous document can
+            // predict a new document's first token, even for raw CPT text.
+            bins[slot].mask.push(j != 0 && row.mask[j])
+            bins[slot].seq_idx.push(item.index)
+            bins[slot].local_pos.push(j)
+        }
+        room[node] -= item.length
+        while node > 1 {
+            node /= 2
+            room[node] = std.num.max(room[2*node],room[2*node+1])
+        }
+    }
+    move bins
+}
+
+priv struct PackedLayout { seq_idx: Vec<u64> = [], local_pos: Vec<u64> = [] }
+
+priv fn validate_packing(seq: Sequence, context: u64) fails { Problem } {
+    let n = seq.ids.len()
+    if n < 2 || n-1 > context || seq.mask.len() != n || seq.seq_idx.len() != n ||
+       seq.local_pos.len() != n || !seq.classes.is_empty() { fail bad("Invalid packed training context") }
+    for i in 0..n {
+        let start = i == 0 || seq.seq_idx[i-1] != seq.seq_idx[i]
+        if start {
+            if seq.local_pos[i] != 0 || seq.mask[i] || i+1 == n || seq.seq_idx[i+1] != seq.seq_idx[i] {
+                fail bad("Invalid packed document start")
+            }
+        } else if seq.local_pos[i] != seq.local_pos[i-1]+1 { fail bad("Invalid packed position") }
+    }
+}
+
+// Qwen4's lexical history and sparse indexer, and the Inkling/Neutrino
+// loop controllers, carry state outside dense attention. Give each
+// document its own decoder tape and share the vocabulary pass.
+// Example-keyed dropout must likewise restart at the original row origin.
+priv struct DocumentTape { start: u64, end: u64, prefix: Prefix, tape: Checkpoints }
+
+priv fn separate_documents(w: Weights, s: Shape) -> bool {
+    if s.family == "qwen4" || s.family == "inkling" || s.family == "neutrino" { return true }
+    if w.tuning.training { for param in w.tuning.params { if param.dropout > 0.0 { return true } } }
+    false
+}
+
+priv fn packed_forward(w: Weights, s: Shape, seq: Sequence, mut tape: Checkpoints, mut blocks: Vec<DocumentTape>)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let n = seq.ids.len()-1
+    let ids = seq.ids.view_of()
+    if separate_documents(w,s) {
+        let y = zeros(n*s.hidden)
+        let start: u64 = 0
+        for end in 1..n+1 {
+            if end < n && seq.local_pos[end+1] != 0 { continue }
+            // Skip the final target, just as a standalone decoder would.
+            let prefix = Prefix {}
+            let part = Checkpoints { record: tape.record }
+            let h = training_forward(w,s,ids[start..end],mut prefix,mut part)?
+            for i in 0..h.len() { y[start*s.hidden+i] = h[i] }
+            if tape.record { blocks.push(DocumentTape { start,end,prefix: move prefix,tape: move part }) }
+            start = end+1
+        }
+        return move y
+    }
+    // A cross-example prefix cache is never valid for a newly packed bin.
+    let prefix = Prefix {}
+    tape.layout = PackedLayout { seq_idx: seq.seq_idx.slice(0,n), local_pos: seq.local_pos.slice(0,n) }
+    dense_suffix(w,s,ids[0..n],mut prefix,mut tape)?
+}
+
+priv fn packed_reverse(w: Weights, s: Shape, seq: Sequence, tape: Checkpoints, blocks: Vec<DocumentTape>,
+                       dy: [f32], mut u: Updates) needs { Apple } fails { Problem } {
+    if !blocks.is_empty() {
+        for b in blocks {
+            training_reverse(w,s,seq.ids.view_of()[b.start..b.end],b.prefix,b.tape,
+                             dy[b.start*s.hidden..b.end*s.hidden],mut u)?
+        }
+        return
+    }
+    dense_reverse(w,s,tape,dy,mut u)?
+}
+
+test "sequence packing uses stable first fit decreasing and never labels document starts" {
+    let a = Sequence { ids: [1,2,3], mask: [true,false,true] }
+    let b = Sequence { ids: [4,5,6,7,8,9], mask: [false,false,true,true,false,true], truncated: true }
+    let c = Sequence { ids: [10,11,12,13,14], mask: [false,true,true,true,true] }
+    let d = Sequence { ids: [15,16,17], mask: [false,true,true] }
+    let bins = pack_sequences([a,b.clone(),c,d],9)?
+    assert bins.len() == 2 && bins[0].truncated && !bins[1].truncated
+    assert bins[0].ids == [4,5,6,7,8,9,1,2,3]
+    assert bins[0].mask == [false,false,true,true,false,true,false,false,true]
+    assert bins[0].seq_idx == [1,1,1,1,1,1,0,0,0]
+    assert bins[0].local_pos == [0,1,2,3,4,5,0,1,2]
+    assert bins[1].ids == [10,11,12,13,14,15,16,17]
+    assert (try pack_sequences([b],5)).is_err()
+    assert (try pack_sequences(bins,20)).is_err()
+    assert (try pack_sequences([Sequence { ids: [1,2], mask: [true,false] }],2)).is_err()
+    assert pack_sequences([],9)?.is_empty()
+}
+
+test "sequence packing preserves prepared chat and CPT masks and rejects inconsistent boundaries" {
+    let t = Tokenizer { family: "tiny", mask_prompt: true }
+    let chat = prepare(t,pair_record("Say yes","yes"),64,false)?
+    let text = prepare(t,Record { text: "AB" },64,false)?
+    let n = chat.ids.len()
+    let bins = pack_sequences([text.clone(),chat.clone()],64)?
+    let bin = bins[0].clone()
+    validate_packing(bin,64)?
+    assert bin.mask.slice(0,n) == chat.mask && bin.mask.slice(n,n+3) == text.mask
+    assert !bin.mask[n] && bin.mask[n+1] && bin.mask[n+2]
+    bin.mask[n] = true
+    assert (try validate_packing(bin,64)).is_err()
+    bin.mask[n] = false
+    bin.local_pos[n+1] = n+1
+    assert (try validate_packing(bin,64)).is_err()
+}

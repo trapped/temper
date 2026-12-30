@@ -34,6 +34,9 @@ priv fn replay_delta(s: Shape, trace: DeltaTrace, h: u64, t: u64, decay: f32, be
     let m = 2*kk+s.value_heads*s.vd
     let qi = t*m+(h/(s.value_heads/s.key_heads))*s.kd
     let vi = t*m+2*kk+h*s.vd
+    if !trace.local_pos.is_empty() && trace.local_pos[t] == 0 {
+        for j in 0..state.len() { state[j] = 0.0 }
+    }
     let unused = zeros(s.vd)
     let x = trace.mixed.view_of()
     delta_step(mut state.slice_mut(0,s.kd*s.vd),x[qi..qi+s.kd],x[qi+kk..qi+kk+s.kd],
@@ -51,6 +54,7 @@ priv fn recurrence_grad(s: Shape, trace: DeltaTrace, dy: [f32], log_a: [f32], of
     let m = 2*kk+vh*vd
     let x = trace.mixed.view_of()
     let g = RecurrenceGrad { mixed: zeros(n*m), a: zeros(n*vh), b: zeros(n*vh) }
+    let empty: Vec<f32> = if trace.local_pos.is_empty() { [] } else { zeros(kd*vd) }
     let block: u64 = 64
     for h in 0..vh {
         let key = h/(vh/s.key_heads)
@@ -87,8 +91,13 @@ priv fn recurrence_grad(s: Shape, trace: DeltaTrace, dy: [f32], log_a: [f32], of
                 let dq = zeros(kd)
                 let dk = zeros(kd)
                 let dv = zeros(vd)
-                let (db,dd) = delta_adjoint(tape[t-begin],tape[t-begin+1],x[qi..qi+kd],x[ki..ki+kd],x[vi..vi+vd],
+                // The previous document still needs its final state as
+                // "next". Substitute zero only for this step's "prev".
+                let reset = !trace.local_pos.is_empty() && trace.local_pos[t] == 0
+                let prev = if reset { empty.view_of() } else { tape[t-begin].view_of() }
+                let (db,dd) = delta_adjoint(prev,tape[t-begin+1],x[qi..qi+kd],x[ki..ki+kd],x[vi..vi+vd],
                     beta[t],decay[t],dy[oi..oi+vd],mut adj.slice_mut(0,kd*vd),mut dq.slice_mut(0,kd),mut dk.slice_mut(0,kd),mut dv.slice_mut(0,vd))
+                if reset { for j in 0..adj.len() { adj[j] = 0.0 } }
                 axpy(mut g.mixed.slice_mut(qi,qi+kd),dq,1.0)
                 axpy(mut g.mixed.slice_mut(ki,ki+kd),dk,1.0)
                 axpy(mut g.mixed.slice_mut(vi,vi+vd),dv,1.0)
@@ -122,9 +131,10 @@ priv fn conv_gradient(w: Weights, s: Shape, p: str, trace: DeltaTrace, move grad
             let c = dot(grad.view_of()[at..at+kd],unit_x)
             for i in 0..kd { grad[at+i] = (grad[at+i]-c*unit_x[i])*inv }
         }
+        let taps = std.num.min(token_position(trace.local_pos,t)+1,s.kernel)
         for j in 0..m {
             let delta = grad[t*m+j]*silu_prime(trace.conv[t*m+j])
-            for lag in 0..std.num.min(t+1,s.kernel) {
+            for lag in 0..taps {
                 let tap = s.kernel-1-lag
                 let wi = if transposed { tap*m+j } else { j*s.kernel+tap }
                 raw[(t-lag)*m+j] += kernel[wi]*delta
