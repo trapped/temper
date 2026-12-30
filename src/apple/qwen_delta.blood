@@ -19,6 +19,7 @@ priv fn qwen_silu(mut b: MetalBatch, x: Binding, divisor: f32, dy: Option<Bindin
 priv struct QwenDelta {
     a: Binding, z: Binding, conv: Binding, norms: Binding, mixed: Binding,
     rates: Binding, output: Binding, normed: Binding, gated: Binding, value: Binding,
+    forked: bool,
 }
 
 priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding,
@@ -61,11 +62,13 @@ priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Bindi
         dispatch_fields(mut b,b.m.swiglu,[z,normed],[],vv*n,1,1,2,false)?
     } else { dispatch_fields(mut b,b.m.gate,[normed,z],[],vv*n,1,1,2,false)? }
     let value = encode_projection(mut b,w,"$p.out_proj",gated,vv,d,0)?
-    QwenDelta { a,z,conv,norms,mixed,rates,output,normed,gated,value }
+    QwenDelta { a,z,conv,norms,mixed,rates,output,normed,gated,value,forked: branch.is_some() }
 }
 
 priv fn qwen_delta_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, t: QwenDelta,
                       dy: Binding, mut factors: FactorBatch) -> Binding needs { Apple } fails { Problem } {
+    // The reverse convolution and recurrence each operate on a single causal history.
+    if t.forked { fail bad("Differentiate each DeltaNet branch separately and sum the prefix gradients") }
     let p = "layers.$layer.linear_attn"
     let d = s.hidden
     let n = x.bytes/(4*d)
@@ -75,7 +78,10 @@ priv fn qwen_delta_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Bi
     let m = 2*kh*128+vv
     let dims: [u32;3] = [kh.to_u32(),vh.to_u32(),n.to_u32()]
     let g = encode_muse_pull(mut b,w,"$p.out_proj",t.gated,dy,vv,d,mut factors)?
-    let (dn,dz) = paired_grad(mut b,b.m.gate_dx,t.normed,t.z,g)?
+    let (dn,dz) = if s.family == "qwen3.5" {
+        let (gate,up) = paired_grad(mut b,b.m.swiglu_dx,t.z,t.normed,g)?
+        (up,gate)
+    } else { paired_grad(mut b,b.m.gate_dx,t.normed,t.z,g)? }
     b.retire(g)
     let (y,err) = attention_split(t.output,n*vv*4)
     let scale = metal_vector(mut b,w,"$p.norm.weight",128)?

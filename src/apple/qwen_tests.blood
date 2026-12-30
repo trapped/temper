@@ -14,46 +14,62 @@ priv fn check_qwen_factors(w: Weights, ref: Updates, batch: MetalBatch, factors:
     }
 }
 
+priv fn check_delta_gate(family: str) needs { Apple } fails { Problem } {
+    let s = tiny_shape()
+    s.family = family.clone(); s.layers = 1; s.kinds = ["linear_attention"]
+    s.kd = 128; s.vd = 128; s.key_heads = 2; s.value_heads = 4
+    let n: u64 = 67
+    let rng = Generator { state: 1691 }
+    let m = open_metal()?
+    defer close_metal(m)
+    let w = derivative_fixture(s)?
+    defer w.close()
+    w.tuning = build_tuning(s,Config { rank: 6,alpha: 5.0,num_layers: 1,dropout: 0.125,
+        target_modules: "q,in_proj_a,in_proj_b,in_proj_z,o" })?
+    assert w.tuning.params.len() == 5
+    for j in 0..w.tuning.params.len() { w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05) }
+    w.tuning.training = true
+    w.tuning.seed = 6116
+    let x = rng.init(n*s.hidden,1.3)
+    let dy = rng.init(n*s.hidden,0.07)
+    let trace = DeltaTrace { record: true }
+    let state = LayerState {}
+    let y = delta_forward(w,s,0,x,mut state,mut trace)?
+    let ref = updates(w.tuning,887)
+    let grad = delta_backward(w,s,0,x,trace,dy,mut ref)?
+    clear_stats(.Metal(m))
+    let batch = begin_metal(m)?
+    defer batch.close()
+    let input = batch.upload(x)?
+    let upstream = batch.upload(dy)?
+    let t = qwen_delta(mut batch,w,s,0,input)?
+    let factors = FactorBatch {}
+    if family == "qwen3.5" {
+        let table = std.bytes.Bytes.new()
+        for v in [s.key_heads,s.value_heads,n,3u64] { table.push_u32_le(v.to_u32()) }
+        for i in 0..n { table.push_u32_le((if i < 35 { i } else { i-32 }).to_u32()) }
+        let layout = batch.raw(table.view_of())?
+        let fork = qwen_delta(mut batch,w,s,0,input,.Some(layout))?
+        assert (try qwen_delta_dx(mut batch,w,s,0,input,fork,upstream,mut factors)).is_err()
+        assert factors.indices.is_empty()
+    }
+    let actual = qwen_delta_dx(mut batch,w,s,0,input,t,upstream,mut factors)?
+    batch.finish()?
+    let out = max_difference(y,read_result(batch,t.value)?)
+    let err = max_difference(grad,read_result(batch,actual)?)
+    if out >= 0.00005 || err >= 0.00005 { fail bad("DeltaNet forward $out dX $err") }
+    check_qwen_factors(w,ref,batch,factors)?
+    assert load_stats(m)[0] == 1
+}
+
 test "Qwen4 grouped DeltaNet replays both state axes and all five adapter pullbacks on the GPU" {
     if !std.os.macos() { return }
-    provide { Apple } {
-        let s = tiny_shape()
-        s.family = "qwen4"; s.layers = 1; s.kinds = ["linear_attention"]
-        s.kd = 128; s.vd = 128; s.key_heads = 2; s.value_heads = 4
-        let n: u64 = 67
-        let rng = Generator { state: 1691 }
-        let m = open_metal()?
-        defer close_metal(m)
-        let w = derivative_fixture(s)?
-        defer w.close()
-        w.tuning = build_tuning(s,Config { rank: 6,alpha: 5.0,num_layers: 1,dropout: 0.125,
-            target_modules: "q,in_proj_a,in_proj_b,in_proj_z,o" })?
-        assert w.tuning.params.len() == 5
-        for j in 0..w.tuning.params.len() { w.tuning.params[j].b = rng.init(w.tuning.params[j].b.len(),0.05) }
-        w.tuning.training = true
-        w.tuning.seed = 6116
-        let x = rng.init(n*s.hidden,1.3)
-        let dy = rng.init(n*s.hidden,0.07)
-        let trace = DeltaTrace { record: true }
-        let state = LayerState {}
-        let y = delta_forward(w,s,0,x,mut state,mut trace)?
-        let ref = updates(w.tuning,887)
-        let grad = delta_backward(w,s,0,x,trace,dy,mut ref)?
-        clear_stats(.Metal(m))
-        let batch = begin_metal(m)?
-        defer batch.close()
-        let input = batch.upload(x)?
-        let upstream = batch.upload(dy)?
-        let t = qwen_delta(mut batch,w,s,0,input)?
-        let factors = FactorBatch {}
-        let actual = qwen_delta_dx(mut batch,w,s,0,input,t,upstream,mut factors)?
-        batch.finish()?
-        let out = max_difference(y,read_result(batch,t.value)?)
-        let err = max_difference(grad,read_result(batch,actual)?)
-        if out >= 0.00005 || err >= 0.00005 { fail bad("DeltaNet forward $out dX $err") }
-        check_qwen_factors(w,ref,batch,factors)?
-        assert load_stats(m)[0] == 1
-    }
+    provide { Apple } { check_delta_gate("qwen4")? }
+}
+
+test "Qwen3.5 DeltaNet differentiates the SiLU gate and refuses a serial pullback on forked state" {
+    if !std.os.macos() { return }
+    provide { Apple } { check_delta_gate("qwen3.5")? }
 }
 
 test "Qwen4 full attention splits gates by head and differentiates the rotary prefix and FlashAttention" {
