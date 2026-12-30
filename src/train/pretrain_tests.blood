@@ -389,8 +389,9 @@ priv fn pre_read_view(view: Binding) -> Vec<f32> needs { Apple } fails { Problem
 
 // Use the independent CPU FP32 math for the perturbed objectives.
 // The analytical derivative is read from the full resident Metal tape.
-priv fn pre_resident_differences(m: Metal, mixed: bool = false) -> PreErrors needs { Apple } fails { Problem } {
-    let s = pre_flash_fixture("tiny")
+priv fn pre_resident_differences(m: Metal, mixed: bool = false, family: str = "tiny", relu2: bool = false) -> PreErrors needs { Apple } fails { Problem } {
+    let s = pre_flash_fixture(family)
+    s.relu2 = relu2
     let rows = pre_examples()
     if mixed {
         s.hidden = 64
@@ -743,7 +744,7 @@ test "pretrain squared ReLU gate and selective rematerialization preserve all pa
     }
 }
 
-priv fn pre_compare_tape(m: Metal, s: Shape) needs { Apple } fails { Problem } {
+priv fn pre_compare_tape(m: Metal, s: Shape, weights: [f32] = [0.25,1.5]) needs { Apple } fails { Problem } {
     let model = pre_init(s,93)?
     let cpu = pre_init(s,93)?
     let owners: Vec<Obj> = []
@@ -753,9 +754,9 @@ priv fn pre_compare_tape(m: Metal, s: Shape) needs { Apple } fails { Problem } {
     let bins = pack_sequences(rows,s.context)?
     let w = pre_weights(cpu,.Cpu)?
     defer w.close()
-    let ref = pre_objective(w,s,bins[0],mut cpu,true,[0.25,1.5])?
+    let ref = pre_objective(w,s,bins[0],mut cpu,true,weights)?
     let group = PreGroup { backward: true }
-    pre_append(mut group.data,s,bins[0],[0.25,1.5])?
+    pre_append(mut group.data,s,bins[0],weights)?
     clear_stats(.Metal(m))
     pre_submit(m,model,s,mut group,Config {})?
     assert load_stats(m)[0] == 1
@@ -799,6 +800,21 @@ test "pretrain resident attention keeps the true scale and document boundaries a
                 s.rotary = width/2
                 pre_compare_tape(m,s)?
             }
+        }
+    }
+}
+
+test "pretrain LFM3 retains both rotary schedules and resets the resident short convolution" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            // A mean of the per-document losses gives both examples equal weight.
+            let weights: [f32;2] = [0.5/9.0,0.5/8.0]
+            pre_compare_tape(m,pre_fixture("lfm3"),weights)?
+            pre_compare_tape(m,pre_flash_fixture("lfm3"),weights)?
+            let fd = pre_resident_differences(m,false,"lfm3")?
+            assert fd.first <= 0.01 && fd.fit <= 0.01 && fd.checked == 2*pre_specs(pre_flash_fixture("lfm3"))?.len()
         }
     }
 }

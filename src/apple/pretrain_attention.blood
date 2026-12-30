@@ -1,0 +1,163 @@
+namespace temper
+
+priv fn pre_bias(s: Shape) -> f32 {
+    if s.family == "qwen3.5" { 1.0 } else { 0.0 }
+}
+
+// LFM3 rotates pairs across the entire head even when only some of
+// the frequencies are active. Identity pairs preserve that split in
+// the common RMSNorm + RoPE kernel and its adjoint.
+priv fn pre_angles(mut b: MetalBatch, s: Shape, local: [u64], sliding: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let h = s.hd/2
+    let theta = if sliding { 10000.0f32 } else { s.theta }
+    let table = zeros(local.len*s.hd)
+    for j in 0..h {
+        let frequency = if sliding || j < s.rotary/2 { 1.0f32/theta.pow((2*j).to_f32()/s.hd.to_f32()) }
+            else { 0.0f32 }
+        for i in 0..local.len {
+            let angle = frequency*local[i].to_f32()
+            table[i*s.hd+j] = angle.cos()
+            table[i*s.hd+j+h] = angle.sin()
+        }
+    }
+    b.upload(table)?
+}
+
+priv struct PreAttention {
+    q: PreNorm, k: PreNorm, planes: AttentionBuffers, pass: AttentionContext,
+    raw: Binding, gate: Option<Binding>, value: Binding,
+}
+
+priv fn pre_full(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
+                 x: Binding) -> (Binding,PreOperator) needs { Apple } fails { Problem } {
+    let a = "layers.$layer.self_attn"
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let bias = pre_bias(s)
+    let angles = if sliding { ctx.short_angles } else { ctx.angles }
+    let rotary = if s.family == "lfm3" { s.hd } else { s.rotary }
+    let gate: Option<Binding> = .None
+    let rq = pre_project(mut b,pre_tensor(model,"$a.q_proj")?,x)?
+    if s.family == "qwen3.5" {
+        let dims: [u32;2] = [s.hd.to_u32(),(rq.bytes/8).to_u32()]
+        let both = dispatch_fields(mut b,b.m.pre.split_q,[rq],dims,rq.bytes/4,1,1,2,false)?
+        b.retire(rq)
+        let (query,g) = attention_split(both,rq.bytes/2)
+        rq = query
+        gate = .Some(g)
+    } else if s.family == "lfm3" {
+        gate = .Some(pre_project(mut b,pre_tensor(model,"$a.gate_proj")?,x)?)
+    }
+    let rk = pre_project(mut b,pre_tensor(model,"$a.k_proj")?,x)?
+    let v = pre_project(mut b,pre_tensor(model,"$a.v_proj")?,x)?
+    let q = pre_rms(mut b,rq,pre_tensor(model,"$a.q_norm")?,s.eps,bias,.Some(angles),rotary,s.heads)?
+    let k = pre_rms(mut b,rk,pre_tensor(model,"$a.k_norm")?,s.eps,bias,.Some(angles),rotary,s.kv)?
+    let dims = pre_attention_dims(ctx.attention,ctx.n,if sliding { std.num.min(s.window,ctx.span) } else { ctx.span })
+    let h = ctx.attention.hd
+    let planes = AttentionBuffers { q: pre_width(mut b,q.y,s.hd,h)?,k: pre_width(mut b,k.y,s.hd,h)?,v: pre_width(mut b,v,s.hd,h)? }
+    if h != s.hd { b.retire(v) }
+    let pass = encode_context(mut b,ctx.attention,planes.q,planes.k,planes.v,dims,if sliding { ctx.sliding } else { ctx.full })?
+    let raw = pre_width(mut b,pass.value,h,s.hd)?
+    let value = raw
+    if gate is .Some(g) {
+        value = if s.family == "lfm3" {
+            dispatch_fields(mut b,b.m.pre.head_gate,[raw,g],[s.hd.to_u32()],raw.bytes/4,1,1,3,false)?
+        } else { dispatch_fields(mut b,b.m.gate,[raw,g],[],raw.bytes/4,1,1,2,false)? }
+    }
+    let proj = pre_project(mut b,pre_tensor(model,"$a.o_proj")?,value)?
+    let t = PreAttention { q,k,planes: move planes,pass: move pass,raw,gate,value }
+    (proj,PreOperator.Full(move t))
+}
+
+priv fn pre_full_back(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
+                      x: Binding, t: PreAttention, dy: Binding, add: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let a = "layers.$layer.self_attn"
+    let dc = pre_pullback(mut b,pre_tensor(model,"$a.o_proj")?,t.value,dy,add)?
+    let dg: Option<Binding> = .None
+    if t.gate is .Some(gate) {
+        if s.family == "lfm3" {
+            let dims: [u32;1] = [s.hd.to_u32()]
+            dg = .Some(dispatch_fields(mut b,b.m.pre.head_gate_dx,[t.raw,dc,gate],dims,gate.bytes/4,1,1,2)?)
+            dc = dispatch_fields(mut b,b.m.pre.head_gate,[dc,gate],dims,dc.bytes/4,1,1,3,false)?
+        } else {
+            let (dvalue,dgate) = paired_grad(mut b,b.m.gate_dx,t.raw,gate,dc)?
+            dc = dvalue
+            dg = .Some(dgate)
+        }
+    }
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let dims = pre_attention_dims(ctx.attention,ctx.n,if sliding { std.num.min(s.window,ctx.span) } else { ctx.span })
+    let h = ctx.attention.hd
+    let padded = pre_width(mut b,dc,s.hd,h)?
+    let planes = t.planes
+    let g = encode_attention_grad(mut b,ctx.attention,dims,planes.q,planes.k,planes.v,t.pass.value,padded,
+                                  t.pass.stats,if sliding { ctx.sliding } else { ctx.full })?
+    let dq = pre_width(mut b,g.q,h,s.hd)?
+    let dk = pre_width(mut b,g.k,h,s.hd)?
+    let dv = pre_width(mut b,g.v,h,s.hd)?
+    let qr = pre_rms_back(mut b,t.q,dq,s.eps,pre_bias(s),add)?
+    let kr = pre_rms_back(mut b,t.k,dk,s.eps,pre_bias(s),add)?
+    if s.family == "qwen3.5" {
+        let gate = dg ?? fail bad("Missing query gate gradient")
+        qr = dispatch_fields(mut b,b.m.pre.join_q,[qr,gate],[s.hd.to_u32()],qr.bytes/2,1,1,3,false)?
+    }
+    let q = pre_pullback(mut b,pre_tensor(model,"$a.q_proj")?,x,qr,add)?
+    let k = pre_pullback(mut b,pre_tensor(model,"$a.k_proj")?,x,kr,add)?
+    let v = pre_pullback(mut b,pre_tensor(model,"$a.v_proj")?,x,dv,add)?
+    let qk = metal_add(mut b,q,k,1.0)?
+    let qkv = metal_add(mut b,qk,v,1.0)?
+    if s.family == "lfm3" {
+        let gate = dg ?? fail bad("Missing scalar head gate gradient")
+        let dr = pre_pullback(mut b,pre_tensor(model,"$a.gate_proj")?,x,gate,add)?
+        qkv = metal_add(mut b,qkv,dr,1.0)?
+    }
+    qkv
+}
+
+@derive(Copy)
+priv struct PreFilter {
+    raw: Binding, taps: PreTensor, filtered: Binding, gated: bool,
+}
+
+priv fn pre_filter(mut b: MetalBatch, ctx: PreContext, taps: PreTensor, raw: Binding, gated: bool)
+    -> PreFilter needs { Apple } fails { Problem } {
+    let d = taps.rows
+    let k = taps.cols
+    if raw.bytes != 4*ctx.n*d*(if gated { 3u64 } else { 1u64 }) || k == 0 { fail bad("Invalid causal filter") }
+    let dims: [u32;4] = [d.to_u32(),k.to_u32(),ctx.n.to_u32(),if gated { 1 } else { 0 }]
+    let filtered = dispatch_fields(mut b,b.m.pre.filter,[raw,taps.value,ctx.local],dims,ctx.n*d,1,1,4,false)?
+    PreFilter { raw,taps,filtered,gated }
+}
+
+priv fn pre_filter_back(mut b: MetalBatch, ctx: PreContext, t: PreFilter, dy: Binding, add: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let d = t.taps.rows
+    let k = t.taps.cols
+    let dims: [u32;4] = [d.to_u32(),k.to_u32(),ctx.n.to_u32(),if t.gated { 1 } else { 0 }]
+    let dw = dispatch_fields(mut b,b.m.pre.filter_dw,[t.raw,ctx.local,dy],dims,d*k,1,1,2,true,
+                             if add { .None } else { .Some(t.taps.grad) })?
+    if add { pre_accumulate(mut b,t.taps.grad,dw)? }
+    dispatch_fields(mut b,b.m.pre.filter_dx,[t.raw,t.taps.value,ctx.local,dy,t.filtered],dims,t.raw.bytes/4,1,1,6,false)?
+}
+
+priv struct PreConv { filter: PreFilter, value: Binding }
+
+priv fn pre_conv(mut b: MetalBatch, model: PreModel, ctx: PreContext, layer: u64, x: Binding)
+    -> (Binding,PreOperator) needs { Apple } fails { Problem } {
+    let p = "layers.$layer.conv"
+    let raw = pre_project(mut b,pre_tensor(model,"$p.in_proj")?,x)?
+    let t = pre_filter(mut b,ctx,pre_tensor(model,"$p.conv")?,raw,true)?
+    let dims: [u32;1] = [t.taps.rows.to_u32()]
+    let value = dispatch_fields(mut b,b.m.pre.filter_gate,[t.filtered,raw],dims,x.bytes/4,1,1,3,false)?
+    let proj = pre_project(mut b,pre_tensor(model,"$p.out_proj")?,value)?
+    (proj,PreOperator.Conv(PreConv { filter: t,value }))
+}
+
+priv fn pre_conv_back(mut b: MetalBatch, model: PreModel, ctx: PreContext, layer: u64, x: Binding,
+                      t: PreConv, dy: Binding, add: bool) -> Binding needs { Apple } fails { Problem } {
+    let p = "layers.$layer.conv"
+    let g = pre_pullback(mut b,pre_tensor(model,"$p.out_proj")?,t.value,dy,add)?
+    let dr = pre_filter_back(mut b,ctx,t.filter,g,add)?
+    pre_pullback(mut b,pre_tensor(model,"$p.in_proj")?,x,dr,add)?
+}

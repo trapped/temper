@@ -35,6 +35,14 @@ pub struct PrePipelines {
     head_dx: Obj,
     columns: Obj,
     width: Obj,
+    split_q: Obj,
+    join_q: Obj,
+    head_gate: Obj,
+    filter: Obj,
+    filter_gate: Obj,
+    filter_dx: Obj,
+    head_gate_dx: Obj,
+    filter_dw: Obj,
 }
 
 priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
@@ -72,6 +80,14 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         head_dx: session_kernel(device,lib,cache,"blood_simd_pre_head_dx")?,
         columns: session_kernel(device,lib,cache,"blood_map_pre_columns")?,
         width: session_kernel(device,lib,cache,"blood_map_pre_width")?,
+        split_q: session_kernel(device,lib,cache,"blood_map_pre_split_q")?,
+        join_q: session_kernel(device,lib,cache,"blood_map_pre_join_q")?,
+        head_gate: session_kernel(device,lib,cache,"blood_map_pre_head_gate")?,
+        filter: session_kernel(device,lib,cache,"blood_map_pre_filter")?,
+        filter_gate: session_kernel(device,lib,cache,"blood_map_pre_filter_gate")?,
+        filter_dx: session_kernel(device,lib,cache,"blood_map_pre_filter_dx")?,
+        head_gate_dx: session_kernel(device,lib,cache,"blood_reduce_pre_head_gate")?,
+        filter_dw: session_kernel(device,lib,cache,"blood_reduce_pre_filter_dw")?,
     }
 }
 
@@ -262,7 +278,8 @@ priv fn pre_append(mut inputs: PreTokens, s: Shape, seq: Sequence, weights: [f32
 }
 
 priv struct PreContext {
-    n: u64, table: Binding, angles: Binding, full: Option<Binding>, sliding: Option<Binding>,
+    n: u64, table: Binding, local: Binding, angles: Binding, short_angles: Binding,
+    full: Option<Binding>, sliding: Option<Binding>,
     attention: Shape, span: u64,
 }
 
@@ -294,7 +311,9 @@ priv fn pre_context(mut b: MetalBatch, s: Shape, mut data: PreTokens)
     }
     for i in heads { bytes.push_u32_le(i) }
     let table = b.raw(bytes)?
-    let angles = if s.rotary == 0 { table } else { b.upload(rotary_angles(s,0,n,false,data.local))? }
+    let angles = if s.family == "lfm3" { pre_angles(mut b,s,data.local,false)? }
+        else if s.rotary == 0 { table } else { b.upload(rotary_angles(s,0,n,false,data.local))? }
+    let short_angles = if s.family == "lfm3" { pre_angles(mut b,s,data.local,true)? } else { angles }
     // No query can see more positions than the longest document. Use
     // this bound to skip fully masked tiles on all three attention passes.
     let span: u64 = 1
@@ -305,7 +324,8 @@ priv fn pre_context(mut b: MetalBatch, s: Shape, mut data: PreTokens)
     let full = packed_flash_dims(mut b,attention,pre_attention_dims(attention,n,span),data.local)?
     let sliding = if s.window == 0 || s.window >= span { full }
         else { packed_flash_dims(mut b,attention,pre_attention_dims(attention,n,s.window),data.local)? }
-    PreContext { n,table,angles,full,sliding,attention: move attention,span }
+    let local = float_slice(full ?? fail bad("Missing document positions"),8,n)?
+    PreContext { n,table,local,angles,short_angles,full,sliding,attention: move attention,span }
 }
 
 priv fn pre_width(mut b: MetalBatch, x: Binding, from: u64, to: u64) -> Binding needs { Apple } fails { Problem } {
@@ -315,75 +335,64 @@ priv fn pre_width(mut b: MetalBatch, x: Binding, from: u64, to: u64) -> Binding 
     dispatch_fields(mut b,b.m.pre.width,[x],[from.to_u32(),to.to_u32()],n*to,1,1,2,false)?
 }
 
-priv struct PreAttention {
-    q: PreNorm, k: PreNorm, planes: AttentionBuffers, pass: AttentionContext, value: Binding,
-}
+priv enum PreOperator { Full(PreAttention), Conv(PreConv) }
 
 priv struct PreBlock {
-    input: PreNorm, attention: PreAttention, mid: PreNorm, gate: Binding, up: Binding, product: Binding,
+    input: PreNorm, op: PreOperator, post: Option<PreNorm>, mid: PreNorm,
+    gate: Binding, up: Binding, product: Binding, ffn: Option<PreNorm>,
 }
 
 priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
                     x: Binding, dest: Option<Binding>) -> PreBlock needs { Apple } fails { Problem } {
     let p = "layers.$layer"
-    let a = "$p.self_attn"
-    let input = pre_rms(mut b,x,pre_tensor(model,"$p.input_layernorm")?,s.eps,0.0)?
-    let rq = pre_project(mut b,pre_tensor(model,"$a.q_proj")?,input.y)?
-    let rk = pre_project(mut b,pre_tensor(model,"$a.k_proj")?,input.y)?
-    let v = pre_project(mut b,pre_tensor(model,"$a.v_proj")?,input.y)?
-    let q = pre_rms(mut b,rq,pre_tensor(model,"$a.q_norm")?,s.eps,0.0,.Some(ctx.angles),s.rotary,s.heads)?
-    let k = pre_rms(mut b,rk,pre_tensor(model,"$a.k_norm")?,s.eps,0.0,.Some(ctx.angles),s.rotary,s.kv)?
-    let sliding = s.kinds[layer] == "sliding_attention"
-    let dims = pre_attention_dims(ctx.attention,ctx.n,if sliding { std.num.min(s.window,ctx.span) } else { ctx.span })
-    let h = ctx.attention.hd
-    let planes = AttentionBuffers { q: pre_width(mut b,q.y,s.hd,h)?,k: pre_width(mut b,k.y,s.hd,h)?,v: pre_width(mut b,v,s.hd,h)? }
-    let pass = encode_context(mut b,ctx.attention,planes.q,planes.k,planes.v,dims,if sliding { ctx.sliding } else { ctx.full })?
-    let value = pre_width(mut b,pass.value,h,s.hd)?
-    let attention = PreAttention { q,k,planes: move planes,pass: move pass,value }
-    let proj = pre_project(mut b,pre_tensor(model,"$a.o_proj")?,attention.value)?
-    let y = metal_add(mut b,x,proj,1.0)?
-    let mid = pre_rms(mut b,y,pre_tensor(model,"$p.post_attention_layernorm")?,s.eps,0.0)?
-    let gate = pre_project(mut b,pre_tensor(model,"$p.mlp.gate_proj")?,mid.y)?
-    let up = pre_project(mut b,pre_tensor(model,"$p.mlp.up_proj")?,mid.y)?
+    let names = dense_layout(s)
+    let bias = pre_bias(s)
+    let input = pre_rms(mut b,x,pre_tensor(model,"$p.${names.input}")?,s.eps,bias)?
+    let (proj,op) = match s.kinds[layer] {
+        "conv" => pre_conv(mut b,model,ctx,layer,input.y)?
+        _ => pre_full(mut b,s,model,ctx,layer,input.y)?
+    }
+    let post: Option<PreNorm> = if names.post.is_empty() { .None }
+        else { .Some(pre_rms(mut b,proj,pre_tensor(model,"$p.${names.post}")?,s.post_eps,bias)?) }
+    let y = metal_add(mut b,x,if post is .Some(t) { t.y } else { proj },1.0)?
+    if post is .None { b.retire(proj) }
+    let mid = pre_rms(mut b,y,pre_tensor(model,"$p.${names.mid}")?,s.eps,bias)?
+    let gate = pre_project(mut b,pre_tensor(model,"$p.${names.gate}")?,mid.y)?
+    let up = pre_project(mut b,pre_tensor(model,"$p.${names.up}")?,mid.y)?
     let activation = if s.relu2 { b.m.pre.relu2 } else { b.m.swiglu }
     let product = dispatch_fields(mut b,activation,[gate,up],[],gate.bytes/4,1,1,2,false)?
-    if dest is .Some(_) {
-        let down = pre_project(mut b,pre_tensor(model,"$p.mlp.down_proj")?,product)?
-        let _ = metal_add(mut b,y,down,1.0,dest)?
+    let ffn: Option<PreNorm> = .None
+    if dest is .Some(_) || !names.post_ffn.is_empty() {
+        let down = pre_project(mut b,pre_tensor(model,"$p.${names.down}")?,product)?
+        if !names.post_ffn.is_empty() {
+            ffn = .Some(pre_rms(mut b,down,pre_tensor(model,"$p.${names.post_ffn}")?,s.post_eps,bias)?)
+        }
+        if dest is .Some(_) {
+            let _ = metal_add(mut b,y,if ffn is .Some(t) { t.y } else { down },1.0,dest)?
+        }
     }
-    PreBlock { input,attention: move attention,mid,gate,up,product }
+    PreBlock { input,op: move op,post,mid,gate,up,product,ffn }
 }
 
 priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
                      t: PreBlock, dy: Binding, dest: Binding, add: bool) needs { Apple } fails { Problem } {
     let p = "layers.$layer"
-    let a = "$p.self_attn"
-    let dprod = pre_pullback(mut b,pre_tensor(model,"$p.mlp.down_proj")?,t.product,dy,add)?
+    let names = dense_layout(s)
+    let bias = pre_bias(s)
+    let df = if t.ffn is .Some(norm) { pre_rms_back(mut b,norm,dy,s.post_eps,bias,add)? } else { dy }
+    let dprod = pre_pullback(mut b,pre_tensor(model,"$p.${names.down}")?,t.product,df,add)?
     let activation = if s.relu2 { b.m.pre.relu2_dx } else { b.m.swiglu_dx }
     let (dg,du) = paired_grad(mut b,activation,t.gate,t.up,dprod)?
-    let left = pre_pullback(mut b,pre_tensor(model,"$p.mlp.gate_proj")?,t.mid.y,dg,add)?
-    let right = pre_pullback(mut b,pre_tensor(model,"$p.mlp.up_proj")?,t.mid.y,du,add)?
+    let left = pre_pullback(mut b,pre_tensor(model,"$p.${names.gate}")?,t.mid.y,dg,add)?
+    let right = pre_pullback(mut b,pre_tensor(model,"$p.${names.up}")?,t.mid.y,du,add)?
     let dmid = metal_add(mut b,left,right,1.0)?
-    let branch = pre_rms_back(mut b,t.mid,dmid,s.eps,0.0,add,.Some(dy))?
-    let dc = pre_pullback(mut b,pre_tensor(model,"$a.o_proj")?,t.attention.value,branch,add)?
-    let sliding = s.kinds[layer] == "sliding_attention"
-    let dims = pre_attention_dims(ctx.attention,ctx.n,if sliding { std.num.min(s.window,ctx.span) } else { ctx.span })
-    let h = ctx.attention.hd
-    let padded = pre_width(mut b,dc,s.hd,h)?
-    let planes = t.attention.planes
-    let g = encode_attention_grad(mut b,ctx.attention,dims,planes.q,planes.k,planes.v,t.attention.pass.value,padded,
-                                  t.attention.pass.stats,if sliding { ctx.sliding } else { ctx.full })?
-    let dq = pre_width(mut b,g.q,h,s.hd)?
-    let dk = pre_width(mut b,g.k,h,s.hd)?
-    let dv = pre_width(mut b,g.v,h,s.hd)?
-    let qr = pre_rms_back(mut b,t.attention.q,dq,s.eps,0.0,add)?
-    let kr = pre_rms_back(mut b,t.attention.k,dk,s.eps,0.0,add)?
-    let q = pre_pullback(mut b,pre_tensor(model,"$a.q_proj")?,t.input.y,qr,add)?
-    let k = pre_pullback(mut b,pre_tensor(model,"$a.k_proj")?,t.input.y,kr,add)?
-    let v = pre_pullback(mut b,pre_tensor(model,"$a.v_proj")?,t.input.y,dv,add)?
-    let qk = metal_add(mut b,q,k,1.0)?
-    let qkv = metal_add(mut b,qk,v,1.0)?
-    let _ = pre_rms_back(mut b,t.input,qkv,s.eps,0.0,add,.Some(branch),.Some(dest))?
+    let branch = pre_rms_back(mut b,t.mid,dmid,s.eps,bias,add,.Some(dy))?
+    let da = if t.post is .Some(norm) { pre_rms_back(mut b,norm,branch,s.post_eps,bias,add)? } else { branch }
+    let dx = match t.op {
+        .Full(a) => pre_full_back(mut b,s,model,ctx,layer,t.input.y,a,da,add)?
+        .Conv(c) => pre_conv_back(mut b,model,ctx,layer,t.input.y,c,da,add)?
+    }
+    let _ = pre_rms_back(mut b,t.input,dx,s.eps,bias,add,.Some(branch),.Some(dest))?
 }
 
 // Cut cross-entropy over contiguous vocabulary panels. The first pass
@@ -478,11 +487,11 @@ priv fn pre_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext
         b.end_replay_layer()
     }
     b.recycle_layers = true
-    let last = pre_rms(mut b,x,pre_tensor(model,"norm")?,s.eps,0.0)?
+    let last = pre_rms(mut b,x,model.resident[pre_id(model,final_norm(s))?],s.eps,pre_bias(s))?
     let (loss,dh) = pre_head(mut b,ctx,head,last.y,backward,add,s.logit_scale,s.softcap,model.math.z_loss)?
     if backward {
         let next = b.reserve(size)?
-        let dy = pre_rms_back(mut b,last,dh,s.eps,0.0,add,.None,.Some(spare))?
+        let dy = pre_rms_back(mut b,last,dh,s.eps,pre_bias(s),add,.None,.Some(spare))?
         b.end_replay_layer()
         let i = s.layers
         while i > 0 {
@@ -535,7 +544,7 @@ priv fn pre_extent(s: Shape, c: Config) -> u64 {
     let n = std.num.max(16u64,c.max_length-1)
     let attn = s.clone()
     attn.hd = (s.hd+127)/128*128
-    if s.family != "tiny" { return 0 }
+    if s.family == "qwen3.5" { return 0 }
     let limit = std.num.max(2048u64,n)
     while limit > n && !flash_extent(attn,limit) { limit = std.num.max(n,limit/2) }
     limit

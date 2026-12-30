@@ -14634,7 +14634,189 @@ kernel void blood_map_pre_width(
     float value = b_map_pre_width(v_x, v_dims, pos);
     result[pos] = value;
 }
+inline float b_map_pre_split_q(device const float *v_x, device const uint *v_dims, uint v_index) {
+    uint v_i = (v_index % v_dims[1u]);
+    uint v_h = v_dims[0u];
+    return v_x[((((2u * (v_i / v_h)) + (v_index / v_dims[1u])) * v_h) + (v_i % v_h))];
+}
+kernel void blood_map_pre_split_q(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_split_q(v_x, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_pre_join_q(device const float *v_dq, device const float *v_dg, device const uint *v_dims, uint v_index) {
+    uint v_h = v_dims[0u];
+    uint v_i = (((v_index / (2u * v_h)) * v_h) + (v_index % v_h));
+    if ((((v_index / v_h) % 2u) == 0u)) {
+        return v_dq[v_i];
+    }
+    return v_dg[v_i];
+}
+kernel void blood_map_pre_join_q(
+    device const float *v_dq [[buffer(0)]],
+    device const float *v_dg [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_join_q(v_dq, v_dg, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_pre_head_gate(device const float *v_x, device const float *v_gate, device const uint *v_dims, uint v_index) {
+    return (v_x[v_index] * b_gpu_logistic(v_gate[(v_index / v_dims[0u])]));
+}
+kernel void blood_map_pre_head_gate(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_gate [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_head_gate(v_x, v_gate, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_reduce_pre_head_gate(device const float *v_x, device const float *v_dy, device const float *v_gate, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_i = (v_row + v_sample);
+    uint v_at = (v_i * v_dims[0u]);
+    float v_dot = cooperative_dot(v_x, v_dy, v_at, v_at, v_dims[0u], v_lane);
+    float v_p = b_gpu_logistic(v_gate[v_i]);
+    if ((v_lane == 0u)) {
+        return ((v_p * (1.0f - v_p)) * v_dot);
+    }
+    return 0.0f;
+}
+kernel void blood_reduce_pre_head_gate(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_dy [[buffer(1)]],
+    device const float *v_gate [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_pre_head_gate(v_x, v_dy, v_gate, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_gpu_pre_frame(device const float *v_raw, device const uint *v_dims, uint v_t, uint v_c) {
+    uint v_d = v_dims[0u];
+    if ((v_dims[3u] == 0u)) {
+        return v_raw[((v_t * v_d) + v_c)];
+    }
+    uint v_at = (((3u * v_t) * v_d) + v_c);
+    return (v_raw[v_at] * v_raw[(v_at + (2u * v_d))]);
+}
+inline float b_map_pre_filter(device const float *v_raw, device const float *v_taps, device const uint *v_local, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_k = v_dims[1u];
+    uint v_t = (v_index / v_d);
+    uint v_c = (v_index % v_d);
+    float v_sum = 0.0f;
+    uint v_count = min(v_k, (v_local[v_t] + 1u));
+    for (uint v_lag = 0u, end_lag = v_count; v_lag < end_lag; ++v_lag) {
+        float v_v = b_gpu_pre_frame(v_raw, v_dims, (v_t - v_lag), v_c);
+        v_sum = fma(v_v, v_taps[((((v_c + 1u) * v_k) - 1u) - v_lag)], v_sum);
+    }
+    return v_sum;
+}
+kernel void blood_map_pre_filter(
+    device const float *v_raw [[buffer(0)]],
+    device const float *v_taps [[buffer(1)]],
+    device const uint *v_local [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_filter(v_raw, v_taps, v_local, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_pre_filter_gate(device const float *v_filtered, device const float *v_raw, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    return (v_filtered[v_index] * v_raw[((((3u * (v_index / v_d)) + 1u) * v_d) + (v_index % v_d))]);
+}
+kernel void blood_map_pre_filter_gate(
+    device const float *v_filtered [[buffer(0)]],
+    device const float *v_raw [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_filter_gate(v_filtered, v_raw, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_pre_filter_dx(device const float *v_raw, device const float *v_taps, device const uint *v_local, device const float *v_dy, device const float *v_filtered, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_k = v_dims[1u];
+    uint v_t = (v_index / v_d);
+    uint v_c = (v_index % v_d);
+    if ((v_dims[3u] != 0u)) {
+        v_t = (v_t / 3u);
+        if ((((v_index / v_d) % 3u) == 1u)) {
+            return (v_dy[((v_t * v_d) + v_c)] * v_filtered[((v_t * v_d) + v_c)]);
+        }
+    }
+    float v_sum = 0.0f;
+    uint v_count = min(v_k, (v_dims[2u] - v_t));
+    for (uint v_lag = 0u, end_lag = v_count; v_lag < end_lag; ++v_lag) {
+        uint v_i = (v_t + v_lag);
+        if ((v_local[v_i] >= v_lag)) {
+            float v_g = v_dy[((v_i * v_d) + v_c)];
+            if ((v_dims[3u] != 0u)) {
+                v_g = (v_g * v_raw[((((3u * v_i) + 1u) * v_d) + v_c)]);
+            }
+            v_sum = fma(v_g, v_taps[((((v_c + 1u) * v_k) - 1u) - v_lag)], v_sum);
+        }
+    }
+    if ((v_dims[3u] == 0u)) {
+        return v_sum;
+    }
+    if ((((v_index / v_d) % 3u) == 0u)) {
+        return (v_sum * v_raw[(v_index + (2u * v_d))]);
+    }
+    return (v_sum * v_raw[(v_index - (2u * v_d))]);
+}
+kernel void blood_map_pre_filter_dx(
+    device const float *v_raw [[buffer(0)]],
+    device const float *v_taps [[buffer(1)]],
+    device const uint *v_local [[buffer(2)]],
+    device const float *v_dy [[buffer(3)]],
+    device const float *v_filtered [[buffer(4)]],
+    device const uint *v_dims [[buffer(5)]],
+    device float *result [[buffer(6)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_filter_dx(v_raw, v_taps, v_local, v_dy, v_filtered, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_reduce_pre_filter_dw(device const float *v_raw, device const uint *v_local, device const float *v_dy, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_d = v_dims[0u];
+    uint v_k = v_dims[1u];
+    uint v_c = (v_row / v_k);
+    uint v_lag = ((v_k - 1u) - (v_row % v_k));
+    float v_sum = 0.0f;
+    uint v_t = (v_lane + v_sample);
+    while ((v_t < v_dims[2u])) {
+        if ((v_local[v_t] >= v_lag)) {
+            float v_g = v_dy[((v_t * v_d) + v_c)];
+            if ((v_dims[3u] != 0u)) {
+                v_g = (v_g * v_raw[((((3u * v_t) + 1u) * v_d) + v_c)]);
+            }
+            v_sum = fma(v_g, b_gpu_pre_frame(v_raw, v_dims, (v_t - v_lag), v_c), v_sum);
+        }
+        v_t = (v_t + 32u);
+    }
+    return v_sum;
+}
+kernel void blood_reduce_pre_filter_dw(
+    device const float *v_raw [[buffer(0)]],
+    device const uint *v_local [[buffer(1)]],
+    device const float *v_dy [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_pre_filter_dw(v_raw, v_local, v_dy, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 203
+pub const METAL_KERNEL_COUNT: u64 = 211
