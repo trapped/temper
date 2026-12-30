@@ -335,7 +335,7 @@ pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Bi
             return output
         }
         let rect = pipeline == batch.m.q4_rect || pipeline == batch.m.q4_rect_dx
-        let side = if rect || pipeline == batch.m.wide || pipeline == batch.m.wide_dx ||
+        let side = if rect || pre_mma_kernel(batch.m.pre,pipeline) || pipeline == batch.m.wide || pipeline == batch.m.wide_dx ||
             pipeline == batch.m.q4 || pipeline == batch.m.q4_dx ||
             pipeline == batch.m.stream || pipeline == batch.m.stream_dx ||
             pipeline == batch.m.fp16 || pipeline == batch.m.fp16_dx ||

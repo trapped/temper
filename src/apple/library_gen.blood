@@ -13350,7 +13350,913 @@ kernel void blood_update_pre_muon(
     b_update_pre_muon(current, v_polar, v_dims, pos);
     target[pos] = current;
 }
+inline float4 b_matmul_train_f16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
+    uint v_i = ((v_row * v_dims[0u]) + v_k);
+    return float4(v_w[v_i], v_w[(v_i + 1u)], v_w[(v_i + 2u)], v_w[(v_i + 3u)]);
+}
+kernel void blood_matmul_train_f16_dense(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 64 * tile.x, t0 = 64 * tile.y;
+    const uint st = (sg & 1) * 32, sr = (sg >> 1) * 32;
+    const uint sample = t0 + st + ((tid >> 1) & 3) + ((tid >> 2) & 4);
+    const uint channel = r0 + sr + ((tid & 1) << 1) + ((tid >> 1) & 4);
+    threadgroup half4 av[576], next[576];
+    threadgroup half *left = reinterpret_cast<threadgroup half *>(av);
+    threadgroup half *right16 = reinterpret_cast<threadgroup half *>(next);
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c8 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c9 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c10 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c11 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c12 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c13 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c14 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c15 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint a = i / 8, b = i % 8;
+            uint y = t0+a, x = start+4*b, h = samples, w = depth;
+            float4 v = 0.f;
+            if (y < h) {
+                if (x + 4 <= w) v = float4(*reinterpret_cast<device const packed_float4 *>(lhs+y*w+x));
+                else for (uint j = 0; j < 4; ++j) if (x+j < w) v[j] = lhs[y*w+x+j];
+            }
+            av[a*9+b] = half4(v);
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_train_f16_dense(v_w, v_dims, k, row) : float4(0.f);
+            next[base] = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a2;
+            simdgroup_load(a2, left+(st+16)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a3;
+            simdgroup_load(a3, left+(st+24)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+            simdgroup_multiply_accumulate(c8, a2, w0, c8);
+            simdgroup_multiply_accumulate(c9, a2, w1, c9);
+            simdgroup_multiply_accumulate(c10, a2, w2, c10);
+            simdgroup_multiply_accumulate(c11, a2, w3, c11);
+            simdgroup_multiply_accumulate(c12, a3, w0, c12);
+            simdgroup_multiply_accumulate(c13, a3, w1, c13);
+            simdgroup_multiply_accumulate(c14, a3, w2, c14);
+            simdgroup_multiply_accumulate(c15, a3, w3, c15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+64 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c8, result+(t0+st+16)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c9, result+(t0+st+16)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c10, result+(t0+st+16)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c11, result+(t0+st+16)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c12, result+(t0+st+24)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c13, result+(t0+st+24)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c14, result+(t0+st+24)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c15, result+(t0+st+24)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+        if (sample+16 < samples) {
+            if (channel+0 < rows) result[(sample+16)*rows+channel+0] = c8.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+16)*rows+channel+1] = c8.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+16)*rows+channel+8] = c9.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+16)*rows+channel+9] = c9.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+16)*rows+channel+16] = c10.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+16)*rows+channel+17] = c10.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+16)*rows+channel+24] = c11.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+16)*rows+channel+25] = c11.thread_elements()[1];
+        }
+        if (sample+24 < samples) {
+            if (channel+0 < rows) result[(sample+24)*rows+channel+0] = c12.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+24)*rows+channel+1] = c12.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+24)*rows+channel+8] = c13.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+24)*rows+channel+9] = c13.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+24)*rows+channel+16] = c14.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+24)*rows+channel+17] = c14.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+24)*rows+channel+24] = c15.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+24)*rows+channel+25] = c15.thread_elements()[1];
+        }
+    }
+}
+inline float4 b_matmul_train_bf16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
+    uint v_i = ((v_row * v_dims[0u]) + v_k);
+    return float4(v_w[v_i], v_w[(v_i + 1u)], v_w[(v_i + 2u)], v_w[(v_i + 3u)]);
+}
+kernel void blood_matmul_train_bf16_dense(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 64 * tile.x, t0 = 64 * tile.y;
+    const uint st = (sg & 1) * 32, sr = (sg >> 1) * 32;
+    const uint sample = t0 + st + ((tid >> 1) & 3) + ((tid >> 2) & 4);
+    const uint channel = r0 + sr + ((tid & 1) << 1) + ((tid >> 1) & 4);
+    threadgroup bfloat4 av[576], next[576];
+    threadgroup bfloat *left = reinterpret_cast<threadgroup bfloat *>(av);
+    threadgroup bfloat *right16 = reinterpret_cast<threadgroup bfloat *>(next);
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c8 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c9 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c10 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c11 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c12 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c13 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c14 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c15 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint a = i / 8, b = i % 8;
+            uint y = t0+a, x = start+4*b, h = samples, w = depth;
+            float4 v = 0.f;
+            if (y < h) {
+                if (x + 4 <= w) v = float4(*reinterpret_cast<device const packed_float4 *>(lhs+y*w+x));
+                else for (uint j = 0; j < 4; ++j) if (x+j < w) v[j] = lhs[y*w+x+j];
+            }
+            av[a*9+b] = bfloat4(v);
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + 4*(i%8), row = r0 + i/8;
+            uint base = 9*(i/8)+1*(i%8);
+            float4 v = k < depth && row < rows ? b_matmul_train_bf16_dense(v_w, v_dims, k, row) : float4(0.f);
+            next[base] = bfloat4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<bfloat,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> a2;
+            simdgroup_load(a2, left+(st+16)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> a3;
+            simdgroup_load(a3, left+(st+24)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w0;
+            simdgroup_load(w0, right16+(sr+0)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> w1;
+            simdgroup_load(w1, right16+(sr+8)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> w2;
+            simdgroup_load(w2, right16+(sr+16)*36+j, 36, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> w3;
+            simdgroup_load(w3, right16+(sr+24)*36+j, 36, ulong2(0), true);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+            simdgroup_multiply_accumulate(c8, a2, w0, c8);
+            simdgroup_multiply_accumulate(c9, a2, w1, c9);
+            simdgroup_multiply_accumulate(c10, a2, w2, c10);
+            simdgroup_multiply_accumulate(c11, a2, w3, c11);
+            simdgroup_multiply_accumulate(c12, a3, w0, c12);
+            simdgroup_multiply_accumulate(c13, a3, w1, c13);
+            simdgroup_multiply_accumulate(c14, a3, w2, c14);
+            simdgroup_multiply_accumulate(c15, a3, w3, c15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+64 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c8, result+(t0+st+16)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c9, result+(t0+st+16)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c10, result+(t0+st+16)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c11, result+(t0+st+16)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c12, result+(t0+st+24)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c13, result+(t0+st+24)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c14, result+(t0+st+24)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c15, result+(t0+st+24)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+        if (sample+16 < samples) {
+            if (channel+0 < rows) result[(sample+16)*rows+channel+0] = c8.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+16)*rows+channel+1] = c8.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+16)*rows+channel+8] = c9.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+16)*rows+channel+9] = c9.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+16)*rows+channel+16] = c10.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+16)*rows+channel+17] = c10.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+16)*rows+channel+24] = c11.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+16)*rows+channel+25] = c11.thread_elements()[1];
+        }
+        if (sample+24 < samples) {
+            if (channel+0 < rows) result[(sample+24)*rows+channel+0] = c12.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+24)*rows+channel+1] = c12.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+24)*rows+channel+8] = c13.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+24)*rows+channel+9] = c13.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+24)*rows+channel+16] = c14.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+24)*rows+channel+17] = c14.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+24)*rows+channel+24] = c15.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+24)*rows+channel+25] = c15.thread_elements()[1];
+        }
+    }
+}
+inline float4 b_matmul_transposed_train_f16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
+    uint v_i = ((v_k * v_dims[1u]) + v_row);
+    return float4(v_w[v_i], v_w[(v_i + 1u)], v_w[(v_i + 2u)], v_w[(v_i + 3u)]);
+}
+kernel void blood_matmul_transposed_train_f16_dense(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 64 * tile.x, t0 = 64 * tile.y;
+    const uint st = (sg & 1) * 32, sr = (sg >> 1) * 32;
+    const uint sample = t0 + st + ((tid >> 1) & 3) + ((tid >> 2) & 4);
+    const uint channel = r0 + sr + ((tid & 1) << 1) + ((tid >> 1) & 4);
+    threadgroup half4 av[576], next[544];
+    threadgroup half *left = reinterpret_cast<threadgroup half *>(av);
+    threadgroup half *right16 = reinterpret_cast<threadgroup half *>(next);
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c8 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c9 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c10 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c11 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c12 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c13 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c14 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c15 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint a = i / 8, b = i % 8;
+            uint y = t0+a, x = start+4*b, h = samples, w = depth;
+            float4 v = 0.f;
+            if (y < h) {
+                if (x + 4 <= w) v = float4(*reinterpret_cast<device const packed_float4 *>(lhs+y*w+x));
+                else for (uint j = 0; j < 4; ++j) if (x+j < w) v[j] = lhs[y*w+x+j];
+            }
+            av[a*9+b] = half4(v);
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_train_f16_dense(v_w, v_dims, k, row) : float4(0.f);
+            next[base] = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a2;
+            simdgroup_load(a2, left+(st+16)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> a3;
+            simdgroup_load(a3, left+(st+24)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+            simdgroup_multiply_accumulate(c8, a2, w0, c8);
+            simdgroup_multiply_accumulate(c9, a2, w1, c9);
+            simdgroup_multiply_accumulate(c10, a2, w2, c10);
+            simdgroup_multiply_accumulate(c11, a2, w3, c11);
+            simdgroup_multiply_accumulate(c12, a3, w0, c12);
+            simdgroup_multiply_accumulate(c13, a3, w1, c13);
+            simdgroup_multiply_accumulate(c14, a3, w2, c14);
+            simdgroup_multiply_accumulate(c15, a3, w3, c15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+64 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c8, result+(t0+st+16)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c9, result+(t0+st+16)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c10, result+(t0+st+16)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c11, result+(t0+st+16)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c12, result+(t0+st+24)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c13, result+(t0+st+24)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c14, result+(t0+st+24)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c15, result+(t0+st+24)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+        if (sample+16 < samples) {
+            if (channel+0 < rows) result[(sample+16)*rows+channel+0] = c8.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+16)*rows+channel+1] = c8.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+16)*rows+channel+8] = c9.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+16)*rows+channel+9] = c9.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+16)*rows+channel+16] = c10.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+16)*rows+channel+17] = c10.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+16)*rows+channel+24] = c11.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+16)*rows+channel+25] = c11.thread_elements()[1];
+        }
+        if (sample+24 < samples) {
+            if (channel+0 < rows) result[(sample+24)*rows+channel+0] = c12.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+24)*rows+channel+1] = c12.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+24)*rows+channel+8] = c13.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+24)*rows+channel+9] = c13.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+24)*rows+channel+16] = c14.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+24)*rows+channel+17] = c14.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+24)*rows+channel+24] = c15.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+24)*rows+channel+25] = c15.thread_elements()[1];
+        }
+    }
+}
+inline float4 b_matmul_transposed_train_bf16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
+    uint v_i = ((v_k * v_dims[1u]) + v_row);
+    return float4(v_w[v_i], v_w[(v_i + 1u)], v_w[(v_i + 2u)], v_w[(v_i + 3u)]);
+}
+kernel void blood_matmul_transposed_train_bf16_dense(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 64 * tile.x, t0 = 64 * tile.y;
+    const uint st = (sg & 1) * 32, sr = (sg >> 1) * 32;
+    const uint sample = t0 + st + ((tid >> 1) & 3) + ((tid >> 2) & 4);
+    const uint channel = r0 + sr + ((tid & 1) << 1) + ((tid >> 1) & 4);
+    threadgroup bfloat4 av[576], next[544];
+    threadgroup bfloat *left = reinterpret_cast<threadgroup bfloat *>(av);
+    threadgroup bfloat *right16 = reinterpret_cast<threadgroup bfloat *>(next);
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c8 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c9 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c10 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c11 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c12 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c13 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c14 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c15 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint a = i / 8, b = i % 8;
+            uint y = t0+a, x = start+4*b, h = samples, w = depth;
+            float4 v = 0.f;
+            if (y < h) {
+                if (x + 4 <= w) v = float4(*reinterpret_cast<device const packed_float4 *>(lhs+y*w+x));
+                else for (uint j = 0; j < 4; ++j) if (x+j < w) v[j] = lhs[y*w+x+j];
+            }
+            av[a*9+b] = bfloat4(v);
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_transposed_train_bf16_dense(v_w, v_dims, k, row) : float4(0.f);
+            next[base] = bfloat4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<bfloat,8,8> a0;
+            simdgroup_load(a0, left+(st+0)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> a1;
+            simdgroup_load(a1, left+(st+8)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> a2;
+            simdgroup_load(a2, left+(st+16)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> a3;
+            simdgroup_load(a3, left+(st+24)*36+j, 36, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w2;
+            simdgroup_load(w2, right16+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w3;
+            simdgroup_load(w3, right16+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+            simdgroup_multiply_accumulate(c8, a2, w0, c8);
+            simdgroup_multiply_accumulate(c9, a2, w1, c9);
+            simdgroup_multiply_accumulate(c10, a2, w2, c10);
+            simdgroup_multiply_accumulate(c11, a2, w3, c11);
+            simdgroup_multiply_accumulate(c12, a3, w0, c12);
+            simdgroup_multiply_accumulate(c13, a3, w1, c13);
+            simdgroup_multiply_accumulate(c14, a3, w2, c14);
+            simdgroup_multiply_accumulate(c15, a3, w3, c15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+64 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c8, result+(t0+st+16)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c9, result+(t0+st+16)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c10, result+(t0+st+16)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c11, result+(t0+st+16)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c12, result+(t0+st+24)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c13, result+(t0+st+24)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c14, result+(t0+st+24)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c15, result+(t0+st+24)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+        if (sample+16 < samples) {
+            if (channel+0 < rows) result[(sample+16)*rows+channel+0] = c8.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+16)*rows+channel+1] = c8.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+16)*rows+channel+8] = c9.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+16)*rows+channel+9] = c9.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+16)*rows+channel+16] = c10.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+16)*rows+channel+17] = c10.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+16)*rows+channel+24] = c11.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+16)*rows+channel+25] = c11.thread_elements()[1];
+        }
+        if (sample+24 < samples) {
+            if (channel+0 < rows) result[(sample+24)*rows+channel+0] = c12.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+24)*rows+channel+1] = c12.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+24)*rows+channel+8] = c13.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+24)*rows+channel+9] = c13.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+24)*rows+channel+16] = c14.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+24)*rows+channel+17] = c14.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+24)*rows+channel+24] = c15.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+24)*rows+channel+25] = c15.thread_elements()[1];
+        }
+    }
+}
+inline float4 b_matmul_outer_train_f16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
+    uint v_i = ((v_k * v_dims[1u]) + v_row);
+    return float4(v_w[v_i], v_w[(v_i + 1u)], v_w[(v_i + 2u)], v_w[(v_i + 3u)]);
+}
+kernel void blood_matmul_outer_train_f16_dense(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 64 * tile.x, t0 = 64 * tile.y;
+    const uint st = (sg & 1) * 32, sr = (sg >> 1) * 32;
+    const uint sample = t0 + st + ((tid >> 1) & 3) + ((tid >> 2) & 4);
+    const uint channel = r0 + sr + ((tid & 1) << 1) + ((tid >> 1) & 4);
+    threadgroup half4 av[544], next[544];
+    threadgroup half *left = reinterpret_cast<threadgroup half *>(av);
+    threadgroup half *right16 = reinterpret_cast<threadgroup half *>(next);
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c8 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c9 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c10 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c11 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c12 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c13 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c14 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c15 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint a = i / 16, b = i % 16;
+            uint y = start+a, x = t0+4*b, h = depth, w = samples;
+            float4 v = 0.f;
+            if (y < h) {
+                if (x + 4 <= w) v = float4(*reinterpret_cast<device const packed_float4 *>(lhs+y*w+x));
+                else for (uint j = 0; j < 4; ++j) if (x+j < w) v[j] = lhs[y*w+x+j];
+            }
+            av[a*17+b] = half4(v);
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_outer_train_f16_dense(v_w, v_dims, k, row) : float4(0.f);
+            next[base] = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<half,8,8> a0;
+            simdgroup_load(a0, left+j*68+st+0, 68, ulong2(0), true);
+            simdgroup_matrix<half,8,8> a1;
+            simdgroup_load(a1, left+j*68+st+8, 68, ulong2(0), true);
+            simdgroup_matrix<half,8,8> a2;
+            simdgroup_load(a2, left+j*68+st+16, 68, ulong2(0), true);
+            simdgroup_matrix<half,8,8> a3;
+            simdgroup_load(a3, left+j*68+st+24, 68, ulong2(0), true);
+            simdgroup_matrix<half,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w2;
+            simdgroup_load(w2, right16+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<half,8,8> w3;
+            simdgroup_load(w3, right16+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+            simdgroup_multiply_accumulate(c8, a2, w0, c8);
+            simdgroup_multiply_accumulate(c9, a2, w1, c9);
+            simdgroup_multiply_accumulate(c10, a2, w2, c10);
+            simdgroup_multiply_accumulate(c11, a2, w3, c11);
+            simdgroup_multiply_accumulate(c12, a3, w0, c12);
+            simdgroup_multiply_accumulate(c13, a3, w1, c13);
+            simdgroup_multiply_accumulate(c14, a3, w2, c14);
+            simdgroup_multiply_accumulate(c15, a3, w3, c15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+64 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c8, result+(t0+st+16)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c9, result+(t0+st+16)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c10, result+(t0+st+16)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c11, result+(t0+st+16)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c12, result+(t0+st+24)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c13, result+(t0+st+24)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c14, result+(t0+st+24)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c15, result+(t0+st+24)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+        if (sample+16 < samples) {
+            if (channel+0 < rows) result[(sample+16)*rows+channel+0] = c8.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+16)*rows+channel+1] = c8.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+16)*rows+channel+8] = c9.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+16)*rows+channel+9] = c9.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+16)*rows+channel+16] = c10.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+16)*rows+channel+17] = c10.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+16)*rows+channel+24] = c11.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+16)*rows+channel+25] = c11.thread_elements()[1];
+        }
+        if (sample+24 < samples) {
+            if (channel+0 < rows) result[(sample+24)*rows+channel+0] = c12.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+24)*rows+channel+1] = c12.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+24)*rows+channel+8] = c13.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+24)*rows+channel+9] = c13.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+24)*rows+channel+16] = c14.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+24)*rows+channel+17] = c14.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+24)*rows+channel+24] = c15.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+24)*rows+channel+25] = c15.thread_elements()[1];
+        }
+    }
+}
+inline float4 b_matmul_outer_train_bf16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
+    uint v_i = ((v_k * v_dims[1u]) + v_row);
+    return float4(v_w[v_i], v_w[(v_i + 1u)], v_w[(v_i + 2u)], v_w[(v_i + 3u)]);
+}
+kernel void blood_matmul_outer_train_bf16_dense(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint r0 = 64 * tile.x, t0 = 64 * tile.y;
+    const uint st = (sg & 1) * 32, sr = (sg >> 1) * 32;
+    const uint sample = t0 + st + ((tid >> 1) & 3) + ((tid >> 2) & 4);
+    const uint channel = r0 + sr + ((tid & 1) << 1) + ((tid >> 1) & 4);
+    threadgroup bfloat4 av[544], next[544];
+    threadgroup bfloat *left = reinterpret_cast<threadgroup bfloat *>(av);
+    threadgroup bfloat *right16 = reinterpret_cast<threadgroup bfloat *>(next);
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c4 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c5 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c6 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c7 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c8 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c9 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c10 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c11 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c12 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c13 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c14 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_matrix<float,8,8> c15 = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint a = i / 16, b = i % 16;
+            uint y = start+a, x = t0+4*b, h = depth, w = samples;
+            float4 v = 0.f;
+            if (y < h) {
+                if (x + 4 <= w) v = float4(*reinterpret_cast<device const packed_float4 *>(lhs+y*w+x));
+                else for (uint j = 0; j < 4; ++j) if (x+j < w) v[j] = lhs[y*w+x+j];
+            }
+            av[a*17+b] = bfloat4(v);
+        }
+        for (uint i = tid; i < 512; i += 128) {
+            uint k = start + i/16, row = r0 + 4*(i%16);
+            uint base = 17*(i/16)+1*(i%16);
+            float4 v = k < depth && row < rows ? b_matmul_outer_train_bf16_dense(v_w, v_dims, k, row) : float4(0.f);
+            next[base] = bfloat4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<bfloat,8,8> a0;
+            simdgroup_load(a0, left+j*68+st+0, 68, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> a1;
+            simdgroup_load(a1, left+j*68+st+8, 68, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> a2;
+            simdgroup_load(a2, left+j*68+st+16, 68, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> a3;
+            simdgroup_load(a3, left+j*68+st+24, 68, ulong2(0), true);
+            simdgroup_matrix<bfloat,8,8> w0;
+            simdgroup_load(w0, right16+j*68+sr+0, 68, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w1;
+            simdgroup_load(w1, right16+j*68+sr+8, 68, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w2;
+            simdgroup_load(w2, right16+j*68+sr+16, 68, ulong2(0), false);
+            simdgroup_matrix<bfloat,8,8> w3;
+            simdgroup_load(w3, right16+j*68+sr+24, 68, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, a0, w0, c0);
+            simdgroup_multiply_accumulate(c1, a0, w1, c1);
+            simdgroup_multiply_accumulate(c2, a0, w2, c2);
+            simdgroup_multiply_accumulate(c3, a0, w3, c3);
+            simdgroup_multiply_accumulate(c4, a1, w0, c4);
+            simdgroup_multiply_accumulate(c5, a1, w1, c5);
+            simdgroup_multiply_accumulate(c6, a1, w2, c6);
+            simdgroup_multiply_accumulate(c7, a1, w3, c7);
+            simdgroup_multiply_accumulate(c8, a2, w0, c8);
+            simdgroup_multiply_accumulate(c9, a2, w1, c9);
+            simdgroup_multiply_accumulate(c10, a2, w2, c10);
+            simdgroup_multiply_accumulate(c11, a2, w3, c11);
+            simdgroup_multiply_accumulate(c12, a3, w0, c12);
+            simdgroup_multiply_accumulate(c13, a3, w1, c13);
+            simdgroup_multiply_accumulate(c14, a3, w2, c14);
+            simdgroup_multiply_accumulate(c15, a3, w3, c15);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0+64 <= rows && t0+64 <= samples) {
+        simdgroup_store(c0, result+(t0+st+0)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c1, result+(t0+st+0)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c2, result+(t0+st+0)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c3, result+(t0+st+0)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c4, result+(t0+st+8)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c5, result+(t0+st+8)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c6, result+(t0+st+8)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c7, result+(t0+st+8)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c8, result+(t0+st+16)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c9, result+(t0+st+16)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c10, result+(t0+st+16)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c11, result+(t0+st+16)*rows+r0+sr+24, rows, ulong2(0), false);
+        simdgroup_store(c12, result+(t0+st+24)*rows+r0+sr+0, rows, ulong2(0), false);
+        simdgroup_store(c13, result+(t0+st+24)*rows+r0+sr+8, rows, ulong2(0), false);
+        simdgroup_store(c14, result+(t0+st+24)*rows+r0+sr+16, rows, ulong2(0), false);
+        simdgroup_store(c15, result+(t0+st+24)*rows+r0+sr+24, rows, ulong2(0), false);
+    } else {
+        if (sample+0 < samples) {
+            if (channel+0 < rows) result[(sample+0)*rows+channel+0] = c0.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+0)*rows+channel+1] = c0.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+0)*rows+channel+8] = c1.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+0)*rows+channel+9] = c1.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+0)*rows+channel+16] = c2.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+0)*rows+channel+17] = c2.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+0)*rows+channel+24] = c3.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+0)*rows+channel+25] = c3.thread_elements()[1];
+        }
+        if (sample+8 < samples) {
+            if (channel+0 < rows) result[(sample+8)*rows+channel+0] = c4.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+8)*rows+channel+1] = c4.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+8)*rows+channel+8] = c5.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+8)*rows+channel+9] = c5.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+8)*rows+channel+16] = c6.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+8)*rows+channel+17] = c6.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+8)*rows+channel+24] = c7.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+8)*rows+channel+25] = c7.thread_elements()[1];
+        }
+        if (sample+16 < samples) {
+            if (channel+0 < rows) result[(sample+16)*rows+channel+0] = c8.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+16)*rows+channel+1] = c8.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+16)*rows+channel+8] = c9.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+16)*rows+channel+9] = c9.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+16)*rows+channel+16] = c10.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+16)*rows+channel+17] = c10.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+16)*rows+channel+24] = c11.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+16)*rows+channel+25] = c11.thread_elements()[1];
+        }
+        if (sample+24 < samples) {
+            if (channel+0 < rows) result[(sample+24)*rows+channel+0] = c12.thread_elements()[0];
+            if (channel+1 < rows) result[(sample+24)*rows+channel+1] = c12.thread_elements()[1];
+            if (channel+8 < rows) result[(sample+24)*rows+channel+8] = c13.thread_elements()[0];
+            if (channel+9 < rows) result[(sample+24)*rows+channel+9] = c13.thread_elements()[1];
+            if (channel+16 < rows) result[(sample+24)*rows+channel+16] = c14.thread_elements()[0];
+            if (channel+17 < rows) result[(sample+24)*rows+channel+17] = c14.thread_elements()[1];
+            if (channel+24 < rows) result[(sample+24)*rows+channel+24] = c15.thread_elements()[0];
+            if (channel+25 < rows) result[(sample+24)*rows+channel+25] = c15.thread_elements()[1];
+        }
+    }
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 188
+pub const METAL_KERNEL_COUNT: u64 = 194

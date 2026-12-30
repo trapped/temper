@@ -20,6 +20,12 @@ pub struct PrePipelines {
     unit: Obj,
     polynomial: Obj,
     muon: Obj,
+    f16_forward: Obj,
+    bf16_forward: Obj,
+    f16_dx: Obj,
+    bf16_dx: Obj,
+    f16_dw: Obj,
+    bf16_dw: Obj,
 }
 
 priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
@@ -42,6 +48,12 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         unit: session_kernel(device,lib,cache,"blood_map_pre_unit")?,
         polynomial: session_kernel(device,lib,cache,"blood_map_pre_polynomial")?,
         muon: session_kernel(device,lib,cache,"blood_update_pre_muon")?,
+        f16_forward: session_kernel(device,lib,cache,"blood_matmul_train_f16_dense")?,
+        bf16_forward: session_kernel(device,lib,cache,"blood_matmul_train_bf16_dense")?,
+        f16_dx: session_kernel(device,lib,cache,"blood_matmul_transposed_train_f16_dense")?,
+        bf16_dx: session_kernel(device,lib,cache,"blood_matmul_transposed_train_bf16_dense")?,
+        f16_dw: session_kernel(device,lib,cache,"blood_matmul_outer_train_f16_dense")?,
+        bf16_dw: session_kernel(device,lib,cache,"blood_matmul_outer_train_bf16_dense")?,
     }
 }
 
@@ -99,20 +111,49 @@ priv fn pre_accumulate(mut b: MetalBatch, dst: Binding, delta: Binding) needs { 
     b.retire(delta)
 }
 
+@derive(Copy)
+priv enum PreProduct { Forward, Input, Weight }
+
+@derive(Copy)
+priv enum PrePrecision { Float, Half, BFloat }
+
+priv fn pre_mma_kernel(p: PrePipelines, pipe: Obj) -> bool {
+    pipe == p.f16_forward || pipe == p.bf16_forward || pipe == p.f16_dx || pipe == p.bf16_dx ||
+        pipe == p.f16_dw || pipe == p.bf16_dw
+}
+
 // These three contractions share one native row-major layout throughout
 // the step. The output adjoint is the left operand in both reverse GEMMs.
+// Four consecutive coefficients must fit along the decoded axis.
+priv fn pre_gemm(mut b: MetalBatch, left: Binding, right: Binding, depth: u64, op: PreProduct,
+                 dest: Option<Binding> = .None, precision: PrePrecision = .Half)
+    -> Binding needs { Apple } fails { Problem } {
+    if depth == 0 || right.bytes%(4*depth) != 0 { fail bad("Invalid training matrix") }
+    let rows = right.bytes/(4*depth)
+    let n = left.bytes/(4*depth)
+    let span = if op is .Forward { depth } else { rows }
+    let p = b.m.pre
+    let pipe = if precision is .Float || span%4 != 0 || depth < 32 || n < 32 || rows < 32 {
+        match op { .Forward => b.m.dense_tile, .Input => b.m.transpose_tile, .Weight => b.m.outer }
+    } else if precision is .BFloat {
+        match op { .Forward => p.bf16_forward, .Input => p.bf16_dx, .Weight => p.bf16_dw }
+    } else {
+        match op { .Forward => p.f16_forward, .Input => p.f16_dx, .Weight => p.f16_dw }
+    }
+    b.encode(pipe,left,right,[depth.to_u32(),rows.to_u32()],right,right,true,dest)?
+}
+
 priv fn pre_project(mut b: MetalBatch, t: PreTensor, x: Binding) -> Binding needs { Apple } fails { Problem } {
-    b.dense(x,t.value,t.cols)?
+    pre_gemm(mut b,x,t.value,t.cols,.Forward)?
 }
 
 priv fn pre_pullback(mut b: MetalBatch, t: PreTensor, x: Binding, dy: Binding, add: bool)
     -> Binding needs { Apple } fails { Problem } {
     let n = x.bytes/(4*t.cols)
     if n == 0 || dy.bytes != n*t.rows*4 || x.bytes != n*t.cols*4 { fail bad("Invalid resident projection gradient") }
-    let dims: [u32;2] = [n.to_u32(),t.cols.to_u32()]
-    let dw = b.encode(b.m.outer,dy,x,dims,x,x,true,if add { .None } else { .Some(t.grad) })?
+    let dw = pre_gemm(mut b,dy,x,n,.Weight,if add { .None } else { .Some(t.grad) })?
     if add { pre_accumulate(mut b,t.grad,dw)? }
-    b.dense(dy,t.value,t.rows,true)?
+    pre_gemm(mut b,dy,t.value,t.rows,.Input)?
 }
 
 @derive(Copy)

@@ -107,16 +107,18 @@ priv fn stream_weights(t: MatrixTile, call: str, stride: u64, narrow: bool = fal
     move source
 }
 
-priv fn stream_contraction(t: MatrixTile, stride: u64, narrow: bool = false, full: bool = false) -> str {
+priv fn stream_contraction(t: MatrixTile, stride: u64, narrow: bool = false, full: bool = false,
+                           outer: bool = false) -> str {
     let source = "        for (uint j = 0; j < ${t.depth}; j += 8) {\n"
     let kind = if narrow { t.guard } else { t.operand }
     let right = if narrow { "right16" } else { "right" }
     if !narrow { source.push("            uint x = start + j + colLane;\n") }
     for i in 0..t.m {
         if narrow {
-            let left = t.depth+4
+            let left = (if outer { t.rows } else { t.depth })+4
             source.push("            simdgroup_matrix<$kind,8,8> a$i;\n")
-            source.push("            simdgroup_load(a$i, left+(st+${i*8})*$left+j, $left, ulong2(0), false);\n")
+            let pos = if outer { "j*$left+st+${i*8}" } else { "(st+${i*8})*$left+j" }
+            source.push("            simdgroup_load(a$i, left+$pos, $left, ulong2(0), $outer);\n")
         } else {
             source.push("            simdgroup_matrix<float,8,8> a$i;\n")
             if full {

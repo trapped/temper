@@ -511,3 +511,51 @@ test "pretrain resident Metal checkpoint restores every slot and resumes with id
         }
     }
 }
+
+priv fn pre_relative(got: [f32], ref: [f32]) -> f64 {
+    let residual = 0.0f64
+    let size = 0.0f64
+    for i in 0..ref.len {
+        let v = ref[i].to_f64()
+        let delta = v-got[i].to_f64()
+        residual += delta*delta
+        size += v*v
+    }
+    (residual/size).sqrt()
+}
+
+priv fn pre_matrix_error(m: Metal, precision: PrePrecision, op: PreProduct, n: u64, k: u64, d: u64)
+    -> f64 needs { Apple } fails { Problem } {
+    let rng = Generator { state: 714 }
+    let lhs = rng.init(n*k,0.2)
+    let rhs = rng.init(k*d,0.3)
+    let left = if op is .Weight { transpose(lhs,n) } else { lhs.clone() }
+    let right = if op is .Forward { rhs.clone() } else { transpose(rhs,d) }
+    let expected = mm(.Cpu,left,right,k)?
+    let b = begin_metal(m)?
+    defer b.close()
+    let x = b.upload(lhs)?
+    let w = b.upload(rhs)?
+    let y = pre_gemm(mut b,x,w,k,op,.None,precision)?
+    b.finish()?
+    let got = read_result(b,y)?
+    assert got.len() == expected.len() && pre_read_view(w)? == rhs && pre_read_view(x)? == lhs
+    pre_relative(got,expected)
+}
+
+test "pretrain native Half and BFloat training contractions support outer products and ragged tiles" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            for op in [PreProduct.Forward,PreProduct.Input,PreProduct.Weight] {
+                for precision in [PrePrecision.Half,PrePrecision.BFloat] {
+                    let tol = if precision is .Half { 0.0005f64 } else { 0.004f64 }
+                    let square = pre_matrix_error(m,precision,op,128,64,128)?
+                    let edge = pre_matrix_error(m,precision,op,73,100,92)?
+                    if !(square < tol && edge < tol) { fail bad("Training contraction errors $square $edge") }
+                }
+            }
+        }
+    }
+}

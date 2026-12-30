@@ -2489,3 +2489,35 @@ pub fn map_pre_polynomial(a: [f32], aa: [f32], dims: [u32], index: u32) -> f32 {
 pub fn update_pre_muon(mut w: [f32], polar: [f32], dims: [u32], index: u32) {
     w[index] -= float_bits(dims[0])*(float_bits(dims[2])*polar[index]+float_bits(dims[1])*w[index])
 }
+
+// Rounding is explicit in the training contraction. Master weights and
+// the decoded four-column groups remain FP32 on either side of the tile.
+pub fn matmul_train_f16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = row*dims[0]+k
+    return [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+pub fn matmul_train_bf16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = row*dims[0]+k
+    return [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+pub fn matmul_transposed_train_f16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = k*dims[1]+row
+    return [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+pub fn matmul_transposed_train_bf16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = k*dims[1]+row
+    return [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+pub fn matmul_outer_train_f16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = k*dims[1]+row
+    return [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+pub fn matmul_outer_train_bf16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
+    let i = k*dims[1]+row
+    return [w[i],w[i+1],w[i+2],w[i+3]]
+}
