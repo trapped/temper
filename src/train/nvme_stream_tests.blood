@@ -212,7 +212,9 @@ test "NVMe sequential corpus round-trips arbitrary chunks and reuses a single cu
         let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-text")?
         defer tmp.close_quiet()
         let path = tmp.join("corpus")?
-        let expected = nvme_test_corpus(path,177)?
+        let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+        let initial = std.perf.peak_rss_bytes() ?? 0
+        let expected = nvme_test_corpus(path,if large { 2048u64 } else { 177u64 })?
         let src = nvme_open(path,NVME_CORPUS)?
         defer nvme_close(move src)
         assert src.index.bytes > 8388608 && src.index.slots > 128
@@ -225,6 +227,11 @@ test "NVMe sequential corpus round-trips arbitrary chunks and reuses a single cu
             sha.update(nvme_payload(c.slab))
         }
         assert sha.finish() == expected && c.bytes == src.index.bytes && c.next == src.index.slots
+        if large {
+            let peak = std.perf.peak_rss_bytes() ?? 0
+            say("corpus bytes=${c.bytes} slots=${c.next} initial=$initial peak=$peak")?
+            assert c.bytes > 96*1048576 && initial > 0 && peak >= initial && peak-initial < 4194304
+        }
         let _ = nvme_test_corpus(path,0)?
         let empty = nvme_open(path,NVME_CORPUS)?
         defer nvme_close(move empty)
@@ -242,13 +249,13 @@ priv fn nvme_topk_record(i: u64) -> TeacherTopK {
                   tail_logsumexp: if i == 0 { std.f32.from_bits(0xff800000) } else { -0.371*i.to_f32() } }
 }
 
-priv fn nvme_teacher_shard(path: str, shard: u64, kind: u32)
+priv fn nvme_teacher_shard(path: str, shard: u64, kind: u32, rows: u64)
     needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
     let s = nvme_buffer(2*NVME_PAGE)?
     let dst = nvme_begin(path,kind,2*NVME_PAGE,shard)?
     {
         errdefer nvme_abort(move dst)
-        for i in 0..801u64 { nvme_teacher_push(mut dst,mut s,nvme_topk_record(shard*801+i))? }
+        for i in 0..rows { nvme_teacher_push(mut dst,mut s,nvme_topk_record(shard*rows+i))? }
     }
     nvme_finish(move dst,mut s)?
 }
@@ -257,13 +264,17 @@ test "NVMe teacher cache round-trips sharded variable top-k with exact F16 or BF
     provide { std.sys.Host, std.os.Libc, NvmeMemory } {
         let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-kd")?
         defer tmp.close_quiet()
+        let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+        let rows = if large { 65536u64 } else { 801u64 }
+        let initial = std.perf.peak_rss_bytes() ?? 0
+        let bytes = 0u64
         for kind in [NVME_F16,NVME_BF16] {
-            for i in 0..3u64 { nvme_teacher_shard(tmp.join("cache-$i")?,i,kind)? }
+            for i in 0..3u64 { nvme_teacher_shard(tmp.join("cache-$i")?,i,kind,rows)? }
             let seen = 0u64
             for i in 0..3u64 {
                 let src = nvme_open(tmp.join("cache-$i")?,kind)?
                 defer nvme_close(move src)
-                assert src.index.records == 801 && src.index.slots > 4
+                assert src.index.records == rows && src.index.slots > 4
                 assert !(try nvme_cursor(src,i+1)).is_ok()
                 let c = nvme_cursor(src,i)?
                 let addr = nvme_address(mut c.slab)
@@ -280,9 +291,15 @@ test "NVMe teacher cache round-trips sharded variable top-k with exact F16 or BF
                     assert nvme_address(mut c.slab) == addr
                     seen += 1
                 }
-                assert c.records == 801 && c.bytes == src.index.bytes
+                assert c.records == rows && c.bytes == src.index.bytes
+                bytes += c.bytes
             }
-            assert seen == 2403
+            assert seen == 3*rows
+        }
+        if large {
+            let peak = std.perf.peak_rss_bytes() ?? 0
+            say("teacher bytes=$bytes rows=${6*rows} initial=$initial peak=$peak")?
+            assert bytes > 40*1048576 && initial > 0 && peak >= initial && peak-initial < 4194304
         }
         let row = nvme_topk_record(2)
         row.top_k_ids[1] = row.top_k_ids[0]

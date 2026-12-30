@@ -149,13 +149,16 @@ Raw rates use 1,073,741,824 slab bytes divided by summed transfer times. Writes 
 
 The highest streaming peak across three runs was 23.45 MiB versus 1,036.95 MiB in the resident control, a **97.74% reduction**. The two aligned allocations requested 16,809,982 bytes. RSS includes the runtime and excludes the compiler. This measures the storage path only.
 
-Run the bounded measurement serially with room for two snapshots. Normal tests use small files.
+The sequential data tests also measure RSS in separate processes. The corpus test round-tripped 100,727,722 bytes over 1,537 slots with a 192 KiB increase in peak RSS. The teacher test checked 393,216 records across three shards per precision (42,466,428 bytes total), increasing the peak by 144 KiB. Each cursor reused its original allocation. Both larger tests enforce less than 4 MiB growth.
+
+Run the bounded measurements serially with room for two snapshots. Normal tests use small files.
 
 ```sh
-for side in streaming streaming streaming resident; do
+for case_name in "SSD streaming" "SSD streaming" "SSD streaming" "SSD resident" \
+                 "sequential corpus" "teacher cache round-trips"; do
   TEMPER_NVME_BENCH=1 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_COHORT=0 \
     BLOOD_TEST_TIMEOUT_MS=120000 blood --db .blood/build --frozen test \
-    --release --engine native --show-output -k "NVMe SSD $side" || exit 1
+    --release --engine native --show-output -k "NVMe $case_name" || exit 1
 done
 ```
 
