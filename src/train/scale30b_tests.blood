@@ -1,0 +1,720 @@
+namespace temper
+
+// Check both the inner central pair and the least-squares slope through
+// ±h and ±2h. No absolute-error exemption for small nonzero gradients.
+@derive(Copy)
+priv struct ScaleFd { checks: u64 = 0, first: f64 = 0.0, fit: f64 = 0.0 }
+
+priv fn scale_fd(mut report: ScaleFd, label: str, expected: f64, slopes: [f64]) fails { Problem } {
+    let fit = (slopes[0]+4.0*slopes[1])/5.0
+    if expected == 0.0 {
+        if slopes[0] != 0.0 || slopes[1] != 0.0 { fail bad("$label expected exactly zero") }
+    } else {
+        let first = (slopes[0]/expected-1.0).abs()
+        let err = (fit/expected-1.0).abs()
+        if !(first <= 0.01 && err <= 0.01) { fail bad("$label analytic $expected, FD ${slopes[0]}, first $first fitted $err") }
+        report.first = std.num.max(report.first,first)
+        report.fit = std.num.max(report.fit,err)
+    }
+    report.checks += 1
+}
+
+priv fn scale_probe(a: [f32], b: [f32]) -> f64 {
+    let z = 0.0f64
+    for i in 0..a.len { z += a[i].to_f64()*b[i].to_f64() }
+    z
+}
+
+priv fn scale_expert(r: [f32], at: u64, n: u64) -> SparseExpert {
+    SparseExpert { gate: r[at..at+n].to_vec(),up: r[at+n..at+2*n].to_vec(),down: r[at+2*n..at+3*n].to_vec() }
+}
+
+priv fn scale_sparse(r: [f32]) -> SparseFfn {
+    let w = SparseFfn { router: r[0..8].to_vec(),shared: scale_expert(r,8,6),routed: [] }
+    for i in 0..4u64 { w.routed.push(scale_expert(r,26+12*i,4)) }
+    move w
+}
+
+priv fn scale_sparse_loss(r: [f32], dy: [f32]) -> f64 fails { Problem } {
+    let trace = moe_forward(scale_sparse(r),zeros(4),2,r[74..78])?
+    scale_probe(trace.output,dy)
+}
+
+test "scale30 sparse MoE checks every router, shared, routed and input coordinate" {
+    provide { std.sys.Host } {
+        let r: Vec<f32> = [0.45,0.45,1.0,-0.8,-0.8,1.0,-1.0,-1.0]
+        let rng = Generator { state: 931 }
+        for i in 0..66u64 { r.push(0.23+0.12*rng.uniform()+0.16*(i/12).to_f32()) }
+        r.append_copy([1.0,0.3,0.4,1.0])
+        let w = scale_sparse(r)
+        let x = r.view_of()[74..78]
+        let dy: Vec<f32> = [0.71,0.42,0.36,0.53]
+        let trace = moe_forward(w,zeros(4),2,x)?
+        assert trace.selected == [1,0,2,0] && trace.counts == [2,1,1,0]
+        let g = sparse_gradients(w)
+        let dx = moe_backward(w,x,trace,dy,mut g)?
+        let flat = g.router.clone()
+        flat.append_copy(g.shared.gate)
+        flat.append_copy(g.shared.up)
+        flat.append_copy(g.shared.down)
+        for f in g.routed { flat.append_copy(f.gate); flat.append_copy(f.up); flat.append_copy(f.down) }
+        flat.append_copy(dx)
+        let stats = Vec.filled(4,ScaleFd {})
+        for i in 0..r.len() {
+            let group = if i < 8 { 0u64 } else if i < 26 { 1u64 } else if i < 74 { 2u64 } else { 3u64 }
+            let inactive = (i >= 6 && i < 8) || (i >= 62 && i < 74)
+            assert (flat[i] == 0.0) == inactive
+            let slopes: Vec<f64> = []
+            let old = r[i]
+            for j in 1..3u64 {
+                let h = j.to_f32()*0.004
+                r[i] = old+h
+                let plus = scale_sparse_loss(r,dy)?
+                r[i] = old-h
+                let minus = scale_sparse_loss(r,dy)?
+                r[i] = old
+                slopes.push((plus-minus)/(2.0*h.to_f64()))
+            }
+            scale_fd(mut stats[group],"MoE component $i",flat[i].to_f64(),slopes)?
+        }
+        let labels = ["router","shared","routed","input"]
+        for i in 0..4u64 {
+            say("MoE ${labels[i]} n=${stats[i].checks} first=${stats[i].first} fit=${stats[i].fit}")?
+        }
+    }
+}
+
+test "scale30 bias only selects routes, balances complete batches and never drops a token" {
+    let w = scale_sparse(Vec.filled(74,0.5f32))
+    w.router = zeros(8)
+    let x = Vec.filled(12,0.2f32)
+    let bias = zeros(4)
+    let a = moe_forward(w,bias,2,x)?
+    let b = moe_forward(w,[0.25,0.1,0.0,0.0],2,x)?
+    assert a.counts == [6,6,0,0] && a.weight == b.weight && a.output == b.output
+    let report = moe_balance(mut bias.slice_mut(0,4),a.counts,6,2,0.02)?
+    assert report.max_over_mean == 2.0 && report.assignments == 12 && report.dropped_tokens == 0
+    assert report.min_bias == -0.02 && report.max_bias == 0.02
+    let c = moe_forward(w,bias,2,x)?
+    assert c.counts == [0,0,6,6] && c.weight == a.weight
+    let balanced = moe_balance(mut bias.slice_mut(0,4),[6,6,6,6],12,2,0.02)?
+    assert balanced.max_over_mean == 1.0 && bias == [-0.02,-0.02,0.02,0.02]
+    assert !(try moe_balance(mut bias.slice_mut(0,4),[6,6,6,14],12,2,0.02)).is_ok()
+    assert bias == [-0.02,-0.02,0.02,0.02]
+    assert !(try moe_forward(w,bias,0,x)).is_ok() && !(try moe_forward(w,bias,5,x)).is_ok()
+    w.router = Vec.filled(8,-500.0f32)
+    let underflow = moe_forward(w,bias,2,x)?
+    assert underflow.weight == Vec.filled(12,0.5f32)
+}
+
+priv fn scale_state_bytes(s: OptBlocks) -> u64 { s.codes.len()+4*s.scales.len() }
+
+test "scale30 blockwise moments are deterministic with exact bytes, sign, tails and zero blocks" {
+    let rng = Generator { state: 913 }
+    for block in [64u64,256u64] {
+        let n = 2*block+1
+        let a = rng.init(n,0.12)
+        a[0] = -1.0; a[1] = 0.0001; a[n-1] = 0.25
+        for i in block..2*block { a[i] = 0.0 }
+        let v = Vec.from_fn(n,{ i => a[i]*a[i] })
+        let first = opt8_pack(a,block,false)?
+        let second = opt8_pack(v,block,true)?
+        let repeat = opt8_pack(a,block,false)?
+        assert first.codes == repeat.codes && first.scales == repeat.scales
+        assert first.scales == [1.0,0.0,0.25] && second.scales == [1.0,0.0,0.0625]
+        assert scale_state_bytes(first)+scale_state_bytes(second) == 2*n+24
+        assert scale_state_bytes(first) == opt8_bytes(n,block)
+        assert opt8_read(first,0) == -1.0 && opt8_read(first,n-1) == 0.25
+        assert opt8_read(first,1) > 0.0 && opt8_read(second,1) > 0.0
+        for i in 0..n {
+            assert (opt8_read(first,i)-a[i]).abs() <= 0.008
+            assert (opt8_read(second,i)-v[i]).abs() <= 0.008 && opt8_read(second,i) >= 0.0
+        }
+        let full = opt8_pack(zeros(1048576),block,false)?
+        assert 2*scale_state_bytes(full) == (if block == 256 { 2129920u64 } else { 2228224u64 })
+    }
+    assert !(try opt8_pack([1.0],32,false)).is_ok()
+    assert !(try opt8_pack([-1.0],64,true)).is_ok()
+}
+
+priv fn scale_shape() -> Shape {
+    Shape { family: "tiny",hidden: 16,layers: 2,heads: 2,kv: 1,hd: 8,rotary: 8,vocab: 258,
+            inter: 32,context: 96,kinds: ["full_attention","full_attention"],tied: true }
+}
+
+// Two packed cyclic byte streams, one in each direction. Start phase 7 is
+// reserved for evaluation. Both sequences supervise BOS to EOS.
+priv fn scale_batch(phase: u64) -> Sequence fails { Problem } {
+    let docs: Vec<Sequence> = []
+    for stride in [1u64,7u64] {
+        let s = Sequence { ids: [256],mask: [false] }
+        for i in 0..19u64 {
+            s.ids.push(97+(phase+i*stride)%8)
+            s.mask.push(true)
+        }
+        s.ids.push(257)
+        s.mask.push(true)
+        docs.push(move s)
+    }
+    let bins = pack_sequences(docs,96)?
+    bins[0].clone()
+}
+
+priv fn scale_lm_score(s: Shape, mut model: PreModel, batch: Sequence, train: bool)
+    -> PreScore needs { Apple } fails { Problem } {
+    let w = pre_weights(model,.Cpu)?
+    defer w.close()
+    pre_objective(w,s,batch,mut model,train)?
+}
+
+priv fn scale_lm_init(s: Shape, muon: bool) -> PreModel fails { Problem } {
+    let model = pre_init(s,712)?
+    if !muon {
+        for i in 0..model.params.len() {
+            if model.params[i].muon {
+                model.params[i].muon = false
+                model.params[i].opt.v = zeros(model.params[i].value.len())
+            }
+        }
+    }
+    move model
+}
+
+@derive(Copy)
+priv struct ScaleLoss { start: f64, end: f64, bytes: u64 }
+
+// Independent FP32 reference. Reuse the otherwise empty Muon v slot
+// for the per-neuron EMA, with the same global clipping as pretrain_update.
+priv fn scale_nor_update(mut params: Vec<PreParam>, step: u64, lr: f32, divisor: f32)
+    needs { Apple } fails { Problem } {
+    let n = 0.0f64
+    for p in params { n += dot(p.opt.grad,p.opt.grad).to_f64() }
+    let norm = n.sqrt().to_f32()/divisor
+    let scale = (if norm > 1.0 { 1.0f32/norm } else { 1.0f32 })/divisor
+    for i in 0..params.len() {
+        if !params[i].muon {
+            adamw(mut params[i].value,mut params[i].opt,step,lr,scale,0.01)
+            continue
+        }
+        let rows = params[i].dims[0]
+        let cols = params[i].dims[1]
+        let x = zeros(rows*cols)
+        for j in 0..x.len() {
+            let g = params[i].opt.grad[j]*scale
+            let m = 0.95*params[i].opt.m[j]+0.05*g
+            params[i].opt.m[j] = m
+            params[i].opt.grad[j] = 0.0
+            x[j] = 0.95*m+0.05*g
+        }
+        let polar = muon_polar(.Cpu,move x,rows,cols)?
+        normuon_rescale(mut polar,mut params[i].opt.v,cols)
+        let gain = 0.2f32*std.num.max(rows,cols).to_f32().sqrt()
+        for j in 0..polar.len() { params[i].value[j] -= lr*(gain*polar[j]+0.01*params[i].value[j]) }
+    }
+}
+
+priv fn scale_lm_run(block: u64, muon: bool, nor: bool) -> ScaleLoss needs { Apple } fails { Problem } {
+    let s = scale_shape()
+    let model = scale_lm_init(s,muon)?
+    let states = if block > 0 { opt8_init(mut model.params,block,nor)? } else { [] }
+    if block == 0 && nor {
+        for i in 0..model.params.len() {
+            if model.params[i].muon { model.params[i].opt.v = zeros(model.params[i].dims[0]) }
+        }
+    }
+    let bytes = 0u64
+    for p in model.params { bytes += 4*(p.opt.m.len()+p.opt.v.len()) }
+    if block > 0 && bytes != 0 { fail bad("FP32 moments survived packing") }
+    for q in states { bytes += scale_state_bytes(q.m)+scale_state_bytes(q.v)+4*q.rows.len() }
+    let held = scale_batch(7)?
+    let start = scale_lm_score(s,mut model,held,false)?
+    for step in 1..81u64 {
+        let batch = scale_batch((step*3)%7)?
+        let score = scale_lm_score(s,mut model,batch,true)?
+        let lr = 0.009f32*std.num.min(1.0f32,(81-step).to_f32()/20.0)
+        if block == 0 && nor {
+            scale_nor_update(mut model.params,step,lr,score.mass.to_f32())?
+        } else if block == 0 {
+            let _ = pretrain_update(.Cpu,mut model.params,step,lr,score.mass.to_f32(),0.01,1.0)?
+        } else {
+            let _ = opt8_update(mut model.params,mut states,step,lr,score.mass.to_f32(),0.01,1.0)?
+        }
+    }
+    let end = scale_lm_score(s,mut model,held,false)?
+    ScaleLoss { start: start.nll/start.mass,end: end.nll/end.mass,bytes }
+}
+
+test "scale30 packed AdamW and Muon converge against FP32 on held-out autoregressive sequences" {
+    provide { Apple, std.sys.Host } {
+        for hybrid in [false,true] {
+            let fp = scale_lm_run(0,hybrid,false)?
+            for block in [64u64,256u64] {
+                let q = scale_lm_run(block,hybrid,false)?
+                let delta = (q.end-fp.end).abs()
+                say("LM muon=$hybrid block=$block ${fp.start} -> FP32 ${fp.end}, packed ${q.end}, |delta|=$delta bytes=${fp.bytes}/${q.bytes}")?
+                assert q.start == fp.start && q.end < q.start*0.5 && delta <= 0.005
+                assert q.bytes*3 < fp.bytes
+            }
+        }
+    }
+}
+
+test "scale30 NorMuon preserves polar norm, learns per-row statistics and trains with packed momentum" {
+    provide { Apple, std.sys.Host } {
+        let x: Vec<f32> = [0.0,2.0,0.0,0.5]
+        let n = dot(x,x)
+        let rows = zeros(2)
+        normuon_rescale(mut x,mut rows,2)
+        assert rows == [0.1,0.00625] && (x[1]-x[3]).abs() < 0.00001
+        assert (dot(x,x)-n).abs() < 0.00001
+        let fp = scale_lm_run(0,true,true)?
+        for block in [64u64,256u64] {
+            let q = scale_lm_run(block,true,true)?
+            let delta = (q.end-fp.end).abs()
+            say("NorMuon+AdamW block=$block ${fp.start} -> FP32 ${fp.end}, packed ${q.end}, |delta|=$delta bytes=${fp.bytes}/${q.bytes}")?
+            assert q.end < q.start*0.5 && delta <= 0.005 && q.bytes*3 < fp.bytes
+        }
+    }
+}
+
+test "scale30 QAT signed nibbles, finite E4M3 subnormals, tails and zero groups" {
+    let r = Generator { state: 43 }
+    let ints: Vec<f32> = [-7.0,-1.0,0.0,1.0,7.0,0.0,0.0,0.0,0.0,0.0,0.25]
+    let q = qat_pack(ints,.Int4,5,false,mut r)?
+    assert q.peaks == [7.0,0.0,0.25] && q.data == [0xf9,0x10,0x07,0,0,0x07]
+    assert qat_unpack(q) == ints
+    let tiny: Vec<f32> = [448.0,-448.0,0.001953125,-0.013671875,0.015625,1.0,-0.5]
+    let f = qat_pack(tiny,.E4M3,7,false,mut r)?
+    assert f.data == [126,254,1,135,8,56,176]
+    assert max_difference(qat_unpack(f),tiny) < 0.000001
+    for i in 1..127u64 {
+        for sign in [0u8,128u8] {
+            let code = i.to_u8()|sign
+            assert qat_code(fp8_e4m3(code)/448.0,.E4M3,false,mut r) == code
+        }
+    }
+    assert !(try qat_pack([1.0],.Int4,0,false,mut r)).is_ok()
+    assert !(try qat_pack([std.f32.from_bits(0x7f800000)],.E4M3,1,false,mut r)).is_ok()
+}
+
+test "scale30 stochastic QAT is seeded and interpolates adjacent levels in expectation" {
+    for format in [QatFormat.Int4,QatFormat.E4M3] {
+        let r = Generator { state: 399 }
+        let same = Generator { state: 399 }
+        let values: Vec<f32> = if format is .Int4 { [7.0,1.25,-2.5] } else { [448.0,1.03125,-0.0009765625] }
+        let a = qat_pack(values,format,3,true,mut r)?
+        let b = qat_pack(values,format,3,true,mut same)?
+        assert a.data == b.data
+        let up = 0u64
+        let down = 0u64
+        for _ in 0..32768u64 {
+            let x = qat_code(values[1]/values[0],format,true,mut r)
+            let y = qat_code(values[2]/values[0],format,true,mut r)
+            if format is .Int4 {
+                assert (x == 1 || x == 2) && (y == 14 || y == 13)
+                if x == 2 { up += 1 }
+                if y == 13 { down += 1 }
+            } else {
+                assert (x == 56 || x == 57) && (y == 0 || y == 129)
+                if x == 57 { up += 1 }
+                if y == 129 { down += 1 }
+            }
+        }
+        assert (up.to_f64()/32768.0-0.25).abs() < 0.01 && (down.to_f64()/32768.0-0.5).abs() < 0.01
+    }
+}
+
+test "scale30 QAT identity STE and fixed-error proxy FD on all decoder matrices and tied head" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let batch = scale_batch(2)?
+        for format in [QatFormat.Int4,QatFormat.E4M3] {
+            let model = scale_lm_init(s,false)?
+            let r = Generator { state: 671 }
+            let copy = Generator { state: 671 }
+            let proxy = qat_view(model,format,64,true,mut copy)?
+            let score = qat_objective(mut model,s,batch,format,64,true,mut r)?
+            let check = scale_lm_score(s,mut proxy,batch,true)?
+            assert score.nll == check.nll && r.state == copy.state
+            let report = ScaleFd {}
+            for i in 0..model.params.len() {
+                let grad = model.params[i].opt.grad.clone()
+                assert grad == proxy.params[i].opt.grad
+                if model.params[i].dims.len() != 2 { continue }
+                let base = proxy.params[i].value.clone()
+                assert base != model.params[i].value
+                let norm = scale_probe(grad,grad).sqrt()
+                assert norm > 0.0
+                let slopes: Vec<f64> = []
+                for j in 1..3u64 {
+                    // Hold Q(W0)-W0 constant and differentiate the actual
+                    // autoregressive loss at Q(W0) in the gradient direction.
+                    let h = j.to_f64()*0.001
+                    let a = pre_shift(s,mut proxy,batch,i,base,grad,(h/norm).to_f32(),.Cpu)?
+                    let b = pre_shift(s,mut proxy,batch,i,base,grad,(-h/norm).to_f32(),.Cpu)?
+                    slopes.push((a-b)/(2.0*h))
+                }
+                proxy.params[i].value = move base
+                scale_fd(mut report,model.params[i].name,norm,slopes)?
+            }
+            let label = if format is .Int4 { "INT4" } else { "E4M3" }
+            say("QAT $label n=${report.checks} first=${report.first} fit=${report.fit}")?
+            assert report.checks == 15
+        }
+    }
+}
+
+test "scale30 stochastic Int4 and E4M3 training lower held-out LM loss with 8-bit AdamW" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let held = scale_batch(7)?
+        for format in [QatFormat.Int4,QatFormat.E4M3] {
+            let model = scale_lm_init(s,false)?
+            let opt = opt8_init(mut model.params,256,false)?
+            let rng = Generator { state: 531 }
+            let start = qat_objective(mut model,s,held,format,64,false,mut rng)?
+            for step in 1..81u64 {
+                let seq = scale_batch((step*3)%7)?
+                let score = qat_objective(mut model,s,seq,format,64,true,mut rng)?
+                let lr = 0.009f32*std.num.min(1.0f32,(81-step).to_f32()/20.0)
+                let _ = opt8_update(mut model.params,mut opt,step,lr,score.mass.to_f32(),0.01,1.0)?
+            }
+            let end = qat_objective(mut model,s,held,format,64,false,mut rng)?
+            let label = if format is .Int4 { "INT4" } else { "E4M3" }
+            say("QAT $label+AdamW8 ${start.nll/start.mass} -> ${end.nll/end.mass}")?
+            assert end.mass == start.mass && end.nll < 0.5*start.nll
+        }
+    }
+}
+
+test "scale30 ReLoRA respects alpha over rank, reset cadence and partial magnitude pruning" {
+    let l = adapter(2,2,2,3.0,0.0,912)
+    l.a = [1.0,2.0,-1.0,3.0]
+    l.b = [2.0,1.0,0.0,1.0]
+    let opt = optimizer(l)
+    opt.a.m = [0.1,-0.5,-0.3,0.2]
+    opt.a.v = [7.0,5.0,2.0,4.0]
+    opt.b.m = [-2.0,2.0,2.0,2.0]
+    opt.b.v = [2.0,3.0,0.5,1.0]
+    opt.a.grad = [1.0,4.0,2.0,8.0]
+    let a = l.a.clone()
+    let base: Vec<f32> = [0.25,1.0,-0.25,0.0]
+    let rng = Generator { state: 441 }
+    assert !relora_merge(mut base,mut l,mut opt,1,2,0.5,mut rng)?
+    assert rng.state == 441 && l.a == a && base[0] == 0.25
+    assert !(try relora_merge(mut base,mut l,mut opt,2,2,1.01,mut rng)).is_ok()
+    assert relora_merge(mut base,mut l,mut opt,2,2,0.5,mut rng)?
+    assert base == [1.75,11.5,-1.75,4.5] && l.a != a && l.b == zeros(4)
+    assert opt.a.m == [0.0,-0.5,-0.3,0.0] && opt.a.v == [7.0,5.0,0.0,0.0]
+    assert opt.b.m == [0.0,0.0,2.0,2.0] && opt.b.v == [2.0,3.0,0.0,0.0]
+    assert opt.a.grad == zeros(4) && opt.b.grad == zeros(4)
+    let values = Vec.from_fn(100,{ i => (i+1).to_f32() })
+    relora_prune(mut values,0.99)
+    assert values.slice(0,99) == zeros(99) && values[99] == 100.0
+}
+
+// Report a pivoted numerical rank and the spectral participation ratio,
+// (sum sigma^2)^2 / sum sigma^4. A cloud of rounding noise cannot produce
+// a large participation ratio.
+priv fn scale_rank(x: [f32], d: u64) -> (u64,f64) {
+    let gram = matmul(x,x,d,d)
+    let energy = scale_probe(x,x)
+    let a = Vec.from_fn(x.len,{ i => x[i].to_f64() })
+    let rank = 0u64
+    for j in 0..d {
+        let pivot = rank
+        for i in rank..d { if a[i*d+j].abs() > a[pivot*d+j].abs() { pivot = i } }
+        if a[pivot*d+j].abs() < 0.0001*energy.sqrt() { continue }
+        for k in j..d { a.swap(rank*d+k,pivot*d+k) }
+        for i in rank+1..d {
+            let ratio = a[i*d+j]/a[rank*d+j]
+            for k in j..d { a[i*d+k] -= ratio*a[rank*d+k] }
+        }
+        rank += 1
+    }
+    (rank,energy*energy/scale_probe(gram,gram))
+}
+
+priv fn scale_relora(period: u64) -> (u64,f64,u64,f32) needs { Apple } fails { Problem } {
+    let d = 8u64
+    let l = adapter(d,d,2,3.0,0.0,52)
+    let opt = optimizer(l)
+    let base = zeros(d*d)
+    let eye = zeros(d*d)
+    for i in 0..d { eye[i*d+i] = 1.0 }
+    let rng = Generator { state: 416 }
+    let gap = 0.0f32
+    let merged = 0u64
+    for step in 1..241u64 {
+        let y = matmul(eye,base,d,d)
+        let z = adapter_forward(.Cpu,l,eye,mut y)?
+        for i in 0..y.len() { y[i] -= eye[i] }
+        adapter_backward(.Cpu,l,mut opt,eye,z,y)?
+        let t = (step-1)%period+1
+        adamw(mut l.a,mut opt.a,t,0.04,1.0,0.0)
+        adamw(mut l.b,mut opt.b,t,0.04,1.0,0.0)
+        let before = matmul(eye,base,d,d)
+        let _ = adapter_forward(.Cpu,l,eye,mut before)?
+        if relora_merge(mut base,mut l,mut opt,step,period,1.0,mut rng)? {
+            merged += 1
+            if opt.a.m != zeros(d*2) || opt.b.v != zeros(d*2) { fail bad("Stale optimizer state") }
+            gap = std.num.max(gap,max_difference(before,matmul(eye,base,d,d)))
+        }
+    }
+    if merged != 240/period { fail bad("Wrong number of ReLoRA merges") }
+    let y = matmul(eye,base,d,d)
+    let _ = adapter_forward(.Cpu,l,eye,mut y)?
+    let (rank,effective) = scale_rank(y,d)
+    let bytes = 4*(base.len()+l.a.len()+l.b.len()+opt.a.m.len()+opt.a.v.len()+opt.a.grad.len()+
+                   opt.b.m.len()+opt.b.v.len()+opt.b.grad.len())
+    (rank,effective,bytes,gap)
+}
+
+test "scale30 four trained ReLoRA cycles exceed fixed rank at equal steps and state bytes" {
+    provide { Apple, std.sys.Host } {
+        let (a,ra,na,_) = scale_relora(241)?
+        let (b,rb,nb,gap) = scale_relora(60)?
+        say("ReLoRA fixed rank $a ($ra) -> $b ($rb) bytes=$na/$nb max merge difference=$gap")?
+        assert a == 2 && b > a && rb > 2.0 && rb > ra && na == nb && gap <= 0.000001
+    }
+}
+
+priv fn scale_loop_layout() -> PackedLayout {
+    PackedLayout { seq_idx: [1,1,1,1,0,0,0],local_pos: [0,1,2,3,0,1,2] }
+}
+
+priv fn scale_loop_loss(s: Shape, model: PreModel, x: [f32], gates: [f32], dy: [f32])
+    -> f64 needs { Apple } fails { Problem } {
+    let w = pre_weights(model,.Cpu)?
+    defer w.close()
+    scale_probe(loop_forward(w,s,x,3,gates,scale_loop_layout())?.output,dy)
+}
+
+priv fn scale_shift(base: [f32], g: [f32], h: f64) -> Vec<f32> {
+    let x = base.to_vec()
+    axpy(mut x.slice_mut(0,base.len),g,h.to_f32())
+    move x
+}
+
+test "scale30 Ouro gates, input and every shared transformer tensor differentiate through three loops" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let model = pre_init(s,721)?
+        let w = pre_weights(model,.Cpu)?
+        defer w.close()
+        let rng = Generator { state: 343 }
+        let x = rng.init(7*s.hidden,0.7)
+        let dy = rng.init(x.len(),0.5)
+        let gates: Vec<f32> = [-0.5,0.2,0.9]
+        let pass = loop_forward(w,s,x,3,gates,scale_loop_layout())?
+        let grad = loop_backward(w,s,mut model,pass,dy)?
+        let report = ScaleFd {}
+        for i in 0..model.params.len() {
+            if !model.params[i].name.starts_with("layers.") { continue }
+            let base = model.params[i].value.clone()
+            for coordinate in [false,true] {
+                let g = model.params[i].opt.grad.clone()
+                if coordinate {
+                    let best = 0u64
+                    for j in 1..g.len() { if g[j].abs() > g[best].abs() { best = j } }
+                    for j in 0..g.len() { if j != best { g[j] = 0.0 } }
+                }
+                let norm = scale_probe(g,g).sqrt()
+                assert norm > 0.0
+                let slopes: Vec<f64> = []
+                for j in 1..3u64 {
+                    let h = 0.002*j.to_f64()
+                    model.params[i].value = scale_shift(base,g,h/norm)
+                    let a = scale_loop_loss(s,model,x,gates,dy)?
+                    model.params[i].value = scale_shift(base,g,-h/norm)
+                    let b = scale_loop_loss(s,model,x,gates,dy)?
+                    slopes.push((a-b)/(2.0*h))
+                }
+                model.params[i].value = base.clone()
+                scale_fd(mut report,model.params[i].name,norm,slopes)?
+            }
+        }
+        assert report.checks == 44
+        say("Ouro weights n=${report.checks} first=${report.first} fit=${report.fit}")?
+        let extra = ScaleFd {}
+        for i in 0..4u64 {
+            let slopes: Vec<f64> = []
+            let g = zeros(3)
+            if i < 3 { g[i] = 1.0 }
+            let norm = scale_probe(grad.input,grad.input).sqrt()
+            let expected = if i < 3 { grad.gates[i].to_f64() } else { norm }
+            assert expected != 0.0
+            for j in 1..3u64 {
+                let h = 0.006*j.to_f64()
+                let step = if i == 3 { h/norm } else { 0.0f64 }
+                let a = scale_loop_loss(s,model,scale_shift(x,grad.input,step),scale_shift(gates,g,h),dy)?
+                let b = scale_loop_loss(s,model,scale_shift(x,grad.input,-step),scale_shift(gates,g,-h),dy)?
+                slopes.push((a-b)/(2.0*h))
+            }
+            scale_fd(mut extra,"loop control $i",expected,slopes)?
+        }
+        say("Ouro gates/input first=${extra.first} fit=${extra.fit}")?
+    }
+}
+
+priv fn scale_tied_key(name: str, depth: u64) -> str {
+    for layer in 0..depth {
+        if name.starts_with("layers.$layer.") {
+            return std.text.replace(name,"layers.$layer.","layers.${layer%2}.")
+        }
+    }
+    name.clone()
+}
+
+test "scale30 three shared passes match an independent six-layer decoder and its summed gradients" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let model = pre_init(s,491)?
+        let deep = scale_shape()
+        deep.layers = 6
+        deep.kinds = Vec.filled(6,"full_attention")
+        let unrolled = pre_init(deep,928)?
+        for i in 0..unrolled.params.len() {
+            let name = scale_tied_key(unrolled.params[i].name,deep.layers)
+            unrolled.params[i].value = model.params[pre_id(model,name)?].value.clone()
+        }
+        let w = pre_weights(model,.Cpu)?
+        defer w.close()
+        let u = pre_weights(unrolled,.Cpu)?
+        defer u.close()
+        let rng = Generator { state: 792 }
+        let x = rng.init(s.hidden*7,0.65)
+        let dy = rng.init(x.len(),0.25)
+        let layout = scale_loop_layout()
+        let pass = loop_forward(w,s,x,3,[],layout)?
+        let g = loop_backward(w,s,mut model,pass,dy)?
+        assert pass.boundaries.len() == 3 && g.gates.is_empty()
+        let prefix = Prefix { x: x.clone() }
+        let tape = Checkpoints { record: true,layout: layout.clone() }
+        let _ = dense_suffix(u,deep,[0,1,2,3,4,5,6],mut prefix,mut tape)?
+        assert pass.output == tape.raw
+        let dx = dy.clone()
+        let layer = deep.layers
+        while layer > 0 {
+            layer -= 1
+            dx = pre_block_backward(u,mut unrolled,deep,layer,tape.inputs[layer],dx,layout)?
+        }
+        assert dx == g.input
+        let sum = pre_init(s,491)?
+        for p in unrolled.params {
+            let i = pre_id(sum,scale_tied_key(p.name,deep.layers))?
+            residual(mut sum.params[i].opt.grad,p.opt.grad)
+        }
+        let worst = 0.0f32
+        for i in 0..model.params.len() {
+            worst = std.num.max(worst,max_difference(sum.params[i].opt.grad,model.params[i].opt.grad))
+        }
+        say("Ouro unrolled gradient max difference $worst")?
+        assert worst < 0.00001
+        let single = loop_forward(w,s,x,1,[],layout)?
+        assert single.output == tape.inputs[2]
+        assert !(try loop_forward(w,s,x,0)).is_ok()
+        assert !(try loop_forward(w,s,x,3,[1.0])).is_ok()
+        assert !(try loop_backward(w,s,mut model,pass,[0.0])).is_ok()
+    }
+}
+
+test "scale30 allocation-free 30B-A3B totals at 2048, 4096 and 8192 tokens" {
+    let q4: Vec<u64> = [40147211588,40930155844,42496044356]
+    let bf: Vec<u64> = [81821816132,82604760388,84170648900]
+    let stream: Vec<u64> = [35246069060,36029013316,37594901828]
+    let flops: Vec<u64> = [26656571392,30280450048,37528207360]
+    for i in 0..3u64 {
+        let c = Config { max_length: 2048<<i,rank: 8 }
+        let r = moe_estimate(MoeProfile {},c)?
+        let m = r.parameters
+        assert m.total == 30485198848 && m.active == 3306108928 && m.factors == 415236096
+        assert m.routed == 28991029248 && m.shared == 264241152 && m.embeddings == 311164928
+        assert r.fp32_adamw_state_bytes == 487763181568 && r.mixed_adamw_state_bytes == 487763181568
+        assert r.full_adam8_moments == 61923060544
+        assert r.int4_relora.tensor_bytes == q4[i] && r.bf16_relora.tensor_bytes == bf[i]
+        assert r.int4_relora.routed_weights == 16307453952 && r.int4_relora.moments == 3878480704
+        assert r.int4_streamed.tensor_bytes == stream[i] && r.int4_streamed.backing_store == 290816262144
+        assert r.int4_streamed.transfer_per_update == 581632524288 && r.bf16_relora.backing_store == 0
+        assert r.int4_relora.fits_96gb && r.int4_relora.fits_128gb && r.bf16_relora.fits_96gb && r.bf16_relora.fits_128gb
+        assert r.compute.relora_flops_per_token == flops[i] && r.compute.tokens_per_update == c.max_length
+        assert r.workspace.checkpoints == 2*49*2048*c.max_length && r.workspace.avoided_logits == 4*151936*c.max_length
+        assert r.workspace.cce < r.workspace.avoided_logits
+    }
+    let big = moe_estimate(MoeProfile {},Config { max_length: 8192,rank: 64 })?
+    assert !big.bf16_relora.fits_96gb && !big.bf16_relora.fits_128gb
+    let a = moe_estimate(MoeProfile {},Config { max_length: 8192,accumulation: 4 })?
+    assert a.int4_relora.tensor_bytes == q4[2] && a.compute.tokens_per_update == 32768
+    assert a.int4_streamed.transfer_per_update == 581632524288+3*8*a.parameters.routed
+}
+
+priv fn scale_packed_pair(n: u64) -> u64 fails { Problem } {
+    let m = opt8_pack(zeros(n),64,false)?
+    let v = opt8_pack(zeros(n),64,true)?
+    scale_state_bytes(m)+scale_state_bytes(v)
+}
+
+test "scale30 odd projection tails match physical QAT and optimizer buffers, including every norm and factor" {
+    let p = MoeProfile {
+        hidden_size: 9,num_hidden_layers: 2,vocab_size: 259,num_attention_heads: 2,num_key_value_heads: 1,head_dim: 4,
+        num_experts: 3,num_experts_per_tok: 2,moe_intermediate_size: 11,shared_expert_intermediate_size: 15,
+        tie_word_embeddings: false,optimizer_block_size: 64,qat_group_size: 13,loop_count: 3,loop_gates: true,
+    }
+    let c = Config { rank: 3,max_length: 31,batch_size: 2,accumulation: 3 }
+    let r = moe_estimate(p,c)?
+    let s = Shape { family: "tiny",hidden: 9,layers: 2,heads: 2,kv: 1,hd: 4,rotary: 4,vocab: 259,
+                    inter: 15,context: 96,kinds: ["full_attention","full_attention"],tied: false }
+    // A dense decoder supplies every non-routed tensor except the router
+    // and loop gates. Count real allocations independently of the formulas.
+    let model = pre_init(s,11)?
+    let shared = 2*scale_packed_pair(3*9)?+scale_packed_pair(3)?
+    for param in model.params { shared += scale_packed_pair(param.value.len())? }
+    let packed = 0u64
+    let full = 0u64
+    let factors = 0u64
+    let rng = Generator { state: 27 }
+    for _ in 0..2*3*3u64 {
+        let z = qat_pack(zeros(9*11),.Int4,13,false,mut rng)?
+        packed += z.data.len()+4*z.peaks.len()
+        full += scale_packed_pair(z.count)?
+        let l = adapter(9,11,3,6.0,0.0,91)
+        factors += scale_packed_pair(l.a.len())?+scale_packed_pair(l.b.len())?
+    }
+    assert r.int4_relora.routed_weights == packed && r.int4_relora.moments == shared+factors
+    assert r.full_adam8_moments == shared+full && r.int4_streamed.moments == shared
+    assert r.parameters.total == pre_count(s)?+2*3*9+3+2*3*3*9*11
+    assert r.parameters.active == r.parameters.total-258*9-2*3*9*11
+    assert r.compute.tokens_per_update == 186 && r.effective_layers == 6
+}
+
+test "scale30 MoE planning accepts explicit profiles only and blocks run creation and invalid shapes" {
+    provide { std.sys.MemFs } {
+        make_dir("sparse")?
+        let raw = "{\"text\":\"abc\"}\n{\"text\":\"xyz\"}\n"
+        let a = parse_args(["train","docs.jsonl","--recipe","pretrain","--model-dir","sparse","--device","cpu","--plan"])?
+        let c = training_config(a)?
+        let m = lookup(c.model)?
+        atom("sparse/config.json",r#"{"model_type":"temper_moe","loop_count":2,"optimizer_block_size":64}"#)?
+        let info = resolve_defaults(a,mut c,m,raw,"","sparse",16)?
+        assert info.reason.contains("Projection only") && c.max_length == 2048 && c.num_layers == 48
+        let plan = plan_run(c,raw,"","sparse")?
+        let .Some(report) = plan.moe else { fail bad("Missing memory projection") }
+        assert plan.model.family == "temper_moe" && !plan.weights_available && plan.records == 2
+        assert plan.trainable == 1909405696 && report.effective_layers == 96 && report.profile.optimizer_block_size == 64
+        assert !(try resolve_defaults(Args {},mut c,m,raw,"","sparse",16)).is_ok()
+        assert !(try moe_estimate(MoeProfile { num_experts_per_tok: 129 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { num_key_value_heads: 0 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { qat_group_size: 0 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { loop_count: 0 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { num_hidden_layers: std.u64.MAX },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile {},Config { rank: 0 })).is_ok()
+        for config in [r#"{"model_type":"temper_moe","num_expert":42}"#,
+                       r#"{"model_type":"temper_moe","loop_count":1,"loop_count":3}"#,
+                       r#"{"model_type":"temper_moe","hidden_size":"not a number"}"#] {
+            atom("sparse/config.json",config)?
+            assert !(try moe_profile("sparse")).is_ok()
+        }
+        atom("sparse/config.json",r#"{"model_type":"transformer","hidden_size":16,"num_attention_heads":2,"num_hidden_layers":1}"#)?
+        assert moe_profile("sparse")? is .None
+    }
+}

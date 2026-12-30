@@ -1,0 +1,15 @@
+# Blood fixture. Run the "nontext decision example" test from the checkout.
+state: "A duplicate card charge blocks a customer from renewing today."
+questions:
+  - kind: choice
+    prompt: "Route to which team?"
+    options: [sales, billing, security]
+    label: 1
+  - kind: binary
+    prompt: "Is there a deadline?"
+    options: ["no", "yes"]
+    label: 1
+  - kind: score
+    prompt: "How urgent?"
+    options: [low, normal, high, critical]
+    label: 2

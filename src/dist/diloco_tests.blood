@@ -1,0 +1,375 @@
+namespace temper
+
+priv fn di_key(n: u64) -> [u8;32] { std.crypto.sha256("in-process test round $n") }
+
+priv fn di_test_config() -> DiConfig {
+    DiConfig { islands: 4,quorum: 2,inner_steps: 2,rate: 0.5,momentum: 0.5,grace_ns: 10,timeout_ns: 40 }
+}
+
+priv fn di_test_learner(s: DiModel, id: u64, steps: u64, tokens: u64) -> DiIsland fails { Problem } {
+    let a = di_island(s,id)?
+    for _ in 0..steps { di_sgd(mut a,[1.0+id.to_f32(),-1.0],0.25,tokens)? }
+    move a
+}
+
+test "diloco INT8 signed wire codec includes tails and rejects malformed blocks" {
+    let rng = Generator { state: 42 }
+    for block in [64u64,256u64] {
+        let n = 2*block+1
+        let x = rng.init(n,1.0)
+        x[0] = -1.0
+        for i in block..2*block { x[i] = 0.0 }
+        x[n-1] = 0.125
+        let b = di_payload(x,block)?
+        assert b.len() == n+12
+        let packed = di_decode(b.view_of(),n,block)?
+        assert packed[0] == -1.0 && packed[n-1] == x[n-1]
+        for j in 0..n { assert (packed[j]-x[j]).abs() < 0.008 }
+        let fp = di_payload(x,0)?
+        assert fp.len() == 4*n && di_decode(fp.view_of(),n,0)? == x
+        assert !(try di_decode(b.view_range(0,n+11),n,block)).is_ok()
+        b.set(block,1)
+        assert !(try di_decode(b.view_of(),n,block)).is_ok()
+        b.set(block,0)
+        b.set(0,128)
+        assert !(try di_decode(b.view_of(),n,block)).is_ok()
+        b.set(0,0)
+        b.set(n+3,0xbf)
+        assert !(try di_decode(b.view_of(),n,block)).is_ok()
+    }
+    assert !(try di_init(DiConfig { islands: 2,quorum: 3,inner_steps: 1 },[1.0])).is_ok()
+    assert !(try di_init(DiConfig { islands: 2,quorum: 2,inner_steps: 0 },[1.0])).is_ok()
+}
+
+test "diloco strict H, Nesterov velocity, direction and canonical broadcast match by hand" {
+    let global = di_init(DiConfig { islands: 2,quorum: 2,inner_steps: 2,rate: 0.5,momentum: 0.5 },[1.0])?
+    let a = di_island(global,0)?
+    let b = di_island(global,1)?
+    for i in 1..3u64 {
+        let key = di_key(i)
+        let r = di_begin(global,i,key)?
+        di_sgd(mut a,[1.0],0.25,8)?
+        assert !(try di_upload(a,i,key)).is_ok()
+        di_sgd(mut a,[1.0],0.25,8)?
+        assert !(try di_sgd(mut a,[1.0],0.25,8)).is_ok()
+        di_sgd(mut b,[3.0],0.25,8)?
+        di_sgd(mut b,[3.0],0.25,8)?
+        let fa = di_upload(a,i,key)?
+        let fb = di_upload(b,i,key)?
+        assert di_offer(global,mut r,1,i,fb.view_of())?
+        assert !(try di_commit(mut global,mut r,i)).is_ok()
+        assert di_offer(global,mut r,0,i,fa.view_of())?
+        let merge = di_commit(mut global,mut r,i)?
+        assert merge.members == [0,1] && merge.uploads == fa.len()+fb.len()
+        assert merge.broadcasts == 2*merge.frame.len() && global.version == i
+        assert global.velocity[0] == (if i == 1 { 1.0f32 } else { 1.5f32 })
+        assert global.weights[0] == (if i == 1 { 0.25f32 } else { -0.625f32 })
+        assert !(try di_follow(mut a,i,key,fa.view_of())).is_ok()
+        di_follow(mut b,i,key,merge.frame.view_of())?
+        di_follow(mut a,i,key,merge.frame.view_of())?
+        assert a.weights == global.weights && a.base.velocity == global.velocity && b.base.anchor == global.anchor
+        assert !(try di_follow(mut b,i,key,merge.frame.view_of())).is_ok()
+        assert !(try di_commit(mut global,mut r,i)).is_ok()
+    }
+}
+
+test "diloco grace includes a third island, drops a stalled fourth and catches it up without blocking" {
+    provide { std.sys.Host } {
+        let c = di_test_config()
+        c.block = 0
+        let global = di_init(c,[2.0,-0.5])?
+        let key = di_key(1)
+        let r = di_begin(global,100,key)?
+        let a = di_test_learner(global,0,2,2)?
+        let b = di_test_learner(global,1,3,2)?
+        let slow = di_test_learner(global,2,2,4)?
+        let stalled = di_test_learner(global,3,2,4)?
+        let old = di_upload(stalled,100,key)?
+        assert di_offer(global,mut r,1,101,di_upload(b,100,key)?.view_of())?
+        assert di_offer(global,mut r,0,103,di_upload(a,100,key)?.view_of())?
+        assert r.cutoff == 113 && !di_ready(global,r,112)?
+        assert di_offer(global,mut r,2,112,di_upload(slow,100,key)?.view_of())?
+        assert !di_offer(global,mut r,3,113,old.view_of())?
+        let merge = di_commit(mut global,mut r,113)?
+        assert merge.members == [0,1,2]
+        // weights = tokens^2 / steps = 8, 12, 32.
+        assert (global.velocity[0]-(8.0*0.5+12.0*1.5+32.0*1.5)/52.0).abs() < 1e-6
+        assert (global.velocity[1]+(8.0*0.5+12.0*0.75+32.0*0.5)/52.0).abs() < 1e-6
+        di_follow(mut a,100,key,merge.frame.view_of())?
+        di_follow(mut b,100,key,merge.frame.view_of())?
+        let next = di_begin(global,200,key)?
+        assert !(try di_offer(global,mut next,3,201,old.view_of())).is_ok()
+        for _ in 0..2u64 {
+            di_sgd(mut a,[0.25,1.0],0.1,1)?
+            di_sgd(mut b,[0.25,1.0],0.1,1)?
+        }
+        assert di_offer(global,mut next,0,235,di_upload(a,200,key)?.view_of())?
+        assert di_offer(global,mut next,1,239,di_upload(b,200,key)?.view_of())?
+        assert next.cutoff == 240
+        let second = di_commit(mut global,mut next,240)?
+        assert second.members == [0,1] && global.version == 2
+        assert !(try di_follow(mut stalled,200,key,second.frame.view_of())).is_ok()
+        di_follow(mut stalled,100,key,merge.frame.view_of())?
+        di_follow(mut stalled,200,key,second.frame.view_of())?
+        assert stalled.base.anchor == global.anchor && stalled.weights == global.weights && stalled.steps == 0
+        say("DiLoCo quorum=2 admitted=3 late=1 replayed=${stalled.base.version} catchup_exact=true")?
+    }
+}
+
+test "diloco bad MAC, duplicate, corrupt or cross-lane reports and expired attempts leave state intact" {
+    let c = di_test_config()
+    let global = di_init(c,[1.0,-1.0])?
+    let prior = global.anchor.clone()
+    let key = di_key(1)
+    let r = di_begin(global,10,key)?
+    let a = di_test_learner(global,0,2,1)?
+    let frame = di_upload(a,10,key)?
+    assert !(try di_offer(global,mut r,0,9,frame.view_of())).is_ok()
+    assert !(try di_offer(global,mut r,1,10,frame.view_of())).is_ok()
+    assert !(try di_offer(global,mut r,0,10,di_upload(a,10,di_key(2))?.view_of())).is_ok()
+    c.fragment = 1
+    let other = di_test_learner(di_init(c,[1.0,-1.0])?,0,2,1)?
+    assert !(try di_offer(global,mut r,0,10,di_upload(other,10,key)?.view_of())).is_ok()
+    let end = frame.len()-1
+    assert !(try di_offer(global,mut r,0,10,frame.view_range(0,end))).is_ok()
+    for pos in [0u64,84u64,DIST_HEADER,end] {
+        let old = frame.view_of()[pos]
+        frame.set(pos,old^1)
+        assert !(try di_offer(global,mut r,0,10,frame.view_of())).is_ok()
+        frame.set(pos,old)
+    }
+    assert r.received == 0 && r.uploads == 0
+    assert di_offer(global,mut r,0,12,frame.view_of())?
+    assert !(try di_offer(global,mut r,0,13,frame.view_of())).is_ok()
+    assert !(try di_commit(mut global,mut r,50)).is_ok()
+    assert !r.committed && r.received == 1 && global.anchor == prior && global.version == 0
+    let retry = di_begin(global,60,key)?
+    assert !(try di_offer(global,mut retry,0,61,frame.view_of())).is_ok()
+    assert di_offer(global,mut retry,0,61,di_upload(a,60,key)?.view_of())?
+}
+
+// Next-token table with different transition probabilities on each
+// island. Evaluate every learner on the common mixture. The FP32 control
+// averages all four dense local gradients at every inner step.
+priv fn di_lm_grad(w: [f32], vocab: u64, id: u64) -> Vec<f32> {
+    let g = w.to_vec()
+    let main = 0.79f32+id.to_f32()*0.04
+    for t in 0..vocab {
+        let start = t*vocab
+        let _ = softmax(mut g.slice_mut(start,start+vocab))
+        let next = (t*7+1)%vocab
+        for j in start..start+vocab { g[j] -= 0.04/vocab.to_f32() }
+        g[start+next] -= 0.96*main
+        g[start+(next+1)%vocab] -= 0.96*(1.0-main)
+    }
+    move g
+}
+
+priv fn di_lm_eval(w: [f32], vocab: u64) -> f64 {
+    let loss = 0.0f64
+    for t in 0..vocab {
+        let next = (t*7+1)%vocab
+        let p = w[t*vocab..(t+1)*vocab].to_vec()
+        let _ = softmax(mut p.slice_mut(0,vocab))
+        for j in 0..vocab {
+            let target = 0.04/vocab.to_f64()
+            if j == next { target += 0.96*0.85 }
+            if j == (next+1)%vocab { target += 0.96*0.15 }
+            loss -= target*p[j].to_f64().ln()
+        }
+    }
+    loss/vocab.to_f64()
+}
+
+priv fn di_synced_lm(initial: [f32], c: DiConfig, rounds: u64, vocab: u64, rate: f32) -> f64 {
+    let w = initial.to_vec()
+    for _ in 0..rounds*c.inner_steps {
+        let g = zeros(initial.len)
+        for id in 0..c.islands {
+            let local = di_lm_grad(w,vocab,id)
+            for i in 0..initial.len { g[i] += local[i]/c.islands.to_f32() }
+        }
+        for i in 0..initial.len { w[i] -= rate*g[i] }
+    }
+    di_lm_eval(w,vocab)
+}
+
+@derive(Copy)
+priv struct DiTraffic { loss: f64, uploads: u64, broadcasts: u64 }
+
+priv fn di_train_lm(initial: [f32], c: DiConfig, rounds: u64, vocab: u64, rate: f32)
+    -> DiTraffic fails { Problem } {
+    let global = di_init(c,initial)?
+    let workers: Vec<DiIsland> = []
+    for id in 0..c.islands { workers.push(di_island(global,id)?) }
+    let uploads = 0u64
+    let broadcasts = 0u64
+    // In decoupled runs rotate one unavailable island per round. It does
+    // no training or upload that round, but receives the latest broadcast.
+    let active = if c.quorum < c.islands { c.islands-1 } else { c.islands }
+    for round in 0..rounds {
+        let key = di_key(round)
+        let now = round*100
+        let r = di_begin(global,now,key)?
+        for k in 0..active {
+            let id = (k+round)%c.islands
+            for _ in 0..c.inner_steps {
+                let g = di_lm_grad(workers[id].weights,vocab,id)
+                di_sgd(mut workers[id],g,rate,vocab)?
+            }
+            let frame = di_upload(workers[id],now,key)?
+            assert di_offer(global,mut r,id,now+k,frame.view_of())?
+            uploads += frame.len()
+        }
+        let merge = di_commit(mut global,mut r,now+c.islands)?
+        assert merge.members.len() == active
+        for i in 0..c.islands {
+            di_follow(mut workers[i],now,key,merge.frame.view_of())?
+            assert workers[i].base.anchor == global.anchor && workers[i].weights == global.weights
+            assert workers[i].base.velocity == global.velocity
+            broadcasts += merge.frame.len()
+        }
+    }
+    DiTraffic { loss: di_lm_eval(global.weights,vocab),uploads,broadcasts }
+}
+
+test "diloco four islands converge on distinct bigram shards with at least 50x less wire traffic" {
+    provide { std.sys.Host } {
+        let bench = (std.sys.Env.var("TEMPER_WAVE7_BENCH") ?? "") == "1"
+        let vocab = if bench { 64u64 } else { 32u64 }
+        let rounds = 16u64
+        let rate = 0.4f32
+        let c = DiConfig { islands: 4,quorum: 4,inner_steps: 32,rate: 0.6,momentum: 0.4 }
+        let rng = Generator { state: 521 }
+        let start = rng.init(vocab*vocab,0.12)
+        let loss = di_lm_eval(start,vocab)
+        let synced = di_synced_lm(start,c,rounds,vocab,rate)
+        let q = di_train_lm(start,c,rounds,vocab,rate)?
+        let decoupled = c
+        decoupled.quorum = 2
+        decoupled.grace_ns = 3
+        let live = di_train_lm(start,decoupled,rounds,vocab,rate)?
+        c.block = 0
+        let fp = di_train_lm(start,c,rounds,vocab,rate)?
+        // Across all links a ring moves 2*(N-1) payloads per collective.
+        // Compare to payload alone, even though we charge all DiLoCo framing.
+        let baseline = 2*(c.islands-1)*4*start.len()*rounds*c.inner_steps
+        let traffic = q.uploads+q.broadcasts
+        let plain = fp.uploads+fp.broadcasts
+        let ratio = baseline.to_f64()/traffic.to_f64()
+        say("DiLoCo N=${c.islands} params=${start.len()} H=${c.inner_steps} rounds=$rounds loss=$loss fp32_sync=$synced fp32_di=${fp.loss} int8=${q.loss}")?
+        say("DiLoCo bytes up=${q.uploads} down=${q.broadcasts} total=$traffic fp32_di=$plain ring=$baseline ratio=$ratio")?
+        say("DiLoCo rotating-stall participants=3 loss=${live.loss} up=${live.uploads} down=${live.broadcasts}")?
+        assert live.uploads < q.uploads && live.broadcasts == q.broadcasts
+        assert (live.loss-synced).abs() <= 0.005
+        assert ratio >= 50.0 && plain > 3*traffic
+        assert synced < loss/3.0 && q.loss < loss/3.0 && fp.loss < loss/3.0
+        assert (q.loss-fp.loss).abs() <= 0.001 && (q.loss-synced).abs() <= 0.005
+    }
+}
+
+test "toploc incremental greedy decoder activations verify in one prefill and fail under other weights" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let m = pre_init(s,913)?
+        let w = pre_weights(m,.Cpu)?
+        defer w.close()
+        let other = pre_init(s,914)?
+        let u = pre_weights(other,.Cpu)?
+        defer u.close()
+        let ids: Vec<u64> = [256,97,46,99,113]
+        let first = ids.len()
+        let history = History.create(s,true)
+        let y = decoder_logits(w,s,ids,mut history)?
+        let generated: Vec<f32> = []
+        for _ in 0..32u64 {
+            let id = argmax(y)
+            ids.push(id)
+            let h = forward_chunk(w,s,[id],mut history)?
+            generated.append_copy(h)
+            y = base_scores(w,s,h)?
+            finish_logits(s,mut y.slice_mut(0,s.vocab))
+        }
+        let model = std.crypto.sha256(w.files[0].view_of())
+        let trace = toploc_trace(model,ids,first,s.layers,s.hidden,64)?
+        let proof = toploc_digest(trace,generated)?
+        let replay = History.create(s,false)
+        let full = forward_chunk(w,s,ids,mut replay)?
+        let checked = toploc_verify(trace,proof.view_of(),full.view_of()[first*s.hidden..])?
+        assert checked.accepted
+        let changed = History.create(s,false)
+        let wrong = forward_chunk(u,s,ids,mut changed)?
+        let forged = toploc_verify(trace,proof.view_of(),wrong.view_of()[first*s.hidden..])?
+        assert !forged.accepted && forged.reason == "activation exponent or support mismatch"
+        let swapped = toploc_trace(std.crypto.sha256(u.files[0].view_of()),ids,first,s.layers,s.hidden,64)?
+        assert toploc_verify(swapped,proof.view_of(),generated)?.reason == "model fingerprint mismatch"
+        ids[0] += 1
+        let mismatch = toploc_trace(model,ids,first,s.layers,s.hidden,64)?
+        assert toploc_verify(mismatch,proof.view_of(),generated)?.reason == "transcript or layer mismatch"
+        say("TOPLOC incremental=32 prefill=${checked.accepted} exponents=${checked.exponents} mean=${checked.mean} wrong=${forged.reason}")?
+    }
+}
+
+test "toploc compact polynomial preserves signed BF16 and resolves folded index collisions" {
+    provide { std.sys.Host } {
+        let ids = Vec.from_fn(32,{ i => i+1 })
+        let t = toploc_trace(di_key(12),ids,0,20,4096)?
+        let rng = Generator { state: 42 }
+        let x = rng.init(t.elements,0.3)
+        for i in 0..126u64 { x[i+1] = 2.0+i.to_f32()/128.0 }
+        x[0] = -4.0
+        x[TOP_FIELD] = 5.0
+        let f = toploc_features(t,x)?
+        let proof = toploc_digest(t,x)?
+        let b = proof.view_of()
+        assert b.len == 408 && b.len*1000 < 4*t.elements
+        let m = le16(b,14).to_u64()
+        assert m < TOP_FIELD
+        let poly = Vec.from_fn(t.k,{ i => le16(b,TOP_HEADER+2*i).to_u64() })
+        for id in f.indices { assert toploc_eval(poly,id%m) == bfloat_word(x[id]).to_u64() }
+        let exact = toploc_verify(t,b,x)?
+        assert exact.accepted && exact.exponents == 0 && exact.mean == 0.0 && exact.median == 0.0
+        let near = x.clone()
+        for i in 0..near.len() { near[i] *= 1.0002 }
+        near[17] += 0.01
+        let close = toploc_verify(t,b,near)?
+        assert close.accepted && close.mean > 0.0 && close.distance > exact.distance
+        let tampered = x.clone()
+        for i in 0..32u64 { tampered[i+1] *= -1.0 }
+        let flip = toploc_verify(t,b,tampered)?
+        assert !flip.accepted && flip.reason == "activation exponent or support mismatch"
+        let scaled = x.clone()
+        for i in 1..127u64 { scaled[i] *= 1.04 }
+        let drift = toploc_verify(t,b,scaled)?
+        assert !drift.accepted && drift.reason == "activation mantissa mismatch"
+        // Preserve the polynomial and norm exactly, changing only the tail.
+        for i in 127..x.len() { if i != TOP_FIELD { x[i] = -x[i] } }
+        let tail = toploc_verify(t,b,x)?
+        assert !tail.accepted && tail.reason == "activation sketch mismatch"
+        say("TOPLOC raw=${4*t.elements} digest=${b.len} k=${t.k} m=$m exact=${exact.accepted} near=${close.accepted} mean=${close.mean} distance=${close.distance} tail=${tail.reason}")?
+    }
+}
+
+test "toploc malformed records, bad checksums, empty signals and nonfinite activations fail closed" {
+    let model = di_key(42)
+    let t = toploc_trace(model,[1,2],0,1,4,4)?
+    let x: Vec<f32> = [0.2,0.9,-1.0,-0.5,-0.8,0.02,0.45,0.2]
+    let proof = toploc_digest(t,x)?
+    let n = proof.len()
+    assert !(try toploc_trace(model,[1,2],2,1,4,4)).is_ok()
+    assert !(try toploc_trace(model,[1,2],0,1,4,9)).is_ok()
+    assert !(try toploc_digest(t,zeros(8))).is_ok()
+    assert !toploc_verify(t,proof.view_range(0,n-1),x)?.accepted
+    assert !toploc_verify(t,[],x)?.accepted
+    assert !toploc_verify(t,proof.view_of(),x.view_of()[0..7])?.accepted
+    for at in [14u64,16u64,48u64,88u64,TOP_HEADER,n-1] {
+        let before = proof.view_of()[at]
+        proof.set(at,before^1)
+        let check = toploc_verify(t,proof.view_of(),x)?
+        assert !check.accepted && check.reason == "TOPLOC checksum mismatch"
+        proof.set(at,before)
+    }
+    x[0] = std.f32.NAN
+    assert !(try toploc_digest(t,x)).is_ok()
+    assert !(try toploc_verify(t,proof.view_of(),x)).is_ok()
+}

@@ -1,0 +1,543 @@
+namespace temper
+
+priv fn nt_difference(a: [f64], b: [f64]) -> f64 {
+    assert a.len == b.len
+    let peak = 0.0f64
+    for i in 0..a.len {
+        assert a[i].is_finite() && b[i].is_finite()
+        peak = std.num.max(peak,(a[i]-b[i]).abs())
+    }
+    peak
+}
+
+priv fn nt_report(names: [str], stats: [ScaleFd]) needs { std.sys.Stdio } fails { Problem } {
+    for k in 0..names.len {
+        let r = stats[k]
+        assert r.checks > 0
+        say("FD ${names[k]} n=${r.checks} first=${r.first} fit=${r.fit}")?
+    }
+}
+
+priv fn nt_decisions() -> Vec<DecisionQuestion> {
+    [
+        DecisionQuestion { kind: .Choice,ids: [3,4],options: 3,label: .Some(1) },
+        DecisionQuestion { kind: .Binary,ids: [5],options: 2,label: .Some(0) },
+        DecisionQuestion { kind: .Score,ids: [6,7,8],options: 4,label: .Some(2) },
+    ]
+}
+
+test "nontext decision every embedding, backbone and typed head parameter passes both slopes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = DecisionShape { vocab: 9,width: 3,choices: 3,levels: 4 }
+        let m = decision_init(s,719)?
+        let q = nt_decisions()
+        let x = [0u64,1u64,2u64]
+        let t = 1.37f64
+        let full = decision_prefill(m,x,q,t)?
+        let stats = Vec.filled(5,ScaleFd {})
+        let names = ["embedding","decision-backbone","choice","binary","score"]
+        for i in 0..m.weights.len() {
+            let group = if i < s.vocab*s.width { 0u64 } else if i < decision_head(s,.Choice) { 1u64 }
+                        else if i < decision_head(s,.Binary) { 2u64 } else if i < decision_head(s,.Score) { 3u64 }
+                        else { 4u64 }
+            let old = m.weights[i]
+            let slopes: Vec<f64> = []
+            for h in [0.00002f64,0.00004f64] {
+                m.weights[i] = old+h
+                let hi = decision_prefill(m,x,q,t)?.loss
+                m.weights[i] = old-h
+                let lo = decision_prefill(m,x,q,t)?.loss
+                slopes.push((hi-lo)/(2.0*h))
+            }
+            m.weights[i] = old
+            scale_fd(mut stats[group],names[group],full.gradient[i],slopes)?
+        }
+        nt_report(names,stats)?
+    }
+}
+
+test "nontext decision block isolation crosses neither direction through positions, attention or gradients" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = decision_init(DecisionShape { vocab: 12,width: 5,layers: 3,choices: 3,levels: 4 },88)?
+        let x = [0u64,1u64,2u64]
+        let q = nt_decisions()
+        let original = decision_prefill(m,x,q)?
+        let shifted = decision_prefill(m,[1,2,1],q)?
+        let peak = 0.0f64
+        for i in 0..q.len() {
+            assert nt_difference(original.answers[i].probabilities,shifted.answers[i].probabilities) > 0.000001
+            for j in 0..q.len() {
+                if i == j { continue }
+                let targets = q.clone()
+                for r in 0..q.len() { if r != i { targets[r].label = .None } }
+                let a = decision_prefill(m,x,targets)?
+                targets[j].ids = [10,11,9,10,9]
+                let b = decision_prefill(m,x,targets)?
+                assert a.answers[i].logits == b.answers[i].logits && a.loss == b.loss
+                assert a.gradient == b.gradient && a.answers[i].probabilities == b.answers[i].probabilities
+                assert a.answers[j].logits != b.answers[j].logits
+                peak = std.num.max(peak,nt_difference(a.gradient,b.gradient))
+                for k in 9*5..12*5u64 { assert b.gradient[k] == 0.0 }
+            }
+        }
+        say("Isolation ordered_pairs=6 leakage=$peak")?
+    }
+}
+
+test "nontext decision calibration fits held-out NLL and handles ties, endpoints and invalid data" {
+    provide { std.sys.Host } {
+        let rows = Vec.filled(4,DecisionAnswer { logits: [9.0f64.ln(),0.0],probabilities: [],pick: 0,expectation: 0.0 })
+        let labels = [0u64,0u64,0u64,1u64]
+        let raw = decision_metrics(rows,labels,1.0,10)?
+        let fitted = decision_calibrate(rows,labels,10)?
+        assert (fitted.temperature-2.0).abs() < 1e-10 && fitted.nll < raw.nll
+        assert (fitted.brier-0.375).abs() < 1e-12 && fitted.ece < 1e-12
+        assert (raw.ece-0.15).abs() < 1e-12 && (raw.brier-0.42).abs() < 1e-12
+        assert decision_calibrate(rows,[0,0,0,0])?.temperature == 0.01
+        assert decision_calibrate(rows,[1,1,1,1])?.temperature == 100.0
+        rows[0].logits = [4.0,4.0]
+        assert decision_calibrate(rows.view_of()[0..1],[1])?.temperature == 1.0
+        assert !(try decision_calibrate(rows,[0,0,2,0])).is_ok()
+        assert !(try decision_metrics(rows,labels,0.0)).is_ok()
+        assert !(try decision_metrics(rows,labels,1.0,0)).is_ok()
+        rows[0].logits = [1000.0,-1000.0]
+        let sharp = decision_metrics(rows.view_of()[0..1],[1],1.0)?
+        assert sharp.nll == 2000.0 && sharp.ece == 1.0
+        say("Calibration T=${fitted.temperature} nll=${raw.nll}->${fitted.nll} brier=${fitted.brier} ece=${fitted.ece}")?
+    }
+}
+
+test "nontext decision predict-only has no gradient, invalid structure fails before access" {
+    provide { std.tasks.PoolTasks } {
+        let m = decision_init(DecisionShape { vocab: 9,width: 3,choices: 3,levels: 4 },202)?
+        let q = nt_decisions()
+        let labeled = decision_prefill(m,[1,2],q)?
+        for i in 0..q.len() { q[i].label = .None }
+        let served = decision_prefill(m,[1,2],q)?
+        assert served.gradient.is_empty() && served.loss == 0.0
+        for i in 0..q.len() {
+            let a = served.answers[i]
+            assert a.probabilities == labeled.answers[i].probabilities && a.pick < q[i].options
+            let total = 0.0f64
+            for v in a.probabilities { total += v }
+            assert (total-1.0).abs() < 1e-12
+        }
+        let p = served.answers[2].probabilities
+        assert (served.answers[2].expectation-p[1]-2.0*p[2]-3.0*p[3]).abs() < 1e-12
+        assert !(try decision_prefill(m,[],q)).is_ok()
+        assert !(try decision_prefill(m,[1],[])).is_ok()
+        assert !(try decision_prefill(m,[1],q,0.0)).is_ok()
+        assert !(try decision_prefill(m,[9],q)).is_ok()
+        q[1].options = 3
+        assert !(try decision_prefill(m,[0],q)).is_ok()
+        q[1].options = 2
+        q[0].label = .Some(3)
+        assert !(try decision_prefill(m,[0],q)).is_ok()
+        q[0].label = .Some(2)
+        q[2].ids = []
+        assert !(try decision_prefill(m,[0],q)).is_ok()
+    }
+}
+
+// Match the training reduction as well as predictions. Each independent
+// pass uses the same model, absolute prefix and per-question positions.
+priv fn nt_independent(m: DecisionModel, x: [u64], q: [DecisionQuestion])
+    -> DecisionBatch needs { std.tasks.Tasks } fails { Problem } {
+    let a = DecisionBatch { rows: 0,visible_pairs: 0,matmul_flops: 0 }
+    let count = 0.0f64
+    for item in q { if item.label is .Some(_) { count += 1.0 } }
+    if count > 0.0 { a.gradient = nt_zero(m.weights.len()) }
+    for i in 0..q.len {
+        let single = decision_prefill(m,x,q[i..i+1])?
+        a.rows += single.rows
+        a.visible_pairs += single.visible_pairs
+        a.matmul_flops += single.matmul_flops
+        if !single.gradient.is_empty() {
+            a.loss += single.loss/count
+            for j in 0..single.gradient.len() { a.gradient[j] += single.gradient[j]/count }
+        }
+        a.answers.push(single.answers.pop() ?? fail bad("Expected one decision"))
+    }
+    move a
+}
+
+priv fn nt_benchmark(model: DecisionModel, state: [u64], q: [DecisionQuestion], repeats: u64,
+                     training: bool) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let a = decision_prefill(model,state,q)?
+    let b = nt_independent(model,state,q)?
+    let pred = 0.0f64
+    for i in 0..q.len {
+        pred = std.num.max(pred,nt_difference(a.answers[i].logits,b.answers[i].logits))
+        pred = std.num.max(pred,nt_difference(a.answers[i].probabilities,b.answers[i].probabilities))
+    }
+    let grad = nt_difference(a.gradient,b.gradient)
+    let loss = (a.loss-b.loss).abs()
+    assert pred <= 1e-5 && grad <= 1e-5 && loss <= 1e-5
+    assert a.gradient.is_empty() != training
+    let s = state.len
+    let d = model.shape.width
+    let prefix = (8*s*d*d+4*s*s*d)*model.shape.layers*(if training { 3u64 } else { 1u64 })
+    assert b.rows-a.rows == s*(q.len-1)
+    assert b.visible_pairs-a.visible_pairs == s*s*(q.len-1)
+    assert b.matmul_flops-a.matmul_flops == prefix*(q.len-1)
+    let packed: Vec<u64> = []
+    let single: Vec<u64> = []
+    // Warm above, alternate order, check each result and time the full call.
+    for i in 0..2*repeats {
+        let joint = (i+i/2)%2 == 0
+        let now = std.sys.Clock.now()
+        let run = if joint { decision_prefill(model,state,q)? } else { nt_independent(model,state,q)? }
+        let ns = std.sys.Clock.now()-now
+        assert run.answers[0].logits == a.answers[0].logits && run.gradient.len() == a.gradient.len()
+        if joint { packed.push(ns) } else { single.push(ns) }
+    }
+    packed.sort_u64()
+    single.sort_u64()
+    let x = packed[repeats/2]
+    let y = single[repeats/2]
+    say("Decisions training=$training Q=${q.len} state=$s rows=${a.rows} prediction=$pred grad=$grad loss=$loss")?
+    say("Work packed=${a.matmul_flops} independent=${b.matmul_flops} prefix=$prefix time_ns=$x vs $y repeats=$repeats speedup=${y.to_f64()/x.to_f64()}")?
+}
+
+test "nontext decision packed matches eight independent runs including every parameter adjoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bench = (std.sys.Env.var("TEMPER_WAVE7_BENCH") ?? "") == "1"
+        let size = if bench { 192u64 } else { 48u64 }
+        let width = if bench { 16u64 } else { 5u64 }
+        let repeats = if bench { 9u64 } else { 1u64 }
+        let model = decision_init(DecisionShape { vocab: 64,width,choices: 3,levels: 4 },126)?
+        let state = Vec.from_fn(size,{ i => (i*13+2)%64 })
+        let questions = nt_decisions()
+        let batch: Vec<DecisionQuestion> = []
+        for i in 0..8u64 {
+            let q = questions[i%3].clone()
+            q.ids = Vec.from_fn(6,{ j => (i*7+j)%64 })
+            batch.push(move q)
+        }
+        nt_benchmark(model,state,batch,repeats,true)?
+        for i in 0..batch.len() { batch[i].label = .None }
+        nt_benchmark(model,state,batch,repeats,false)?
+    }
+}
+
+test "nontext decision parallel tiles keep unequal branches isolated with partial labels" {
+    provide { std.tasks.PoolTasks } {
+        let model = decision_init(DecisionShape { vocab: 16,width: 6,choices: 3,levels: 4 },719)?
+        let state = Vec.from_fn(58,{ i => i%3 })
+        let questions = nt_decisions()
+        let q = Vec.from_fn(19,{ i => questions[i%3].clone() })
+        for i in 0..q.len() {
+            if i%4 != 2 { q[i].label = .None }
+            q[i].ids = Vec.from_fn(1+i%9,{ j => 3+(i+j)%6 })
+        }
+        let packed = decision_prefill(model,state,q)?
+        let single = nt_independent(model,state,q)?
+        assert nt_difference(packed.gradient,single.gradient) <= 1e-5
+        assert (packed.loss-single.loss).abs() <= 1e-5
+        for i in 0..q.len() { assert packed.answers[i].logits == single.answers[i].logits }
+        q[0].ids = [15,14,13,12]
+        q[17].ids = [9,10]
+        let changed = decision_prefill(model,state,q)?
+        assert packed.gradient == changed.gradient && packed.loss == changed.loss
+        for i in 0..q.len() {
+            assert (changed.answers[i].logits != packed.answers[i].logits) == (i == 0 || i == 17)
+        }
+    }
+}
+
+priv fn nt_field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> yaml.NodeId fails { Problem } {
+    doc.get(node,key) ?? fail bad("Example is missing $key")
+}
+
+priv fn nt_number(doc: yaml.Doc, node: yaml.NodeId, key: str) -> u64 fails { Problem } {
+    doc.as_u64(nt_field(doc,node,key)?) ?? fail bad("Expected integer for $key")
+}
+
+priv fn nt_text(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str fails { Problem } {
+    doc.as_str(nt_field(doc,node,key)?) ?? fail bad("Expected text for $key")
+}
+
+priv fn nt_ids(text: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for byte in std.bytes.of_str(text) { ids.push(byte.to_u64()) }
+    move ids
+}
+
+test "nontext decision example trains all three heads on one shared state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let doc = yaml.parse(read_text("examples/decision-multi.yaml")?) ?? fail bad("Decision fixture")
+        let root = doc.root_id() ?? fail bad("Decision root")
+        let x = nt_ids(nt_text(doc,root,"state")?)
+        let items = nt_field(doc,root,"questions")?
+        let q: Vec<DecisionQuestion> = []
+        for i in 0..doc.child_count(items) {
+            let item = doc.at(items,i) ?? fail bad("Missing question")
+            let kind = match nt_text(doc,item,"kind")? {
+                "choice" => DecisionKind.Choice
+                "binary" => DecisionKind.Binary
+                "score" => DecisionKind.Score
+                _ => fail bad("Unknown decision type")
+            }
+            let options = nt_field(doc,item,"options")?
+            let n = doc.child_count(options)
+            let ids = nt_ids(nt_text(doc,item,"prompt")?)
+            for j in 0..n {
+                ids.push(256)
+                let value = doc.at(options,j) ?? fail bad("Missing option")
+                ids.append_copy(nt_ids(doc.as_str(value) ?? fail bad("Expected option description")))
+            }
+            ids.push(257)
+            q.push(DecisionQuestion { kind,ids: move ids,options: n,label: .Some(nt_number(doc,item,"label")?) })
+        }
+        let m = decision_init(DecisionShape { vocab: 258,width: 8,choices: 3,levels: 4 },628)?
+        let initial = decision_prefill(m,x,q)?.loss
+        for _ in 0..12u64 {
+            let a = decision_prefill(m,x,q)?
+            for i in 0..m.weights.len() { m.weights[i] -= 0.2*a.gradient[i] }
+        }
+        let final = decision_prefill(m,x,q)?
+        assert final.loss < initial && final.answers.len() == 3
+        for i in 0..3u64 { assert q[i].label == .Some(final.answers[i].pick) }
+        say("Example decisions loss=$initial->${final.loss}")?
+    }
+}
+
+priv fn nt_control() -> ControlPolicy fails { Problem } {
+    control_init(ControlShape { sensors: 3,hidden: 4,width: 3,window: 5,kernel: 3,factors: [3,2,3] },192)?
+}
+
+priv fn nt_ppo_sample(m: ControlPolicy) -> ControlExample fails { Problem } {
+    let states: Vec<f64> = [0.2,-0.5,0.3, -0.5,0.8,0.4, -0.6,0.3,-0.8, 0.9,-0.2,0.1, 0.1,-0.7,-0.8]
+    let t = control_replay(m,states)?
+    let logp = t.c.logp[2]+t.c.logp[3]+t.c.logp[6]
+    ControlExample { states: move states,action: [2,0,1],
+                     credit: .Some(ControlReturn { behavior_logp: logp-0.045,advantage: 0.86,returns: -0.14 }) }
+}
+
+test "nontext control PPO finite differences reach every sensor, attention, tap, factor and value weight" {
+    provide { std.sys.Host } {
+        let m = nt_control()?
+        let samples = [nt_ppo_sample(m)?]
+        let full = control_loss(m,samples)?
+        let l = control_layout(m.shape)?
+        let names = ["state-mlp","control-attention","short-conv","stick","button","c-stick","value"]
+        let stats = Vec.filled(7,ScaleFd {})
+        let stride = m.shape.width+1
+        assert full.clipped == 0 && full.entropy > 0.0 && full.critic > 0.0
+        for i in 0..m.weights.len() {
+            let group = if i < l.attention { 0u64 } else if i < l.conv { 1u64 } else if i < l.heads { 2u64 }
+                        else if i < l.heads+3*stride { 3u64 } else if i < l.heads+5*stride { 4u64 }
+                        else if i < l.heads+8*stride { 5u64 } else { 6u64 }
+            let old = m.weights[i]
+            let slopes: Vec<f64> = []
+            for h in [0.00002f64,0.00004f64] {
+                m.weights[i] = old+h
+                let hi = control_loss(m,samples)?.loss
+                m.weights[i] = old-h
+                let lo = control_loss(m,samples)?.loss
+                slopes.push((hi-lo)/(2.0*h))
+            }
+            m.weights[i] = old
+            scale_fd(mut stats[group],names[group],full.gradient[i],slopes)?
+        }
+        nt_report(names,stats)?
+    }
+}
+
+priv fn nt_capacity(c: ControlRing) -> Vec<u64> {
+    [c.keys.cap(),c.values.cap(),c.short.cap(),c.scores.cap(),c.hidden.cap(),c.x.cap(),c.q.cap(),
+     c.attended.cap(),c.features.cap(),c.logits.cap(),c.logp.cap(),c.probabilities.cap(),c.action.cap()]
+}
+
+test "nontext control fixed ring matches a fresh replay across independent KV and short filter wraps" {
+    provide { std.sys.Host } {
+        let rng = Generator { state: 913 }
+        let worst = 0.0f64
+        let ticks = 0u64
+        let tick_allocs = 0u64
+        let replay_allocs = 0u64
+        for window in [1u64,5u64,13u64,256u64] {
+            let kernel = std.num.min(4u64,window)
+            let s = ControlShape { sensors: 5,hidden: 7,width: 6,factors: [7,3,5],window,kernel }
+            let m = control_init(s,52)?
+            let ring = control_ring(m)?
+            let capacities = nt_capacity(ring)
+            let states: Vec<f64> = []
+            for t in 0..2*window+9 {
+                let x = rng.init(s.sensors,0.9)
+                for v in x { states.push(v.to_f64()) }
+                let end = states.len()
+                let n = std.num.min(t+1,window)
+                let before = std.perf.heap_allocs()
+                control_tick(m,mut ring,states.view_of()[end-s.sensors..end])?
+                let after = std.perf.heap_allocs()
+                tick_allocs += after-before
+                let recomputed = control_replay(m,states.view_of()[end-n*s.sensors..end])?
+                replay_allocs += std.perf.heap_allocs()-after
+                assert ring.used == n && ring.action == recomputed.c.action
+                assert nt_capacity(ring) == capacities
+                worst = std.num.max(worst,nt_difference(ring.logits,recomputed.c.logits))
+                worst = std.num.max(worst,nt_difference(ring.probabilities,recomputed.c.probabilities))
+                worst = std.num.max(worst,nt_difference(ring.attended,recomputed.c.attended))
+                assert (ring.value-recomputed.c.value).abs() <= 1e-5
+                ticks += 1
+            }
+            let first = states.view_of()[0..s.sensors]
+            control_reset(mut ring)
+            control_tick(m,mut ring,first)?
+            assert ring.logits == control_replay(m,first)?.c.logits && ring.used == 1
+        }
+        assert worst <= 1e-5
+        say("Control ring ticks=$ticks windows=1,5,13,256 peak=$worst tick_allocs=$tick_allocs replay_allocs=$replay_allocs")?
+        assert tick_allocs == 0 && replay_allocs >= ticks
+    }
+}
+
+test "nontext control PPO clips the joint actor independently of the critic and refuses stale history" {
+    let m = nt_control()?
+    let s = m.shape.clone()
+    let sample = nt_ppo_sample(m)?
+    let original = control_replay(m,sample.states)?
+    let rng = Generator { state: 457 }
+    let logp = control_sample(s,mut original.c,mut rng)?
+    let a = original.c.action
+    assert logp == original.c.logp[a[0]]+original.c.logp[3+a[1]]+original.c.logp[5+a[2]]
+    let clip = ControlPpo { entropy_bonus: 0.0 }
+    let l = control_layout(s)?
+    for advantage in [-1.0f64,1.0f64] {
+        let p = nt_ppo_sample(m)?
+        let current = original.c.logp[2]+original.c.logp[3]+original.c.logp[6]
+        p.credit = .Some(ControlReturn { behavior_logp: current-advantage,advantage,returns: 0.12 })
+        let out = control_loss(m,[p],clip)?
+        assert out.clipped == 1 && out.critic > 0.0
+        let last = l.heads+l.actions*(s.width+1)
+        for i in l.heads..last { assert out.gradient[i] == 0.0 }
+        assert out.gradient[l.count-1] != 0.0
+    }
+    let history = control_ring(m)?
+    control_tick(m,mut history,[0.1,0.2,0.3])?
+    let old = m.weights.clone()
+    let invalid = nt_ppo_sample(m)?
+    invalid.action[0] = 3
+    assert !(try control_update(mut m,[sample.clone(),invalid],0.01)).is_ok()
+    assert m.weights == old && m.revision == 0
+    let loss = control_update(mut m,[sample.clone()],0.001)?
+    assert control_loss(m,[sample])?.loss < loss && m.revision == 1
+    assert !(try control_tick(m,mut history,[0.1,0.2,0.3])).is_ok()
+    control_reset(mut history)
+    assert !(try control_sample(s,mut history,mut rng)).is_ok()
+    assert !(try control_tick(m,mut history,[0.1,0.2])).is_ok()
+    control_tick(m,mut history,[0.1,0.2,0.3])?
+    assert history.used == 1 && history.revision == 1
+}
+
+// The sign of each residual minimizes its next squared norm in the
+// absence of the unknown disturbance. This fixed linear oracle labels the
+// visited sensor vector. Only the student's three switches drive the plant.
+priv fn nt_expert(state: [f64]) -> Vec<u64> {
+    Vec.from_fn(3,{ j => if state[j] > 0.0 { 1u64 } else { 0u64 } })
+}
+
+priv fn nt_control_episode(model: ControlPolicy, mut data: Dagger, seed: u64, ticks: u64)
+    -> f64 fails { Problem } {
+    let rng = Generator { state: seed }
+    let x = nt_zero(3)
+    for j in 0..3u64 { x[j] = 2.0*rng.uniform().to_f64()-1.0 }
+    let cost = 0.0f64
+    control_reset(mut data.student)
+    for t in 0..ticks {
+        dagger_tick(model,mut data,x,nt_expert)?
+        for j in 0..3u64 {
+            let force = if data.student.action[j] == 1 { 0.35f64 } else { -0.35f64 }
+            x[j] = 0.85*x[j]-force+0.9*(rng.uniform().to_f64()-0.5)
+            cost += x[j]*x[j]
+        }
+    }
+    cost/(3*ticks).to_f64()
+}
+
+priv fn nt_control_eval(model: ControlPolicy, mut data: Dagger) -> f64 fails { Problem } {
+    let cost = 0.0f64
+    for i in 0..6u64 { cost += nt_control_episode(model,mut data,711+i,16)? }
+    cost/6.0
+}
+
+test "nontext control DAgger example improves held-out NLL and closed-loop tracking on student rollouts" {
+    provide { std.sys.Host } {
+        let doc = yaml.parse(read_text("examples/control-dagger.yaml")?) ?? fail bad("Control fixture")
+        let root = doc.root_id() ?? fail bad("Control root")
+        let rounds = nt_number(doc,root,"rounds")?
+        let ticks = nt_number(doc,root,"ticks")?
+        let epochs = nt_number(doc,root,"updates_per_round")?
+        let rate = doc.as_f64(nt_field(doc,root,"learning_rate")?) ?? fail bad("Expected DAgger step size")
+        let s = ControlShape { sensors: 3,hidden: 12,width: 10,factors: [2,2,2],
+                               window: nt_number(doc,root,"window")?,kernel: nt_number(doc,root,"kernel")? }
+        let m = control_init(s,612)?
+        let train = dagger_init(m,nt_number(doc,root,"replay_capacity")?)?
+        let held = dagger_init(m,96)?
+        let start = nt_control_eval(m,mut held)?
+        let before = control_loss(m,held.examples)?
+        for r in 0..rounds {
+            let _ = nt_control_episode(m,mut train,101+r,ticks)?
+            assert train.examples.len() == (r+1)*ticks
+            for _ in 0..epochs { let _ = dagger_update(mut m,mut train,rate)? }
+        }
+        let after = control_loss(m,held.examples)?
+        let fresh = dagger_init(m,96)?
+        let final = nt_control_eval(m,mut fresh)?
+        let online = control_loss(m,fresh.examples)?
+        say("DAgger labels=${train.examples.len()} steps=${m.revision} held=${held.examples.len()} nll=${before.loss}->${after.loss} correct=${before.correct}->${after.correct} fresh=${online.correct} mse=$start->$final")?
+        assert after.loss < before.loss*0.5 && after.correct > before.correct
+        assert final < start*0.5 && online.correct > before.correct && m.revision == rounds*epochs
+    }
+}
+
+test "nontext control DAgger keeps learner actions, honors episode cuts and rejects invalid labels" {
+    let m = control_init(ControlShape { sensors: 3,hidden: 4,width: 3,factors: [2,2,2],window: 3,kernel: 2 },2)?
+    let data = dagger_init(m,2)?
+    let l = control_layout(m.shape)?
+    // Force argmax zero while the teacher says one.
+    for j in l.heads..l.count { m.weights[j] = 0.0 }
+    for j in 0..4u64 {
+        dagger_tick(m,mut data,[j.to_f64()+1.0,1.0,1.0],nt_expert)?
+        assert data.student.action == [0,0,0]
+    }
+    assert data.examples.len() == 2 && data.examples[1].action == [1,1,1]
+    assert data.examples[1].states == [2.0,1.0,1.0,3.0,1.0,1.0,4.0,1.0,1.0]
+    control_reset(mut data.student)
+    dagger_tick(m,mut data,[-1.0,2.0,-3.0],nt_expert)?
+    assert data.examples[0].states == [-1.0,2.0,-3.0]
+    assert !(try dagger_tick(m,mut data,[1.0,2.0,3.0],{ _ => [0u64,3u64,0u64] })).is_ok()
+    assert !(try dagger_tick(m,mut data,[std.f64.NAN,2.0,3.0],nt_expert)).is_ok()
+    assert data.student.used == 1 && data.replace == 1
+}
+
+test "nontext control PFSP emphasizes losses without starving unbeaten, new or tied opponents" {
+    provide { std.sys.Host } {
+        let pool: Vec<PfspOpponent> = [PfspOpponent { id: 0,games: 10 },PfspOpponent { id: 1,games: 10,points: 5.0 },
+                    PfspOpponent { id: 2,games: 10,points: 10.0 },PfspOpponent { id: 3 },PfspOpponent { id: 4 }]
+        let p = pfsp_weights(pool,4)?
+        assert p[0] > p[1] && p[1] == p[3] && p[3] > p[2] && p[2] > 0.0 && p[4] == 0.0
+        let counts = Vec.filled(5,0u64)
+        let rng = Generator { state: 557 }
+        let repeat = Generator { state: 557 }
+        for i in 0..4096u64 {
+            let j = pfsp_sample(pool,4,mut rng)?
+            assert j == pfsp_sample(pool,4,mut repeat)?
+            counts[j] += 1
+        }
+        say("PFSP hard=${counts[0]} tied=${counts[1]} unbeaten=${counts[2]} fresh=${counts[3]} self=${counts[4]}")?
+        assert counts[0] > 3*counts[1] && counts[1] > counts[2] && counts[2] > 0 && counts[4] == 0
+        pool[0].points = 10.0
+        pool[1].points = 10.0
+        assert pfsp_weights(pool.view_of()[0..2],4)? == [0.5,0.5]
+        pfsp_record(mut pool[0],0.5)?
+        assert pool[0].points == 10.5 && pool[0].games == 11
+        assert !(try pfsp_record(mut pool[0],std.f64.NAN)).is_ok()
+        assert !(try pfsp_weights([],0)).is_ok()
+        assert !(try pfsp_weights(pool.view_of()[0..1],0)).is_ok()
+        assert !(try pfsp_weights(pool,4,0.0)).is_ok()
+        pool[0].id = 1
+        assert !(try pfsp_weights(pool,4)).is_ok()
+    }
+}

@@ -1,0 +1,158 @@
+namespace temper
+
+// One byte per entry and one FP32 absmax per block, even for the short
+// final block. Compand signed momentum with sqrt and nonnegative variance
+// with a fourth root to keep resolution near zero. No FP32 shadow states.
+priv struct OptBlocks {
+    block: u64, variance: bool, codes: Vec<u8>, scales: Vec<f32>,
+}
+
+priv struct Opt8 {
+    m: OptBlocks, v: OptBlocks,
+    // NorMuon keeps one extra FP32 scalar per output neuron.
+    rows: Vec<f32> = [],
+}
+
+priv fn opt8_bytes(n: u64, block: u64) -> u64 { n+4*((n+block-1)/block) }
+
+priv fn opt8_read(q: OptBlocks, i: u64) -> f32 {
+    let a = q.scales[i/q.block]
+    if q.variance {
+        let v = q.codes[i].to_f32()/255.0
+        return a*((v*v)*(v*v))
+    }
+    let m = q.codes[i].to_i8().to_f32()/127.0
+    a*(m*m.abs())
+}
+
+priv fn opt8_store(mut q: OptBlocks, start: u64, values: [f32]) fails { Problem } {
+    let a = 0.0f32
+    for v in values {
+        if !v.is_finite() || (q.variance && v < 0.0) { fail bad("Invalid optimizer moment") }
+        a = std.num.max(a,v.abs())
+    }
+    q.scales[start/q.block] = a
+    for j in 0..values.len {
+        let v = values[j]
+        let code = 0u8
+        if a > 0.0 && v != 0.0 {
+            let p = (v.abs()/a).sqrt()
+            if q.variance {
+                // A tiny positive second moment must not round to zero.
+                code = std.num.max(1.0f32,(255.0*p.sqrt()).round_ties_even()).to_u8()
+            } else {
+                let b = (127.0*p).round_ties_even()
+                code = (if v < 0.0 { -b } else { b }).to_i8().to_u8()
+            }
+        }
+        q.codes[start+j] = code
+    }
+}
+
+priv fn opt8_pack(values: [f32], block: u64, variance: bool) -> OptBlocks fails { Problem } {
+    if block != 64 && block != 256 { fail bad("Use 64 or 256 entries per optimizer block") }
+    let q = OptBlocks { block,variance,codes: Vec.filled(values.len,0u8),scales: zeros((values.len+block-1)/block) }
+    for i in 0..q.scales.len() {
+        let start = i*block
+        opt8_store(mut q,start,values[start..std.num.min(start+block,values.len)])?
+    }
+    move q
+}
+
+priv fn opt8_init(mut params: Vec<PreParam>, block: u64, normuon: bool) -> Vec<Opt8> fails { Problem } {
+    let states: Vec<Opt8> = []
+    for p in params {
+        let n = p.value.len()
+        if n == 0 || p.opt.m.len() != n || p.opt.v.len() != (if p.muon { 0u64 } else { n }) ||
+           (p.muon && (p.dims.len() != 2 || pre_elements(p.dims) != n)) {
+            fail bad("Optimizer shape mismatch for ${p.name}")
+        }
+        let m = opt8_pack(p.opt.m,block,false)?
+        let v = opt8_pack(p.opt.v,block,true)?
+        let rows = if normuon && p.muon { zeros(p.dims[0]) } else { [] }
+        states.push(Opt8 { m: move m,v: move v,rows: move rows })
+    }
+    for i in 0..params.len() { params[i].opt.m = []; params[i].opt.v = [] }
+    move states
+}
+
+// Reuse the FP32 AdamW update including its bias correction and epsilon.
+// Only one block of weights, gradients and decoded moments is live at once.
+priv fn adamw8(mut p: PreParam, mut state: Opt8, step: u64, lr: f32, scale: f32, decay: f32) fails { Problem } {
+    let block = state.m.block
+    for b in 0..state.m.scales.len() {
+        let start = b*block
+        let end = std.num.min(start+block,p.value.len())
+        let values = p.value.slice(start,end)
+        let tmp = Moments { grad: p.opt.grad.slice(start,end),m: zeros(end-start),v: zeros(end-start) }
+        for i in start..end {
+            tmp.m[i-start] = opt8_read(state.m,i)
+            tmp.v[i-start] = opt8_read(state.v,i)
+        }
+        adamw(mut values,mut tmp,step,lr,scale,decay)
+        opt8_store(mut state.m,start,tmp.m)?
+        opt8_store(mut state.v,start,tmp.v)?
+        for i in start..end { p.value[i] = values[i-start]; p.opt.grad[i] = 0.0 }
+    }
+}
+
+// Apply neuron-wise RMS normalization *after* orthogonalization, then
+// restore the Frobenius norm of the original polar update.
+priv fn normuon_rescale(mut x: Vec<f32>, mut rows: Vec<f32>, cols: u64) {
+    let before = dot(x,x)
+    for i in 0..rows.len() {
+        let row = x.view_of()[i*cols..i*cols+cols]
+        rows[i] = 0.95*rows[i]+0.05*dot(row,row)/cols.to_f32()
+        let denom = rows[i].sqrt()+0.00000001
+        for j in i*cols..i*cols+cols { x[j] /= denom }
+    }
+    let after = dot(x,x)
+    if after > 0.0 {
+        let gain = (before/after).sqrt()
+        for i in 0..x.len() { x[i] *= gain }
+    }
+}
+
+priv fn muon8(mut p: PreParam, mut state: Opt8, lr: f32, scale: f32, decay: f32)
+    needs { Apple } fails { Problem } {
+    let rows = p.dims[0]
+    let cols = p.dims[1]
+    let x = zeros(rows*cols)
+    for i in 0..x.len() { x[i] = 0.95*opt8_read(state.m,i)+0.05*(scale*p.opt.grad[i]) }
+    for b in 0..state.m.scales.len() {
+        let start = b*state.m.block
+        opt8_store(mut state.m,start,x.view_of()[start..std.num.min(x.len(),start+state.m.block)])?
+    }
+    for i in 0..x.len() { x[i] = 0.95*x[i]+0.05*(scale*p.opt.grad[i]) }
+    let polar = muon_polar(.Cpu,move x,rows,cols)?
+    if !state.rows.is_empty() { normuon_rescale(mut polar,mut state.rows,cols) }
+    let gain = 0.2f32*std.num.max(rows,cols).to_f32().sqrt()
+    for i in 0..polar.len() {
+        p.value[i] -= lr*(gain*polar[i]+decay*p.value[i])
+        p.opt.grad[i] = 0.0
+    }
+}
+
+priv fn opt8_update(mut params: Vec<PreParam>, mut states: Vec<Opt8>, step: u64, lr: f32,
+                    divisor: f32, decay: f32, clip: f32) -> f32 needs { Apple } fails { Problem } {
+    if step == 0 || !(divisor > 0.0 && divisor.is_finite()) || !lr.is_finite() || !decay.is_finite() ||
+       !clip.is_finite() || states.len() != params.len() { fail bad("Invalid packed optimizer step") }
+    let sum = 0.0f64
+    for i in 0..params.len() {
+        let p = params[i]
+        let n = p.value.len()
+        if p.opt.grad.len() != n || states[i].m.codes.len() != n ||
+           states[i].v.codes.len() != (if p.muon { 0u64 } else { n }) {
+            fail bad("Invalid packed state for ${p.name}")
+        }
+        sum += dot(p.opt.grad,p.opt.grad).to_f64()
+    }
+    let norm = sum.sqrt().to_f32()/divisor
+    if !norm.is_finite() { fail bad("Nonfinite packed optimizer gradient") }
+    let scale = (if clip > 0.0 && norm > clip { clip/norm } else { 1.0f32 })/divisor
+    for i in 0..params.len() {
+        if params[i].muon { muon8(mut params[i],mut states[i],lr,scale,decay)? }
+        else { adamw8(mut params[i],mut states[i],step,lr,scale,decay)? }
+    }
+    norm
+}

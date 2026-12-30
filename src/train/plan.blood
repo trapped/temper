@@ -64,6 +64,7 @@ pub struct Plan {
     resume_step: u64 = 0,
     serial: bool = false,
     preflight: Option<Preflight> = .None,
+    moe: Option<MoeReport> = .None,
     adapter_from: str = "", reference_sha256: str = "",
     verifier_argv: Vec<str> = [], export_path: str = "", initial_path: str = "",
 }
@@ -155,7 +156,10 @@ pub fn plan_run(c: Config, raw: str, validation: str, dir: str) -> Plan needs { 
 // numbers in their paths, metrics and schedules. Only resume uses that clock.
 priv fn plan_with_clock(c: Config, raw: str, validation: str, dir: str, legacy: bool) -> Plan needs { std.sys.Fs } fails { Problem } {
     validate_config(c)?
-    if c.recipe == "pretrain" { return pre_plan(c,raw,validation,dir)? }
+    if c.recipe == "pretrain" {
+        if moe_profile(dir)? is .Some(p) { return moe_plan(c,raw,validation,dir,p)? }
+        return pre_plan(c,raw,validation,dir)?
+    }
     let m = lookup(c.model)?
     let all = parse_dataset(raw,record_recipe(c.recipe),c.router)?
     let config = c.clone()

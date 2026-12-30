@@ -170,12 +170,15 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
     let prefetched = prefill_policy(w,s,ex.choice.ids,p,budget,mut base,mut storage)?
     let saved: Vec<Prefix> = []
     let answers = policy_responses(w,s,t,p,base,prefetched,dir,budget,mut rng,mut saved,storage.group)?
+    let rewards: Vec<f32> = if frontier_enabled(p) { frontier_rewards(t,plan,ex,answers,mut batch)? } else { [] }
     for i in 0..answers.len() {
         let generated = answers[i]
         let seq = ex.choice.clone()
         add_ids(mut seq,generated,true)
         let (reward,ids_sha256) = if c.recipe == "distill" {
             (0.0f32,digest(std.json.encode(generated)))
+        } else if !rewards.is_empty() {
+            (rewards[i],digest(std.json.encode(generated)))
         } else {
             let (raw,hash) = verifier_request(t,ex,generated,c.thinking)
             let score = external_reward(plan.verifier_argv,p.timeout,raw)?
@@ -260,6 +263,9 @@ priv fn policy_step(mut w: Weights, s: Shape, teacher: Weights, target: Shape, t
                     mut u: Updates, lr: f32, mut b: Batch, mut hashes: Vec<str>) -> f32 needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
     w.tuning.training = false
     pin_factors(w.backend,s,mut w.tuning)?
+    if frontier_enabled(p.config.policy) {
+        return frontier_step(mut w,s,t,p,data,indices,dir,mut u,lr,mut b,mut hashes)?
+    }
     let candidates: Vec<Rollout> = []
     let remaining = p.config.cache_mib*1048576
     for i in indices { rollout_group(w,s,t,p,data[i],dir,mut u.rng,mut candidates,mut b,mut remaining)? }

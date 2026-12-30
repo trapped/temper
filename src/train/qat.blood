@@ -1,0 +1,147 @@
+namespace temper
+
+@derive(Copy)
+priv enum QatFormat { Int4, E4M3 }
+
+priv struct QatTensor {
+    format: QatFormat, count: u64, group: u64, peaks: Vec<f32>, data: Vec<u8>,
+}
+
+// In training, interpolate between adjacent representable magnitudes with
+// probabilities proportional to distance. Evaluation uses ties to even.
+// The finite E4M3 grid includes subnormals and stops at code 126 (448).
+priv fn qat_code(value: f32, format: QatFormat, stochastic: bool, mut rng: Generator) -> u8 {
+    let a = value.abs()
+    let x = if format is .Int4 { a*7.0 } else { a*448.0 }
+    let lower: u8 = if format is .Int4 { x.floor().to_u8() }
+        else if x < 0.015625 { (x*512.0).floor().to_u8() }
+        else { ((x.to_bits()>>20)-960).to_u8() }
+    let fraction = if format is .Int4 { x-lower.to_f32() }
+        else if lower == 126 { 0.0f32 }
+        else {
+            let lo = fp8_e4m3(lower)
+            (x-lo)/(fp8_e4m3(lower+1)-lo)
+        }
+    let rise = if stochastic { rng.uniform() < fraction }
+        else { fraction > 0.5 || (fraction == 0.5 && (lower&1) == 1) }
+    let mag = if rise { lower+1 } else { lower }
+    if value >= 0.0 || mag == 0 { return mag }
+    if format is .Int4 { 16-mag } else { mag|128 }
+}
+
+// Symmetric signed Int4 uses -7..7 with the low nibble first. Storing
+// absmax itself avoids underflow of the group scale for tiny weights.
+priv fn qat_pack(values: [f32], format: QatFormat, group: u64, stochastic: bool, mut rng: Generator)
+    -> QatTensor fails { Problem } {
+    if group == 0 || group > 65536 || values.len == 0 { fail bad("Invalid QAT group or empty tensor") }
+    let bytes = if format is .Int4 { (values.len+1)/2 } else { values.len }
+    let q = QatTensor { format,count: values.len,group,peaks: zeros((values.len+group-1)/group),data: Vec.filled(bytes,0u8) }
+    for g in 0..q.peaks.len() {
+        let start = g*group
+        let end = std.num.min(start+group,values.len)
+        let peak = 0.0f32
+        for i in start..end {
+            if !values[i].is_finite() { fail bad("Nonfinite QAT weight") }
+            peak = std.num.max(peak,values[i].abs())
+        }
+        q.peaks[g] = peak
+        if peak == 0.0 { continue }
+        for i in start..end {
+            let code = qat_code(values[i]/peak,format,stochastic,mut rng)
+            if format is .Int4 { q.data[i/2] = q.data[i/2] | (code<<((i%2)*4).to_u8()) }
+            else { q.data[i] = code }
+        }
+    }
+    move q
+}
+
+priv fn qat_unpack(q: QatTensor) -> Vec<f32> {
+    let values = zeros(q.count)
+    for i in 0..q.count {
+        let peak = q.peaks[i/q.group]
+        if q.format is .Int4 {
+            let c = (q.data[i/2]>>((i%2)*4).to_u8())&15
+            let v = if c >= 8 { c.to_f32()-16.0 } else { c.to_f32() }
+            values[i] = peak*(v/7.0)
+        } else { values[i] = peak*(fp8_e4m3(q.data[i])/448.0) }
+    }
+    move values
+}
+
+// CPU oracle for fake-quantized training. Both passes see one immutable
+// rounding draw. pre_linear uses these same decoded weights for dX, and
+// the master receives dW unchanged (the identity straight-through rule).
+priv fn qat_view(model: PreModel, format: QatFormat, group: u64, stochastic: bool, mut rng: Generator)
+    -> PreModel fails { Problem } {
+    let view = PreModel { rng: Generator { state: model.rng.state } }
+    for p in model.params {
+        let value = if p.dims.len() == 2 { qat_unpack(qat_pack(p.value,format,group,stochastic,mut rng)?) }
+            else { p.value.clone() }
+        let spec = PreSpec { name: p.name.clone(),dims: p.dims.clone(),muon: p.muon }
+        pre_parameter(mut view,spec,move value,[],[])
+    }
+    move view
+}
+
+priv fn qat_objective(mut model: PreModel, s: Shape, seq: Sequence, format: QatFormat, group: u64,
+                      train: bool, mut rng: Generator) -> PreScore needs { Apple } fails { Problem } {
+    let view = qat_view(model,format,group,train,mut rng)?
+    let w = pre_weights(view,.Cpu)?
+    defer w.close()
+    let score = pre_objective(w,s,seq,mut view,train)?
+    if train {
+        for i in 0..view.params.len() { residual(mut model.params[i].opt.grad,view.params[i].opt.grad) }
+    }
+    score
+}
+
+priv fn relora_prune(mut values: Vec<f32>, fraction: f64) {
+    let cut = (values.len().to_f64()*fraction).floor().to_u64()
+    if cut == values.len() {
+        for i in 0..cut { values[i] = 0.0 }
+    } else if cut > 0 {
+        let order = Vec.from_fn(values.len(),{ i => i })
+        order.sort_by { i,j =>
+            let x = values[i].abs().to_bits()
+            let y = values[j].abs().to_bits()
+            if x == y { i.cmp(j) } else { x.cmp(y) }
+        }
+        for i in 0..cut { values[order[i]] = 0.0 }
+    }
+}
+
+priv fn relora_clear(mut opt: Moments, fraction: f64) {
+    for i in 0..opt.grad.len() { opt.grad[i] = 0.0 }
+    relora_prune(mut opt.m,fraction)
+    relora_prune(mut opt.v,fraction)
+}
+
+priv fn relora_valid(opt: Moments, n: u64) -> bool {
+    opt.grad.len() == n && opt.m.len() == n && opt.v.len() == n
+}
+
+// Called after the optimizer step. Accumulate B A one output row at a
+// time, so merging never allocates a dense delta or retains old factors.
+priv fn relora_merge(mut base: Vec<f32>, mut l: Adapter, mut opt: Optimizer, step: u64, period: u64,
+                     prune: f64, mut rng: Generator) -> bool fails { Problem } {
+    if period == 0 || step == 0 || !(prune >= 0.0 && prune <= 1.0) { fail bad("Invalid ReLoRA schedule") }
+    if step%period != 0 { return false }
+    if l.rank == 0 || l.input == 0 || l.output == 0 || l.alpha <= 0.0 || !l.alpha.is_finite() ||
+       base.len() != l.output*l.input || l.a.len() != l.rank*l.input || l.b.len() != l.output*l.rank ||
+       !relora_valid(opt.a,l.a.len()) || !relora_valid(opt.b,l.b.len()) { fail bad("Invalid ReLoRA factors or state") }
+    let row = zeros(l.input)
+    let gain = l.gain()
+    for i in 0..l.output {
+        for j in 0..l.input { row[j] = 0.0 }
+        for r in 0..l.rank {
+            axpy(mut row.slice_mut(0,l.input),l.a.view_of()[r*l.input..(r+1)*l.input],l.b[i*l.rank+r])
+        }
+        axpy(mut base.slice_mut(i*l.input,(i+1)*l.input),row,gain)
+    }
+    let limit = 1.0f32/l.input.to_f32().sqrt()
+    for i in 0..l.a.len() { l.a[i] = (2.0*rng.uniform()-1.0)*limit }
+    for i in 0..l.b.len() { l.b[i] = 0.0 }
+    relora_clear(mut opt.a,prune)
+    relora_clear(mut opt.b,prune)
+    true
+}

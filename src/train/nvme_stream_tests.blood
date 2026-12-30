@@ -1,0 +1,752 @@
+namespace temper
+
+test "NVMe aligned buffers and kernel F_NOCACHE readback" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-fd")?
+        defer tmp.close_quiet()
+        let fd = std.sys.Fs.open(tmp.join("sample")?,.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let s = nvme_buffer(3*NVME_PAGE)?
+        assert NvmeMemory.address(mut s.bytes.slice_mut(s.start,s.start+s.size),b"x",0)%NVME_PAGE == 0
+        nvme_nocache(fd.borrow())?
+        std.sys.Fs.write_all(fd,nvme_data(s))?
+        let n = fd.pread(mut s.bytes.slice_mut(s.start,s.start+s.size),0)?
+        assert n == 3*NVME_PAGE
+        assert !(try nvme_write_at(fd.borrow(),1,mut s)).is_ok()
+        assert !(try nvme_read_at(fd.borrow(),1,mut s)).is_ok()
+        assert std.sys.Fs.size(fd)? == 3*NVME_PAGE
+        say("F_GETFL ${std.os.Libc.fcntl(fd.borrow().raw_fd(),std.os.F_GETFL,0)?}")?
+    }
+}
+
+priv fn nvme_test_shard(path: str, tag: u64, count: u64)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let dst = nvme_begin(path,NVME_WEIGHTS,2*NVME_PAGE,tag)?
+    {
+        errdefer nvme_abort(move dst)
+        let buf = nvme_buffer(2*NVME_PAGE)?
+        for i in 0..count {
+            nvme_add(mut buf,"slot $i")?
+            nvme_append(mut dst,mut buf)?
+        }
+    }
+    nvme_commit(move dst)?
+}
+
+test "NVMe generation switch, abort and fd-level cache errors" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-atomic")?
+        defer tmp.close_quiet()
+        let sock = std.sys.Unix.listen(tmp.join("sock")?,1)?
+        defer std.sys.Net.close_quiet(move sock)
+        assert !(try nvme_nocache(sock.borrow())).is_ok()
+        let path = tmp.join("weights")?
+        nvme_test_shard(path,10,3)?
+        let a = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move a)
+        assert a.index.slots == 3 && a.index.bytes == 18 && a.index.shard == 10
+        assert std.sys.Fs.size(a.fd)? == 7*NVME_PAGE
+        let b = nvme_buffer(2*NVME_PAGE)?
+        nvme_read(a,2,mut b)?
+        assert std.bytes.eq(nvme_payload(b),b"slot 2")
+        {
+            let discarded = nvme_begin(path,NVME_WEIGHTS,2*NVME_PAGE,11)?
+            defer nvme_abort(move discarded)
+            nvme_append(mut discarded,mut b)?
+        }
+        let old = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move old)
+        assert old.index.generation == a.index.generation
+        nvme_test_shard(path,12,2)?
+        let latest = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move latest)
+        assert latest.index.shard == 12 && latest.index.slots == 2 && latest.index.generation != a.index.generation
+        nvme_read(a,2,mut b)?
+        assert std.bytes.eq(nvme_payload(b),b"slot 2")
+        assert !(try nvme_read(latest,2,mut b)).is_ok() && b.used == 0
+        assert !(try nvme_buffer(16385)).is_ok()
+    }
+}
+
+priv fn nvme_rejected(path: str, kind: u32) -> bool needs { std.sys.Fs, std.os.Libc, NvmeMemory } {
+    let src = nvme_open(path,kind) ?? return true
+    nvme_close(move src)
+    false
+}
+
+test "NVMe checksum covers data, metadata and padding and rejects misplaced and truncated slots" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-hash")?
+        defer tmp.close_quiet()
+        let path = tmp.join("file")?
+        nvme_test_shard(path,0,2)?
+        assert nvme_rejected(path,NVME_CORPUS)
+        let src = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move src)
+        let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        nvme_nocache(fd.borrow())?
+        let pristine = nvme_buffer(src.index.stride)?
+        let b = nvme_buffer(src.index.stride)?
+        nvme_read(src,0,mut pristine)?
+        for at in [0u64,36u64,80u64,NVME_PAGE,2*NVME_PAGE-1] {
+            let offset = pristine.start+at
+            let saved = pristine.bytes.byte(offset)
+            pristine.bytes.set(offset,saved^1)
+            nvme_write_at(fd.borrow(),0,mut pristine)?
+            pristine.bytes.set(offset,saved)
+            let result = try nvme_read(src,0,mut b)
+            let .Err(error) = result else { fail bad("Corrupt slot accepted") }
+            assert error.message.contains("SHA-256") && b.used == 0
+        }
+        nvme_write_at(fd.borrow(),0,mut pristine)?
+        nvme_read(src,0,mut b)?
+        nvme_write_at(fd.borrow(),b.size,mut pristine)?
+        assert !(try nvme_read(src,1,mut b)).is_ok() && b.used == 0
+        std.sys.Fs.truncate(fd,2*NVME_PAGE)?
+        assert nvme_rejected(path,NVME_WEIGHTS)
+        assert !(try nvme_read(src,1,mut b)).is_ok()
+        std.sys.Fs.truncate(fd,127)?
+        assert nvme_rejected(path,NVME_WEIGHTS)
+    }
+}
+
+priv struct NvmeProbe {
+    order: Vec<u64> = [], fail_after: u64 = std.u64.MAX, writes: bool = false,
+    digest: u64 = 0,
+}
+
+priv fn nvme_probe(mut p: NvmeProbe, slot: u64, mut s: NvmeSlab)
+    -> std.Result<(),Problem> {
+    if p.order.len() == p.fail_after { return .Err(bad("Interrupted update")) }
+    p.order.push(slot)
+    if p.writes { s.bytes.set(s.start+NVME_PAGE,'S') }
+    let sha = std.crypto.Sha256.new()
+    for _ in 0..32u64 { sha.update(s.bytes.view_of()[s.start+NVME_PAGE..s.start+s.size]) }
+    p.digest += le64(sha.finish(),0)%65536
+    .Ok(())
+}
+
+test "NVMe double buffer preserves order and publishes only a successful sweep" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-pass")?
+        defer tmp.close_quiet()
+        let path = tmp.join("weights")?
+        nvme_test_shard(path,1,16)?
+        let initial = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move initial)
+        let failure = try nvme_update(path,NVME_WEIGHTS,false,NvmeProbe { fail_after: 12,writes: true },nvme_probe)
+        assert !failure.is_ok()
+        let old = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move old)
+        assert old.index.generation == initial.index.generation
+        let (a,t) = nvme_update(path,NVME_WEIGHTS,true,NvmeProbe { writes: true },nvme_probe)?
+        let new = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move new)
+        let (b,u) = nvme_scan(new,false,NvmeProbe {},nvme_probe)?
+        assert new.index.generation != old.index.generation
+        assert t.slots == 16 && t.reads == 16 && t.writes == 16 && u.reads == 16 && u.writes == 0
+        assert t.staging_bytes == 2*(3*NVME_PAGE-1) && a.digest == b.digest
+        for i in 0..16u64 { assert a.order[i] == 15-i && b.order[i] == i }
+        let s = nvme_buffer(2*NVME_PAGE)?
+        nvme_read(old,6,mut s)?
+        assert std.bytes.eq(nvme_payload(s),b"slot 6")
+        nvme_read(new,6,mut s)?
+        assert std.bytes.eq(nvme_payload(s),b"Slot 6")
+        say("width ${std.tasks.Tasks.width()}, parallel ${t.parallel}, overlap ns ${t.overlap_ns}")?
+    }
+}
+
+test "NVMe late prefetch corruption leaves the published generation and earlier slots untouched" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-failure")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model")?
+        nvme_test_shard(path,1,16)?
+        let initial = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move initial)
+        let s = nvme_buffer(initial.index.stride)?
+        nvme_read(initial,13,mut s)?
+        s.bytes.set(s.start+NVME_PAGE,'X')
+        {
+            let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            nvme_nocache(fd.borrow())?
+            nvme_write_at(fd.borrow(),13*s.size,mut s)?
+        }
+        let result = try nvme_update(path,NVME_WEIGHTS,false,NvmeProbe { writes: true },nvme_probe)
+        let .Err(error) = result else { fail bad("Corrupt prefetch published") }
+        assert error.message.contains("SHA-256")
+        let current = nvme_open(path,NVME_WEIGHTS)?
+        defer nvme_close(move current)
+        assert current.index.generation == initial.index.generation
+        nvme_read(current,0,mut s)?
+        assert std.bytes.eq(nvme_payload(s),b"slot 0")
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+priv fn nvme_test_corpus(path: str, chunks: u64) -> [u8;32]
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let slab = nvme_buffer(5*NVME_PAGE)?
+    let dst = nvme_begin(path,NVME_CORPUS,5*NVME_PAGE)?
+    let digest = std.crypto.Sha256.new()
+    {
+        errdefer nvme_abort(move dst)
+        let chunk = Vec.filled(49159,0x4bu8)
+        for i in 0..chunks {
+            chunk[0] = (i%256).to_u8()
+            let text = "${i} • café 文 🎻\t\n"
+            nvme_corpus_push(mut dst,mut slab,text)?
+            nvme_corpus_push(mut dst,mut slab,chunk)?
+            digest.update(text)
+            digest.update(chunk)
+        }
+    }
+    nvme_finish(move dst,mut slab)?
+    digest.finish()
+}
+
+test "NVMe sequential corpus round-trips arbitrary chunks and reuses a single cursor slab" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-text")?
+        defer tmp.close_quiet()
+        let path = tmp.join("corpus")?
+        let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+        let initial = std.perf.peak_rss_bytes() ?? 0
+        let expected = nvme_test_corpus(path,if large { 2048u64 } else { 177u64 })?
+        let src = nvme_open(path,NVME_CORPUS)?
+        defer nvme_close(move src)
+        assert src.index.bytes > 8388608 && src.index.slots > 128
+        let c = nvme_cursor(src,0)?
+        let addr = nvme_address(mut c.slab)
+        let sha = std.crypto.Sha256.new()
+        while nvme_chunk(src,mut c)? {
+            assert nvme_address(mut c.slab) == addr
+            if c.next < src.index.slots { assert c.slab.used == 4*NVME_PAGE }
+            sha.update(nvme_payload(c.slab))
+        }
+        assert sha.finish() == expected && c.bytes == src.index.bytes && c.next == src.index.slots
+        if large {
+            let peak = std.perf.peak_rss_bytes() ?? 0
+            say("corpus bytes=${c.bytes} slots=${c.next} initial=$initial peak=$peak")?
+            assert c.bytes > 96*1048576 && initial > 0 && peak >= initial && peak-initial < 4194304
+        }
+        let _ = nvme_test_corpus(path,0)?
+        let empty = nvme_open(path,NVME_CORPUS)?
+        defer nvme_close(move empty)
+        let iter = nvme_cursor(empty,0)?
+        assert !nvme_chunk(empty,mut iter)?
+        assert !(try nvme_chunk(empty,mut c)).is_ok()
+    }
+}
+
+priv fn nvme_topk_record(i: u64) -> TeacherTopK {
+    let k = 1+i%31
+    let ids = Vec.from_fn(k,{ n => (70000+(i+n)%100000).to_u32() })
+    let logits = Vec.from_fn(k,{ n => 10.321f32-0.671*n.to_f32()+0.00029*i.to_f32() })
+    TeacherTopK { token_id: (i+90000).to_u32(),top_k_ids: move ids,top_k_logits: move logits,
+                  tail_logsumexp: if i == 0 { std.f32.from_bits(0xff800000) } else { -0.371*i.to_f32() } }
+}
+
+priv fn nvme_teacher_shard(path: str, shard: u64, kind: u32, rows: u64)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(2*NVME_PAGE)?
+    let dst = nvme_begin(path,kind,2*NVME_PAGE,shard)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..rows { nvme_teacher_push(mut dst,mut s,nvme_topk_record(shard*rows+i))? }
+    }
+    nvme_finish(move dst,mut s)?
+}
+
+test "NVMe teacher cache round-trips sharded variable top-k with exact F16 or BF16 bits and FP32 tails" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-kd")?
+        defer tmp.close_quiet()
+        let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+        let rows = if large { 65536u64 } else { 801u64 }
+        let initial = std.perf.peak_rss_bytes() ?? 0
+        let bytes = 0u64
+        for kind in [NVME_F16,NVME_BF16] {
+            for i in 0..3u64 { nvme_teacher_shard(tmp.join("cache-$i")?,i,kind,rows)? }
+            let seen = 0u64
+            for i in 0..3u64 {
+                let src = nvme_open(tmp.join("cache-$i")?,kind)?
+                defer nvme_close(move src)
+                assert src.index.records == rows && src.index.slots > 4
+                assert !(try nvme_cursor(src,i+1)).is_ok()
+                let c = nvme_cursor(src,i)?
+                let addr = nvme_address(mut c.slab)
+                while nvme_teacher_next(src,mut c)? is .Some(row) {
+                    let ref = nvme_topk_record(seen)
+                    assert row.token_id == ref.token_id && row.top_k_ids == ref.top_k_ids
+                    assert row.tail_logsumexp.to_bits() == ref.tail_logsumexp.to_bits()
+                    for j in 0..ref.top_k_logits.len() {
+                        let v = ref.top_k_logits[j]
+                        let expected = if kind == NVME_F16 { v.to_f16().to_f32() }
+                            else { std.f32.from_bits(bfloat_word(v).to_u32()<<16) }
+                        assert row.top_k_logits[j].to_bits() == expected.to_bits()
+                    }
+                    assert nvme_address(mut c.slab) == addr
+                    seen += 1
+                }
+                assert c.records == rows && c.bytes == src.index.bytes
+                bytes += c.bytes
+            }
+            assert seen == 3*rows
+        }
+        if large {
+            let peak = std.perf.peak_rss_bytes() ?? 0
+            say("teacher bytes=$bytes rows=${6*rows} initial=$initial peak=$peak")?
+            assert bytes > 40*1048576 && initial > 0 && peak >= initial && peak-initial < 4194304
+        }
+        let row = nvme_topk_record(2)
+        row.top_k_ids[1] = row.top_k_ids[0]
+        assert !(try nvme_teacher_check(row,NVME_BF16)).is_ok()
+        row.top_k_ids[1] = 4
+        row.top_k_logits[0] = 1000000.0
+        assert !(try nvme_teacher_check(row,NVME_F16)).is_ok()
+        row.tail_logsumexp = std.f32.from_bits(0x7f800000)
+        assert !(try nvme_teacher_check(row,NVME_BF16)).is_ok()
+    }
+}
+
+// Build malformed records *before* sealing so even with a valid SHA-256
+// the reader must check lengths, top-k IDs and floating-point values.
+test "NVMe teacher cache rejects malformed but checksummed records before yielding a token" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-format")?
+        defer tmp.close_quiet()
+        let path = tmp.join("invalid")?
+        for kind in [NVME_F16,NVME_BF16] {
+            for issue in 0..5u64 {
+                let s = nvme_buffer(2*NVME_PAGE)?
+                let dst = nvme_begin(path,kind,s.size)?
+                {
+                    errdefer nvme_abort(move dst)
+                    let row = nvme_topk_record(2)
+                    nvme_teacher_push(mut dst,mut s,row)?
+                    let at = s.start+NVME_PAGE
+                    if issue == 0 { s.bytes.put_u32_le(at+4,0xffffffff) }
+                    if issue == 1 { s.bytes.put_u32_le(at+18,row.top_k_ids[0]) }
+                    if issue == 2 { s.bytes.put_u32_le(at+8,0x7f800000) }
+                    if issue == 3 { s.bytes.put_u16_le(at+16,0x7fff) }
+                    if issue == 4 { s.used -= 1 }
+                }
+                nvme_finish(move dst,mut s)?
+                let src = nvme_open(path,kind)?
+                defer nvme_close(move src)
+                let c = nvme_cursor(src,0)?
+                assert !(try nvme_teacher_next(src,mut c)).is_ok()
+                assert c.records == 0 && c.offset == 0
+            }
+        }
+    }
+}
+
+// The normal suite runs the complete path on small files. The explicit
+// measurement setting has a hard ceiling of 128 × 8 MiB plus one page.
+// Time only system transfers for raw GB/s. Hash every read before use.
+priv fn nvme_measure_write(path: str, count: u64, stride: u64)
+    -> u64 needs { std.sys.Random, std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(stride)?
+    let rng = Generator { state: 3109 }
+    for i in NVME_PAGE/8..stride/8 { s.bytes.put_u64_le(s.start+8*i,rng.next()) }
+    s.used = stride-NVME_PAGE
+    let ns = 0u64
+    let dst = nvme_begin(path,NVME_WEIGHTS,stride)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..count {
+            // Different markers in every page prevent identical slots.
+            for j in 1..stride/NVME_PAGE { s.bytes.put_u64_le(s.start+j*NVME_PAGE,rng.next()) }
+            s.bytes.put_u64_le(s.start+NVME_PAGE,i)
+            nvme_seal(dst.index,i,mut s)?
+            let start = std.perf.now_ns()
+            nvme_write_at(dst.file.borrow_fd(),i*stride,mut s)?
+            ns += std.perf.now_ns()-start
+            dst.index.slots += 1
+            dst.index.bytes += s.used
+        }
+    }
+    let start = std.perf.now_ns()
+    nvme_commit(move dst)?
+    ns+std.perf.now_ns()-start
+}
+
+@derive(Copy)
+priv struct NvmeTouch { pages: u64 = 0, signature: u64 = 0, dirty: bool = false }
+
+priv fn nvme_touch(mut work: NvmeTouch, slot: u64, mut s: NvmeSlab) -> std.Result<(),Problem> {
+    let data = nvme_payload(s)
+    if le64(data,0) != slot { return .Err(bad("Unexpected benchmark slot")) }
+    for j in 0..data.len/NVME_PAGE {
+        work.signature = work.signature.rotate_left(1)^le64(data,j*NVME_PAGE)
+        work.pages += 1
+    }
+    if work.dirty { s.bytes.put_u64_le(s.start+NVME_PAGE,slot+1) }
+    .Ok(())
+}
+
+priv fn nvme_measure_read(src: NvmeSource) -> (u64,NvmeTouch)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(src.index.stride)?
+    let ns = 0u64
+    let work = NvmeTouch {}
+    for i in 0..src.index.slots {
+        let start = std.perf.now_ns()
+        nvme_read_at(src.fd.borrow(),i*s.size,mut s)?
+        ns += std.perf.now_ns()-start
+        nvme_decode(src.index,i,mut s)?
+        if nvme_touch(mut work,i,mut s) is .Err(e) { fail e }
+    }
+    (ns,work)
+}
+
+priv fn nvme_retain(src: NvmeSource) -> NvmeTouch needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let slots: Vec<NvmeSlab> = []
+    for i in 0..src.index.slots {
+        let s = nvme_buffer(src.index.stride)?
+        nvme_read(src,i,mut s)?
+        slots.push(move s)
+    }
+    let work = NvmeTouch {}
+    for i in 0..slots.len() {
+        if nvme_touch(mut work,i,mut slots[i]) is .Err(e) { fail e }
+    }
+    move work
+}
+
+priv fn nvme_benchmark(resident: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+    std.os.Libc, NvmeMemory, std.tasks.Tasks } fails { Problem } {
+    let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+    let count = if large { 128u64 } else { 16u64 }
+    let stride = if large { 8388608u64 } else { 65536u64 }
+    let bytes = count*stride
+    let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-bench") ?? fail bad("Cannot prepare SSD measurement")
+    defer tmp.close_quiet()
+    let path = tmp.join("snapshot") ?? fail bad("Invalid SSD measurement path")
+    let initial = std.perf.peak_rss_bytes() ?? 0
+    let write = nvme_measure_write(path,count,stride)?
+    let src = nvme_open(path,NVME_WEIGHTS)?
+    defer nvme_close(move src)
+    let (read,ref) = nvme_measure_read(src)?
+    let start = std.perf.now_ns()
+    let stats = NvmeStats {}
+    let actual = if resident { nvme_retain(src)? } else {
+        let (seen,result) = nvme_scan(src,false,NvmeTouch {},nvme_touch)?
+        stats = result
+        seen
+    }
+    let elapsed = std.perf.now_ns()-start
+    let peak = std.perf.peak_rss_bytes() ?? 0
+    if actual.signature != ref.signature || actual.pages != count*(stride/NVME_PAGE-1) || read == 0 || write == 0 {
+        fail bad("Incomplete sequential NVMe measurement")
+    }
+    if !resident && stats.staging_bytes != 2*(stride+NVME_PAGE-1) { fail bad("Unexpected staging size") }
+    if large && (initial == 0 || peak == 0 || (resident && peak < bytes/2) || (!resident && peak > initial+4*stride)) {
+        fail bad("Unexpected SSD benchmark peak RSS")
+    }
+    let payload = src.index.bytes
+    say("SSD resident=$resident count=$count stride=$stride bytes=$bytes payload=$payload peak=$peak initial=$initial checksum=${actual.signature}")?
+    say("SSD read_ns=$read write_ns=$write read_GBs=${bytes.to_f64()/read.to_f64()} write_GBs=${bytes.to_f64()/write.to_f64()}")?
+    say("SSD checked_ns=$elapsed checked_GBs=${payload.to_f64()/elapsed.to_f64()} staging=${stats.staging_bytes}")?
+    if !resident {
+        let tick = std.perf.now_ns()
+        let (next,t) = nvme_update(path,NVME_WEIGHTS,false,NvmeTouch { dirty: true },nvme_touch)?
+        let dt = std.perf.now_ns()-tick
+        if next.signature != actual.signature || t.reads != count || t.writes != count { fail bad("Incomplete SSD update") }
+        let max_rss = std.perf.peak_rss_bytes() ?? 0
+        if large && (max_rss == 0 || max_rss > initial+4*stride) { fail bad("Excessive SSD update peak RSS") }
+        say("SSD dirty_ns=$dt dirty_GBs=${2.0*payload.to_f64()/dt.to_f64()} peak=$max_rss parallel=${t.parallel} overlap_ns=${t.overlap_ns}")?
+    }
+}
+
+test "NVMe SSD streaming two-buffer measurement" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } { nvme_benchmark(false)? }
+}
+
+test "NVMe SSD resident memory control" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } { nvme_benchmark(true)? }
+}
+
+priv fn nvme_test_param(values: [f32], rows: u64, muon: bool = false) -> PreParam {
+    let n = values.len
+    PreParam { name: "test",dims: [rows,n/rows],muon,value: values.to_vec(),
+               opt: Moments { grad: zeros(n),m: zeros(n),v: if muon { [] } else { zeros(n) } } }
+}
+
+priv fn nvme_test_snapshot(path: str, params: Vec<PreParam>, opt: Vec<Opt8>)
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(2*NVME_PAGE)?
+    let dst = nvme_begin(path,NVME_TRAIN,s.size)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..params.len() {
+            nvme_train_slot(mut s,1)?
+            nvme_push_param(mut s,params[i],opt[i])?
+            nvme_append(mut dst,mut s)?
+        }
+    }
+    nvme_commit(move dst)?
+}
+
+priv fn nvme_bits(x: [f32], y: [f32]) -> bool {
+    if x.len != y.len { return false }
+    for i in 0..x.len { if x[i].to_bits() != y[i].to_bits() { return false } }
+    true
+}
+
+priv fn nvme_opt_bits(a: Opt8, b: Opt8) -> bool {
+    a.m.block == b.m.block && a.v.block == b.v.block && a.m.codes == b.m.codes && a.v.codes == b.v.codes &&
+    nvme_bits(a.m.scales,b.m.scales) && nvme_bits(a.v.scales,b.v.scales) && nvme_bits(a.rows,b.rows)
+}
+
+test "NVMe optimizer stores packed AdamW, Muon and NorMuon bytes and updates partial blocks exactly once" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks, Apple } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-opt")?
+        defer tmp.close_quiet()
+        let path = tmp.join("tensors")?
+        let rng = Generator { state: 833 }
+        for mode in 0..3u64 {
+            for block in [64u64,256u64] {
+                let p: Vec<PreParam> = []
+                for i in 0..4u64 {
+                    let n = (7+i)*41
+                    p.push(nvme_test_param(rng.init(n,0.12),7+i,mode > 0))
+                    if mode == 0 && i == 0 { p[i].dims = [n] }
+                    if mode == 0 && i == 1 { p[i].dims = [7+i,1,41] }
+                    p[i].opt.grad = rng.init(n,0.08)
+                }
+                let state = opt8_init(mut p,block,mode == 2)?
+                let _ = opt8_update(mut p,mut state,1,0.008,2.0,0.01,0.0)?
+                for i in 0..p.len() { p[i].opt.grad = rng.init(p[i].value.len(),0.05) }
+                nvme_test_snapshot(path,p,state)?
+                let step = NvmeStep { step: 2,lr: 0.008,scale: 0.5,decay: 0.01 }
+                if mode == 0 {
+                    let stats = nvme_optimizer_update(path,step)?
+                    assert stats.reads == 4 && stats.writes == 4
+                    let _ = opt8_update(mut p,mut state,2,0.008,2.0,0.01,0.0)?
+                }
+                let src = nvme_open(path,NVME_TRAIN)?
+                defer nvme_close(move src)
+                let s = nvme_buffer(src.index.stride)?
+                for i in 0..p.len() {
+                    nvme_read(src,i,mut s)?
+                    let spans = nvme_tensors(s)?
+                    assert spans.len() == 1 && spans[0].mode == mode
+                    let (q,o) = nvme_unpack(s,spans[0],0,spans[0].n)?
+                    assert nvme_bits(q.value,p[i].value) && nvme_bits(q.opt.grad,p[i].opt.grad)
+                    assert nvme_opt_bits(o,state[i]) && q.dims == p[i].dims
+                }
+                // Refuse the wrong algorithm or a duplicated optimizer step.
+                assert !(try nvme_optimizer_update(path,step)).is_ok()
+                let unchanged = nvme_open(path,NVME_TRAIN)?
+                defer nvme_close(move unchanged)
+                assert src.index.generation == unchanged.index.generation
+                s.bytes.put_u64_le(s.start+NVME_PAGE+16,std.u64.MAX)
+                assert !(try nvme_tensors(s)).is_ok()
+            }
+        }
+    }
+}
+
+// Independent in-memory control. Keep every parameter and optimizer state
+// live and call the existing full opt8_update, not the disk block loop.
+priv struct RamMoeLayer { params: Vec<PreParam>, state: Vec<Opt8>, bias: Vec<f32> }
+
+priv fn nvme_test_layers() -> Vec<RamMoeLayer> fails { Problem } {
+    let rng = Generator { state: 924 }
+    let layers: Vec<RamMoeLayer> = []
+    for layer in 0..4u64 {
+        let p: Vec<PreParam> = [nvme_test_param(rng.init(6*8,0.28),6)]
+        for j in 0..7u64 {
+            let width = if j == 0 { 13u64 } else { 9u64 }
+            p.push(nvme_test_param(rng.init(width*8,0.31),width))
+            p.push(nvme_test_param(rng.init(width*8,0.34),width))
+            p.push(nvme_test_param(rng.init(width*8,0.29),8))
+        }
+        let state = opt8_init(mut p,if layer%2 == 0 { 64u64 } else { 256u64 },false)?
+        layers.push(RamMoeLayer { params: move p,state: move state,bias: zeros(6) })
+    }
+    move layers
+}
+
+priv fn nvme_seed_layers(path: str, layers: Vec<RamMoeLayer>)
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(3*NVME_PAGE)?
+    let dst = nvme_begin(path,NVME_TRAIN,s.size)?
+    {
+        errdefer nvme_abort(move dst)
+        for l in layers {
+            nvme_train_slot(mut s,0,l.bias)?
+            for i in 0..l.params.len() { nvme_push_param(mut s,l.params[i],l.state[i])? }
+            nvme_append(mut dst,mut s)?
+        }
+    }
+    nvme_commit(move dst)?
+}
+
+priv fn nvme_ram_expert(p: Vec<PreParam>, i: u64) -> SparseExpert {
+    SparseExpert { gate: p[i].value.clone(),up: p[i+1].value.clone(),down: p[i+2].value.clone() }
+}
+
+priv fn nvme_ram_layer(p: Vec<PreParam>) -> SparseFfn {
+    let w = SparseFfn { router: p[0].value.clone(),shared: nvme_ram_expert(p,1),routed: [] }
+    for i in 0..6u64 { w.routed.push(nvme_ram_expert(p,4+3*i)) }
+    move w
+}
+
+priv fn nvme_ram_grad(mut p: Vec<PreParam>, i: u64, g: SparseExpert) {
+    p[i].opt.grad = g.gate.clone()
+    p[i+1].opt.grad = g.up.clone()
+    p[i+2].opt.grad = g.down.clone()
+}
+
+priv fn nvme_next_token(mut logits: Vec<f32>) -> std.Result<f64,Problem> {
+    let nll = 0.0f64
+    for i in 0..64u64 {
+        let label = i*8+(i+1)%8
+        let target = logits[label]
+        let z = softmax(mut logits.slice_mut(i*8,(i+1)*8))
+        nll += z.to_f64()-target.to_f64()
+        logits[label] -= 1.0
+    }
+    .Ok(nll/64.0)
+}
+
+priv fn nvme_ram_step(mut layers: Vec<RamMoeLayer>, x: [f32], step: NvmeStep)
+    -> (f64,Vec<f32>) needs { Apple } fails { Problem } {
+    let tape: Vec<Vec<f32>> = [x.to_vec()]
+    let passes: Vec<SparsePass> = []
+    for i in 0..layers.len() {
+        let w = nvme_ram_layer(layers[i].params)
+        let pass = moe_forward(w,layers[i].bias,2,tape[i])?
+        let y = tape[i].clone()
+        residual(mut y,pass.output)
+        tape.push(move y)
+        passes.push(move pass)
+    }
+    let delta = tape.pop() ?? fail bad("Missing RAM reference logits")
+    let .Ok(loss) = nvme_next_token(mut delta) else { fail bad("Invalid RAM loss") }
+    let i = layers.len()
+    while i > 0 {
+        i -= 1
+        let w = nvme_ram_layer(layers[i].params)
+        let g = sparse_gradients(w)
+        let dx = moe_backward(w,tape[i],passes[i],delta,mut g)?
+        residual(mut dx,delta)
+        let _ = moe_balance(mut layers[i].bias.slice_mut(0,6),passes[i].counts,64,2,0.001)?
+        layers[i].params[0].opt.grad = g.router.clone()
+        nvme_ram_grad(mut layers[i].params,1,g.shared)
+        for j in 0..6u64 { nvme_ram_grad(mut layers[i].params,4+3*j,g.routed[j]) }
+        let _ = opt8_update(mut layers[i].params,mut layers[i].state,step.step,step.lr,64.0,step.decay,0.0)?
+        delta = move dx
+    }
+    (loss,move delta)
+}
+
+priv fn nvme_compare_layers(path: str, layers: Vec<RamMoeLayer>, step: u64)
+    -> (u64,u64) needs { std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let src = nvme_open(path,NVME_TRAIN)?
+    defer nvme_close(move src)
+    let s = nvme_buffer(src.index.stride)?
+    let elements = 0u64
+    let bytes = 0u64
+    for i in 0..layers.len() {
+        nvme_read(src,i,mut s)?
+        let parts = nvme_tensors(s)?
+        if parts.len() != layers[i].params.len() || le64(nvme_payload(s),0) != step ||
+           !nvme_bits(nvme_values(nvme_payload(s),16,6)?,layers[i].bias) { fail bad("Layer $i metadata or bias drift") }
+        for j in 0..parts.len() {
+            let (p,q) = nvme_unpack(s,parts[j],0,parts[j].n)?
+            let ref = layers[i].params[j]
+            if !nvme_bits(p.value,ref.value) || !nvme_bits(p.opt.grad,ref.opt.grad) ||
+               !nvme_opt_bits(q,layers[i].state[j]) { fail bad("Layer $i tensor $j diverged at step $step") }
+            elements += p.value.len()
+            bytes += q.m.codes.len()+q.v.codes.len()+4*(q.m.scales.len()+q.v.scales.len())
+        }
+    }
+    (elements,bytes)
+}
+
+test "NVMe full-parameter sparse MoE matches independent RAM AdamW8 bit for bit at every step" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NvmeMemory, Apple } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-moe")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model")?
+        let layers = nvme_test_layers()?
+        nvme_seed_layers(path,layers)?
+        let x = zeros(64*8)
+        for i in 0..64u64 { x[i*8+i%8] = 1.0 }
+        let first = 0.0f64
+        let last = 0.0f64
+        let overlap = 0u64
+        let checked = 0u64
+        let packed = 0u64
+        for i in 1..21u64 {
+            let step = NvmeStep { step: i,lr: 0.009,scale: 1.0/64.0,decay: 0.01 }
+            let tape = NvmeTape { k: 2,checkpoints: [x.clone()],step,bias_rate: 0.001 }
+            let (loss,dx,stats) = nvme_moe_step(path,move tape,nvme_next_token)?
+            let (ref,grad) = nvme_ram_step(mut layers,x,step)?
+            assert loss.to_bits() == ref.to_bits() && nvme_bits(dx,grad)
+            assert stats.reads == 4 && stats.writes == 4 && stats.staging_bytes == 2*(4*NVME_PAGE-1)
+            overlap += stats.overlap_ns
+            let (n,bytes) = nvme_compare_layers(path,layers,i)?
+            checked += n
+            packed += bytes
+            if i == 1 { first = loss }
+            last = loss
+        }
+        say("MoE loss $first -> $last, weight comparisons $checked, optimizer bytes $packed, overlap_ns $overlap")?
+        assert last < first*0.8 && checked == 20*6624 && packed == 285760
+    }
+}
+
+test "NVMe corrupted optimizer block aborts the whole AdamW sweep and a restored snapshot retries exactly once" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks, Apple } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-retry")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model")?
+        let layers = nvme_test_layers()?
+        nvme_seed_layers(path,layers)?
+        let initial = nvme_open(path,NVME_TRAIN)?
+        defer nvme_close(move initial)
+        let s = nvme_buffer(initial.index.stride)?
+        nvme_read(initial,3,mut s)?
+        let last = s.start+NVME_PAGE+s.used-1
+        let saved = s.bytes.byte(last)
+        let step = NvmeStep { step: 1,lr: 0.01,scale: 1.0,decay: 0.1 }
+        {
+            let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            nvme_nocache(fd.borrow())?
+            s.bytes.set(last,saved^1)
+            nvme_write_at(fd.borrow(),3*s.size,mut s)?
+            let .Err(error) = try nvme_optimizer_update(path,step) else { fail bad("Damaged moment accepted") }
+            assert error.message.contains("SHA-256")
+            s.bytes.set(last,saved)
+            nvme_write_at(fd.borrow(),3*s.size,mut s)?
+        }
+        let (before,_) = nvme_compare_layers(path,layers,0)?
+        assert before == 6624 && std.sys.Fs.list(tmp.path())?.len() == 1
+        {
+            let live = nvme_open(path,NVME_TRAIN)?
+            defer nvme_close(move live)
+            assert live.index.generation == initial.index.generation
+            std.sys.Fs.lock(live.fd,.ExclusiveNonBlocking)?
+            assert !(try nvme_optimizer_update(path,step)).is_ok()
+        }
+        let _ = nvme_optimizer_update(path,step)?
+        let next = NvmeStep { step: 2,lr: 0.01,scale: 1.0,decay: 0.1 }
+        let stale = try nvme_update(path,NVME_TRAIN,true,next,nvme_optimizer_slot,.Some(initial.index.generation))
+        let .Err(error) = stale else { fail bad("Published a stale backward pass") }
+        assert error.message.contains("Stale NVMe forward pass")
+        for i in 0..layers.len() {
+            let _ = opt8_update(mut layers[i].params,mut layers[i].state,1,0.01,1.0,0.1,0.0)?
+        }
+        let (after,_) = nvme_compare_layers(path,layers,1)?
+        assert after == before
+    }
+}

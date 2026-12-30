@@ -1,0 +1,215 @@
+namespace temper
+
+// Numerical agreement check for an independently recomputed activation
+// window. A trusted caller supplies the model fingerprint and all token
+// IDs through the end of the window, including the preceding context.
+priv struct TopTrace {
+    model: [u8;32], context: [u8;32], elements: u64, k: u64,
+}
+
+priv struct TopCheck {
+    accepted: bool = false, reason: str, exponents: u64 = 0,
+    mean: f64 = 0.0, median: f64 = 0.0, distance: f64 = 0.0,
+}
+
+priv const TOP_MAGIC: str = "TMPTOP01"
+priv const TOP_FIELD: u64 = 65521
+priv const TOP_HEADER: u64 = 120
+
+priv fn toploc_trace(model: [u8;32], tokens: [u64], first: u64, layer: u64, width: u64,
+                    k: u64 = 128) -> TopTrace fails { Problem } {
+    if first >= tokens.len || tokens.len > 16777216 || width == 0 || width > 16777216/(tokens.len-first) ||
+       k < 4 || k > 256 || k > width*(tokens.len-first) {
+        fail bad("Invalid TOPLOC token span, width or support")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(first)
+    b.push_u64_le(layer)
+    b.push_u64_le(width)
+    for id in tokens { b.push_u64_le(id) }
+    TopTrace { model,context: std.crypto.sha256(b.view_of()),elements: width*(tokens.len-first),k }
+}
+
+priv struct TopFeatures {
+    indices: Vec<u64>, norm: f64, sketch: Vec<f64>,
+}
+
+// Magnitudes determine support, signed BF16 words determine ordinates.
+// A small signed projection also notices broad changes below the cutoff.
+priv fn toploc_features(t: TopTrace, values: [f32]) -> TopFeatures fails { Problem } {
+    if t.elements != values.len || t.elements > 16777216 || t.k < 4 || t.k > 256 || t.k > values.len {
+        fail bad("TOPLOC activation shape mismatch")
+    }
+    let rng = Generator { state: le64(t.context,0) }
+    let sketch = Vec.filled(8,0.0f64)
+    let magnitude = zeros(values.len)
+    let sum = 0.0f64
+    for i in 0..values.len {
+        let v = values[i].to_f64()
+        if !v.is_finite() { fail bad("Nonfinite TOPLOC activation") }
+        magnitude[i] = values[i].abs()
+        sum += v*v
+        let bits = rng.next()
+        sketch[bits&7] += if bits&8 == 0 { v } else { -v }
+    }
+    if sum == 0.0 { fail bad("Empty TOPLOC activation signal") }
+    let norm = sum.sqrt()
+    for i in 0..8u64 { sketch[i] /= norm }
+    let indices = kd_support(magnitude,t.k)?
+    for id in indices {
+        let word = bfloat_word(values[id])
+        if word&0x7f80 == 0x7f80 { fail bad("TOPLOC activation exceeds BF16 range") }
+    }
+    TopFeatures { indices: move indices,norm,sketch: move sketch }
+}
+
+// The residue map only labels positions. Choose it injectively on this
+// support, then interpolate over a fixed prime larger than every finite
+// BF16 bit pattern. Each monomial coefficient fits in two bytes.
+priv fn toploc_modulus(ids: [u64]) -> u64 fails { Problem } {
+    let m = TOP_FIELD
+    while m > TOP_FIELD-1024 {
+        let seen: Set<u64> = Set.new()
+        let unique = for id in ids {
+            if !seen.insert(id%m) { break false }
+        } else { true }
+        if unique { return m }
+        m -= 1
+    }
+    fail bad("No unique TOPLOC index map in bounded search")
+}
+
+priv fn toploc_inverse(x: u64) -> u64 fails { Problem } {
+    if x == 0 { fail bad("Duplicate TOPLOC interpolation node") }
+    let a = x
+    let n = TOP_FIELD-2
+    let y = 1u64
+    while n != 0 {
+        if n&1 == 1 { y = (y*a)%TOP_FIELD }
+        a = (a*a)%TOP_FIELD
+        n >>= 1
+    }
+    y
+}
+
+priv fn toploc_eval(coeff: [u64], x: u64) -> u64 {
+    let n = coeff.len
+    let v = 0u64
+    while n > 0 {
+        n -= 1
+        v = (v*x+coeff[n])%TOP_FIELD
+    }
+    v
+}
+
+// After i points, basis vanishes at those i nodes. Adding a multiple
+// can match the next value without changing any previous one.
+priv fn toploc_interpolate(ids: [u64], values: [f32], modulus: u64) -> Vec<u64> fails { Problem } {
+    let coeff = Vec.filled(ids.len,0u64)
+    let basis = Vec.filled(ids.len+1,0u64)
+    basis[0] = 1
+    for i in 0..ids.len {
+        let x = ids[i]%modulus
+        let y = bfloat_word(values[ids[i]]).to_u64()
+        let est = toploc_eval(coeff.view_of()[0..i],x)
+        let inv = toploc_inverse(toploc_eval(basis.view_of()[0..i+1],x))?
+        let scale = ((y+TOP_FIELD-est)*inv)%TOP_FIELD
+        for j in 0..i+1 { coeff[j] = (coeff[j]+scale*basis[j])%TOP_FIELD }
+        let j = i+1
+        while j > 0 {
+            basis[j] = (basis[j-1]+(TOP_FIELD-x)*basis[j])%TOP_FIELD
+            j -= 1
+        }
+        basis[0] = ((TOP_FIELD-x)*basis[0])%TOP_FIELD
+    }
+    move coeff
+}
+
+// Header, k coefficients, then a corruption checksum. The checksum is
+// independent of numerical tolerances. Transport must authenticate origin.
+priv fn toploc_digest(t: TopTrace, values: [f32]) -> std.bytes.Bytes fails { Problem } {
+    let f = toploc_features(t,values)?
+    let m = toploc_modulus(f.indices)?
+    let coeff = toploc_interpolate(f.indices,values,m)?
+    let out = std.bytes.Bytes.with_capacity(TOP_HEADER+2*t.k+32)
+    out.push_str(TOP_MAGIC)
+    out.push_u32_le(t.elements.to_u32())
+    out.push_u16_le(t.k.to_u16())
+    out.push_u16_le(m.to_u16())
+    out.push_bytes(t.model)
+    out.push_bytes(t.context)
+    out.push_u64_le(f.norm.to_bits())
+    for z in f.sketch { out.push_u32_le(z.to_f32().to_bits()) }
+    for a in coeff { out.push_u16_le(a.to_u16()) }
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    move out
+}
+
+// Conservative CPU defaults. Allow one BF16 step across an exponent
+// boundary and a small fraction of top-k replacements at the cutoff.
+// The verifier fixes k, shape, checkpoint and transcript out of band.
+priv fn toploc_verify(t: TopTrace, packet: [u8], values: [f32]) -> TopCheck fails { Problem } {
+    if t.k < 4 || t.k > 256 || packet.len != TOP_HEADER+2*t.k+32 ||
+       !std.bytes.eq(packet[0..8],TOP_MAGIC) { return TopCheck { reason: "invalid TOPLOC frame" } }
+    let end = packet.len-32
+    if !std.crypto.ct_eq(std.crypto.sha256(packet[0..end]),packet[end..packet.len]) {
+        return TopCheck { reason: "TOPLOC checksum mismatch" }
+    }
+    if !std.bytes.eq(packet[16..48],t.model) { return TopCheck { reason: "model fingerprint mismatch" } }
+    if !std.bytes.eq(packet[48..80],t.context) { return TopCheck { reason: "transcript or layer mismatch" } }
+    if le32(packet,8).to_u64() != t.elements || t.elements != values.len || le16(packet,12).to_u64() != t.k {
+        return TopCheck { reason: "activation shape mismatch" }
+    }
+    let m = le16(packet,14).to_u64()
+    let norm = std.f64.from_bits(le64(packet,80))
+    if m <= TOP_FIELD-1024 || m > TOP_FIELD || !(norm > 0.0 && norm.is_finite()) {
+        return TopCheck { reason: "invalid activation metadata" }
+    }
+    let coeff = Vec.filled(t.k,0u64)
+    for i in 0..t.k {
+        coeff[i] = le16(packet,TOP_HEADER+2*i).to_u64()
+        if coeff[i] >= TOP_FIELD { return TopCheck { reason: "invalid polynomial coefficient" } }
+    }
+    let f = toploc_features(t,values)?
+    let check = TopCheck { reason: "activation exponent or support mismatch" }
+    let errors: Vec<u64> = []
+    let total = 0u64
+    for id in f.indices {
+        let a = toploc_eval(coeff,id%m)
+        let b = bfloat_word(values[id]).to_u64()
+        let diff = std.num.max(a,b)-std.num.min(a,b)
+        if a>>7 != b>>7 && (diff > 1 || a>>15 != b>>15) {
+            check.exponents += 1
+        } else {
+            errors.push(diff)
+            total += diff
+        }
+    }
+    if check.exponents > t.k/32 { return move check }
+    errors.sort_u64()
+    let n = errors.len()
+    check.mean = total.to_f64()/n.to_f64()
+    check.median = 0.5*(errors[(n-1)/2]+errors[n/2]).to_f64()
+    if check.mean > 1.5 || check.median > 1.0 {
+        check.reason = "activation mantissa mismatch"
+        return move check
+    }
+    if (f.norm/norm-1.0).abs() > 0.01 {
+        check.reason = "activation norm mismatch"
+        return move check
+    }
+    let sum = 0.0f64
+    for i in 0..8u64 {
+        let d = f.sketch[i]-single(packet,88+i*4).to_f64()
+        sum += d*d
+    }
+    check.distance = sum.sqrt()
+    if !(check.distance <= 0.01) {
+        check.reason = "activation sketch mismatch"
+        return move check
+    }
+    check.accepted = true
+    check.reason = "consistent"
+    move check
+}
