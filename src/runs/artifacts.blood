@@ -30,14 +30,15 @@ pub struct MlxConfig {
     lora_parameters: LoraParameters, grad_checkpoint: bool = true, mask_prompt: bool = true,
 }
 
-pub fn save_checkpoint(dir: str, mut run: Run, l: Tuning, o: Updates, validation: f32, partial: Option<Batch> = .None) needs { std.sys.Fs } fails { Problem } {
+pub fn save_checkpoint(dir: str, mut run: Run, l: Tuning, o: Updates, validation: f32,
+                       partial: Option<Batch> = .None, guard: HealthWindow = HealthWindow {}) needs { std.sys.Fs } fails { Problem } {
     if !o.sums.active.is_empty() { fail bad("Cannot checkpoint pending GPU gradients") }
     // Never overwrite the completed (possibly best) step with pending
     // gradients. The interruption file can exist before update one.
     if partial is .None && (run.step == 0 || run.checkpoint == run.step) { return }
     let file = tuning_state(l,o)
     let cp = Checkpoint {
-        reference_sha256: run.reference_sha256.clone(),
+        guard: guard.clone(), reference_sha256: run.reference_sha256.clone(),
         step: run.step, microbatch: run.microbatch, partial, optimizer_step: o.step, policy_updates: o.policy_updates, pending: o.pending, loss: run.loss, tokens: run.tokens, elapsed_ms: run.elapsed_ms,
         eval_loss: validation, reward: run.reward, eval_reward: run.eval_reward, rng: o.rng.state, size: file.len(), sha256: digest(file.view_of()),
     }
@@ -74,7 +75,7 @@ pub fn load_verified(path: str, sha: str) -> Weights needs { std.sys.Fs } fails 
     move w
 }
 
-pub fn restore_checkpoint(root: str, p: Plan, mut run: Run, mut l: Tuning, mut o: Updates) -> Batch needs { std.sys.Fs } fails { Problem } {
+pub fn restore_checkpoint(root: str, p: Plan, mut run: Run, mut l: Tuning, mut o: Updates, mut guard: HealthWindow) -> Batch needs { std.sys.Fs } fails { Problem } {
     let dir = run_dir(root,p.resume_from)?
     let base = read_plan(dir)?
     if base.sha256 != p.sha256 || base.eval_sha256 != p.eval_sha256 || base.model.id != p.model.id || base.base_path != p.base_path {
@@ -93,6 +94,7 @@ pub fn restore_checkpoint(root: str, p: Plan, mut run: Run, mut l: Tuning, mut o
     if on_policy(p.config.recipe) {
         o.policy_updates = if cp.policy_updates == std.u64.MAX { o.step*p.config.policy.updates } else { cp.policy_updates }
     }
+    guard = cp.guard.clone()
     run.step = cp.step
     run.microbatch = if p.microbatches == 0 { cp.step } else { cp.microbatch }
     run.loss = cp.loss
@@ -129,8 +131,9 @@ pub fn adapter_name(rank: u64) -> str {
 }
 
 priv fn promote_adapter(dir: str, run: Run, mut l: Tuning) -> u64 needs { std.sys.Fs } fails { Problem } {
-    if run.best_step == 0 || run.best_step == run.step { return run.step }
+    if run.best_step == 0 || (run.best_step == run.step && run.stop_reason.is_empty()) { return run.step }
     let cp = read_checkpoint(dir,run.best_step)?
+    if cp.eval_loss < 0.0 || !cp.eval_loss.is_finite() { fail bad("Best checkpoint has no valid evaluation") }
     let w = load_verified("$dir/checkpoints/step-${cp.step}.safetensors",cp.sha256)?
     defer w.close()
     restore_tuning(mut l,w)?

@@ -5,6 +5,7 @@ pub struct Run {
     id: str, config: Config, device: str, created: str, created_ms: u64,
     steps: u64, per_epoch: u64, microbatches: u64 = 0, microbatch: u64 = 0, records: u64, eval_records: u64,
     status: str = "queued", phase: str = "Queued", error: str = "",
+    health: Vec<HealthWarning> = [], stop_reason: str = "",
     step: u64 = 0, tokens: u64 = 0, elapsed_ms: u64 = 0,
     loss: f32 = 0.0, eval_loss: f32 = -1.0, best_loss: f32 = -1.0, best_step: u64 = 0,
     reward: f32 = 0.0, eval_reward: f32 = 0.0, best_reward: f32 = 0.0,
@@ -20,7 +21,7 @@ pub struct Metric {
     step_ms: f32 = 0.0, metal_gpu_ms: f32 = 0.0, metal_submissions: u64 = 0, metal_dispatches: u64 = 0,
     metal_peak_scratch: u64 = 0, metal_peak_kv: u64 = 0, metal_peak_checkpoints: u64 = 0, metal_upload: u64 = 0, metal_readback: u64 = 0, metal_mapped: u64 = 0, metal_cached: u64 = 0, metal_overflow: u64 = 0,
     metal_factor_upload: u64 = 0, metal_factor_readback: u64 = 0, metal_retained: u64 = 0,
-    rollout_sha256: Vec<str> = [],
+    rollout_sha256: Vec<str> = [], health: Vec<HealthWarning> = [],
     active: u64 = 0, skipped_tied: u64 = 0,
     optimizer_step: u64 = 0, generations: u64 = 0, policy_updates: u64 = 0, eval_reward: f32 = 0.0,
 }
@@ -30,6 +31,7 @@ pub struct Event { step: u64, elapsed_ms: u64, message: str }
 
 @derive(std.Json)
 pub struct Checkpoint {
+    guard: HealthWindow = HealthWindow {},
     microbatch: u64 = 0, partial: Option<Batch> = .None,
     step: u64, optimizer_step: u64 = std.u64.MAX, policy_updates: u64 = std.u64.MAX, pending: u64 = 0, tokens: u64, rng: u64, loss: f32, eval_loss: f32,
     sha256: str, reference_sha256: str = "", size: u64, elapsed_ms: u64, reward: f32 = 0.0, eval_reward: f32 = 0.0,

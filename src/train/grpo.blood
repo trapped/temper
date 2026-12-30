@@ -210,6 +210,11 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
         finish_gradient_sums(w,mut u)?
         if has_gradient(u) { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
         else { norm = 0.0 }
+        // A later pass may be saturated even when averaging over the
+        // initial, unclipped policy makes the round look healthy.
+        batch.peak_clip = std.num.max(batch.peak_clip,b.clip_fraction/b.count)
+        batch.peak_kl = std.num.max(batch.peak_kl,b.kl/b.count)
+        batch.peak_norm = std.num.max(batch.peak_norm,norm)
         batch.loss += b.loss/updates.to_f32()
         if inner == 0 { batch.kl_before_update = b.kl }
         batch.kl += b.kl/updates.to_f32()

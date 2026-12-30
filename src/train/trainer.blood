@@ -11,6 +11,7 @@ pub struct Batch {
     loss: f32 = 0.0, count: f32 = 0.0,
     correct: u64 = 0, tokens: u64 = 0, decisions: u64 = 0,
     active: u64 = 0, skipped_tied: u64 = 0, reward_weight: f32 = 0.0,
+    peak_clip: f32 = 0.0, peak_kl: f32 = 0.0, peak_norm: f32 = 0.0,
     reward: f32 = 0.0, reward_std: f32 = 0.0, kl: f32 = 0.0, kl_before_update: f32 = 0.0, clip_fraction: f32 = 0.0,
 }
 
@@ -178,6 +179,82 @@ priv fn teacher_stats(device: Backend, mut metric: Metric) needs { Apple } {
     }
 }
 
+// Every affected step carries its own warnings. The run keeps only the
+// latest occurrence of each code, so its status stays bounded on long jobs.
+@derive(std.Json)
+pub struct HealthWarning {
+    code: str, step: u64, value: f32, limit: f32, streak: u64 = 1, stop: bool = false,
+}
+
+@derive(std.Json, Copy)
+pub struct HealthSample { loss: f32, norm: f32 }
+
+@derive(std.Json)
+pub struct HealthWindow {
+    recent: Vec<HealthSample> = [], cursor: u64 = 0,
+    loss: u64 = 0, gradient: u64 = 0, kl: u64 = 0, clipped: u64 = 0, tied: u64 = 0,
+}
+
+priv fn check_signal(mut warnings: Vec<HealthWarning>, code: str, step: u64, value: f32, limit: f32,
+                     mut streak: u64, critical: f32) {
+    if value < limit { streak = 0; return }
+    streak += 1
+    warnings.push(HealthWarning { code: code.clone(),step,value,limit,streak,stop: streak >= 3 || value >= critical })
+}
+
+// Ignore isolated outliers in the rolling baseline. Absolute floors keep
+// small residuals near convergence from producing large relative spikes.
+priv fn training_health(mut g: HealthWindow, recipe: str, m: Metric, b: Batch) -> Vec<HealthWarning> {
+    let warnings: Vec<HealthWarning> = []
+    if reinforcement(recipe) && m.skipped_tied > 0 && m.active == 0 {
+        g.tied += 1
+        g.loss = 0; g.gradient = 0; g.kl = 0; g.clipped = 0
+        if g.tied >= 3 {
+            warnings.push(HealthWarning { code: "all_tied",step: m.step,value: g.tied.to_f32(),limit: 3.0,
+                                          streak: g.tied,stop: g.tied >= 8 })
+        }
+        return move warnings
+    }
+    g.tied = 0
+    let loss_limit = 100.0f32
+    let norm_limit = 1000.0f32
+    if g.recent.len() >= 4 {
+        let loss_sum: f32 = 0.0
+        let norm_sum: f32 = 0.0
+        for obs in g.recent { loss_sum += obs.loss; norm_sum += obs.norm }
+        let count = g.recent.len().to_f32()
+        loss_limit = std.num.min(loss_limit,std.num.max(1.0f32,4.0*loss_sum/count))
+        norm_limit = std.num.min(norm_limit,std.num.max(10.0f32,10.0*norm_sum/count))
+    }
+    let sample = HealthSample { loss: m.loss.abs(),norm: std.num.max(m.grad_norm,b.peak_norm) }
+    check_signal(mut warnings,"loss_spike",m.step,sample.loss,loss_limit,mut g.loss,100000.0)
+    check_signal(mut warnings,"gradient_explosion",m.step,sample.norm,norm_limit,mut g.gradient,1000000.0)
+    if on_policy(recipe) {
+        let peak = std.num.max(b.peak_kl,std.num.max(m.kl,m.kl_before_update))
+        let limit = if recipe == "distill" { 5.0f32 } else { 1.0f32 }
+        check_signal(mut warnings,"kl_runaway",m.step,peak,limit,mut g.kl,10000.0)
+    }
+    if reinforcement(recipe) {
+        let peak = std.num.max(m.clip_fraction,b.peak_clip)
+        check_signal(mut warnings,"clip_saturation",m.step,peak,0.95,mut g.clipped,2.0)
+    }
+    if warnings.is_empty() {
+        if g.recent.len() < 8 { g.recent.push(sample) }
+        else { g.recent[g.cursor%8] = sample; g.cursor = (g.cursor+1)%8 }
+    }
+    move warnings
+}
+
+priv fn record_warning(dir: str, mut run: Run, alert: HealthWarning) needs { std.sys.Fs } fails { Problem } {
+    let found = false
+    for i in 0..run.health.len() {
+        if run.health[i].code == alert.code { run.health[i] = alert.clone(); found = true; break }
+    }
+    if !found { run.health.push(alert.clone()) }
+    if alert.stop && run.stop_reason.is_empty() { run.stop_reason = alert.code.clone() }
+    event(dir,run,"Health warning ${alert.code} at step ${alert.step} (value ${alert.value}, limit ${alert.limit}, streak ${alert.streak})")?
+}
+
 priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
     let c = p.config
@@ -201,9 +278,10 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     } else if reinforcement(c.recipe) && c.policy.kl > 0.0 {
         event(dir,run,"Frozen base KL reference")?
     }
+    let guard = HealthWindow {}
     let interrupted = Batch {}
     if !p.resume_from.is_empty() {
-        interrupted = restore_checkpoint(root,p,mut run,mut w.tuning,mut o)?
+        interrupted = restore_checkpoint(root,p,mut run,mut w.tuning,mut o,mut guard)?
         event(dir,run,"Resuming at step ${run.step}")?
     }
     phase(dir,mut run,"Tokenizing")?
@@ -238,7 +316,11 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             }
         }
     }
-    if truncated > 0 { event(dir,run,"Truncated $truncated records at ${c.max_length} tokens")? }
+    if truncated > 0 {
+        event(dir,run,"Truncated $truncated records at ${c.max_length} tokens")?
+        let rate = truncated.to_f32()/data.len().to_f32()
+        record_warning(dir,mut run,HealthWarning { code: "truncation",step: run.step,value: rate,limit: 0.0 })?
+    }
     let remaining = c.cache_mib*1048576
     let order: Vec<u64> = []
     run.elapsed_ms = elapsed(start)
@@ -281,7 +363,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
                 run.elapsed_ms = elapsed(start)
                 finish_gradient_sums(w,mut o)?
                 let partial: Option<Batch> = if !legacy && o.pending > 0 { .Some(batch) } else { .None }
-                save_checkpoint(dir,mut run,w.tuning,o,-1.0,partial)?
+                save_checkpoint(dir,mut run,w.tuning,o,-1.0,partial,guard)?
                 return cancelled(dir,mut run)?
             }
             if policy {
@@ -289,7 +371,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
                     if message == "Cancelled" && exists("$dir/cancel") {
                         o.rng.state = previous_rng
                         run.elapsed_ms = elapsed(start)
-                        save_checkpoint(dir,mut run,w.tuning,o,-1.0)?
+                        save_checkpoint(dir,mut run,w.tuning,o,-1.0,.None,guard)?
                         return cancelled(dir,mut run)?
                     }
                     fail bad(move message)
@@ -306,7 +388,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
                             o.rng.state = previous_rng
                             o.sums = GradientSums {}
                             run.elapsed_ms = elapsed(start)
-                            save_checkpoint(dir,mut run,w.tuning,o,-1.0)?
+                            save_checkpoint(dir,mut run,w.tuning,o,-1.0,.None,guard)?
                             return cancelled(dir,mut run)?
                         }
                         accumulate(mut w,s,c,mut o,mut data[order[pos]],mut batch,mut remaining,true,divisor)?
@@ -328,14 +410,11 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             o.pending = 0
         }
         if !legacy && (o.step != run.step+1 || o.pending != 0) { fail bad("Incomplete optimizer update") }
-        run.loss = batch.loss/batch.count
-        run.tokens += batch.tokens
-        run.step += 1
         let dt = std.num.max(1u64,std.sys.Clock.now()-tick)
         let metric = Metric {
-            step: run.step, optimizer_step: o.step, microbatch: run.microbatch, epoch,
-            tokens: run.tokens, elapsed_ms: elapsed(start), tok_s: sub(batch.tokens,previous_tokens).to_f32()*1e9/dt.to_f32(),
-            loss: run.loss, lr, grad_norm: norm, accuracy: batch.correct.to_f32()/batch.decisions.to_f32(),
+            step: run.step+1, optimizer_step: o.step, microbatch: run.microbatch, epoch,
+            tokens: run.tokens+batch.tokens, elapsed_ms: elapsed(start), tok_s: sub(batch.tokens,previous_tokens).to_f32()*1e9/dt.to_f32(),
+            loss: batch.loss/batch.count, lr, grad_norm: norm, accuracy: batch.correct.to_f32()/batch.decisions.to_f32(),
         }
         metric.step_ms = dt.to_f32()/1e6
         step_stats(w.backend,mut metric)
@@ -348,7 +427,6 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             metric.skipped_tied = batch.skipped_tied
             if !distill {
                 metric.reward = batch.reward/batch.reward_weight
-                run.reward = metric.reward
                 metric.reward_std = batch.reward_std/batch.reward_weight
             }
             metric.kl = batch.kl/batch.count
@@ -357,6 +435,22 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             metric.generations = batch.decisions
             metric.rollout_sha256 = move hashes
             metric.policy_updates = o.policy_updates
+        }
+        if !metric.loss.is_finite() || !metric.grad_norm.is_finite() || !metric.accuracy.is_finite() ||
+           !metric.reward.is_finite() || !metric.reward_std.is_finite() || !metric.kl.is_finite() ||
+           !metric.kl_before_update.is_finite() || !metric.clip_fraction.is_finite() || !batch.count.is_finite() {
+            fail bad("Nonfinite training metric")
+        }
+        run.step = metric.step
+        run.tokens = metric.tokens
+        run.loss = metric.loss
+        run.reward = metric.reward
+        metric.health = training_health(mut guard,c.recipe,metric,batch)
+        for warning in metric.health { record_warning(dir,mut run,warning)? }
+        // Never evaluate, save, or promote the offending update.
+        if !run.stop_reason.is_empty() {
+            append_line("$dir/metrics.jsonl",std.json.encode(metric))?
+            fail bad("Training stopped at step ${run.step} by ${run.stop_reason}")
         }
         let final_step = run.step == p.steps
         let best = false
@@ -388,6 +482,9 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             }
             if !exists("$dir/cancel") {
                 metric.eval_loss = evaluation.loss/evaluation.count
+                if !metric.eval_loss.is_finite() || !metric.eval_reward.is_finite() || !evaluation.count.is_finite() {
+                    fail bad("Nonfinite evaluation metric")
+                }
                 metric.eval_tokens = evaluation.tokens
                 let decisions = if distill { evaluation.tokens } else { evaluation.decisions }
                 if decisions > 0 { metric.eval_accuracy = evaluation.correct.to_f32()/decisions.to_f32() }
@@ -411,7 +508,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
         metric.elapsed_ms = run.elapsed_ms
         append_line("$dir/metrics.jsonl",std.json.encode(metric))?
         if best || final_step || run.step%c.save_every == 0 || exists("$dir/cancel") {
-            save_checkpoint(dir,mut run,w.tuning,o,metric.eval_loss)?
+            save_checkpoint(dir,mut run,w.tuning,o,metric.eval_loss,.None,guard)?
         } else { save_run(dir,run)? }
         if exists("$dir/cancel") { return cancelled(dir,mut run)? }
     }
@@ -442,6 +539,35 @@ priv fn run_job(root: str, dir: str, mut run: Run, start: u64)
     }
 }
 
+// Numerical errors may originate inside the decoder before there is a
+// complete metric. Keep the error row JSON-safe and mark unavailable
+// measurements with the same sentinel used for unevaluated losses.
+priv fn numerical_failure(message: str) -> bool {
+    message.starts_with("Nonfinite ") || message.starts_with("Unstable policy ratio.") ||
+    message == "Invalid Metal log likelihood" || message == "Invalid Metal policy score" ||
+    message == "Invalid logit in model output"
+}
+
+priv fn protect_best(dir: str, mut run: Run, message: str) needs { std.sys.Fs } fails { Problem } {
+    if run.stop_reason.is_empty() && numerical_failure(message) && (run.phase == "Training" || run.phase == "Evaluating") {
+        let step = if run.phase == "Evaluating" { run.step } else { run.step+1 }
+        let alert = HealthWarning { code: "nonfinite",step,value: 0.0,limit: 0.0,stop: true }
+        record_warning(dir,mut run,alert)?
+        let metric = Metric { step,microbatch: run.microbatch,epoch: 0.0,tokens: run.tokens,elapsed_ms: run.elapsed_ms,
+                              tok_s: 0.0,loss: -1.0,lr: 0.0,grad_norm: -1.0,accuracy: -1.0,health: [move alert] }
+        append_line("$dir/metrics.jsonl",std.json.encode(metric))?
+    }
+    if run.stop_reason.is_empty() || run.best_step == 0 { return }
+    // The failed worker's live parameters are gone. Always verify and
+    // restore the validated checkpoint, including failures mid-update
+    // when the public step still equals the best step.
+    let p = read_plan(dir)?
+    let saved = build_tuning(read_shape(p.model,p.base_path)?,p.config)?
+    publish_adapter(dir,mut run,p,mut saved)?
+    run.checkpoint = run.best_step
+    event(dir,run,"Kept validated checkpoint ${run.best_step} for export and resume")?
+}
+
 pub fn train_worker(root: str, id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
     let dir = run_dir(root,id)?
     let .Some(lock) = std.sys.Fs.try_lock_path("$dir/worker") ?? fail bad("Cannot lock worker") else { fail bad("Worker already active") }
@@ -455,8 +581,120 @@ pub fn train_worker(root: str, id: str) needs { std.sys.Clock, std.sys.Fs, std.s
         run.elapsed_ms = elapsed(start)
         run.status = "failed"
         run.error = message.clone()
-        phase(dir,mut run,"Failed")?
-        event(dir,run,message)?
-        fail bad(move message)
+        protect_best(dir,mut run,message) catch { Problem { message: detail } => {
+            run.error.push(". Checkpoint recovery failed — $detail")
+        } }
+        let phase_name = if run.stop_reason.is_empty() { "Failed" } else { "Stopped by health guard" }
+        phase(dir,mut run,phase_name)?
+        event(dir,run,run.error)?
+        fail bad(run.error.clone())
     } }
+}
+
+test "training health detects rolling spikes, inner policy saturation and runaway teacher KL" {
+    let g = HealthWindow {}
+    let b = Batch {}
+    let m = Metric { step: 0,epoch: 1.0,tokens: 1,elapsed_ms: 0,tok_s: 1.0,loss: 0.5,lr: 0.01,grad_norm: 2.0,accuracy: 1.0 }
+    for i in 1..13u64 {
+        m.step = i
+        assert training_health(mut g,"sft",m,b).is_empty()
+    }
+    assert g.recent.len() == 8
+    m.loss = 3.0
+    m.grad_norm = 24.0
+    for i in 1..4u64 {
+        m.step += 1
+        let issues = training_health(mut g,"sft",m,b)
+        assert issues.len() == 2 && issues[0].code == "loss_spike" && issues[1].code == "gradient_explosion"
+        assert issues[0].limit == 2.0 && issues[1].limit == 20.0 && issues[0].streak == i
+        assert issues[0].stop == (i == 3) && issues[1].stop == (i == 3)
+    }
+    m.loss = 0.5; m.grad_norm = 2.0
+    assert training_health(mut g,"sft",m,b).is_empty() && g.loss == 0 && g.gradient == 0
+    m.clip_fraction = 0.49
+    m.active = 1; m.skipped_tied = 3
+    b.peak_clip = 0.98; b.peak_kl = 1.25; b.peak_norm = 30.0
+    for i in 1..4u64 {
+        m.step += 1
+        let issues = training_health(mut g,"rlvr",m,b)
+        assert issues.len() == 3 && issues[0].code == "gradient_explosion" && issues[1].code == "kl_runaway"
+        assert issues[2].code == "clip_saturation" && issues[2].stop == (i == 3) && g.tied == 0
+    }
+    g = HealthWindow {}
+    b = Batch {}
+    m.kl = 6.0; m.loss = 6.0
+    for i in 1..4u64 {
+        m.step += 1
+        let issues = training_health(mut g,"distill",m,b)
+        assert issues.len() == 1 && issues[0].code == "kl_runaway" && issues[0].stop == (i == 3)
+    }
+    m.grad_norm = 1000000.0
+    assert training_health(mut g,"sft",m,b)[0].stop
+}
+
+test "all-tied health stop keeps the validated checkpoint and resumes the streak from the selected step" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-tied")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = r#"{"prompt":"Count"}"#
+        let c = Config { recipe: "rlvr",model: "test/tiny-qwen3",dataset: "rows",device: "cpu",iters: 10,
+                         save_every: 1,eval_every: 1,policy: Policy { group_size: 2,max_new_tokens: 1,
+                         verifier: ["/usr/bin/awk","{ print 0 }"] } }
+        let p = plan_run(c,raw,raw,"")?
+        let r = create_run(root,p,raw,raw)?
+        let dir = run_dir(root,r.id)?
+        assert (try train_worker(root,r.id)).is_err()
+        let stopped = read_run(dir)?
+        assert stopped.status == "failed" && stopped.stop_reason == "all_tied" && stopped.step == 8
+        assert stopped.best_step == 1 && stopped.checkpoint == 1 && stopped.health.len() == 1 && stopped.health[0].stop
+        assert read_checkpoint(dir,5)?.guard.tied == 5 && !exists("$dir/checkpoints/step-8.safetensors")
+        let log = get_metrics(dir)?
+        assert log.len() == 8 && log[1].health.is_empty() && log[2].health[0].streak == 3 && log[7].health[0].stop
+        let best = read_artifact(dir)?
+        assert best.step == 1 && log[7].policy_updates == 0 && log[7].eval_loss < 0.0
+        let child = resume_run(root,r.id,Resume { step: 5 })?
+        let next = run_dir(root,child.id)?
+        assert (try train_worker(root,child.id)).is_err()
+        let later = get_metrics(next)?
+        assert later.len() == 3 && later[0].health[0].streak == 6 && later[2].health[0].stop
+        assert read_artifact(next)?.sha256 == best.sha256 && read_run(next)?.checkpoint == 1
+    }
+}
+
+test "nonfinite health stops restore verified parameters even mid-update and never promote damaged checkpoints" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-recover")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = r#"{"prompt":"q","completion":"a"}"#
+        let c = Config { model: "test/tiny-qwen3",dataset: "rows",device: "cpu",iters: 4 }
+        let p = plan_run(c,raw,raw,"")?
+        for damaged in [false,true] {
+            let r = create_run(root,p,raw,raw)?
+            let dir = run_dir(root,r.id)?
+            r.phase = "Training"
+            r.step = 1; r.best_step = 1; r.best_loss = 0.75
+            let l = build_tuning(tiny_shape(),c)?
+            let u = updates(l,c.seed)
+            u.step = 1
+            l.params[0].b[0] = 0.125
+            let expected = digest(tuning_file(l,p.model.family,false).view_of())
+            save_checkpoint(dir,mut r,l,u,0.75)?
+            let original = read_checkpoint(dir,1)?
+            l.params[0].b[0] = 99.0
+            let message = "Nonfinite decoder gradient. Check the records and precision."
+            if damaged {
+                atom("$dir/checkpoints/step-1.safetensors","broken")?
+                assert (try protect_best(dir,mut r,message)).is_err()
+                assert r.artifact.is_empty() && !exists("$dir/artifact/manifest.json")
+            } else {
+                protect_best(dir,mut r,message)?
+                assert r.stop_reason == "nonfinite" && r.checkpoint == 1 && read_artifact(dir)?.sha256 == expected
+                let log = get_metrics(dir)?
+                assert log.len() == 1 && log[0].step == 2 && log[0].health[0].stop && log[0].loss == -1.0
+                assert read_checkpoint(dir,1)?.sha256 == original.sha256 && !exists("$dir/checkpoints/step-2.json")
+            }
+        }
+    }
 }
