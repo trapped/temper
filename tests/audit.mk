@@ -28,7 +28,7 @@ audit:
 	   grep -Ei '\.jsonl$$' "$$tmp/names" | grep -Evq '^(tests/fixtures|examples)/[^/]+\.jsonl$$'; then \
 	  echo "Local data, an archive or a credential filename is present in the index or history"; exit 1; \
 	fi; \
-	if grep -aEirq '(/Users/|/home/)[[:alnum:]_.-]+/|[[:alnum:]_-]+\.(home\.arpa|lan|internal|local)([ /"]|$$)' "$$tmp"; then \
+	if grep -aEirq '/(Users|home)/[[:alnum:]_.-]+/|[[:alnum:]_-]+\.(home\.arpa|lan|internal|local)([ /"]|$$)' "$$tmp"; then \
 	  echo "Found a machine-specific path or address. Review the index, refs and history."; exit 1; \
 	fi; \
 	unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML; \
