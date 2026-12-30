@@ -1,0 +1,217 @@
+namespace temper
+
+priv fn decision_hybrid(device: Backend) needs { Apple } fails { Problem } {
+    let s = pre_flash_fixture("qwen3.5")
+    s.kinds = ["linear_attention","full_attention","linear_attention","full_attention"]
+    s.layers = 4
+    s.kd = 128
+    s.vd = 128
+    s.softcap = 3.2
+    s.logit_scale = 1.15
+    let model = pre_init(s,741)?
+    let w = pre_weights(model,device)?
+    defer w.close()
+    let questions: Vec<DecisionQuestion> = [
+        DecisionQuestion { kind: .Choice,ids: [4,2,9,10,7,2,8],options: 3 },
+        DecisionQuestion { kind: .Binary,ids: [7],options: 2 },
+        DecisionQuestion { kind: .Score,ids: [8,4,11,13,10,17,7,10,8,7,12],options: 4 },
+    ]
+    let heads: Vec<DecisionReadout> = [
+        DecisionReadout { tokens: [4,5,7] },DecisionReadout { tokens: [2,1],temperature: 2.0 },
+        DecisionReadout { tokens: [10,11,12,13],temperature: 0.9 },
+    ]
+    for n in [1u64,17,81] {
+        let state: Vec<u64> = []
+        for i in 0..n { state.push(i+2) }
+        clear_stats(w.backend)
+        let packed = decision_pretrained(w,s,state,questions,heads)?
+        if device is .Metal(m) { assert load_stats(m)[0] == 1 }
+        for i in 0..questions.len() {
+            let ids = state.clone()
+            ids.append_copy(questions[i].ids)
+            let h = decoder(w,s,ids)?
+            let z = base_scores(w,s,h.view_of()[h.len()-s.hidden..h.len()])?
+            finish_logits(s,mut z.slice_mut(0,s.vocab))
+            let logits: Vec<f64> = []
+            for token in heads[i].tokens { logits.push(z[token].to_f64()) }
+            let (probs,pick,_) = decision_probs(logits,1.0/heads[i].temperature)?
+            assert nt_difference(logits,packed[i].logits) < 0.00001
+            assert nt_difference(probs,packed[i].probabilities) < 0.00001 && packed[i].pick == pick
+            let changed = questions.clone()
+            changed[i].ids = [35,72,93,16,19,29,25,11,65]
+            let perturbed = decision_pretrained(w,s,state,changed,heads)?
+            for j in 0..questions.len() {
+                if i != j { assert nt_difference(perturbed[j].logits,packed[j].logits) < 0.00001 }
+                else { assert nt_difference(perturbed[j].logits,packed[j].logits) > 0.0001 }
+            }
+        }
+    }
+    let invalid = heads.clone()
+    invalid[1].tokens = [1,1]
+    assert (try decision_pretrained(w,s,[1,2],questions,invalid)).is_err()
+    invalid[1].tokens = [1,s.vocab]
+    assert (try decision_pretrained(w,s,[1,2],questions,invalid)).is_err()
+    assert (try decision_pretrained(w,s,Vec.filled(86u64,1u64),questions,heads)).is_err()
+    let labeled = questions.clone()
+    labeled[1].label = .Some(0)
+    assert (try decision_pretrained(w,s,[1,2],labeled,heads)).is_err()
+}
+
+test "pretrained decision branches match independent causal logits through convolution DeltaNet and full attention" {
+    provide { Apple } {
+        decision_hybrid(.Cpu)?
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            decision_hybrid(.Metal(m))?
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct DecisionReview { text: str, labels: Vec<u64> }
+
+@derive(std.Json)
+priv struct DecisionFixture {
+    model: str, reviews: Vec<DecisionReview>, split: u64,
+    questions: Vec<str>, options: Vec<Vec<str>>, paired: u64,
+}
+
+@derive(std.Json,Copy)
+priv struct DecisionTime { wall_ms: f64, gpu_ms: f64, submissions: u64, scratch_bytes: u64 }
+
+@derive(std.Json)
+priv struct DecisionRun {
+    logits: Vec<Vec<Vec<f64>>> = [], temperatures: Vec<f64> = [],
+    before: Vec<DecisionCalibration> = [], after: Vec<DecisionCalibration> = [],
+    shared: Vec<DecisionTime> = [], solo: Vec<DecisionTime> = [],
+    prefix: Vec<u64> = [], branches: Vec<u64> = [],
+    max_delta: f64 = 0.0, max_prob_delta: f64 = 0.0, isolation: f64 = 0.0,
+    decoder_delta: f64 = 0.0, decoder_prob_delta: f64 = 0.0,
+}
+
+priv fn decision_timed(s: Session, state: [u64], questions: [DecisionQuestion], heads: [DecisionReadout],
+                       separate: bool) -> (Vec<DecisionAnswer>,DecisionTime) needs { Apple } fails { Problem } {
+    let .Metal(m) = s.weights.backend else { fail bad("Expected Metal") }
+    clear_stats(s.weights.backend)
+    let start = std.perf.now_ns()
+    let answers: Vec<DecisionAnswer> = []
+    if separate {
+        for i in 0..questions.len {
+            let one = decision_pretrained(s.weights,s.shape,state,questions[i..i+1],heads[i..i+1])?
+            answers.push(one[0].clone())
+        }
+    } else { answers = decision_pretrained(s.weights,s.shape,state,questions,heads)? }
+    let wall_ms = (std.perf.now_ns()-start).to_f64()/1e6
+    let stats = load_stats(m)
+    assert stats[0] == (if separate { questions.len } else { 1u64 }) && stats[2] > 0
+    (move answers,DecisionTime { wall_ms,gpu_ms: stats[2].to_f64()/1e6,submissions: stats[0],scratch_bytes: stats[3] })
+}
+
+priv fn decision_benchmark(dir: str) needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    let data = std.json.decode<DecisionFixture>(read_text("$dir/settings.json")?) ?? fail bad("Invalid decision benchmark settings")
+    let s = distill_session(dir,data.model,"metal")?
+    defer s.close()
+    assert s.shape.family == "qwen3.5" && data.questions.len() == 3 && data.options.len() == 3
+    assert data.split > data.paired && data.reviews.len() > data.split
+    let questions: Vec<DecisionQuestion> = []
+    let heads: Vec<DecisionReadout> = []
+    let result = DecisionRun {}
+    for i in 0..3u64 {
+        let q = Sequence {}
+        content(mut q,s.tok,"\n\n${data.questions[i]}",false)
+        end_turn(mut q,s.tok,false)?
+        start_turn(mut q,s.tok,"assistant",false)?
+        let kind: DecisionKind = if i == 0 { .Choice } else if i == 1 { .Binary } else { .Score }
+        result.branches.push(q.ids.len())
+        questions.push(DecisionQuestion { kind,ids: move q.ids,options: data.options[i].len() })
+        let tokens: Vec<u64> = []
+        for option in data.options[i] {
+            let ids = encode(s.tok,option)
+            if ids.len() != 1 { fail bad("Expected one token per answer option") }
+            tokens.push(ids[0])
+        }
+        heads.push(DecisionReadout { tokens: move tokens })
+    }
+    let rows: Vec<Vec<DecisionAnswer>> = [[],[],[]]
+    let labels: Vec<Vec<u64>> = [[],[],[]]
+    for i in 0..data.reviews.len() {
+        if i == data.split {
+            for j in 0..3u64 {
+                result.temperatures.push(decision_calibrate(rows[j],labels[j])?.temperature)
+                rows[j] = []
+                labels[j] = []
+            }
+        }
+        let state = Sequence {}
+        start_turn(mut state,s.tok,"user",false)?
+        content(mut state,s.tok,"Read this customer review.\n\n${data.reviews[i].text}",false)
+        result.prefix.push(state.ids.len())
+        let answers: Vec<DecisionAnswer> = []
+        if i <= data.paired {
+            // Warm both paths on the first review and alternate the order
+            // of the paired trials. Time the entire prefill and readouts.
+            let (a,t) = decision_timed(s,state.ids,questions,heads,i%2 == 0)?
+            let (b,u) = decision_timed(s,state.ids,questions,heads,i%2 != 0)?
+            for j in 0..3u64 {
+                result.max_delta = std.num.max(result.max_delta,nt_difference(a[j].logits,b[j].logits))
+                result.max_prob_delta = std.num.max(result.max_prob_delta,nt_difference(a[j].probabilities,b[j].probabilities))
+            }
+            if i > 0 {
+                result.shared.push(if i%2 == 0 { u } else { t })
+                result.solo.push(if i%2 == 0 { t } else { u })
+            }
+            answers = if i%2 == 0 { move b } else { move a }
+        } else { answers = decision_pretrained(s.weights,s.shape,state.ids,questions,heads)? }
+        if i == 0 {
+            for j in 0..3u64 {
+                // Check ordinary standalone inference with the entire
+                // vocabulary outside the resident-vs-resident timing pair.
+                let ids = state.ids.clone()
+                ids.append_copy(questions[j].ids)
+                let h = decoder(s.weights,s.shape,ids)?
+                let z = base_scores(s.weights,s.shape,h.view_of()[h.len()-s.shape.hidden..h.len()])?
+                finish_logits(s.shape,mut z.slice_mut(0,z.len()))
+                let ref: Vec<f64> = []
+                for token in heads[j].tokens { ref.push(z[token].to_f64()) }
+                let (prob,_,_) = decision_probs(ref,1.0)?
+                result.decoder_delta = std.num.max(result.decoder_delta,nt_difference(ref,answers[j].logits))
+                result.decoder_prob_delta = std.num.max(result.decoder_prob_delta,nt_difference(prob,answers[j].probabilities))
+                let other = questions.clone()
+                for k in 0..other[j].ids.len() { other[j].ids[k] = (k+19)%s.shape.vocab }
+                let changed = decision_pretrained(s.weights,s.shape,state.ids,other,heads)?
+                for k in 0..3u64 {
+                    let delta = nt_difference(answers[k].logits,changed[k].logits)
+                    if j == k { assert delta > 0.001 }
+                    else { result.isolation = std.num.max(result.isolation,delta) }
+                }
+            }
+        }
+        let sample: Vec<Vec<f64>> = []
+        for j in 0..3u64 {
+            sample.push(answers[j].logits.clone())
+            rows[j].push(answers[j].clone())
+            labels[j].push(data.reviews[i].labels[j])
+        }
+        result.logits.push(move sample)
+        if i%32 == 0 { atom("$dir/completed","${i+1}")? }
+    }
+    for j in 0..3u64 {
+        result.before.push(decision_metrics(rows[j],labels[j],1.0)?)
+        result.after.push(decision_metrics(rows[j],labels[j],result.temperatures[j])?)
+    }
+    atom("$dir/run.json",std.json.encode(result))?
+    if result.max_prob_delta >= 0.001 || result.decoder_prob_delta >= 0.001 || result.isolation != 0.0 {
+        fail bad("Unexpected independent or sibling logit drift")
+    }
+}
+
+test "pretrained decision real held-out calibration and uneven branch benchmark" {
+    provide { Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.sys.Host } {
+        if std.sys.Env.var("TEMPER_DECISION_BENCH") is .Some(dir) {
+            decision_benchmark(dir) catch { Problem { message } => { say(message)?; fail bad(message.clone()) } }
+        }
+    }
+}

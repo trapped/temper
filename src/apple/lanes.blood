@@ -799,7 +799,7 @@ pub fn flash_128_causal(dims: [u32], query: u32, key: u32) -> bool {
     // Mode 2 excludes the diagonal. A document's empty first row has
     // zero mass and therefore zero output and adjoint in all three passes.
     key <= query && (dims[7] != 2 || key < query) && key >= attention_start(query+1,dims[3]) &&
-        (dims[7] == 0 || query-key <= dims[8+query])
+        (dims[7] == 0 || query-key <= dims[8+query] || key+2 < dims[7])
 }
 
 pub fn flash_256_causal(dims: [u32], query: u32, key: u32) -> bool {
@@ -2126,6 +2126,29 @@ pub fn map_route_dx(scores: [f32], routes: [u32], order: [u32], logits: [f32], d
 // map to recurrent column and row sweeps with FP32 state and reductions.
 pub fn delta_128_gva(dims: [u32], head: u32) -> u32 {
     head/(dims[1]/dims[0])
+}
+
+// Inference-only DeltaNet branch state. The fourth header word is the
+// shared prefix length, followed by absolute positions within each branch.
+pub fn delta_128_prefix_gva(dims: [u32], head: u32) -> u32 {
+    head/(dims[1]/dims[0])
+}
+
+pub fn map_prefix_conv(x: [f32], taps: [f32], layout: [u32], dims: [u32], index: u32) -> f32 {
+    let d = dims[0]
+    let j = index%d
+    let t = index/d
+    let pos = layout[t+4]
+    let sum = 0.0
+    for lag in 0..4u32 {
+        if lag > pos { break }
+        let src = t-lag
+        if pos-lag < layout[3] { src = pos-lag }
+        let tap = j*4+3-lag
+        if dims[1] == 1 { tap = (3-lag)*d+j }
+        sum = mul_add(taps[tap],x[src*d+j],sum)
+    }
+    sum
 }
 
 priv fn gpu_logistic(x: f32) -> f32 { 1.0/(1.0+(-x).exp()) }

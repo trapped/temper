@@ -54,7 +54,8 @@ priv fn flash_extent(s: Shape, n: u64) -> bool {
 // The flash compiler lowers a single predicate to forward, dQ and dKV.
 // A contiguous document starts at query-local_pos[query]. Ship that bound
 // in a device buffer: even a modest bin exceeds setBytes' inline limit.
-priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64], strict: bool = false)
+priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64], strict: bool = false,
+                          shared: u64 = 0)
     -> Option<Binding> needs { Apple } fails { Problem } {
     if local.len == 0 { return .None }
     if dims.len != 7 || local.len != dims[6].to_u64() || dims[5] != dims[6] ||
@@ -69,10 +70,17 @@ priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64]
         bytes.push_u32_le(if cooperative && i == 3 { dims[i]|0x80000000u32 } else { dims[i] })
     }
     if strict && cooperative { fail bad("Strict prior-token attention requires FlashAttention") }
-    bytes.push_u32_le(if strict { 2 } else { 1 })
+    // A branch sees the causal state and its own suffix. Modes above
+    // two carry the state length. The position table covers the suffix.
+    if shared > 0 && (strict || cooperative || shared >= local.len || dims[3] != 0) {
+        fail bad("Invalid shared prefill extent")
+    }
+    bytes.push_u32_le(if shared > 0 { (shared+2).to_u32() } else if strict { 2 } else { 1 })
     for i in 0..local.len {
         if local[i] > i { fail bad("Invalid document position") }
-        bytes.push_u32_le(local[i].to_u32())
+        let start = if i < shared { 0u64 } else { shared }
+        if local[i] < start { fail bad("Invalid shared prefill position") }
+        bytes.push_u32_le((local[i]-start).to_u32())
     }
     .Some(b.raw(bytes)?)
 }
@@ -144,13 +152,13 @@ priv fn flash_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Binding, k: Bind
     AttentionBuffers { q: dq,k: dk,v: dv }
 }
 
-priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window: u64, local: [u64] = [])
-    -> Vec<f32> needs { Apple } fails { Problem } {
+priv fn metal_attention(m: Metal, s: Shape, q: [f32], k: [f32], v: [f32], window: u64, local: [u64] = [],
+                         shared: u64 = 0) -> Vec<f32> needs { Apple } fails { Problem } {
     let dims = attention_dims(s,q,k,v,window)?
     let b = begin_metal(m)?
     defer b.close()
     let inputs: [Binding;3] = [b.upload(q)?,b.upload(k)?,b.upload(v)?]
-    let packed = packed_flash_dims(mut b,s,dims,local)?
+    let packed = packed_flash_dims(mut b,s,dims,local,false,shared)?
     let pass = encode_context(mut b,s,inputs[0],inputs[1],inputs[2],dims,packed)?
     b.finish()?
     let out = zeros(q.len)

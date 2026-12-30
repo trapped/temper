@@ -21,7 +21,8 @@ priv struct QwenDelta {
     rates: Binding, output: Binding, normed: Binding, gated: Binding, value: Binding,
 }
 
-priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding)
+priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding,
+                   branch: Option<Binding> = .None)
     -> QwenDelta needs { Apple } fails { Problem } {
     let p = "layers.$layer.linear_attn"
     let d = s.hidden
@@ -39,17 +40,26 @@ priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Bindi
     let log_a = metal_vector(mut b,w,"$p.A_log",vh)?
     let rates = dispatch_fields(mut b,b.m.delta_rates,[a,beta,bias,log_a],dims,n*vh,1,2,5,false)?
     b.retire(beta)
-    let conv = qwen_conv(mut b,w,"$p.conv1d.weight",raw,m,1)?
+    let conv = if branch is .Some(layout) {
+        if layout.bytes != 4*(n+4) { fail bad("Invalid DeltaNet branch positions") }
+        let taps = metal_vector(mut b,w,"$p.conv1d.weight",4*m)?
+        let axes: [u32;2] = [m.to_u32(),if w.tensor("$p.conv1d.weight")?.shape[0] == 4 { 1 } else { 0 }]
+        dispatch_fields(mut b,b.m.prefix_conv,[raw,taps,layout],axes,n*m,1,1,4,false)?
+    } else { qwen_conv(mut b,w,"$p.conv1d.weight",raw,m,1)? }
     b.retire(raw)
     let silu = qwen_silu(mut b,conv,1.0)?
     let norms = dispatch_fields(mut b,b.m.delta_dot,[silu,silu],dims,2*kh,n,1,2)?
     let mixed = dispatch_fields(mut b,b.m.delta_unit,[silu,norms],dims,n*m,1,1,3,false)?
     b.retire(silu)
-    let output = dispatch_fields(mut b,b.m.delta,[mixed,rates],dims,128,vh,2*n,3)?
+    let output = if branch is .Some(layout) {
+        dispatch_fields(mut b,b.m.prefix_delta,[mixed,rates,layout],[],128,vh,2*n,3)?
+    } else { dispatch_fields(mut b,b.m.delta,[mixed,rates],dims,128,vh,2*n,3)? }
     let (y,_) = attention_split(output,n*vv*4)
     let scale = metal_vector(mut b,w,"$p.norm.weight",128)?
     let normed = encode_ink_norm(mut b,y,128,s.eps,.Some(scale))?
-    let gated = dispatch_fields(mut b,b.m.gate,[normed,z],[],vv*n,1,1,2,false)?
+    let gated = if s.family == "qwen3.5" {
+        dispatch_fields(mut b,b.m.swiglu,[z,normed],[],vv*n,1,1,2,false)?
+    } else { dispatch_fields(mut b,b.m.gate,[normed,z],[],vv*n,1,1,2,false)? }
     let value = encode_projection(mut b,w,"$p.out_proj",gated,vv,d,0)?
     QwenDelta { a,z,conv,norms,mixed,rates,output,normed,gated,value }
 }

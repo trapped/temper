@@ -11,7 +11,10 @@ priv fn emit_delta(mut p: Parser, sig: Signature) -> str fails { Error } {
        sig.params[1].name != "head" || sig.params[1].slice || sig.params[1].count != 0 ||
        sig.params[1].kind != "u32" { fail err(p,"$name expects dims: [u32], head: u32 and returns u32") }
     let source = ""
-    for mode in 0..3u64 {
+    // A shared-prefix prefill snapshots each column once. It has no
+    // reverse sweep. Its extended dimensions carry [prefix, positions...].
+    let shared = name.starts_with("delta_128_prefix_")
+    for mode in 0..(if shared { 1u64 } else { 3u64 }) {
         let entry = if mode == 0 { name.clone() } else if mode == 1 { "dv_$name" } else { "dqk_$name" }
         let kind = if mode == 0 { "delta" } else if mode == 1 { "delta_v" } else { "delta_qk" }
         let args: Vec<str> = ["qkv","rates"]
@@ -41,6 +44,7 @@ priv fn emit_delta(mut p: Parser, sig: Signature) -> str fails { Error } {
             source.push("    if (limits[$last] < 3 || !dims[0] || !dims[1] || !dims[2] || dims[1]%dims[0] ||\n")
             source.push("        grid.x != H || grid.y != dims[1] || dims[1] > 65536u ||\n")
             source.push("        dims[2] > limits[0]/H/(2*dims[0]+dims[1]) || dims[2] > limits[1]/2/dims[1]")
+            if shared { source.push(" || limits[$last] < 4 || dims[2] > limits[$last]-4 || dims[3] >= dims[2]") }
             for i in 2..last { source.push(" ||\n        dims[2] > limits[$i]/H/dims[1]") }
             source.push(") { if (!lane) result[h*H+j] = as_type<float>(0x7fc00000u); return; }\n")
             source.push("    const uint key = b_$name(dims,limits[$last],h,fault,fuel);\n")
@@ -51,16 +55,21 @@ priv fn emit_delta(mut p: Parser, sig: Signature) -> str fails { Error } {
     const float scale = 1.f/sqrt(float(H));
     float4 state = 0.f;
 "#)
-        if mode == 2 { source.push(delta_keys()) } else { source.push(delta_column(mode == 1)) }
+        if shared { source.push("    float4 prefix = 0.f;\n") }
+        if mode == 2 { source.push(delta_keys()) } else { source.push(delta_column(mode == 1,shared)) }
         source.push("}\n")
         p.kernels.push(move kernel)
     }
     move source
 }
 
-priv fn delta_column(reverse: bool) -> str {
+priv fn delta_column(reverse: bool, shared: bool) -> str {
     let out = if reverse { "    for (uint t = tokens; t-- > 0;) {\n" }
         else { "    for (uint t = 0; t < tokens; ++t) {\n" }
+    if shared {
+        out.push("        if (t == dims[3]) prefix = state;\n")
+        out.push("        else if (t > dims[3] && dims[t+4] == dims[3]) state = prefix;\n")
+    }
     out.push(r#"        uint qi = t*width+key*H+4*lane, at = t*values+h*H+j;
         float4 q = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi))*scale;
         float4 k = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi+keys));
@@ -129,6 +138,9 @@ test "Gated DeltaNet lowers one checked head map to three bounded state sweeps" 
     let src = "fn delta_128_gva(dims:[u32],head:u32)->u32 { head/(dims[1]/dims[0]) }"
     let lib = compile(src)?
     assert lib.kernels.len() == 3 && lib.kernels[2].output == 6
+    let branch = compile("fn delta_128_prefix_gva(dims:[u32],head:u32)->u32 { head/(dims[1]/dims[0]) }")?
+    assert branch.kernels.len() == 1 && branch.msl().contains("dims[2] > limits[2]-4")
+    assert branch.msl().contains("state = prefix") && !lib.msl().contains("state = prefix")
     for k in lib.kernels { assert k.checked && k.lanes == 32 && k.output_width == 256 && k.tile == 128 }
     assert lib.msl().contains("key >= dims[0]") && lib.msl().contains("limits[4]/H/dims[1]")
     assert (try compile("fn delta_128_bad(dims:[u32],head:u32)->f32 { 0.0 }")).is_err()

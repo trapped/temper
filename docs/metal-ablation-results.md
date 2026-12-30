@@ -56,3 +56,28 @@ Run `python3 scripts/bench_distill_metal.py B3_DIR B2_DIR` after `make build`. T
 The independent reference enumerated both dense distributions before F16 storage. The teacher assigned 54.10% mass on average to omitted IDs. The tail preserves that mass exactly before rounding. Grouping the tail removes 0.141362185 nats of conditional KL here. Metal's maximum per-position error against the dense marginal was 5.89e−7, and its maximum logit gradient error against the CPU adjoint was 1.34e−7. Tests also cover reverse KL, Jensen–Shannon, temperature scaling, logit soft-capping, tiny tails and full support.
 
 For 64 + tail, the median of steps 2–10 fell from **2,894.274 ms** to **130.710 ms** (22.14×), including 42.913 ms of GPU work, 120 submissions and 3,276,800 bytes of peak Metal scratch. The full ten-step CLI took 30.581 s on CPU and 1.502 s on Metal. Final first-batch KL was 0.122543192 and 0.122543211 respectively. The full-vocabulary cache used one update as a correctness control. These are replay losses on the training batch.
+
+## Pretrained decisions
+
+[Native API](decision-models.md#frozen-causal-backbones) · [Benchmark](../scripts/bench_decision_metal.py)
+
+A frozen MLX Q4 Qwen3.5-0.8B checkpoint scored three questions per review in a single Metal prefill. The [public clothing review corpus](https://www.kaggle.com/datasets/nicapotato/womens-ecommerce-clothing-reviews) supplies the department, recommendation and 1–5 star rating. Each prompt included the review text and one question. The model saw no metadata or labels. The harness removed duplicate normalized reviews, split by hashed product ID and sampled in text-hash order. It fitted a scalar temperature per task on 256 reviews from 71 products, then evaluated on 512 reviews from 160 other products. Python independently checked the native NLL, multiclass Brier score and 15-bin top-confidence ECE.
+
+| Task | Correct / 512 | Fitted T | Brier at T=1 | Brier fitted | ECE at T=1 | ECE fitted |
+|---|---:|---:|---:|---:|---:|---:|
+| Department, six choices | 368 | 0.853864 | 0.379460 | 0.374207 | 0.062495 | 0.044154 |
+| Would recommend, binary | 272 | 3.846170 | 0.613898 | 0.491227 | 0.242430 | 0.076730 |
+| Stars, five ordered levels | 228 | 0.730644 | 0.624803 | 0.625893 | 0.095825 | 0.116487 |
+
+Temperature scaling preserved the top choice. Binary and ordered accuracy were weak. Always recommending would score 406/512, and always predicting five stars would score 268/512. The temperature fit improved held-out NLL for stars from 1.168983 to 1.167541 but worsened both Brier and ECE. These results measure this prompt and model on one product split.
+
+**Latency.** After one warmup, 24 paired calls alternated execution order. Each used the same resident GPU path, pretokenized input, causal state (25–124 tokens, median 62) and unequal 49/23/41-token branches. Timings include embedding lookup, all decoder layers, selected output projections and synchronous answer readback. They exclude loading, tokenization and calibration fitting.
+
+| Path | Median wall ms | Median GPU ms | Submissions | Median peak scratch B |
+|---|---:|---:|---:|---:|
+| Independent | 90.717646 | 84.129750 | 3 | 23,839,256 |
+| Shared | 40.712480 | 38.391229 | 1 | 37,402,132 |
+
+Sharing won all 24 pairs (2.228× by median latency) and used more scratch. Maximum probability difference was 6.66e−6 versus individual resident calls and 7.13e−6 versus ordinary full-vocabulary decoding on the warmup case. Six directed content perturbations produced zero change to sibling logits. A separate three-step CPU `temper train --recipe decision` comparison against `724e275` produced byte-identical single-question adapters.
+
+Run `python3 scripts/bench_decision_metal.py MODEL_DIR`. The benchmark downloads a pinned CSV into a temporary directory, or accepts the original archive via `--archive`. The receipt contains aggregate metrics, timings and hashes. CSV SHA-256 was `bd93cc515747ad1f87b8bc863c9e40da758509e6db6506a96d06976e61e36ee0` and model SHA-256 was `f5a0d9dd3efa73510542a8023d610ff26be2b4b020d181cfc4bedaa1fcc5dd9e`.

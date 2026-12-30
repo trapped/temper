@@ -50,7 +50,7 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 **Reference.** [Shared-state decisions](decision-models.md) pack choice, binary and ordered score questions into one pass. Tests cover two-way isolation, full gradient parity, scalar temperature fitting, Brier score and ECE. Eight questions shared the prefix work exactly eight ways. The measured whole-training-call ratio was 6.63× on M1.
 
-**Next** — connect a pretrained backbone, run held-out calibration per question type and measure latency for uneven branches. Keep the existing single-question CLI behavior compatible.
+**Measured.** [Frozen Qwen3.5-0.8B on M4 Max](metal-ablation-results.md#pretrained-decisions) scored three uneven branches in one GPU submission, 2.23× faster than separate calls. Temperature scaling improved Brier score and ECE for department and recommendation but worsened both for ordered stars. The single-question decision recipe remains unchanged.
 
 ## 7. Continuous control
 

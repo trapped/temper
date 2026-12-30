@@ -27,6 +27,14 @@ For state length `S` and question lengths `qᵢ`, the number of attention pairs 
 
 Fit `decision_calibrate(answers, labels)` on validation data. Pass its temperature at serving time and evaluate `decision_metrics` on a separate test split. Fitting searches the convex NLL in inverse temperature, with `0.01 ≤ T ≤ 100`. The multiclass Brier score sums squared probability errors over options and averages over questions. ECE weights equal-width top-confidence bins by their observed counts. A synthetic 3-of-4 calibration case recovered `T = 2`, lowering NLL from 0.654667 to 0.562335 and Brier from 0.420 to 0.375. A fitted temperature alone cannot establish calibration on a shifted distribution.
 
+## Frozen causal backbones
+
+`decision_pretrained(weights, shape, state, questions, heads)` takes Qwen3.5 or tiny decoder weights, token IDs for the shared state and one `DecisionReadout` per unlabeled question. Give each readout distinct single-token options in label order and an optional positive temperature. The result uses the same `DecisionAnswer` convention as the CPU reference. Only the requested output rows are projected. There is no sampling. Fit temperatures separately on labeled calibration data.
+
+The state retains the pretrained model's causal mask. Each question starts at the same position after the state. FlashAttention can see the shared state and the current branch's causal history. Short convolution taps read across the branch boundary into the shared prefix. DeltaNet saves the state once per head and restores it at each branch. Eligible Qwen3.5 models run all layers and option readouts in [one Metal command buffer](../src/apple/decision.blood). The fallback uses the same branch rules through the ordinary dense blocks. The API is for inference and leaves single-question CLI training unchanged.
+
+See [held-out calibration and uneven branch latency](metal-ablation-results.md#pretrained-decisions) for a Q4 checkpoint and three questions per product review.
+
 ## M1 CPU measurements
 
 ```sh

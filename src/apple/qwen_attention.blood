@@ -16,7 +16,17 @@ priv fn qwen_context_dims(s: Shape, n: u64) -> [u32;7] {
     [s.heads.to_u32(),s.kv.to_u32(),s.hd.to_u32(),0,scale.to_bits(),n.to_u32(),n.to_u32()]
 }
 
-priv fn qwen_full(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, angles: Binding)
+priv fn qwen_norm(mut b: MetalBatch, w: Weights, s: Shape, name: str, x: Binding, d: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    if s.family == "qwen3.5" && w.folded_norm {
+        let scale = metal_vector(mut b,w,name,d)?
+        return encode_ink_norm(mut b,x,d,s.eps,.Some(scale))?
+    }
+    encode_centered(mut b,w,name,x,d,s.eps,.None)?
+}
+
+priv fn qwen_full(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, angles: Binding,
+                  packed: Option<Binding> = .None)
     -> QwenFull needs { Apple } fails { Problem } {
     let p = "layers.$layer.self_attn"
     let d = s.hidden
@@ -30,12 +40,12 @@ priv fn qwen_full(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Bindin
     let raw_q = dispatch_fields(mut b,b.m.pair_column,[raw],[h.to_u32(),0],n*qd,1,1,2,false)?
     let gate = dispatch_fields(mut b,b.m.pair_column,[raw],[h.to_u32(),1],n*qd,1,1,2,false)?
     b.retire(raw)
-    let query = encode_centered(mut b,w,"$p.q_norm.weight",raw_q,h,s.eps,.None)?
-    let key = encode_centered(mut b,w,"$p.k_norm.weight",raw_k,h,s.eps,.None)?
+    let query = qwen_norm(mut b,w,s,"$p.q_norm.weight",raw_q,h)?
+    let key = qwen_norm(mut b,w,s,"$p.k_norm.weight",raw_k,h)?
     let q = qwen_rotary(mut b,s,query,angles,s.heads,false)?
     let k = qwen_rotary(mut b,s,key,angles,s.kv,false)?
     b.retire(query); b.retire(key)
-    let context = encode_context(mut b,s,q,k,v,qwen_context_dims(s,n))?
+    let context = encode_context(mut b,s,q,k,v,qwen_context_dims(s,n),packed)?
     let gated = dispatch_fields(mut b,b.m.gate,[context.value,gate],[],qd*n,1,1,2,false)?
     let value = encode_projection(mut b,w,"$p.o_proj",gated,qd,d,0)?
     QwenFull { raw_q,raw_k,q,k,v,gate,context,gated,value }

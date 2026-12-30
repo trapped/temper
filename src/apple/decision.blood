@@ -1,0 +1,74 @@
+namespace temper
+
+// Two residual planes stay live for the whole call. Every layer recycles
+// the same scratch after writing its result to the other plane.
+priv fn decision_resident(w: Weights, s: Shape, n: u64) -> bool {
+    if s.family != "qwen3.5" || s.relu2 || !flash_extent(s,n) || s.rotary == 0 || s.rotary%2 != 0 ||
+       s.rotary > s.hd || s.kv == 0 || s.heads == 0 || s.heads%s.kv != 0 ||
+       s.key_heads == 0 || s.value_heads == 0 || s.value_heads%s.key_heads != 0 ||
+       s.kernel != 4 || s.kd != 128 || s.vd != 128 || !w.tuning.params.is_empty() { return false }
+    let width = std.num.max(s.inter,128*(2*s.key_heads+2*s.value_heads))
+    n*width*4 <= ARENA_BYTES && n*(4*s.hidden+4*s.inter+12*width)*4 < activation_budget(w)
+}
+
+priv fn decision_metal(m: Metal, w: Weights, s: Shape, pack: DecisionPack, local: [u64],
+                       heads: [DecisionReadout], x: [f32]) -> Vec<DecisionAnswer> needs { Apple } fails { Problem } {
+    let n = pack.ids.len()
+    let d = s.hidden
+    let b = begin_metal(m)?
+    defer b.close()
+    let plane = b.upload(x)?
+    let next = b.reserve(plane.bytes)?
+    let angles = b.upload(rotary_angles(s,0,n,false,local))?
+    let mask = packed_flash_dims(mut b,s,qwen_context_dims(s,n),local,false,pack.prefix)?
+    let table = std.bytes.Bytes.new()
+    for v in [s.key_heads,s.value_heads,n,pack.prefix] { table.push_u32_le(v.to_u32()) }
+    for pos in local { table.push_u32_le(pos.to_u32()) }
+    let branches = b.raw(table.view_of())?
+    b.recycle_layers = true
+    for layer in 0..s.layers {
+        let p = "layers.$layer"
+        let input = qwen_norm(mut b,w,s,"$p.input_layernorm.weight",plane,d)?
+        let a = if s.kinds[layer] == "linear_attention" {
+            qwen_delta(mut b,w,s,layer,input,.Some(branches))?.value
+        } else { qwen_full(mut b,w,s,layer,input,angles,mask)?.value }
+        let y = metal_add(mut b,plane,a,1.0)?
+        let v = qwen_norm(mut b,w,s,"$p.post_attention_layernorm.weight",y,d)?
+        let gate = encode_projection(mut b,w,"$p.mlp.gate_proj",v,d,s.inter,0)?
+        let up = encode_projection(mut b,w,"$p.mlp.up_proj",v,d,s.inter,0)?
+        let product = dispatch_fields(mut b,m.swiglu,[gate,up],[],n*s.inter,1,1,2,false)?
+        let down = encode_projection(mut b,w,"$p.mlp.down_proj",product,s.inter,d,0)?
+        let _ = metal_add(mut b,y,down,1.0,.Some(next))?
+        let previous = plane
+        plane = next
+        next = previous
+        b.end_replay_layer()
+    }
+    let head = matrix(w,decision_head_name(w,s),d)?
+    let results: Vec<Binding> = []
+    for i in 0..heads.len {
+        let last = Binding { buffer: plane.buffer,offset: plane.offset+pack.ends[i]*d*4,bytes: d*4 }
+        let h = qwen_norm(mut b,w,s,final_norm(s),last,d)?
+        let ids = heads[i].tokens.view_of()
+        let j = 0u64
+        while j < ids.len {
+            let end = decision_run_end(ids,j)
+            results.push(encode_matrix(mut b,w,head,h,ids[j],end-j,false)?)
+            j = end
+        }
+    }
+    b.finish()?
+    let answers: Vec<DecisionAnswer> = []
+    let at = 0u64
+    for head in heads {
+        let logits: Vec<f64> = []
+        while logits.len() < head.tokens.len() {
+            let block = read_result(b,results[at])?
+            finish_logits(s,mut block.slice_mut(0,block.len()))
+            for z in block { logits.push(z.to_f64()) }
+            at += 1
+        }
+        answers.push(decision_answer(move logits,head.temperature)?)
+    }
+    move answers
+}
