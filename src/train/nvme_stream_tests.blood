@@ -12,7 +12,10 @@ test "NVMe aligned buffers and kernel F_NOCACHE readback" {
         std.sys.Fs.write_all(fd,nvme_data(s))?
         let n = fd.pread(mut s.bytes.slice_mut(s.start,s.start+s.size),0)?
         assert n == 3*NVME_PAGE
-        say("F_GETFL ${std.os.Libc.fcntl(fd.borrow().raw_fd(),3,0)?}")?
+        assert !(try nvme_write_at(fd.borrow(),1,mut s)).is_ok()
+        assert !(try nvme_read_at(fd.borrow(),1,mut s)).is_ok()
+        assert std.sys.Fs.size(fd)? == 3*NVME_PAGE
+        say("F_GETFL ${std.os.Libc.fcntl(fd.borrow().raw_fd(),std.os.F_GETFL,0)?}")?
     }
 }
 
@@ -90,15 +93,15 @@ test "NVMe checksum covers data, metadata and padding and rejects misplaced and 
             let offset = pristine.start+at
             let saved = pristine.bytes.byte(offset)
             pristine.bytes.set(offset,saved^1)
-            nvme_write_at(fd.borrow(),0,nvme_data(pristine))?
+            nvme_write_at(fd.borrow(),0,mut pristine)?
             pristine.bytes.set(offset,saved)
             let result = try nvme_read(src,0,mut b)
             let .Err(error) = result else { fail bad("Corrupt slot accepted") }
             assert error.message.contains("SHA-256") && b.used == 0
         }
-        nvme_write_at(fd.borrow(),0,nvme_data(pristine))?
+        nvme_write_at(fd.borrow(),0,mut pristine)?
         nvme_read(src,0,mut b)?
-        nvme_write_at(fd.borrow(),b.size,nvme_data(pristine))?
+        nvme_write_at(fd.borrow(),b.size,mut pristine)?
         assert !(try nvme_read(src,1,mut b)).is_ok() && b.used == 0
         std.sys.Fs.truncate(fd,2*NVME_PAGE)?
         assert nvme_rejected(path,NVME_WEIGHTS)
@@ -169,7 +172,7 @@ test "NVMe late prefetch corruption leaves the published generation and earlier 
             let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
             defer std.sys.Fs.close_quiet(move fd)
             nvme_nocache(fd.borrow())?
-            nvme_write_at(fd.borrow(),13*s.size,nvme_data(s))?
+            nvme_write_at(fd.borrow(),13*s.size,mut s)?
         }
         let result = try nvme_update(path,NVME_WEIGHTS,false,NvmeProbe { writes: true },nvme_probe)
         let .Err(error) = result else { fail bad("Corrupt prefetch published") }
@@ -292,6 +295,39 @@ test "NVMe teacher cache round-trips sharded variable top-k with exact F16 or BF
     }
 }
 
+// Build malformed records *before* sealing so even with a valid SHA-256
+// the reader must check lengths, top-k IDs and floating-point values.
+test "NVMe teacher cache rejects malformed but checksummed records before yielding a token" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-format")?
+        defer tmp.close_quiet()
+        let path = tmp.join("invalid")?
+        for kind in [NVME_F16,NVME_BF16] {
+            for issue in 0..5u64 {
+                let s = nvme_buffer(2*NVME_PAGE)?
+                let dst = nvme_begin(path,kind,s.size)?
+                {
+                    errdefer nvme_abort(move dst)
+                    let row = nvme_topk_record(2)
+                    nvme_teacher_push(mut dst,mut s,row)?
+                    let at = s.start+NVME_PAGE
+                    if issue == 0 { s.bytes.put_u32_le(at+4,0xffffffff) }
+                    if issue == 1 { s.bytes.put_u32_le(at+18,row.top_k_ids[0]) }
+                    if issue == 2 { s.bytes.put_u32_le(at+8,0x7f800000) }
+                    if issue == 3 { s.bytes.put_u16_le(at+16,0x7fff) }
+                    if issue == 4 { s.used -= 1 }
+                }
+                nvme_finish(move dst,mut s)?
+                let src = nvme_open(path,kind)?
+                defer nvme_close(move src)
+                let c = nvme_cursor(src,0)?
+                assert !(try nvme_teacher_next(src,mut c)).is_ok()
+                assert c.records == 0 && c.offset == 0
+            }
+        }
+    }
+}
+
 // The normal suite runs the complete path on small files. The explicit
 // measurement setting has a hard ceiling of 128 × 8 MiB plus one page.
 // Time only system transfers for raw GB/s. Hash every read before use.
@@ -311,7 +347,7 @@ priv fn nvme_measure_write(path: str, count: u64, stride: u64)
             s.bytes.put_u64_le(s.start+NVME_PAGE,i)
             nvme_seal(dst.index,i,mut s)?
             let start = std.perf.now_ns()
-            nvme_write_at(dst.file.borrow_fd(),i*stride,nvme_data(s))?
+            nvme_write_at(dst.file.borrow_fd(),i*stride,mut s)?
             ns += std.perf.now_ns()-start
             dst.index.slots += 1
             dst.index.bytes += s.used
@@ -391,6 +427,10 @@ priv fn nvme_benchmark(resident: bool) needs { std.sys.Env, std.sys.Fs, std.sys.
     if actual.signature != ref.signature || actual.pages != count*(stride/NVME_PAGE-1) || read == 0 || write == 0 {
         fail bad("Incomplete sequential NVMe measurement")
     }
+    if !resident && stats.staging_bytes != 2*(stride+NVME_PAGE-1) { fail bad("Unexpected staging size") }
+    if large && (initial == 0 || peak == 0 || (resident && peak < bytes/2) || (!resident && peak > initial+4*stride)) {
+        fail bad("Unexpected SSD benchmark peak RSS")
+    }
     let payload = src.index.bytes
     say("SSD resident=$resident count=$count stride=$stride bytes=$bytes payload=$payload peak=$peak initial=$initial checksum=${actual.signature}")?
     say("SSD read_ns=$read write_ns=$write read_GBs=${bytes.to_f64()/read.to_f64()} write_GBs=${bytes.to_f64()/write.to_f64()}")?
@@ -401,6 +441,7 @@ priv fn nvme_benchmark(resident: bool) needs { std.sys.Env, std.sys.Fs, std.sys.
         let dt = std.perf.now_ns()-tick
         if next.signature != actual.signature || t.reads != count || t.writes != count { fail bad("Incomplete SSD update") }
         let max_rss = std.perf.peak_rss_bytes() ?? 0
+        if large && (max_rss == 0 || max_rss > initial+4*stride) { fail bad("Excessive SSD update peak RSS") }
         say("SSD dirty_ns=$dt dirty_GBs=${2.0*payload.to_f64()/dt.to_f64()} peak=$max_rss parallel=${t.parallel} overlap_ns=${t.overlap_ns}")?
     }
 }
@@ -665,11 +706,11 @@ test "NVMe corrupted optimizer block aborts the whole AdamW sweep and a restored
             defer std.sys.Fs.close_quiet(move fd)
             nvme_nocache(fd.borrow())?
             s.bytes.set(last,saved^1)
-            nvme_write_at(fd.borrow(),3*s.size,nvme_data(s))?
+            nvme_write_at(fd.borrow(),3*s.size,mut s)?
             let .Err(error) = try nvme_optimizer_update(path,step) else { fail bad("Damaged moment accepted") }
             assert error.message.contains("SHA-256")
             s.bytes.set(last,saved)
-            nvme_write_at(fd.borrow(),3*s.size,nvme_data(s))?
+            nvme_write_at(fd.borrow(),3*s.size,mut s)?
         }
         let (before,_) = nvme_compare_layers(path,layers,0)?
         assert before == 6624 && std.sys.Fs.list(tmp.path())?.len() == 1

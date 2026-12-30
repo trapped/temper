@@ -28,13 +28,12 @@ priv fn nvme_data(s: NvmeSlab) -> [u8] from { s } {
     s.bytes.view_of()[s.start..s.start+s.size]
 }
 
-
 // Check the kernel's fileglob flag after the F_NOCACHE request. A
 // silently cached descriptor would invalidate the resident-memory bound.
 priv fn nvme_nocache(fd: std.os.BorrowedFd) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
     if !std.os.macos() { fail bad("NVMe streaming requires macOS F_NOCACHE") }
     std.sys.set_file_nocache(fd,true) ?? fail bad("fcntl(F_NOCACHE) failed")
-    let flags = std.os.Libc.fcntl(fd.raw_fd(),3,0) ?? fail bad("fcntl(F_GETFL) failed")
+    let flags = std.os.Libc.fcntl(fd.raw_fd(),std.os.F_GETFL,0) ?? fail bad("fcntl(F_GETFL) failed")
     if (flags&0x40000) == 0 { fail bad("Kernel did not enable F_NOCACHE ($flags)") }
 }
 
@@ -87,28 +86,39 @@ priv fn nvme_address(mut s: NvmeSlab) -> u64 needs { NvmeMemory } {
     NvmeMemory.address(mut s.bytes.slice_mut(s.start,s.start+1),b"x",0)
 }
 
-priv fn nvme_aligned(mut s: NvmeSlab) needs { NvmeMemory } fails { Problem } {
+priv fn nvme_aligned(mut s: NvmeSlab, offset: u64) needs { NvmeMemory } fails { Problem } {
     let a = nvme_address(mut s)
-    if a%NVME_PAGE != 0 { fail bad("Unaligned NVMe buffer") }
+    if a%NVME_PAGE != 0 || offset%NVME_PAGE != 0 || s.size%NVME_PAGE != 0 || offset > std.sys.MAX_FILE_LEN-s.size {
+        fail bad("Invalid or unaligned NVMe transfer")
+    }
 }
 
 priv fn nvme_read_at(fd: std.os.BorrowedFd, offset: u64, mut s: NvmeSlab)
     needs { std.os.Libc, NvmeMemory } fails { Problem } {
     s.used = 0
-    nvme_aligned(mut s)?
+    nvme_aligned(mut s,offset)?
     let at = 0u64
     while at < s.size {
-        let n = fd.pread(mut s.bytes.slice_mut(s.start+at,s.start+s.size),offset+at) ?? fail bad("NVMe read failed")
-        if n == 0 { fail bad("Truncated NVMe slab") }
+        let n = match try fd.pread(mut s.bytes.slice_mut(s.start+at,s.start+s.size),offset+at) {
+            .Ok(got) => got,
+            .Err(e) => { if e.code == std.os.EINTR { continue }; fail bad("NVMe read failed (${e.code})") },
+        }
+        if n == 0 || n%NVME_PAGE != 0 { fail bad("Truncated NVMe slab") }
         at += n
     }
 }
 
-priv fn nvme_write_at(fd: std.os.BorrowedFd, offset: u64, data: [u8]) needs { std.os.Libc } fails { Problem } {
+priv fn nvme_write_at(fd: std.os.BorrowedFd, offset: u64, mut s: NvmeSlab)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    nvme_aligned(mut s,offset)?
+    let data = nvme_data(s)
     let at = 0u64
     while at < data.len {
-        let n = fd.pwrite(data[at..],offset+at) ?? fail bad("NVMe write failed. Check free disk space.")
-        if n == 0 { fail bad("Short NVMe write") }
+        let n = match try fd.pwrite(data[at..],offset+at) {
+            .Ok(wrote) => wrote,
+            .Err(e) => { if e.code == std.os.EINTR { continue }; fail bad("NVMe write failed (${e.code})") },
+        }
+        if n == 0 || n%NVME_PAGE != 0 { fail bad("Short NVMe write") }
         at += n
     }
 }
@@ -150,9 +160,11 @@ priv fn nvme_open(path: str, kind: u32)
                             slots: le64(b,80),bytes: le64(b,88),records: le64(b,96) }
     nvme_validate(index.kind,index.stride)?
     let slots = st.len-NVME_PAGE
+    let teacher = kind == NVME_F16 || kind == NVME_BF16
     if le64(b,72) != std.u64.MAX || index.kind != kind || slots%index.stride != 0 ||
        index.slots != slots/index.stride || index.bytes > index.slots*(index.stride-NVME_PAGE) ||
-       index.records > index.bytes || index.bytes < index.slots {
+       index.bytes < index.slots || (!teacher && index.records != 0) ||
+       (teacher && (index.records < index.slots || index.records > index.bytes/18)) {
         fail bad("Invalid NVMe manifest or slot count")
     }
     NvmeSource { fd: move fd,index }
@@ -172,10 +184,11 @@ priv fn nvme_fetch(fd: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: Nv
 }
 
 priv fn nvme_decode(index: NvmeIndex, slot: u64, mut s: NvmeSlab) fails { Problem } {
+    s.used = 0
     nvme_verify(s)?
     let b = nvme_data(s)
     let used = le64(b,80)
-    if le32(b,44) != index.kind || le64(b,48) != index.stride || le64(b,56) != index.generation ||
+    if s.size != index.stride || le32(b,44) != index.kind || le64(b,48) != index.stride || le64(b,56) != index.generation ||
        le64(b,64) != index.shard || le64(b,72) != slot || used == 0 || used > s.size-NVME_PAGE {
         fail bad("Mismatched NVMe slot, generation or length")
     }
@@ -195,15 +208,14 @@ priv fn nvme_begin(path: str, kind: u32, stride: u64, shard: u64 = 0)
 priv fn nvme_stage(out: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: NvmeSlab)
     needs { std.os.Libc, NvmeMemory } fails { Problem } {
     nvme_seal(index,slot,mut s)?
-    nvme_write_at(out,slot*index.stride,nvme_data(s))?
+    nvme_write_at(out,slot*index.stride,mut s)?
 }
 
-priv fn nvme_seal(index: NvmeIndex, slot: u64, mut s: NvmeSlab) needs { NvmeMemory } fails { Problem } {
+priv fn nvme_seal(index: NvmeIndex, slot: u64, mut s: NvmeSlab) fails { Problem } {
     if s.size != index.stride || s.used == 0 || s.used > s.size-NVME_PAGE ||
        slot >= (std.sys.MAX_FILE_LEN-NVME_PAGE)/index.stride { fail bad("Invalid NVMe write extent") }
     s.bytes.truncate(s.start+NVME_PAGE+s.used)
     s.bytes.resize(s.start+s.size,0)
-    nvme_aligned(mut s)?
     nvme_header(mut s,index,slot)
     s.bytes.put_u64_le(s.start+80,s.used)
     nvme_hash(mut s)
@@ -224,7 +236,7 @@ priv fn nvme_footer(dst: NvmeSink) needs { std.os.Libc, NvmeMemory } fails { Pro
     page.bytes.put_u64_le(page.start+88,dst.index.bytes)
     page.bytes.put_u64_le(page.start+96,dst.index.records)
     nvme_hash(mut page)
-    nvme_write_at(dst.file.borrow_fd(),dst.index.slots*dst.index.stride,nvme_data(page))?
+    nvme_write_at(dst.file.borrow_fd(),dst.index.slots*dst.index.stride,mut page)?
 }
 
 priv fn nvme_commit(move dst: NvmeSink) needs { std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
@@ -367,12 +379,14 @@ priv fn nvme_chunk(src: NvmeSource, mut c: NvmeCursor)
         return false
     }
     nvme_read(src,c.next,mut c.slab)?
-    c.bytes += c.slab.used
-    c.next += 1
-    c.offset = 0
-    if c.bytes > src.index.bytes || (c.next == src.index.slots && c.bytes != src.index.bytes) {
+    let total = c.bytes+c.slab.used
+    if total > src.index.bytes || (c.next+1 == src.index.slots && total != src.index.bytes) {
+        c.slab.used = 0
         fail bad("Invalid NVMe stream length")
     }
+    c.bytes = total
+    c.next += 1
+    c.offset = 0
     true
 }
 
