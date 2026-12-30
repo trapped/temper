@@ -1,0 +1,61 @@
+namespace temper
+
+// Canonicalize through the nearest existing parent before staging. Nested
+// outputs could otherwise move one staging tree inside the other on swap.
+priv fn edit_location(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = path.clone()
+    let suffix = ""
+    while !exists(dir) {
+        let leaf = std.path.file_name(dir) ?? fail bad("Invalid export location")
+        if leaf.is_empty() || leaf == "." || leaf == ".." { fail bad("Invalid export path component") }
+        suffix = "/$leaf$suffix"
+        dir = std.path.parent(dir) ?? fail bad("Invalid export parent")
+        if dir.is_empty() { dir = "." }
+    }
+    let base = std.sys.Fs.resolve(dir) ?? fail bad("Cannot resolve export parent")
+    lower(std.path.normalize("$base$suffix"))
+}
+
+priv fn edit_separate(model: Session, dest: str, control: str) needs { std.sys.Fs } fails { Problem } {
+    let path = edit_location(dest)?
+    let other = if control.is_empty() { "" } else { edit_location(control)? }
+    if !other.is_empty() && (path == other || path.starts_with("$other/") || other.starts_with("$path/")) {
+        fail bad("Use separate, non-nested output and control directories")
+    }
+    if !model.base_path.is_empty() {
+        let src = edit_location(model.base_path)?
+        for candidate in [path,other] {
+            if candidate.is_empty() { continue }
+            if candidate == src || candidate.starts_with("$src/") || src.starts_with("$candidate/") {
+                fail bad("Keep the input checkpoint separate from edit outputs")
+            }
+        }
+    }
+}
+
+priv fn edit_publish(stage: str, dest: str, replace: bool) needs { std.sys.Fs,Apple } fails { Problem } {
+    if replace { quant_swap(stage,dest)? } else { publish_directory(stage,dest)? }
+}
+
+// Publish only after every check. Each rename is atomic. If the second
+// rename loses a race, restore the first directory before returning.
+priv fn edit_commit(stage: str, ctrl: str, replace: bool, replace_ctrl: bool, mut r: EditReport, mut discard_ctrl: bool)
+    needs { std.sys.Fs,Apple } fails { Problem } {
+    if r.mode == "lobotomize" && r.gate.is_none() { fail bad("Cannot publish an unchecked forget edit") }
+    if !r.control_output.is_empty() {
+        edit_publish(ctrl,r.control_output,replace_ctrl)?
+        // After a swap ctrl is the user's backup until rollback succeeds.
+        discard_ctrl = false
+    }
+    edit_publish(stage,r.output,replace) catch {
+        Problem { message } => {
+            if !r.control_output.is_empty() {
+                edit_publish(r.control_output,ctrl,replace_ctrl) ?? fail bad("Publication and rollback failed. Inspect ${r.control_output} and $ctrl.")
+                discard_ctrl = true
+            }
+            fail bad(message.clone())
+        }
+    }
+    if replace { r.previous_output = stage.clone() }
+    if replace_ctrl { r.previous_control = ctrl.clone() }
+}

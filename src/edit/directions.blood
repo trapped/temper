@@ -1,0 +1,62 @@
+namespace temper
+
+priv struct Directions {
+    target: Vec<Vec<f64>> = [], control: Vec<Vec<f64>> = [],
+    control_cosine: f64 = 0.0, retain_cosine: f64 = 0.0,
+}
+
+priv fn contrast_basis(pos: [f32], neg: [f32], d: u64, rank: u64) -> Vec<Vec<f64>> fails { Problem } {
+    if d == 0 || pos.len == 0 || neg.len == 0 || pos.len%d != 0 || neg.len%d != 0 || rank == 0 || rank > d {
+        fail bad("Invalid contrast dimensions")
+    }
+    if rank == 1 {
+        let v = Vec.filled(d,0.0f64)
+        let a = (pos.len/d).to_f64()
+        let b = (neg.len/d).to_f64()
+        for i in 0..pos.len { v[i%d] += pos[i].to_f64()/a }
+        let other = Vec.filled(d,0.0f64)
+        for i in 0..neg.len { other[i%d] += neg[i].to_f64()/b }
+        let energy = basis_dot(v,v)+basis_dot(other,other)
+        for j in 0..d { v[j] -= other[j] }
+        if basis_dot(v,v) <= energy*1e-20 || !basis_unit(mut v,[],[]) { fail bad("The contrast has no finite mean difference") }
+        return [move v]
+    }
+    if pos.len != neg.len || pos.len/d < rank { fail bad("Rank $rank requires at least $rank matched contrast pairs") }
+    let pairs = Vec.from_fn(pos.len,{ i => pos[i]-neg[i] })
+    let basis = thin_right(pairs,d,rank)?
+    if basis.len() < rank { fail bad("Paired differences have rank below $rank") }
+    move basis
+}
+
+priv fn edit_directions(pos: [f32], neg: [f32], d: u64, rank: u64, retain_rank: u64, layer: u64, control: bool)
+    -> Directions fails { Problem } {
+    let dir = Directions {}
+    let keep: Vec<Vec<f64>> = []
+    if retain_rank > 0 {
+        keep = thin_right(neg,d,retain_rank)?
+        if keep.len() != retain_rank { fail bad("Insufficient independent retain activations for --retain-rank $retain_rank") }
+    }
+    let raw = contrast_basis(pos,neg,d,rank)?
+    for v in raw {
+        let x = v.clone()
+        if !basis_unit(mut x,keep,dir.target) { fail bad("Layer $layer has no independent contrast in the retain null space") }
+        dir.target.push(move x)
+    }
+    dir.retain_cosine = basis_cosines(keep,dir.target)
+    if dir.retain_cosine >= 1e-8 { fail bad("Retain projection failed at layer $layer") }
+    if control {
+        let rng = Generator { state: 0x6374726c+layer }
+        for _ in 0..rank {
+            let v = Vec.filled(d,0.0f64)
+            for i in 0..d { v[i] = 2.0*rng.uniform().to_f64()-1.0 }
+            basis_remove(mut v,keep)
+            if !basis_unit(mut v,dir.target,dir.control) { fail bad("No room for an orthogonal control at layer $layer") }
+            dir.control.push(move v)
+        }
+        dir.control_cosine = basis_cosines(dir.target,dir.control)
+        if dir.control_cosine >= 1e-4 || basis_cosines(keep,dir.control) >= 1e-8 {
+            fail bad("Orthogonal control failed at layer $layer")
+        }
+    }
+    move dir
+}

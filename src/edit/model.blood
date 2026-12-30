@@ -1,0 +1,100 @@
+namespace temper
+
+priv struct EditInputs {
+    positive: EditSet, negative: EditSet, canaries: EditSet = EditSet {},
+    min_drop: f64, max_retain_delta: f64,
+}
+
+priv fn edit_inputs(a: Args, model: Session) -> EditInputs needs { std.sys.Fs,std.sys.Env } fails { Problem } {
+    let mode = a.word(1)
+    let gate = mode == "lobotomize"
+    let think = mode == "thinkingless"
+    let positive = if gate { "forget" } else if think { "thinking" } else { "positive" }
+    let negative = if gate { "retain" } else if think { "direct" } else { "negative" }
+    let data = EditInputs {
+        positive: edit_rows(a,positive,model,gate)?, negative: edit_rows(a,negative,model,gate)?,
+        min_drop: edit_number(a,"min-drop","0.01")?, max_retain_delta: edit_number(a,"max-retain-delta","0.05")?,
+    }
+    if !gate && a.has("retain") { data.canaries = edit_rows(a,"retain",model,true)? }
+    move data
+}
+
+// Select residual writers by their logical decoder roles. Native packed
+// expert banks without independent .weight tensors remain frozen.
+priv fn edit_writers(model: Session, layers: Vec<u64>) -> Vec<Patch> fails { Problem } {
+    let s = model.shape
+    let targets = decoder_targets(s,Config { num_layers: s.layers, target_modules: "all" })?
+    let list: Vec<Patch> = []
+    for layer in layers {
+        let start = list.len()
+        for t in targets {
+            if !t.name.starts_with("layers.$layer.") { continue }
+            if !(t.name.ends_with(".o_proj") || t.name.ends_with(".out_proj") ||
+                t.name.ends_with(".down_proj") || t.name.ends_with(".feed_forward.w2")) { continue }
+            let p = Patch { key: "${t.name}.weight", a: std.u64.MAX, input: t.input, output: t.output }
+            if t.name.contains(".switch_mlp.") {
+                if !layout(model.weights,s,layer).separate { continue }
+                p.experts = s.experts
+            }
+            if s.family == "inkling" && t.name.ends_with(".o_proj") {
+                let name = ink_projection_name(model.weights,layer,"o")?
+                p.key = "$name.weight"
+            }
+            if t.output != s.hidden { fail bad("Expected a residual writer for ${t.name}") }
+            list.push(move p)
+        }
+        if list.len() == start { fail bad("No supported writers in layer $layer") }
+    }
+    move list
+}
+
+priv fn edit_model(root: str, a: Args) -> EditReport needs {
+    std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    let mode = a.word(1)
+    if !std.text.split_whitespace(command_actions("edit")).contains(mode) { fail bad("Choose abliterate, thinkingless or lobotomize. See temper edit --help.") }
+    a.accept(3,command_keys("edit",mode))?
+    let spec = a.required(2,"a model name or checkpoint path")?
+    let planned = a.has("plan")
+    if !planned && !a.has("output") { fail bad("Use -o DIR to save the edited checkpoint") }
+    if planned && a.has("verify") { fail bad("Omit --plan to verify a staged checkpoint") }
+    let dest = if a.has("output") { export_target(a.opt("output"))? } else { "" }
+    let control = if a.has("control-out") { export_target(a.opt("control-out"))? } else { "" }
+    let model = distill_session(root,spec)?
+    defer model.close()
+    if !model.weights.tuning.params.is_empty() || !model.weights.pack.is_empty() {
+        fail bad("Editing requires a standalone safetensors checkpoint. Fuse any adapters first.")
+    }
+    let gate = mode == "lobotomize"
+    let rank = a.uint("rank",1)?
+    let retain_rank = if gate { a.uint("retain-rank",1)? } else { 0u64 }
+    let layers = edit_layers(a.opt("layers","all"),model.shape.layers)?
+    let alpha = edit_number(a,"alpha","1")?
+    if alpha == 0.0 || alpha > 2.0 { fail bad("Expected 0 < --alpha <= 2") }
+    if rank == 0 || rank > 128 || (gate && retain_rank == 0) || retain_rank > 128 ||
+       rank+retain_rank+(if mode == "abliterate" { 0u64 } else { 1u64 }) > model.shape.hidden {
+        fail bad("Invalid rank. Use 1..128 and leave room for the contrast and control.")
+    }
+    let data = edit_inputs(a,model)?
+    let n = data.positive.examples.len()
+    let m = data.negative.examples.len()
+    if rank > 1 && (n != m || rank > n) { fail bad("--rank $rank needs at least $rank matched pairs") }
+    if retain_rank > m { fail bad("--retain-rank exceeds the number of retain rows") }
+    let list = edit_writers(model,layers)?
+    let plan = repack_plan(model.weights,list,"F32")?
+    let bytes = tensor_payload(model.weights)
+    let r = EditReport {
+        mode, planned, output: dest, control_output: control, layers, alpha, rank, retain_rank,
+        preserve_norm: a.has("preserve-norm"), positive_rows: n, negative_rows: m,
+        retain_rows: if gate { m } else { data.canaries.examples.len() },
+        source_tensor_bytes: bytes, output_tensor_bytes: bytes-plan.replaced_bytes+plan.expanded_bytes,
+    }
+    for p in list { r.writers.push(p.key.clone()) }
+    if gate {
+        r.min_drop = .Some(data.min_drop)
+        r.max_retain_delta = .Some(data.max_retain_delta)
+    }
+    if !r.output.is_empty() { edit_separate(model,r.output,r.control_output)? }
+    if !planned { edit_export(root,model,data,list,mut plan,a.has("force"),a.has("verify"),mut r)? }
+    move r
+}

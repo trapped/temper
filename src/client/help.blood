@@ -2,11 +2,12 @@ namespace temper
 
 // The public vocabulary also drives typo hints and shell completions.
 // Internal worker entry points must never appear here.
-priv const CLI_COMMANDS: str = "train distill runs projects worker quantize fuse artifacts eval evals models infer chat embed route serve deploy ps logs stop ui server datasets tokenize metal doctor sandbox verify completions help version"
+priv const CLI_COMMANDS: str = "train distill runs projects worker quantize edit fuse artifacts eval evals models infer chat embed route serve deploy ps logs stop ui server datasets tokenize metal doctor sandbox verify completions help version"
 
 priv fn command_actions(cmd: str) -> str {
     match cmd {
         "distill" => "cache train"
+        "edit" => "abliterate thinkingless lobotomize"
         "runs" => "plan create list counts get watch wait view cancel resume metrics checkpoints logs events"
         "projects" => "list create link current move"
         "artifacts" => "list get download export"
@@ -35,6 +36,7 @@ priv fn example_hint(a: Args, key: str = "") -> str {
         } else if key == "file" || key == "name" { "temper train -f examples/quickstart.yaml -n trial --plan" }
         else { TRAIN_EXAMPLE }
         "quantize" => "temper quantize test/tiny-qwen3 -o ./tiny-q4 --bits 4 --plan"
+        "edit" => "temper edit abliterate MODEL --positive pos.jsonl --negative neg.jsonl -o ./edited --plan"
         "distill" => match action {
             "cache" => "temper distill cache examples/support.jsonl -t test/tiny-qwen3 -o ./targets --plan"
             "train" => "temper distill train ./targets -m test/tiny-qwen3 --plan"
@@ -90,6 +92,7 @@ Train & Distill
 
 Quantize & Fuse
   quantize    Export MLX Q4/Q8, FP8 or signed block Int4 weights
+  edit        Edit residual writers with contrast sets and retention checks
   fuse        Merge an adapter into a standalone checkpoint
   artifacts   List, inspect or export trained adapters
 
@@ -136,6 +139,7 @@ priv fn help_text(topic: str) -> str fails { Problem } {
         "train" => training_help()
         "distill" => DISTILL_HELP
         "quantize" => QUANTIZE_HELP
+        "edit" => EDIT_HELP
         "fuse" => FUSE_HELP
         "eval" => r#"temper eval MODEL_OR_RUN [--dataset FILE] [--metric METRIC] [--baseline base]
 temper eval plan -m MODEL -d FILE

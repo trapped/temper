@@ -74,6 +74,6 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 
-**Planned.** Export each edit as a standalone checkpoint. Test directional abliteration by orthogonalizing residual writes against a measured direction. For thinkingless generation, suppress chain-of-thought triggers and compare with an orthogonal control direction. For surgical capability removal (“lobotomization”), project each weight update into the null space of the retain set’s activation matrix.
+**CLI.** [Weight-space editing](editing.md) projects residual writers against measured contrast directions. Reasoning suppression includes an orthogonal control matched by update norm. Targeted edits protect a retain subspace and must pass both target and retain checks on reloaded checkpoints before publication.
 
-**Next** — require two independent checks after reloading the export. Target performance must drop by a predeclared amount, and unrelated retain canaries must stay within their regression limits. Reject the edit if either check fails.
+**Next** — measure behavior on independent held-out tasks and track collateral regressions across layers and ranks.

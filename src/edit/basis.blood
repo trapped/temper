@@ -1,0 +1,143 @@
+namespace temper
+
+// Row vectors in double precision. Use the same orthogonalization for
+// residual directions, their controls and the joint KV factorization.
+priv fn basis_dot(a: [f64], b: [f64]) -> f64 {
+    let v = 0.0f64
+    for i in 0..a.len { v += a[i]*b[i] }
+    v
+}
+
+priv fn basis_remove(mut x: Vec<f64>, space: Vec<Vec<f64>>) {
+    for v in space {
+        let c = basis_dot(x,v)
+        for i in 0..x.len() { x[i] -= c*v[i] }
+    }
+}
+
+// Reorthogonalize against both spaces. Never normalize a roundoff
+// residual into an arbitrary new direction when the input loses rank.
+priv fn basis_unit(mut x: Vec<f64>, keep: Vec<Vec<f64>>, prior: Vec<Vec<f64>>) -> bool {
+    let before = basis_dot(x,x)
+    if before == 0.0 || !before.is_finite() { return false }
+    for _ in 0..2u64 { basis_remove(mut x,keep); basis_remove(mut x,prior) }
+    let norm = basis_dot(x,x).sqrt()
+    if !(norm > before.sqrt()*1e-10 && norm.is_finite()) { return false }
+    for i in 0..x.len() { x[i] /= norm }
+    true
+}
+
+priv fn basis_cosines(a: Vec<Vec<f64>>, b: Vec<Vec<f64>>) -> f64 {
+    let peak = 0.0f64
+    for x in a { for y in b { peak = std.num.max(peak,basis_dot(x,y).abs()) } }
+    peak
+}
+
+// One-sided Jacobi on the rows of A. Each rotation preserves A^T A.
+// The orthogonalized nonzero rows, ordered by squared norm, are its
+// right singular vectors. No feature-by-feature covariance allocation.
+priv fn jacobi_right(mut rows: Vec<Vec<f64>>, cap: u64) -> Vec<Vec<f64>> fails { Problem } {
+    let n = rows.len()
+    let energy = 0.0f64
+    for r in rows { energy += basis_dot(r,r) }
+    if energy == 0.0 { return [] }
+    if !energy.is_finite() { fail bad("Nonfinite SVD input") }
+    for sweep in 0..64u64 {
+        let changed = false
+        for i in 0..n {
+            for j in i+1..n {
+                let xx = basis_dot(rows[i],rows[i])
+                let yy = basis_dot(rows[j],rows[j])
+                if std.num.min(xx,yy) <= energy*1e-24 { continue }
+                let xy = basis_dot(rows[i],rows[j])
+                if xy.abs() <= 1e-12*(xx*yy).sqrt() { continue }
+                let tau = (yy-xx)/(2.0*xy)
+                let t = (if tau < 0.0 { -1.0f64 } else { 1.0f64 })/(tau.abs()+tau.hypot(1.0))
+                let c = 1.0/(1.0+t*t).sqrt()
+                let s = t*c
+                for p in 0..rows[i].len() {
+                    let x = rows[i][p]
+                    let y = rows[j][p]
+                    rows[i][p] = c*x-s*y
+                    rows[j][p] = s*x+c*y
+                }
+                changed = true
+            }
+        }
+        if !changed { break }
+        if sweep == 63 { fail bad("SVD did not converge") }
+    }
+    let scores = Vec.from_fn(n,{ i => basis_dot(rows[i],rows[i]) })
+    let basis: Vec<Vec<f64>> = []
+    for _ in 0..std.num.min(n,cap) {
+        let best = 0u64
+        for j in 1..n { if scores[j] > scores[best] { best = j } }
+        if scores[best] <= energy*1e-20 { break }
+        let v = std.mem.take(mut rows[best])
+        scores[best] = 0.0
+        if basis_unit(mut v,[],basis) { basis.push(move v) }
+    }
+    move basis
+}
+
+priv fn svd_multiply(a: [f32], d: u64, x: [f64], transpose_input: bool) -> Vec<f64> {
+    let n = a.len/d
+    let out = Vec.filled(if transpose_input { d } else { n },0.0f64)
+    for i in 0..n {
+        let row = a[i*d..(i+1)*d]
+        if transpose_input {
+            let gain = x[i]
+            for j in 0..d { out[j] += row[j].to_f64()*gain }
+        } else {
+            let sum = 0.0f64
+            for j in 0..d { sum += row[j].to_f64()*x[j] }
+            out[i] = sum
+        }
+    }
+    move out
+}
+
+priv fn svd_range(a: [f32], d: u64, space: Vec<Vec<f64>>, transposed: bool) -> Vec<Vec<f64>> {
+    let q: Vec<Vec<f64>> = []
+    for v in space {
+        let x = svd_multiply(a,d,v,transposed)
+        if basis_unit(mut x,[],q) { q.push(move x) }
+    }
+    move q
+}
+
+// Thin SVD, exact on small matrices. For large inputs use a deterministic
+// randomized range finder and subspace iteration, then Jacobi on Q^T A.
+// The working set scales with the requested rank, never sequence length².
+priv fn thin_right(a: [f32], d: u64, cap: u64) -> Vec<Vec<f64>> fails { Problem } {
+    if d == 0 || a.len == 0 || a.len%d != 0 || cap == 0 || cap > 128 {
+        fail bad("Invalid SVD dimensions or requested rank")
+    }
+    for x in a { if !x.is_finite() { fail bad("Nonfinite SVD input") } }
+    let n = a.len/d
+    let rows: Vec<Vec<f64>> = []
+    let width = std.num.max(48u64,cap+8)
+    if n <= width {
+        for i in 0..n { rows.push(Vec.from_fn(d,{ j => a[i*d+j].to_f64() })) }
+    } else {
+        let rng = Generator { state: 0x72616e6765 }
+        let q: Vec<Vec<f64>> = []
+        let exact = d <= width
+        let samples = if exact { d } else { std.num.min(d,cap+12) }
+        for i in 0..samples {
+            let x = Vec.filled(d,0.0f64)
+            if exact { x[i] = 1.0 }
+            else { for j in 0..d { x[j] = 2.0*rng.uniform().to_f64()-1.0 } }
+            q.push(move x)
+        }
+        q = svd_range(a,d,q,false)
+        if !exact {
+            for _ in 0..6u64 {
+                let right = svd_range(a,d,q,true)
+                q = svd_range(a,d,right,false)
+            }
+        }
+        for v in q { rows.push(svd_multiply(a,d,v,true)) }
+    }
+    jacobi_right(mut rows,cap)?
+}

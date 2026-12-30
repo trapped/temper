@@ -25,6 +25,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "metal" => metal_cli(a)?
         "fuse" => fuse_cli(e,a)?
         "quantize" => quantize_cli(e,a)?
+        "edit" => edit_cli(e,a)?
         "distill" => return distill_cli(e,a)?
         "infer" => inference_cli(e,a)?
         "route" => route_cli(e,a)?
