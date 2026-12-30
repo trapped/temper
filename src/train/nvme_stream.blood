@@ -168,6 +168,10 @@ priv fn nvme_fetch(fd: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: Nv
     s.used = 0
     if slot >= index.slots || s.size != index.stride { fail bad("Invalid NVMe read extent") }
     nvme_read_at(fd,slot*index.stride,mut s)?
+    nvme_decode(index,slot,mut s)?
+}
+
+priv fn nvme_decode(index: NvmeIndex, slot: u64, mut s: NvmeSlab) fails { Problem } {
     nvme_verify(s)?
     let b = nvme_data(s)
     let used = le64(b,80)
@@ -190,6 +194,11 @@ priv fn nvme_begin(path: str, kind: u32, stride: u64, shard: u64 = 0)
 
 priv fn nvme_stage(out: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: NvmeSlab)
     needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    nvme_seal(index,slot,mut s)?
+    nvme_write_at(out,slot*index.stride,nvme_data(s))?
+}
+
+priv fn nvme_seal(index: NvmeIndex, slot: u64, mut s: NvmeSlab) needs { NvmeMemory } fails { Problem } {
     if s.size != index.stride || s.used == 0 || s.used > s.size-NVME_PAGE ||
        slot >= (std.sys.MAX_FILE_LEN-NVME_PAGE)/index.stride { fail bad("Invalid NVMe write extent") }
     s.bytes.truncate(s.start+NVME_PAGE+s.used)
@@ -198,7 +207,6 @@ priv fn nvme_stage(out: std.os.BorrowedFd, index: NvmeIndex, slot: u64, mut s: N
     nvme_header(mut s,index,slot)
     s.bytes.put_u64_le(s.start+80,s.used)
     nvme_hash(mut s)
-    nvme_write_at(out,slot*index.stride,nvme_data(s))?
 }
 
 priv fn nvme_append(mut dst: NvmeSink, mut s: NvmeSlab)

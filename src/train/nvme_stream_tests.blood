@@ -291,3 +291,124 @@ test "NVMe teacher cache round-trips sharded variable top-k with exact F16 or BF
         assert !(try nvme_teacher_check(row,NVME_BF16)).is_ok()
     }
 }
+
+// The normal suite runs the complete path on small files. The explicit
+// measurement setting has a hard ceiling of 128 × 8 MiB plus one page.
+// Time only system transfers for raw GB/s. Hash every read before use.
+priv fn nvme_measure_write(path: str, count: u64, stride: u64)
+    -> u64 needs { std.sys.Random, std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(stride)?
+    let rng = Generator { state: 3109 }
+    for i in NVME_PAGE/8..stride/8 { s.bytes.put_u64_le(s.start+8*i,rng.next()) }
+    s.used = stride-NVME_PAGE
+    let ns = 0u64
+    let dst = nvme_begin(path,NVME_WEIGHTS,stride)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..count {
+            // Different markers in every page prevent identical slots.
+            for j in 1..stride/NVME_PAGE { s.bytes.put_u64_le(s.start+j*NVME_PAGE,rng.next()) }
+            s.bytes.put_u64_le(s.start+NVME_PAGE,i)
+            nvme_seal(dst.index,i,mut s)?
+            let start = std.perf.now_ns()
+            nvme_write_at(dst.file.borrow_fd(),i*stride,nvme_data(s))?
+            ns += std.perf.now_ns()-start
+            dst.index.slots += 1
+            dst.index.bytes += s.used
+        }
+    }
+    let start = std.perf.now_ns()
+    nvme_commit(move dst)?
+    ns+std.perf.now_ns()-start
+}
+
+@derive(Copy)
+priv struct NvmeTouch { pages: u64 = 0, signature: u64 = 0, dirty: bool = false }
+
+priv fn nvme_touch(mut work: NvmeTouch, slot: u64, mut s: NvmeSlab) -> std.Result<(),Problem> {
+    let data = nvme_payload(s)
+    if le64(data,0) != slot { return .Err(bad("Unexpected benchmark slot")) }
+    for j in 0..data.len/NVME_PAGE {
+        work.signature = work.signature.rotate_left(1)^le64(data,j*NVME_PAGE)
+        work.pages += 1
+    }
+    if work.dirty { s.bytes.put_u64_le(s.start+NVME_PAGE,slot+1) }
+    .Ok(())
+}
+
+priv fn nvme_measure_read(src: NvmeSource) -> (u64,NvmeTouch)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(src.index.stride)?
+    let ns = 0u64
+    let work = NvmeTouch {}
+    for i in 0..src.index.slots {
+        let start = std.perf.now_ns()
+        nvme_read_at(src.fd.borrow(),i*s.size,mut s)?
+        ns += std.perf.now_ns()-start
+        nvme_decode(src.index,i,mut s)?
+        if nvme_touch(mut work,i,mut s) is .Err(e) { fail e }
+    }
+    (ns,work)
+}
+
+priv fn nvme_retain(src: NvmeSource) -> NvmeTouch needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let slots: Vec<NvmeSlab> = []
+    for i in 0..src.index.slots {
+        let s = nvme_buffer(src.index.stride)?
+        nvme_read(src,i,mut s)?
+        slots.push(move s)
+    }
+    let work = NvmeTouch {}
+    for i in 0..slots.len() {
+        if nvme_touch(mut work,i,mut slots[i]) is .Err(e) { fail e }
+    }
+    move work
+}
+
+priv fn nvme_benchmark(resident: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+    std.os.Libc, NvmeMemory, std.tasks.Tasks } fails { Problem } {
+    let large = (std.sys.Env.var("TEMPER_NVME_BENCH") ?? "") == "1"
+    let count = if large { 128u64 } else { 16u64 }
+    let stride = if large { 8388608u64 } else { 65536u64 }
+    let bytes = count*stride
+    let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-bench") ?? fail bad("Cannot prepare SSD measurement")
+    defer tmp.close_quiet()
+    let path = tmp.join("snapshot") ?? fail bad("Invalid SSD measurement path")
+    let initial = std.perf.peak_rss_bytes() ?? 0
+    let write = nvme_measure_write(path,count,stride)?
+    let src = nvme_open(path,NVME_WEIGHTS)?
+    defer nvme_close(move src)
+    let (read,ref) = nvme_measure_read(src)?
+    let start = std.perf.now_ns()
+    let stats = NvmeStats {}
+    let actual = if resident { nvme_retain(src)? } else {
+        let (seen,result) = nvme_scan(src,false,NvmeTouch {},nvme_touch)?
+        stats = result
+        seen
+    }
+    let elapsed = std.perf.now_ns()-start
+    let peak = std.perf.peak_rss_bytes() ?? 0
+    if actual.signature != ref.signature || actual.pages != count*(stride/NVME_PAGE-1) || read == 0 || write == 0 {
+        fail bad("Incomplete sequential NVMe measurement")
+    }
+    let payload = src.index.bytes
+    say("SSD resident=$resident count=$count stride=$stride bytes=$bytes payload=$payload peak=$peak initial=$initial checksum=${actual.signature}")?
+    say("SSD read_ns=$read write_ns=$write read_GBs=${bytes.to_f64()/read.to_f64()} write_GBs=${bytes.to_f64()/write.to_f64()}")?
+    say("SSD checked_ns=$elapsed checked_GBs=${payload.to_f64()/elapsed.to_f64()} staging=${stats.staging_bytes}")?
+    if !resident {
+        let tick = std.perf.now_ns()
+        let (next,t) = nvme_update(path,NVME_WEIGHTS,false,NvmeTouch { dirty: true },nvme_touch)?
+        let dt = std.perf.now_ns()-tick
+        if next.signature != actual.signature || t.reads != count || t.writes != count { fail bad("Incomplete SSD update") }
+        let max_rss = std.perf.peak_rss_bytes() ?? 0
+        say("SSD dirty_ns=$dt dirty_GBs=${2.0*payload.to_f64()/dt.to_f64()} peak=$max_rss parallel=${t.parallel} overlap_ns=${t.overlap_ns}")?
+    }
+}
+
+test "NVMe SSD streaming two-buffer measurement" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } { nvme_benchmark(false)? }
+}
+
+test "NVMe SSD resident memory control" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory, std.tasks.PoolTasks } { nvme_benchmark(true)? }
+}
