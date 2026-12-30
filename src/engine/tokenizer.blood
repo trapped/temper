@@ -114,6 +114,14 @@ pub fn tokenizer(dir: str, s: Shape) -> Tokenizer needs { std.sys.Fs } fails { P
     }
     let path = if exists("$dir/tokenizer.json") { "$dir/tokenizer.json" } else { "$dir/tokenizer-compat/tokenizer.json" }
     let text = read_text(path)?
+    // A standalone draft can use a different model family's tokenizer.
+    if s.family == "qwen3.5" && exists("$dir/config.json") {
+        let cfg = read_text("$dir/config.json")?
+        let family = get_text(std.json.Cursor.new(cfg),"temper_tokenizer_family")
+        if family == "tiny" { return Tokenizer { family: "tiny" } }
+        if family == "bpe" || family == "superbpe" { return plain_tokenizer(text,s)? }
+        if !family.is_empty() { return tokenizer_json(text,family,s.vocab)? }
+    }
     tokenizer_json(text,s.family,s.vocab)?
 }
 

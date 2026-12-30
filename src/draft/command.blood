@@ -22,6 +22,7 @@ priv const DRAFT_HELP: str = r#"temper draft   ·   train and verify speculative
   Eval compares every greedy token with an independent target-only run.
   Use text for raw prefixes, prompt or messages for chat. Tau counts
   accepted draft tokens per verification, excluding the target bonus.
+  Use --iters 0 to export a seeded, untrained control.
   Cache plans skip scoring. Train plans validate every file without writing."#
 
 priv fn draft_cli(e: Endpoint, a: Args) needs {
@@ -38,6 +39,30 @@ priv fn draft_cli(e: Endpoint, a: Args) needs {
                 say("${c.sequences} sequences · ${c.tokens} labels · ${c.truncated} truncated · ${c.cache_bytes} bytes")?
             }
             if !r.planned { say("Saved ${r.output} · SHA-256 ${r.manifest_sha256}")? }
+        }
+        "train" => {
+            let r = draft_train(a)?
+            if a.has("json") { json_out(r)?; return }
+            if r.planned || a.show_status() {
+                say("${r.arch} · ${r.layers} layers · width ${r.hidden} · ${r.trainable} parameters · ${r.device}")?
+                say("${r.iters} updates · batch ${r.batch_size} · ${r.loss} · learning rate ${r.learning_rate}")?
+            }
+            if r.initial_loss is .Some(before) {
+                say("Loss $before → ${r.final_loss ?? 0.0} on ${r.probe_tokens} first-batch targets")?
+            }
+            if !r.planned { say("Saved ${r.output} · SHA-256 ${r.manifest_sha256}")? }
+        }
+        "eval" => {
+            let r = draft_eval(e.root,a)?
+            if a.has("json") { json_out(r)?; return }
+            if a.show_status() {
+                say("${r.arch} · ${r.prompts} prompts · ${r.verify_steps} verification steps · size ${fixed(r.size_ratio.to_f32(),4)}× target")?
+                for i in 0..r.lookahead {
+                    let rate = if r.attempts[i] == 0 { "n/a" } else { fixed(r.alpha[i].to_f32(),4) }
+                    say("α${i+1}  $rate  (${r.accepted_by_position[i]}/${r.attempts[i]})")?
+                }
+            }
+            say("τ ${fixed(r.tau.to_f32(),4)} · greedy parity ${r.matched_tokens}/${r.tokens} tokens")?
         }
         _ => fail bad("Choose cache, train or eval. See temper draft --help.")
     }

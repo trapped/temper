@@ -1,0 +1,105 @@
+namespace temper
+
+@derive(std.Json)
+priv struct DraftManifest {
+    version: u64 = 1, spec: DraftSpec, loss: str, temperature: f64, top_k: u64,
+    iters: u64, batch_size: u64, learning_rate: f32, seed: u64 = 42, trainable: u64,
+    config_sha256: str, weights_sha256: str, cache_sha256: str, bytes: u64,
+}
+
+// The built-in tiny fixture has no external tokenizer file. Serialize its
+// byte alphabet with the fields required by Hugging Face Tokenizers. An
+// existing target tokenizer is always copied byte for byte.
+priv fn draft_tokenizer_text(s: Session) -> str needs { std.sys.Fs } fails { Problem } {
+    let raw = pre_tokenizer_text(s.base_path,s.shape)?
+    if s.tok.family != "tiny" || !s.base_path.is_empty() { return move raw }
+    let text = std.text.replace(raw,"\"special\":true",
+        "\"special\":true,\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false")
+    let byte = r#"{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}"#
+    "${text[0..text.len()-1]},\"pre_tokenizer\":$byte,\"decoder\":$byte}"
+}
+
+// The standalone checkpoint has no conditioning-only parameters or
+// custom runtime. Use the standard Hugging Face Qwen3.5 text layout.
+priv fn draft_config(s: DraftSpec) -> str {
+    if s.arch == "standalone" {
+        let c = pre_config(draft_shape(s),PreMath { precision: .Float })
+        let text = c[0..c.len()-1]
+        let rope = r#"{"rope_type":"default","rope_theta":1000000.0,"partial_rotary_factor":1.0}"#
+        let eos_id = s.target.eos
+        let config = "${text},\"full_attention_interval\":2,\"rope_parameters\":$rope,\"eos_token_id\":$eos_id}"
+        let family = std.json.encode(s.target.tokenizer_family)
+        return "{\"model_type\":\"qwen3_5\",\"architectures\":[\"Qwen3_5ForConditionalGeneration\"],\"temper_pretrained\":true,\"tie_word_embeddings\":true,\"temper_tokenizer_family\":$family,\"eos_token_id\":$eos_id,\"text_config\":$config}"
+    }
+    let taps = std.json.encode(s.target.tap_layers)
+    let config = "{\"model_type\":\"temper_${s.arch}\",\"vocab_size\":${s.target.vocab_size},\"hidden_size\":${s.hidden},\"num_hidden_layers\":${s.layers}"
+    config.push(",\"target_hidden_size\":${s.target.hidden},\"tap_layers\":$taps,\"block_size\":${s.block_size},\"unroll_steps\":${s.unroll_steps},\"tie_word_embeddings\":true}")
+    move config
+}
+
+priv fn draft_save_weights(path: str, model: PreModel, standalone: bool) -> (str,u64)
+    needs { std.sys.Fs } fails { Problem } {
+    let header = PreHeader {}
+    for p in model.params {
+        let key = if standalone { "model.${p.name}" } else { p.name.clone() }
+        pre_entry(mut header,key,p.dims)
+    }
+    let bytes = pre_stream_header(mut header)
+    let sha = std.crypto.Sha256.new()
+    atom(path,"")?
+    let fd = std.sys.Fs.open(path,.ReadWriteNoFollow) ?? fail bad("Cannot open draft weights")
+    defer std.sys.Fs.close(move fd) ?? ()
+    pre_write(fd,mut sha,bytes.view_of())?
+    for p in model.params { pre_write_floats(fd,mut sha,p.value)? }
+    std.sys.Fs.sync(fd,.Ordered) ?? fail bad("Cannot flush draft weights")
+    let st = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat draft weights")
+    if st.len != header.bytes { fail bad("Incomplete draft weights") }
+    (std.enc.hex_str(sha.finish()),header.bytes)
+}
+
+priv fn draft_read_manifest(dir: str) -> DraftManifest needs { std.sys.Fs } fails { Problem } {
+    let (text,_) = draft_metadata(dir,"draft_manifest")?
+    let m = std.json.decode<DraftManifest>(text) ?? fail bad("Invalid draft manifest")
+    let _ = distill_mix(m.loss)?
+    kd_temperature(m.temperature)?
+    if m.version != 1 || m.top_k == 0 || m.top_k > std.num.min(m.spec.target.vocab_size,65536u64) ||
+       m.trainable != draft_count(m.spec)? || m.weights_sha256.len() != 64 || m.cache_sha256.len() != 64 {
+        fail bad("Invalid draft model metadata")
+    }
+    let cfg = draft_file("$dir/config.json",65536)?
+    if digest(cfg) != m.config_sha256 || cfg != draft_config(m.spec) { fail bad("Draft configuration mismatch") }
+    let _ = draft_tokenizer(dir,m.spec.target)?
+    move m
+}
+
+// Map the checked descriptor exactly once. A renamed file cannot switch
+// the draft weights between checksum verification and the first proposal.
+priv fn draft_load(dir: str, m: DraftManifest) -> Weights needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open("$dir/model.safetensors",.ReadNonBlockNoFollow) ?? fail bad("Cannot open draft weights")
+    defer std.sys.Fs.close(move fd) ?? ()
+    let st = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot inspect draft weights")
+    if st.kind != .File || st.len != m.bytes { fail bad("Draft weight size mismatch") }
+    let w = Weights.empty()
+    errdefer w.close()
+    let map = std.sys.Fs.mmap_ro_fd(fd) ?? fail bad("Cannot map draft weights")
+    w.add(move map)?
+    if digest(w.files[0].view_of()) != m.weights_sha256 { fail bad("Draft weights SHA-256 mismatch") }
+    let specs = draft_specs(m.spec)?
+    if specs.len() != w.tensors.len() { fail bad("Unexpected draft tensors") }
+    for p in specs {
+        let desc = w.tensor(p.name)?
+        if desc.dtype != "F32" || desc.shape != p.dims { fail bad("Unexpected tensor layout for ${p.name}") }
+    }
+    move w
+}
+
+priv fn draft_read_conditioned(w: Weights, s: DraftSpec) -> PreModel fails { Problem } {
+    let model = PreModel { rng: Generator { state: 42 } }
+    for t in draft_specs(s)? {
+        let value = pre_read_param(w,t.name,t.dims)?
+        model.index.insert(t.name.clone(),model.params.len())
+        model.params.push(PreParam { name: t.name.clone(),dims: t.dims.clone(),muon: false,
+            value: move value,opt: moments(0) })
+    }
+    move model
+}

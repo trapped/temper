@@ -134,12 +134,15 @@ priv fn draft_metadata(dir: str, name: str) -> (str,str) needs { std.sys.Fs } fa
     (move text,move sha)
 }
 
-priv fn draft_publish(stage: str, dest: str, name: str, text: str, tok: str, config: str)
+priv struct DraftFiles { name: str, text: str, tokenizer: str, config: str }
+
+priv fn draft_publish(stage: str, dest: str, files: DraftFiles)
     -> str needs { Apple,std.sys.Fs } fails { Problem } {
-    let sha = digest(text)
-    atom("$stage/tokenizer.json",tok)?
-    atom("$stage/tokenizer_config.json",config)?
-    atom("$stage/$name.json",text)?
+    let sha = digest(files.text)
+    let name = files.name
+    atom("$stage/tokenizer.json",files.tokenizer)?
+    atom("$stage/tokenizer_config.json",files.config)?
+    atom("$stage/$name.json",files.text)?
     atom("$stage/$name.sha256",sha)?
     publish_directory(stage,dest)?
     move sha

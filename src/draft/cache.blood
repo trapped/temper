@@ -160,7 +160,7 @@ priv fn draft_cache(root: str, a: Args) -> DraftCacheResult needs {
     let target = draft_session(root,a)?
     defer target.close()
     let device = device_name(target.weights.backend)
-    let tok = pre_tokenizer_text(target.base_path,target.shape)?
+    let tok = draft_tokenizer_text(target)?
     let config = draft_tokenizer_config(target)?
     let layers = draft_layers(a.opt("tap-layers"),target.shape.layers)?
     let c = DraftCache {
@@ -185,6 +185,7 @@ priv fn draft_cache(root: str, a: Args) -> DraftCacheResult needs {
     let src = nvme_open("$stage/data.nvme",NVME_WEIGHTS)?
     defer nvme_close(move src)
     c.data_sha256 = draft_verify_stream(src,c)?
-    let sha = draft_publish(stage,dest,"manifest",std.json.encode(c),tok,config)?
+    let files = DraftFiles { name: "manifest",text: std.json.encode(c),tokenizer: move tok,config: move config }
+    let sha = draft_publish(stage,dest,files)?
     DraftCacheResult { planned: false,output: move dest,device,cache: move c,manifest_sha256: move sha }
 }

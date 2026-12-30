@@ -1,0 +1,145 @@
+namespace temper
+
+priv struct DraftLayer {
+    attention: Option<DraftAttention>, input: Vec<f32>, norm: Vec<f32>,
+    gate: Vec<f32>, up: Vec<f32>, product: Vec<f32>,
+}
+
+priv struct DraftFrame {
+    ids: Vec<u64>, blocks: Vec<DraftLayer> = [], raw: Vec<f32> = [], hidden: Vec<f32> = [],
+}
+
+// Taps from different depths can have very different magnitudes.
+// Normalize each separately, then learn one joint feature projection.
+priv fn draft_fuse(b: Backend, m: PreModel, s: DraftSpec, taps: [f32]) -> (Vec<f32>,Vec<f32>)
+    needs { Apple } fails { Problem } {
+    let inputs = plain_norm(taps,s.target.hidden)
+    let fused = draft_project(b,m,"fusion",inputs)?
+    (move inputs,move fused)
+}
+
+// At step zero, prior is the fusion of target states through token t-1.
+// Every subsequent Eagle step uses the draft's own prediction. The
+// embedding is shifted by one, so even the first prediction sees token t.
+priv fn draft_frame(b: Backend, m: PreModel, s: DraftSpec, ids: [u64], prior: [f32])
+    -> DraftFrame needs { Apple } fails { Problem } {
+    let d = s.hidden
+    if ids.len*d != prior.len { fail bad("Invalid draft feature width") }
+    let frame = DraftFrame { ids: ids.to_vec() }
+    let x = draft_embed(m,ids)?
+    axpy(mut x.slice_mut(0,prior.len),prior,1.0/d.to_f32().sqrt())
+    if s.arch == "dflash" { x = draft_masks(m,x,d,s.block_size)? }
+    for i in 0..s.layers {
+        let p = "layers.$i"
+        let attention: Option<DraftAttention> = .None
+        if s.arch == "dflash" {
+            let (y,t) = draft_attention(b,m,p,move x,d,s.block_size)?
+            x = move y
+            attention = .Some(move t)
+        }
+        let normed = draft_norm(m,"$p.post_attention_layernorm",x)?
+        let gate = draft_project(b,m,"$p.mlp.gate_proj",normed)?
+        let up = draft_project(b,m,"$p.mlp.up_proj",normed)?
+        let product = gate.clone()
+        gated(mut product,up)
+        let y = draft_project(b,m,"$p.mlp.down_proj",product)?
+        residual(mut y,x)
+        frame.blocks.push(DraftLayer { attention: move attention,input: move x,norm: move normed,
+            gate: move gate,up: move up,product: move product })
+        x = move y
+    }
+    frame.hidden = draft_norm(m,"norm",x)?
+    frame.raw = move x
+    move frame
+}
+
+priv fn draft_frame_back(b: Backend, mut m: PreModel, s: DraftSpec, t: DraftFrame, grad: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let dy = pre_norm(mut m,"norm.weight",t.raw,grad,d,1e-6,0.0)?
+    let i = s.layers
+    while i > 0 {
+        i -= 1
+        let p = "layers.$i"
+        let layer = t.blocks[i]
+        let df = pre_linear(b,mut m,"$p.mlp.down_proj",layer.product,dy)?
+        let g = gated_adjoint(layer.gate,layer.up,df,false)
+        let dq = pre_linear(b,mut m,"$p.mlp.gate_proj",layer.norm,g.gate)?
+        residual(mut dq,pre_linear(b,mut m,"$p.mlp.up_proj",layer.norm,g.up)?)
+        residual(mut dy,pre_norm(mut m,"$p.post_attention_layernorm.weight",layer.input,dq,d,1e-6,0.0)?)
+        if layer.attention is .Some(a) { dy = draft_attention_back(b,mut m,p,a,move dy,d,s.block_size)? }
+    }
+    if s.arch == "dflash" { dy = draft_masks_back(mut m,dy,d,s.block_size)? }
+    draft_scatter(mut m,t.ids,dy)?
+    let scale = 1.0f32/d.to_f32().sqrt()
+    for j in 0..dy.len() { dy[j] *= scale }
+    move dy
+}
+
+@derive(Copy)
+priv struct DraftWindow { start: u64, count: u64 }
+
+// Never cross a masked gap or document boundary. Each supervised token
+// contributes once, including a partial final window. No label, later tap
+// or predicted probability enters a DFlash block as an input.
+priv fn draft_windows(rows: [DraftRow], size: u64) -> Vec<DraftWindow> {
+    let parts: Vec<DraftWindow> = []
+    let i = 0u64
+    while i < rows.len {
+        if !rows[i].learn { i += 1; continue }
+        let start = i
+        while i < rows.len && i-start < size && rows[i].learn { i += 1 }
+        parts.push(DraftWindow { start,count: i-start })
+    }
+    move parts
+}
+
+priv struct DraftTrace {
+    frames: Vec<DraftFrame> = [], inputs: Vec<f32>, slots: Vec<u64> = [], labels: Vec<u64> = [],
+}
+
+priv fn draft_unroll(b: Backend, m: PreModel, s: DraftSpec, rows: [DraftRow])
+    -> DraftTrace needs { Apple } fails { Problem } {
+    let windows = draft_windows(rows,s.block_size*s.unroll_steps)
+    let taps: Vec<f32> = []
+    let steps = 1u64
+    for part in windows {
+        if part.start == 0 { taps.append_copy(zeros(draft_width(s.target))) }
+        else { taps.append_copy(rows[part.start-1].taps) }
+        steps = std.num.max(steps,part.count)
+    }
+    let (inputs,prior) = draft_fuse(b,m,s,taps)?
+    let trace = DraftTrace { inputs: move inputs }
+    for step in 0..std.num.min(steps,s.unroll_steps) {
+        let ids: Vec<u64> = []
+        for i in 0..windows.len() {
+            let part = windows[i]
+            // Eagle teacher-forces the shifted *token*, never future
+            // features. Padding is independent and has zero upstream loss.
+            ids.push(if step < part.count { rows[part.start+step].id } else { 0 })
+            for j in 0..s.block_size {
+                if step+j < part.count {
+                    trace.slots.push((step*windows.len()+i)*s.block_size+j)
+                    trace.labels.push(part.start+step+j)
+                }
+            }
+        }
+        let frame = if step == 0 { draft_frame(b,m,s,ids,prior)? }
+            else { draft_frame(b,m,s,ids,trace.frames[step-1].hidden)? }
+        trace.frames.push(move frame)
+    }
+    move trace
+}
+
+priv fn draft_roll_back(b: Backend, mut m: PreModel, s: DraftSpec, t: DraftTrace, dh: [f32])
+    needs { Apple } fails { Problem } {
+    let span = t.frames[0].hidden.len()
+    let carry = zeros(span)
+    let i = t.frames.len()
+    while i > 0 {
+        i -= 1
+        residual(mut carry,dh[i*span..(i+1)*span])
+        carry = draft_frame_back(b,mut m,s,t.frames[i],carry)?
+    }
+    let _ = pre_linear(b,mut m,"fusion",t.inputs,carry)?
+}

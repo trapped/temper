@@ -1,0 +1,136 @@
+namespace temper
+
+// The target vocabulary is never remapped. In all three decoders the
+// input embedding and the output classifier share one trainable table.
+@derive(std.Json)
+priv struct DraftSpec {
+    arch: str, layers: u64, hidden: u64, block_size: u64, unroll_steps: u64, target: DraftTarget,
+}
+
+priv fn draft_validate(s: DraftSpec) fails { Problem } {
+    draft_check_target(s.target)?
+    if s.arch != "eagle" && s.arch != "dflash" && s.arch != "standalone" {
+        fail bad("Expected --arch eagle, dflash or standalone")
+    }
+    if s.layers != 1 && s.layers != 2 && s.layers != 4 { fail bad("Expected --layers 1, 2 or 4") }
+    if s.hidden < 4 || s.hidden > 4096 { fail bad("Expected --hidden between 4 and 4096") }
+    if s.arch == "standalone" && s.hidden%2 != 0 { fail bad("Standalone RoPE requires even --hidden") }
+    if s.block_size == 0 || s.block_size > 128 || (s.arch != "dflash" && s.block_size != 1) {
+        fail bad("Use --block-size 1–128 with --arch dflash")
+    }
+    if s.unroll_steps == 0 || s.unroll_steps > 128 || (s.arch != "eagle" && s.unroll_steps != 1) {
+        fail bad("Use --unroll-steps 1–128 with --arch eagle")
+    }
+}
+
+priv fn draft_options(a: Args, target: DraftTarget) -> DraftSpec fails { Problem } {
+    let arch = lower(a.opt("arch","eagle"))
+    if a.has("block-size") && arch != "dflash" { fail bad("--block-size requires --arch dflash") }
+    if a.has("unroll-steps") && arch != "eagle" { fail bad("--unroll-steps requires --arch eagle") }
+    let spec = DraftSpec { arch: arch.clone(),layers: a.uint("layers",2)?,hidden: a.uint("hidden",64)?,
+        block_size: a.uint("block-size",if arch == "dflash" { 8 } else { 1 })?,
+        unroll_steps: a.uint("unroll-steps",if arch == "eagle" { 3 } else { 1 })?,target: target.clone() }
+    draft_validate(spec)?
+    move spec
+}
+
+// Regular Qwen3.5 text weights, alternating recurrent and full attention.
+// A width that isn't a multiple of the head dimension still has explicit
+// projection widths in the config, just as in the original decoder.
+priv fn draft_shape(s: DraftSpec) -> Shape {
+    let d = s.hidden
+    let hd = std.num.min(d,64u64)
+    let heads = (d+hd-1)/hd
+    let kinds: Vec<str> = []
+    for i in 0..s.layers { kinds.push(if i%2 == 0 { "linear_attention" } else { "full_attention" }) }
+    Shape { family: "qwen3.5",vocab: s.target.vocab_size,hidden: d,layers: s.layers,inter: 3*d,
+        heads,kv: heads,hd,key_heads: heads,value_heads: heads,kd: hd,vd: hd,rotary: hd,
+        kinds: move kinds,kernel: 4,tied: true,context: s.target.context }
+}
+
+priv fn draft_specs(s: DraftSpec) -> Vec<PreSpec> fails { Problem } {
+    draft_validate(s)?
+    if s.arch == "standalone" { return pre_specs(draft_shape(s))? }
+    let d = s.hidden
+    let width = draft_width(s.target)
+    let scale = 1.0f32/d.to_f32().sqrt()
+    let params: Vec<PreSpec> = [
+        PreSpec { name: "embed_tokens.weight",dims: [s.target.vocab_size,d],limit: scale },
+        PreSpec { name: "fusion.weight",dims: [d,width],limit: 1.0/width.to_f32().sqrt() },
+        PreSpec { name: "norm.weight",dims: [d],fill: 1.0 },
+    ]
+    if s.arch == "dflash" {
+        params.push(PreSpec { name: "mask_positions.weight",dims: [s.block_size,d],limit: scale })
+    }
+    for i in 0..s.layers {
+        let p = "layers.$i"
+        if s.arch == "dflash" {
+            params.push(PreSpec { name: "$p.input_layernorm.weight",dims: [d],fill: 1.0 })
+            for key in ["q","k","v","o"] {
+                params.push(PreSpec { name: "$p.self_attn.${key}_proj.weight",dims: [d,d],limit: scale })
+            }
+        }
+        params.push(PreSpec { name: "$p.post_attention_layernorm.weight",dims: [d],fill: 1.0 })
+        for key in ["gate","up"] {
+            params.push(PreSpec { name: "$p.mlp.${key}_proj.weight",dims: [2*d,d],limit: scale })
+        }
+        params.push(PreSpec { name: "$p.mlp.down_proj.weight",dims: [d,2*d],limit: 0.5*scale })
+    }
+    move params
+}
+
+priv fn draft_count(s: DraftSpec) -> u64 fails { Problem } {
+    let count = 0u64
+    for p in draft_specs(s)? { count += pre_elements(p.dims) }
+    count
+}
+
+priv fn draft_init(s: DraftSpec) -> PreModel fails { Problem } {
+    let model = PreModel { rng: Generator { state: 42 } }
+    for spec in draft_specs(s)? {
+        let size = pre_elements(spec.dims)
+        let x = if spec.limit > 0.0 { model.rng.init(size,spec.limit) } else { Vec.filled(size,spec.fill) }
+        let param = spec.clone()
+        param.muon = false
+        pre_parameter(mut model,param,move x,zeros(size),zeros(size))
+    }
+    move model
+}
+
+priv fn draft_project(b: Backend, model: PreModel, key: str, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let i = pre_id(model,"$key.weight")?
+    let d = model.params[i].dims[1]
+    if x.len == 0 || x.len%d != 0 { fail bad("Bad draft projection width for $key") }
+    mm(b,x,model.params[i].value,d)?
+}
+
+priv fn draft_norm(model: PreModel, key: str, x: [f32]) -> Vec<f32> fails { Problem } {
+    let i = pre_id(model,"$key.weight")?
+    let d = model.params[i].dims[0]
+    let y = x.to_vec()
+    for j in 0..x.len/d { rms(mut y.slice_mut(j*d,(j+1)*d),model.params[i].value,1e-6,0.0) }
+    move y
+}
+
+priv fn draft_embed(model: PreModel, ids: [u64]) -> Vec<f32> fails { Problem } {
+    let i = pre_id(model,"embed_tokens.weight")?
+    let v = model.params[i].dims[0]
+    let d = model.params[i].dims[1]
+    let out = zeros(ids.len*d)
+    for t in 0..ids.len {
+        if ids[t] >= v { fail bad("Draft input outside target vocabulary") }
+        let a = ids[t]*d
+        for j in 0..d { out[t*d+j] = model.params[i].value[a+j] }
+    }
+    move out
+}
+
+priv fn draft_scatter(mut model: PreModel, ids: [u64], dx: [f32]) fails { Problem } {
+    let i = pre_id(model,"embed_tokens.weight")?
+    let d = model.params[i].dims[1]
+    if dx.len != ids.len*d { fail bad("Invalid draft embedding adjoint") }
+    for t in 0..ids.len {
+        let a = ids[t]*d
+        axpy(mut model.params[i].opt.grad.slice_mut(a,a+d),dx[t*d..(t+1)*d],1.0)
+    }
+}

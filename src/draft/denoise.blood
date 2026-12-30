@@ -1,0 +1,93 @@
+namespace temper
+
+// All B slots start masked. Only the known token at the anchor and
+// earlier target features are visible. A query may read future *slots*
+// of this block, never their labels or slots from an adjacent block.
+priv struct DraftAttention {
+    input: Vec<f32>, norm: Vec<f32>, q: Vec<f32>, k: Vec<f32>, v: Vec<f32>,
+    probs: Vec<f32>, context: Vec<f32>,
+}
+
+priv fn draft_attention(b: Backend, m: PreModel, p: str, move x: Vec<f32>, d: u64, block: u64)
+    -> (Vec<f32>,DraftAttention) needs { Apple } fails { Problem } {
+    let n = x.len()/d
+    if n == 0 || n%block != 0 { fail bad("Expected complete draft blocks") }
+    let h = draft_norm(m,"$p.input_layernorm",x)?
+    let q = draft_project(b,m,"$p.self_attn.q_proj",h)?
+    let k = draft_project(b,m,"$p.self_attn.k_proj",h)?
+    let v = draft_project(b,m,"$p.self_attn.v_proj",h)?
+    let scale = 1.0f32/d.to_f32().sqrt()
+    let probs = zeros(n*block)
+    let y = zeros(n*d)
+    for i in 0..n {
+        let start = i-i%block
+        let a = i*d
+        let off = i*block
+        for j in 0..block {
+            let at = (start+j)*d
+            probs[off+j] = scale*dot(q.view_of()[a..a+d],k.view_of()[at..at+d])
+        }
+        let _ = softmax(mut probs.slice_mut(off,off+block))
+        for j in 0..block {
+            let at = (start+j)*d
+            axpy(mut y.slice_mut(a,a+d),v.view_of()[at..at+d],probs[off+j])
+        }
+    }
+    let out = draft_project(b,m,"$p.self_attn.o_proj",y)?
+    residual(mut out,x)
+    (move out,DraftAttention { input: move x,norm: move h,q: move q,k: move k,v: move v,
+        probs: move probs,context: move y })
+}
+
+priv fn draft_attention_back(b: Backend, mut m: PreModel, p: str, t: DraftAttention,
+                             move dy: Vec<f32>, d: u64, block: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let dc = pre_linear(b,mut m,"$p.self_attn.o_proj",t.context,dy)?
+    let dq = zeros(dc.len())
+    let dk = zeros(dc.len())
+    let dv = zeros(dc.len())
+    let scale = 1.0f32/d.to_f32().sqrt()
+    for i in 0..dc.len()/d {
+        let a = i*d
+        let grad = dc.view_of()[a..a+d]
+        let mean = dot(grad,t.context.view_of()[a..a+d])
+        for j in 0..block {
+            let at = (i-i%block+j)*d
+            let prob = t.probs[i*block+j]
+            let ds = scale*prob*(dot(grad,t.v.view_of()[at..at+d])-mean)
+            axpy(mut dv.slice_mut(at,at+d),grad,prob)
+            axpy(mut dq.slice_mut(a,a+d),t.k.view_of()[at..at+d],ds)
+            axpy(mut dk.slice_mut(at,at+d),t.q.view_of()[a..a+d],ds)
+        }
+    }
+    let dh = pre_linear(b,mut m,"$p.self_attn.q_proj",t.norm,dq)?
+    residual(mut dh,pre_linear(b,mut m,"$p.self_attn.k_proj",t.norm,dk)?)
+    residual(mut dh,pre_linear(b,mut m,"$p.self_attn.v_proj",t.norm,dv)?)
+    residual(mut dy,pre_norm(mut m,"$p.input_layernorm.weight",t.input,dh,d,1e-6,0.0)?)
+    move dy
+}
+
+priv fn draft_masks(m: PreModel, seed: [f32], d: u64, block: u64) -> Vec<f32> fails { Problem } {
+    let id = pre_id(m,"mask_positions.weight")?
+    let out = zeros(seed.len*block)
+    for i in 0..seed.len/d {
+        for j in 0..block {
+            let at = (i*block+j)*d
+            for k in 0..d { out[at+k] = seed[i*d+k]+m.params[id].value[j*d+k] }
+        }
+    }
+    move out
+}
+
+priv fn draft_masks_back(mut m: PreModel, dy: [f32], d: u64, block: u64) -> Vec<f32> fails { Problem } {
+    let id = pre_id(m,"mask_positions.weight")?
+    let out = zeros(dy.len/block)
+    for i in 0..dy.len/(d*block) {
+        for j in 0..block {
+            let at = (i*block+j)*d
+            let g = dy[at..at+d]
+            axpy(mut m.params[id].opt.grad.slice_mut(j*d,j*d+d),g,1.0)
+            axpy(mut out.slice_mut(i*d,i*d+d),g,1.0)
+        }
+    }
+    move out
+}
