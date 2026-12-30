@@ -20,7 +20,7 @@ pub struct OffsetKernels {
 @derive(Copy)
 pub struct Metal {
     shifted: OffsetKernels,
-    pre: PrePipelines, moe: MoePipelines,
+    pre: PrePipelines, moe: MoePipelines, kd: KdPipelines,
     page: u64, slab_limit: u64, working_set: u64, device: Obj, queue: Obj, pipeline: Obj, packed: Obj, pullback: Obj,
     nf_mm: Obj, nf_mm_dx: Obj, nf_wide: Obj, nf_wide_dx: Obj, trellis_mm: Obj, trellis_mm_dx: Obj, trellis_wide: Obj, trellis_wide_dx: Obj,
     walsh: Obj, butterfly: Obj, sign: Obj, orthogonal: Obj,
@@ -128,6 +128,7 @@ pub fn open_metal() -> Metal needs { Apple } fails { Problem } {
         page: Apple.page_size().to_u64(), slab_limit, working_set, device, queue, arena, mapped, stats,
         pre: pre_pipelines(device,lib,mapped)?,
         moe: moe_pipelines(device,lib,mapped)?,
+        kd: kd_pipelines(device,lib,mapped)?,
         shifted: OffsetKernels {
             affine_mv: session_kernel(device,lib,mapped,"blood_reduce_affine_shifted")?,
             affine_four: session_kernel(device,lib,mapped,"blood_reduce_affine_four_shifted")?,

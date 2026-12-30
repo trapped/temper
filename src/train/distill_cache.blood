@@ -362,6 +362,9 @@ priv fn kd_sequence(w: Weights, s: Shape, seq: Sequence, cache: KdShard, sources
                     mut cursors: Vec<NvmeCursor>, mut student: KdStudent, mut u: Updates,
                     train: bool, mut report: KdReport)
     needs { Apple, std.os.Libc, NvmeMemory } fails { Problem } {
+    if w.backend is .Metal(m) && vocab_matrix(w,s)? is .Some(head) {
+        return kd_metal_sequence(m,w,s,head,seq,cache,sources,mut cursors,mut student,mut u,train,mut report)?
+    }
     let n = seq.ids.len()-1
     let ids = seq.ids.view_of()[0..n]
     let prefix = Prefix {}
@@ -399,6 +402,7 @@ priv fn kd_sequence(w: Weights, s: Shape, seq: Sequence, cache: KdShard, sources
 }
 
 priv fn kd_discard(mut u: Updates, mut student: KdStudent) {
+    u.sums = GradientSums {}
     for i in 0..u.states.len() {
         for j in 0..u.states[i].a.grad.len() { u.states[i].a.grad[j] = 0.0 }
         for j in 0..u.states[i].b.grad.len() { u.states[i].b.grad[j] = 0.0 }
@@ -410,17 +414,17 @@ priv fn kd_discard(mut u: Updates, mut student: KdStudent) {
 
 // One complete shard = one token-mean AdamW step. Use lr=0 to evaluate.
 // Never update weights or moments before verifying the last cache row.
-// This interface has no teacher handle and no vocabulary-by-time tensor.
+// This interface has no teacher handle and bounds vocabulary scratch independently of sequence length.
 priv fn kd_step(path: str, cache: KdShard, seqs: [Sequence], mut w: Weights, s: Shape,
                 mut u: Updates, mut student: KdStudent, lr: f32)
     -> KdReport needs { Apple, std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
     let (alignment,tokens) = kd_alignment(seqs,s)?
     let train = lr > 0.0
-    if !(w.backend is .Cpu) || !(lr >= 0.0 && lr.is_finite()) || !w.tuning.enabled || u.pending != 0 ||
+    if !(w.backend is .Cpu || w.backend is .Metal(_)) || !(lr >= 0.0 && lr.is_finite()) || !w.tuning.enabled || u.pending != 0 ||
        (train && (u.states.is_empty() || u.states.len() != w.tuning.params.len())) ||
        alignment != cache.alignment || cache.vocab != s.vocab || cache.tokens != tokens ||
        (cache.kind != NVME_F16 && cache.kind != NVME_BF16) { fail bad("Incompatible cached student batch") }
-    if train && has_gradient(u) { fail bad("Cached distillation requires an empty gradient accumulator") }
+    if train && (has_gradient(u) || !u.sums.active.is_empty()) { fail bad("Cached distillation requires an empty gradient accumulator") }
     let sources = Vec.new_linear<NvmeSource>()
     defer sources.drain_with { move src => nvme_close(move src) }
     sources.push_linear(nvme_open(path,cache.kind)?)
@@ -443,6 +447,7 @@ priv fn kd_step(path: str, cache: KdShard, seqs: [Sequence], mut w: Weights, s: 
         report.staging_bytes += sources[i].index.stride+NVME_PAGE-1
     }
     errdefer { if train { kd_discard(mut u,mut student) } }
+    if train && seqs.len > 1 { begin_gradient_sums(w,s,mut u)? }
     for seq in seqs { kd_sequence(w,s,seq,cache,sources,mut cursors,mut student,mut u,train,mut report)? }
     if report.tokens != tokens || nvme_teacher_next(sources[0],mut cursors[0])? is .Some(_) {
         fail bad("Unexpected trailing teacher targets")
@@ -458,6 +463,7 @@ priv fn kd_step(path: str, cache: KdShard, seqs: [Sequence], mut w: Weights, s: 
     report.loss = report.logits+report.hidden
     if !report.loss.is_finite() { fail bad("Nonfinite cached training loss") }
     if train {
+        finish_gradient_sums(w,mut u)?
         report.grad_norm = update_tuning(mut w.tuning,mut u,lr,tokens.to_f32(),0.0,1.0)?
         if !student.projection.weight.is_empty() {
             adamw(mut student.projection.weight,mut student.projection.opt,u.step,lr,1.0/tokens.to_f32(),0.0)

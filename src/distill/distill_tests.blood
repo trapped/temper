@@ -231,3 +231,41 @@ test "distill train rejects manifest, temperature, tokenizer and late target cor
         assert (try distill_train(root,live)).is_err() && !exists(dest)
     }
 }
+
+test "distill train selects Metal only for student replay and preserves CPU defaults" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        if std.os.macos() {
+            let tmp = std.r#test.TempDir.with_prefix("temper-kd-device")?
+            defer tmp.close_quiet()
+            let data = tmp.join("rows.jsonl")?
+            let root = tmp.join("root")?
+            let dir = tmp.join("cache")?
+            let teacher = tmp.join("teacher")?
+            let base = "test/tiny-qwen3"
+            atom(data,CACHE_ROWS)?
+            let _ = quantize_model(root,parse_args(["quantize",base.clone(),"-o",teacher.clone()])?)?
+            let _ = distill_cache(root,parse_args(["distill","cache",data.clone(),"--teacher",teacher.clone(),
+                                      "-o",dir.clone(),"--top-k","16","--temperature","1.25"])?)?
+            std.sys.Fs.remove_tree(teacher)?
+            std.sys.Fs.remove(data)?
+            for mode in ["dense","lora"] {
+                let args = parse_args(["distill","train",dir.clone(),"-m",base.clone(),"--$mode",
+                                      "--iters","2","--batch-size","3","--loss","reverse-kl"])?
+                let cpu = distill_train(root,args)?
+                assert cpu.device == "cpu"
+                let gpu = args.clone()
+                gpu.put("device","metal")?
+                let other = distill_train(root,gpu)?
+                assert other.device == "metal" && other.trainable == cpu.trainable
+                assert other.optimizer_step == 2 && other.trained_tokens == cpu.trained_tokens
+                assert ((cpu.initial_loss ?? -1.0)-(other.initial_loss ?? -2.0)).abs() < 0.000002
+                assert ((cpu.final_loss ?? -1.0)-(other.final_loss ?? -2.0)).abs() < 0.00001
+                for line in read_text("${other.output}/metrics.jsonl")?.lines() {
+                    if line.is_empty() { continue }
+                    let metric = std.json.decode<DistillMetric>(line)?
+                    assert metric.step_ms > 0.0 && metric.metal_submissions > 0 && metric.metal_scratch_bytes > 0
+                }
+            }
+        }
+    }
+}

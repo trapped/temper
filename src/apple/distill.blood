@@ -1,0 +1,166 @@
+namespace temper
+
+@derive(Copy)
+pub struct KdPipelines { omitted: Obj, bins: Obj, terms: Obj, gradient: Obj }
+
+priv fn kd_pipelines(device: Obj, lib: Obj, cache: Obj) -> KdPipelines needs { Apple } fails { Problem } {
+    KdPipelines {
+        omitted: session_kernel(device,lib,cache,"blood_map_kd_omitted")?,
+        bins: session_kernel(device,lib,cache,"blood_map_kd_bins")?,
+        terms: session_kernel(device,lib,cache,"blood_reduce_kd_terms")?,
+        gradient: session_kernel(device,lib,cache,"blood_update_kd_gradient")?,
+    }
+}
+
+// One-based index into the sparse support. Triangular probing visits
+// every entry of a power-of-two table. Zero means the omitted bin.
+priv struct KdSupport {
+    ids: std.bytes.Bytes = std.bytes.Bytes.new(), table: std.bytes.Bytes = std.bytes.Bytes.new(),
+    teacher: Vec<f32> = [], capacity: u64 = 1, k: u64, vocab: u64, count: u64 = 0,
+}
+
+priv fn kd_insert(mut data: KdSupport, row: TeacherTopK) fails { Problem } {
+    let k = data.k
+    let tail = k < data.vocab
+    if k == 0 || k > data.vocab || k > 65536 || row.top_k_ids.len() != k || row.top_k_logits.len() != k ||
+       row.token_id.to_u64() >= data.vocab || (tail && !row.tail_logsumexp.is_finite()) ||
+       (!tail && row.tail_logsumexp.to_bits() != 0xff800000) { fail bad("Invalid cached Metal support") }
+    while data.capacity < 2*k { data.capacity *= 2 }
+    let base = data.table.len()
+    data.table.resize(base+4*data.capacity,0)
+    let logp: Vec<f64> = []
+    for j in 0..k {
+        let id = row.top_k_ids[j]
+        if id.to_u64() >= data.vocab || !row.top_k_logits[j].is_finite() { fail bad("Invalid cached teacher entry") }
+        let at = (id^(id>>7)).to_u64()%data.capacity
+        let delta: u64 = 1
+        loop {
+            let slot = le32(data.table.view_of(),base+4*at)
+            if slot == 0 { break }
+            if row.top_k_ids[slot.to_u64()-1] == id { fail bad("Duplicate cached teacher token") }
+            at = (at+delta)%data.capacity
+            delta += 1
+        }
+        data.table.put_u32_le(base+4*at,(j+1).to_u32())
+        data.ids.push_u32_le(id)
+        logp.push(row.top_k_logits[j].to_f64())
+    }
+    if tail { logp.push(row.tail_logsumexp.to_f64()) }
+    kd_log_softmax(mut logp)
+    for p in logp { data.teacher.push(p.to_f32()) }
+    data.count += 1
+}
+
+// Reuse the two-stage vocabulary reduction on uncapped, temperature-
+// scaled logits. Its maximum and residual mass remain separate.
+priv fn kd_normalizer(mut b: MetalBatch, x: Binding, n: u64, s: Shape)
+    -> Binding needs { Apple } fails { Problem } {
+    let v = encode_vocabulary(mut b,x,s,Vec.filled(n,0u64),1.0)?
+    let stats = dispatch_fields(mut b,b.m.vocab_rows,[v.tiles],v.dims,1,n,4,2)?
+    b.retire(v.tiles)
+    stats
+}
+
+// Raw logits become dLogits in place. At no point does a vocabulary
+// row cross the CPU boundary. k=V simply omits the final class.
+priv fn kd_encode(mut b: MetalBatch, s: Shape, data: KdSupport, mix: KdMix, temp: f64,
+                  raw: Binding, train: bool) -> Binding needs { Apple } fails { Problem } {
+    kd_temperature(temp)?
+    let total = mix.forward+mix.reverse+mix.js
+    let n = data.count
+    if !total.is_finite() || total <= 0.0 || mix.forward < 0.0 || mix.reverse < 0.0 || mix.js < 0.0 ||
+       n == 0 || n > VOCAB_BATCH || s.vocab != data.vocab || raw.bytes != 4*n*s.vocab {
+        fail bad("Invalid Metal distillation batch")
+    }
+    let width = data.teacher.len()/n
+    let dims: [u32;10] = [s.vocab.to_u32(),data.k.to_u32(),s.logit_scale.to_bits(),s.softcap.to_bits(),
+        temp.to_f32().to_bits(),data.capacity.to_u32(),width.to_u32(),(mix.forward/total).to_f32().to_bits(),
+        (mix.reverse/total).to_f32().to_bits(),(mix.js/total).to_f32().to_bits()]
+    let p = b.m.kd
+    let ids = b.raw(data.ids.view_of())?
+    let table = b.raw(data.table.view_of())?
+    let teacher = b.upload(data.teacher)?
+    let reduced = s.clone()
+    reduced.softcap = 0.0
+    reduced.logit_scale = 1.0
+    let tail = if data.k == s.vocab { teacher } else {
+        let other = dispatch_fields(mut b,p.omitted,[raw,ids,table],dims,n*s.vocab,1,1,4,false)?
+        let stats = kd_normalizer(mut b,other,n,reduced)?
+        b.retire(other)
+        stats
+    }
+    let bins = dispatch_fields(mut b,p.bins,[raw,ids,tail],dims,n*width,1,1,4,false)?
+    reduced.vocab = width
+    let stats = kd_normalizer(mut b,bins,n,reduced)?
+    let terms = dispatch_fields(mut b,p.terms,[bins,teacher,stats],dims,1,n,4,2)?
+    if train { pre_change(mut b,p.gradient,raw,[ids,table,bins,teacher,stats,terms,tail],dims)? }
+    terms
+}
+
+// Stream one bounded vocabulary batch. The teacher never enters the
+// student process. Only compact target bins are uploaded and only scalar
+// reductions and hidden-state adjoints come back from the vocabulary.
+priv fn kd_metal_sequence(m: Metal, w: Weights, s: Shape, head: VocabHead, seq: Sequence,
+                       cache: KdShard, sources: Vec<NvmeSource>, mut cursors: Vec<NvmeCursor>,
+                       mut student: KdStudent, mut u: Updates, train: bool, mut report: KdReport)
+    needs { Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let n = seq.ids.len()-1
+    let ids = seq.ids.view_of()[0..n]
+    let labeled: Vec<u64> = []
+    for i in 0..n { if seq.mask[i+1] { labeled.push(i) } }
+    if labeled.is_empty() { fail bad("No supervised cached tokens") }
+    let prefix = Prefix {}
+    let tape = Checkpoints { record: train }
+    let resident = reserve_tape(w,s,n,train)?
+    let ink = reserve_ink(w,s,ids,mut prefix,train)?
+    let h = if resident is .Some(store) { resident_forward(store,w,s,ids,mut prefix,mut tape,labeled)? }
+        else if ink is .Some(loop_state) { ink_train_forward(loop_state,w,s,mut tape)? }
+        else { training_forward(w,s,ids,mut prefix,mut tape)? }
+    let compact = resident is .Some(_)
+    let dh: Vec<f32> = if train || !student.projection.weight.is_empty() { zeros(h.len()) } else { [] }
+    let at = 0u64
+    while at < labeled.len() {
+        let count = vocab_count(.Some(head),s,labeled.len()-at)
+        let x = zeros(count*s.hidden)
+        let data = KdSupport { k: cache.k,vocab: s.vocab }
+        for i in 0..count {
+            let pos = labeled[at+i]
+            let row = nvme_teacher_next(sources[0],mut cursors[0])? ?? fail bad("Teacher cache ended early")
+            if row.token_id.to_u64() != seq.ids[pos+1] { fail bad("Mismatched teacher token") }
+            kd_insert(mut data,row)?
+            let src = (if compact { at+i } else { pos })*s.hidden
+            for j in 0..s.hidden { x[i*s.hidden+j] = h[src+j] }
+        }
+        let b = begin_metal(m)?
+        defer b.close()
+        b.replay = true
+        let input = b.upload(x)?
+        let raw = project_vocab(mut b,w,s,head,input,false)?
+        let terms = kd_encode(mut b,s,data,student.mix,cache.temperature,raw,train)?
+        let adjoint = if train { project_vocab(mut b,w,s,head,raw,true)? } else { input }
+        b.finish()?
+        let losses = read_result(b,terms)?
+        let dx: Vec<f32> = if train { read_result(b,adjoint)? } else { [] }
+        for i in 0..count {
+            let loss = losses[4*i]
+            if !loss.is_finite() || loss < -0.00001 { fail bad("Invalid Metal distillation loss") }
+            report.logits += std.num.max(0.0,loss.to_f64())
+            report.tokens += 1
+            let dst = (if compact { at+i } else { labeled[at+i] })*s.hidden
+            if train { for j in 0..s.hidden { dh[dst+j] = dx[i*s.hidden+j] } }
+            if !student.projection.weight.is_empty() {
+                let target = kd_next_hidden(sources[1],mut cursors[1],cache.hidden)?
+                let scale = if train { 1.0f32 } else { 0.0f32 }
+                report.hidden += kd_hidden(mut student.projection,h.view_of()[dst..dst+s.hidden],target,
+                                           mut dh.slice_mut(dst,dst+s.hidden),scale)?
+            }
+        }
+        at += count
+    }
+    if train {
+        if resident is .None { finish_gradient_sums(w,mut u)? }
+        if resident is .Some(store) { resident_reverse(store,w,s,tape,dh,mut u,labeled)? }
+        else if ink is .Some(loop_state) { ink_train_reverse(loop_state,w,s,tape,dh,mut u)? }
+        else { training_reverse(w,s,ids,prefix,tape,dh,mut u)? }
+    }
+}

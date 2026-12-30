@@ -2997,3 +2997,90 @@ pub fn map_opt8_codes(values: [f32], scales: [f32], dims: [u32], index: u32) -> 
     }
     float_bits(word)
 }
+
+// A small, half-empty hash table maps teacher IDs to their compact
+// indices. All other student logits belong to the same final bin.
+priv fn gpu_kd_bin(ids: [u32], table: [u32], dims: [u32], index: u32) -> u32 {
+    let row = index/dims[0]
+    let token = index%dims[0]
+    let mask = dims[5]-1
+    let at = (token^(token>>7))&mask
+    let delta = 1u32
+    while delta <= dims[5] {
+        let v = table[row*dims[5]+at]
+        if v == 0 { return dims[1] }
+        if ids[row*dims[1]+v-1] == token { return v-1 }
+        at = (at+delta)&mask
+        delta += 1
+    }
+    return dims[1]
+}
+
+pub fn map_kd_omitted(x: [f32], ids: [u32], table: [u32], dims: [u32], index: u32) -> f32 {
+    if gpu_kd_bin(ids,table,dims,index) < dims[1] { return -3.4e38 }
+    gpu_cap(x[index],dims)/float_bits(dims[4])
+}
+
+pub fn map_kd_bins(x: [f32], ids: [u32], tail: [f32], dims: [u32], index: u32) -> f32 {
+    let row = index/dims[6]
+    let j = index%dims[6]
+    if j == dims[1] { return tail[4*row]+gpu_pre_log_tail(tail[4*row+3]) }
+    let id = ids[row*dims[1]+j]
+    gpu_cap(x[row*dims[0]+id],dims)/float_bits(dims[4])
+}
+
+priv fn gpu_kd_mid(a: f32, b: f32) -> f32 {
+    std.num.max(a,b)+((1.0+(-(a-b).abs()).exp()).ln()-0.6931471805599453)
+}
+
+// Q is the student. The second and third outputs are the centering
+// constants for reverse KL and the student half of Jensen-Shannon.
+pub fn reduce_kd_terms(bins: [f32], teacher: [f32], stats: [f32], dims: [u32],
+                       row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let peak = stats[4*sample]
+    let mass = gpu_pre_log_tail(stats[4*sample+3])
+    let forward = 0.0
+    let reverse = 0.0
+    let pm = 0.0
+    let qm = 0.0
+    let j = row+lane
+    while j < dims[6] {
+        let pos = sample*dims[6]+j
+        let p = teacher[pos]
+        let q = (bins[pos]-peak)-mass
+        let mid = gpu_kd_mid(p,q)
+        forward += p.exp()*(p-q)
+        reverse += q.exp()*(q-p)
+        pm += p.exp()*(p-mid)
+        qm += q.exp()*(q-mid)
+        j += 32
+    }
+    let loss = float_bits(dims[7])*forward+float_bits(dims[8])*reverse+float_bits(dims[9])*0.5*(pm+qm)
+    [loss,reverse,qm,forward]
+}
+
+pub fn update_kd_gradient(mut x: [f32], ids: [u32], table: [u32], bins: [f32], teacher: [f32], stats: [f32],
+                          terms: [f32], tail: [f32], dims: [u32], index: u32) {
+    let row = index/dims[0]
+    let j = gpu_kd_bin(ids,table,dims,index)
+    let pos = row*dims[6]+j
+    let p = teacher[pos]
+    let q = (bins[pos]-stats[4*row])-gpu_pre_log_tail(stats[4*row+3])
+    let prob = q.exp()
+    let g = float_bits(dims[7])*(prob-p.exp())
+    g += float_bits(dims[8])*prob*(q-p-terms[4*row+1])
+    g += float_bits(dims[9])*0.5*prob*(q-gpu_kd_mid(p,q)-terms[4*row+2])
+    let logit = gpu_cap(x[index],dims)
+    let temp = float_bits(dims[4])
+    if j == dims[1] {
+        // Differentiate the omitted log-partition without subtracting
+        // nearly equal full and top-k probability masses.
+        g *= (logit/temp-tail[4*row]).exp()/(1.0+tail[4*row+3])
+    }
+    let cap = float_bits(dims[3])
+    if cap > 0.0 {
+        let a = logit/cap
+        g *= 1.0-a*a
+    }
+    x[index] = g*float_bits(dims[2])/temp
+}

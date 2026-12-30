@@ -41,3 +41,18 @@ Six residual SwiGLU layers, width 128, each have one 256-wide shared expert and 
 Each update accounted for 6,144 assignments with no drops. Both scans used two 12 MiB slabs (25,198,590 B including alignment allowance). With F_NOCACHE, each update read 151,027,712 B and wrote 75,513,856 B including footers. These are logical file bytes. The fixed layout rewrites 30,720,000 B of cleared gradient slots. There is no separate gradient file. Step 2 overlapped 82.933 ms of visitor and I/O work. Scratch excludes the slabs and host checkpoints.
 
 **Recovery.** Run `python3 scripts/bench_moe_stream.py` on macOS. The harness kills its own native writer during the reverse sweep, verifies the published generation still has its original SHA-256, then retries with the saved batch and transaction ID. Step 2 matched the uninterrupted input gradient, routing, loss and all 75,513,856 file bytes, including optimizer state. SHA-256 was `f8ca51861d1853978c420c36bd643f24531d6a4e85048a4246e68959e991df0d` for this pair. Fresh runs use new random IDs. Independent small CPU controls checked top-1, top-2 and top-6 forward and adjoints, then three mixed AdamW8/Muon8 updates at 1e−5 absolute tolerance. The 30B CLI remains plan-only.
+
+## Cached distillation
+
+[CLI](posttrain-multipliers.md#offline-teacher-cache) · [Kernels and replay](../src/apple/distill.blood) · [Benchmark](../scripts/bench_distill_metal.py)
+
+Run `python3 scripts/bench_distill_metal.py B3_DIR B2_DIR` after `make build`. This test used the [B3 teacher and B2 student](compute-multipliers.md) with the same 8,192-token vocabulary. It took the first two FineWeb-Edu **training** rows at length 129, yielding 256 target positions. Every replay used the same saved cache for its CPU and Metal steps, rank 8, two LoRA layers (157,696 parameters), batch 2 and LR 0.0001. Teacher cache time includes the CPU process startup, scoring and file publication. That process exited before training. Student timing includes reading targets, forward, reverse and the CPU optimizer. The file write for each metric falls outside the timer.
+
+| Teacher support | Cache s | Cache B | Dense reference KL on that partition | CPU initial KL | Metal initial KL | Max replay Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 + tail | 1.636 | 360,448 | 0.124968285 | 0.124969224 | 0.124969230 | 3.89e−8 |
+| 8,192 | 1.752 | 16,875,520 | 0.266330470 | 0.266330895 | 0.266330859 | 3.55e−8 |
+
+The independent reference enumerated both dense distributions before F16 storage. The teacher assigned 54.10% mass on average to omitted IDs. The tail preserves that mass exactly before rounding. Grouping the tail removes 0.141362185 nats of conditional KL here. Metal's maximum per-position error against the dense marginal was 5.89e−7, and its maximum logit gradient error against the CPU adjoint was 1.34e−7. Tests also cover reverse KL, Jensen–Shannon, temperature scaling, logit soft-capping, tiny tails and full support.
+
+For 64 + tail, the median of steps 2–10 fell from **2,894.274 ms** to **130.710 ms** (22.14×), including 42.913 ms of GPU work, 120 submissions and 3,276,800 bytes of peak Metal scratch. The full ten-step CLI took 30.581 s on CPU and 1.502 s on Metal. Final first-batch KL was 0.122543192 and 0.122543211 respectively. The full-vocabulary cache used one update as a correctness control. These are replay losses on the training batch.

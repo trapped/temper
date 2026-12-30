@@ -3,11 +3,11 @@ namespace temper
 @derive(std.Json)
 priv struct CacheReceipt { planned: bool, output: str, cache: DistillCache, manifest_sha256: str = "" }
 
-priv fn distill_session(root: str, spec: str) -> Session needs {
+priv fn distill_session(root: str, spec: str, device: str = "cpu") -> Session needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
 } fails { Problem } {
     let a = Args {}
-    a.put("device","cpu")?
+    a.put("device",device)?
     // An implicit wall-clock date would change the inputs on each export.
     a.put("current-date","none")?
     model_session(root,spec,a,"")?

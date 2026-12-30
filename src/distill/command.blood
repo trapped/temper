@@ -8,14 +8,15 @@ priv const DISTILL_HELP: str = r#"temper distill   ·   transfer a teacher's pre
     temper distill train CACHE_DIR --model STUDENT
         [--loss forward-kl|reverse-kl|js] [--iters N] [--batch-size N]
         [--learning-rate LR] [--lora | --dense] [--rank N]
-        [--adapter-path DIR] [--plan] [--json]
+        [--adapter-path DIR] [--device cpu|metal|auto] [--plan] [--json]
 
     Use -t for --teacher, -m for --model and -o for --output.
     Cache text, assistant responses or the next distribution for a prompt.
     Each target retains the top k and the log-sum-exp of every omitted logit.
     Set the temperature at export. Use matching tokenizer files for replay.
     Cache plans count targets without scoring. Train plans verify all hashes.
-    Offline CPU training defaults to one pass, batch 1, forward KL and LoRA.
+    Offline defaults to CPU, one pass, batch 1, forward KL and LoRA.
+    Use --device metal for GPU student training on Apple silicon.
     --dense merges the updated decoder projections into a new checkpoint.
 
   Online, with student rollouts
@@ -67,7 +68,7 @@ priv fn distill_cli(e: Endpoint, a: Args) -> u8 needs {
         let r = distill_train(e.root,a)?
         if a.has("json") { json_out(r)?; return 0 }
         if r.planned || a.show_status() {
-            say("${r.model} · ${r.mode} · ${r.num_layers} decoder layers · ${r.trainable} trainable parameters")?
+            say("${r.model} · ${r.device} · ${r.mode} · ${r.num_layers} decoder layers · ${r.trainable} trainable parameters")?
             say("${r.objective} · ${r.iters} updates · batch ${r.batch_size} · learning rate ${r.learning_rate}")?
             say("Verified ${r.tokens} targets · ${r.staging_bytes} bytes of cache staging")?
         }

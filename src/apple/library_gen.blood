@@ -15321,7 +15321,141 @@ kernel void blood_map_opt8_codes(
     float value = b_map_opt8_codes(v_values, v_scales, v_dims, pos);
     result[pos] = value;
 }
+inline uint b_gpu_kd_bin(device const uint *v_ids, device const uint *v_table, device const uint *v_dims, uint v_index) {
+    uint v_row = (v_index / v_dims[0u]);
+    uint v_token = (v_index % v_dims[0u]);
+    uint v_mask = (v_dims[5u] - 1u);
+    uint v_at = ((v_token ^ (v_token >> 7u)) & v_mask);
+    uint v_delta = 1u;
+    while ((v_delta <= v_dims[5u])) {
+        uint v_v = v_table[((v_row * v_dims[5u]) + v_at)];
+        if ((v_v == 0u)) {
+            return v_dims[1u];
+        }
+        if ((v_ids[(((v_row * v_dims[1u]) + v_v) - 1u)] == v_token)) {
+            return (v_v - 1u);
+        }
+        v_at = ((v_at + v_delta) & v_mask);
+        v_delta = (v_delta + 1u);
+    }
+    return v_dims[1u];
+}
+inline float b_map_kd_omitted(device const float *v_x, device const uint *v_ids, device const uint *v_table, device const uint *v_dims, uint v_index) {
+    if ((b_gpu_kd_bin(v_ids, v_table, v_dims, v_index) < v_dims[1u])) {
+        return (-3.4e38f);
+    }
+    return (b_gpu_cap(v_x[v_index], v_dims) / as_type<float>(v_dims[4u]));
+}
+kernel void blood_map_kd_omitted(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_ids [[buffer(1)]],
+    device const uint *v_table [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_kd_omitted(v_x, v_ids, v_table, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_kd_bins(device const float *v_x, device const uint *v_ids, device const float *v_tail, device const uint *v_dims, uint v_index) {
+    uint v_row = (v_index / v_dims[6u]);
+    uint v_j = (v_index % v_dims[6u]);
+    if ((v_j == v_dims[1u])) {
+        return (v_tail[(4u * v_row)] + b_gpu_pre_log_tail(v_tail[((4u * v_row) + 3u)]));
+    }
+    uint v_id = v_ids[((v_row * v_dims[1u]) + v_j)];
+    return (b_gpu_cap(v_x[((v_row * v_dims[0u]) + v_id)], v_dims) / as_type<float>(v_dims[4u]));
+}
+kernel void blood_map_kd_bins(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_ids [[buffer(1)]],
+    device const float *v_tail [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_kd_bins(v_x, v_ids, v_tail, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_gpu_kd_mid(float v_a, float v_b) {
+    return (max(v_a, v_b) + (log((1.0f + exp((-fabs((v_a - v_b)))))) - 0.6931471805599453f));
+}
+inline float4 b_reduce_kd_terms(device const float *v_bins, device const float *v_teacher, device const float *v_stats, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    float v_peak = v_stats[(4u * v_sample)];
+    float v_mass = b_gpu_pre_log_tail(v_stats[((4u * v_sample) + 3u)]);
+    float v_forward = 0.0f;
+    float v_reverse = 0.0f;
+    float v_pm = 0.0f;
+    float v_qm = 0.0f;
+    uint v_j = (v_row + v_lane);
+    while ((v_j < v_dims[6u])) {
+        uint v_pos = ((v_sample * v_dims[6u]) + v_j);
+        float v_p = v_teacher[v_pos];
+        float v_q = ((v_bins[v_pos] - v_peak) - v_mass);
+        float v_mid = b_gpu_kd_mid(v_p, v_q);
+        v_forward = (v_forward + (exp(v_p) * (v_p - v_q)));
+        v_reverse = (v_reverse + (exp(v_q) * (v_q - v_p)));
+        v_pm = (v_pm + (exp(v_p) * (v_p - v_mid)));
+        v_qm = (v_qm + (exp(v_q) * (v_q - v_mid)));
+        v_j = (v_j + 32u);
+    }
+    float v_loss = (((as_type<float>(v_dims[7u]) * v_forward) + (as_type<float>(v_dims[8u]) * v_reverse)) + ((as_type<float>(v_dims[9u]) * 0.5f) * (v_pm + v_qm)));
+    return float4(v_loss, v_reverse, v_qm, v_forward);
+}
+kernel void blood_reduce_kd_terms(
+    device const float *v_bins [[buffer(0)]],
+    device const float *v_teacher [[buffer(1)]],
+    device const float *v_stats [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float4 value = b_reduce_kd_terms(v_bins, v_teacher, v_stats, v_dims, pos.x, pos.y, lane);
+    float4 sum = simd_sum(value);
+    if (lane == 0) {
+        uint at = pos.y * 4u * size.x + pos.x;
+        result[at + 0u * size.x] = sum[0];
+        result[at + 1u * size.x] = sum[1];
+        result[at + 2u * size.x] = sum[2];
+        result[at + 3u * size.x] = sum[3];
+    }
+}
+inline void b_update_kd_gradient(thread float &v_x, device const uint *v_ids, device const uint *v_table, device const float *v_bins, device const float *v_teacher, device const float *v_stats, device const float *v_terms, device const float *v_tail, device const uint *v_dims, uint v_index) {
+    uint v_row = (v_index / v_dims[0u]);
+    uint v_j = b_gpu_kd_bin(v_ids, v_table, v_dims, v_index);
+    uint v_pos = ((v_row * v_dims[6u]) + v_j);
+    float v_p = v_teacher[v_pos];
+    float v_q = ((v_bins[v_pos] - v_stats[(4u * v_row)]) - b_gpu_pre_log_tail(v_stats[((4u * v_row) + 3u)]));
+    float v_prob = exp(v_q);
+    float v_g = (as_type<float>(v_dims[7u]) * (v_prob - exp(v_p)));
+    v_g = (v_g + ((as_type<float>(v_dims[8u]) * v_prob) * ((v_q - v_p) - v_terms[((4u * v_row) + 1u)])));
+    v_g = (v_g + (((as_type<float>(v_dims[9u]) * 0.5f) * v_prob) * ((v_q - b_gpu_kd_mid(v_p, v_q)) - v_terms[((4u * v_row) + 2u)])));
+    float v_logit = b_gpu_cap(v_x, v_dims);
+    float v_temp = as_type<float>(v_dims[4u]);
+    if ((v_j == v_dims[1u])) {
+        v_g = (v_g * (exp(((v_logit / v_temp) - v_tail[(4u * v_row)])) / (1.0f + v_tail[((4u * v_row) + 3u)])));
+    }
+    float v_cap = as_type<float>(v_dims[3u]);
+    if ((v_cap > 0.0f)) {
+        float v_a = (v_logit / v_cap);
+        v_g = (v_g * (1.0f - (v_a * v_a)));
+    }
+    v_x = ((v_g * as_type<float>(v_dims[2u])) / v_temp);
+}
+kernel void blood_update_kd_gradient(
+    device float *target [[buffer(0)]],
+    device const uint *v_ids [[buffer(1)]],
+    device const uint *v_table [[buffer(2)]],
+    device const float *v_bins [[buffer(3)]],
+    device const float *v_teacher [[buffer(4)]],
+    device const float *v_stats [[buffer(5)]],
+    device const float *v_terms [[buffer(6)]],
+    device const float *v_tail [[buffer(7)]],
+    device const uint *v_dims [[buffer(8)]],
+    uint pos [[thread_position_in_grid]]) {
+    float current = target[pos];
+    b_update_kd_gradient(current, v_ids, v_table, v_bins, v_teacher, v_stats, v_terms, v_tail, v_dims, pos);
+    target[pos] = current;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 229
+pub const METAL_KERNEL_COUNT: u64 = 233
