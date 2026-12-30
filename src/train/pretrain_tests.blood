@@ -86,16 +86,16 @@ priv fn pre_flash_fixture(family: str) -> Shape {
 @derive(std.Json)
 priv struct PreErrors { checked: u64 = 0, first: f64 = 0.0, fit: f64 = 0.0, worst: str = "" }
 
-priv fn pre_shift(s: Shape, mut model: PreModel, seq: Sequence, index: u64, base: [f32], amount: f32, device: Backend)
+priv fn pre_shift(s: Shape, mut model: PreModel, seq: Sequence, index: u64, base: [f32], g: [f32], amount: f32, device: Backend)
     -> f64 needs { Apple } fails { Problem } {
-    for j in 0..base.len { model.params[index].value[j] = base[j]+amount*model.params[index].opt.grad[j] }
+    for j in 0..base.len { model.params[index].value[j] = base[j]+amount*g[j] }
     let w = pre_weights(model,device)?
     defer w.close()
     pre_objective(w,s,seq,mut model,false)?.nll
 }
 
-// Probe every named tensor, including the tied table used on both sides
-// of the decoder. Rebuild the forward weights for every perturbation.
+// Check each tensor along its full gradient and independently at its
+// largest coordinate. Rebuild the forward weights for every perturbation.
 priv fn pre_differences(s: Shape, device: Backend) -> PreErrors needs { Apple } fails { Problem } {
     let model = pre_init(s,731)?
     let bins = pack_sequences(pre_examples(),s.context)?
@@ -105,8 +105,14 @@ priv fn pre_differences(s: Shape, device: Backend) -> PreErrors needs { Apple } 
     let score = pre_objective(w,s,seq,mut model,true)?
     if score.labels != 17 { fail bad("Wrong packed label count") }
     let errors = PreErrors {}
-    for i in 0..model.params.len() {
-        let g = model.params[i].opt.grad
+    for probe in 0..2*model.params.len() {
+        let i = probe/2
+        let g = model.params[i].opt.grad.clone()
+        if probe%2 == 1 {
+            let pos: u64 = 0
+            for j in 1..g.len() { if g[j].abs() > g[pos].abs() { pos = j } }
+            for j in 0..g.len() { if j != pos { g[j] = 0.0 } }
+        }
         let analytic = dot(g,g).sqrt().to_f64()
         if !(analytic > 0.0 && analytic.is_finite()) { fail bad("Missing gradient for ${model.params[i].name}") }
         let base = model.params[i].value.clone()
@@ -115,8 +121,8 @@ priv fn pre_differences(s: Shape, device: Backend) -> PreErrors needs { Apple } 
         for radius in 1..3u64 {
             let k = radius.to_f64()
             let h = k*eps
-            let plus = pre_shift(s,mut model,seq,i,base,(h/analytic).to_f32(),device)?
-            let minus = pre_shift(s,mut model,seq,i,base,(-h/analytic).to_f32(),device)?
+            let plus = pre_shift(s,mut model,seq,i,base,g,(h/analytic).to_f32(),device)?
+            let minus = pre_shift(s,mut model,seq,i,base,g,(-h/analytic).to_f32(),device)?
             let slope = (plus-minus)/(2.0*h)
             if !slope.is_finite() { fail bad("Nonfinite central difference") }
             let err = (slope/analytic-1.0).abs()
@@ -142,7 +148,7 @@ test "pretrain finite differences cover every transformer, LFM3 and Qwen3.5 para
         for family in ["tiny","lfm3","qwen3.5"] {
             let s = pre_fixture(family)
             let fd = pre_differences(s,.Cpu)?
-            assert fd.checked == pre_specs(s)?.len() && fd.first <= 0.01 && fd.fit <= 0.01
+            assert fd.checked == 2*pre_specs(s)?.len() && fd.first <= 0.01 && fd.fit <= 0.01
             if std.os.macos() {
                 let m = open_metal()?
                 defer close_metal(m)
@@ -321,6 +327,23 @@ test "pretrain learns, resumes inside an epoch bit-exactly, exports only weights
         let sft = create_run(root,plan_run(post,raw,"",exported)?,raw,"")?
         train_worker(root,sft.id)?
         assert read_run(run_dir(root,sft.id)?)?.step == 1
+        // A divergent later update must restore the validated full
+        // decoder even though the failed worker has no live parameters.
+        let stopped = read_run(dir)?
+        stopped.best_step = cp.step
+        stopped.best_loss = cp.eval_loss
+        stopped.stop_reason = "loss_spike"
+        protect_best(dir,mut stopped,"Training stopped")?
+        assert stopped.checkpoint == cp.step && read_artifact(dir)?.step == cp.step
+        {
+            let saved = load_verified(path,cp.sha256)?
+            defer saved.close()
+            let best = load_verified("$dir/artifact/model.safetensors",read_artifact(dir)?.sha256)?
+            defer best.close()
+            for spec in pre_specs(s)? {
+                assert best.bytes(best.tensor(spec.name)?) == saved.bytes(saved.tensor(spec.name)?)
+            }
+        }
         let corrupted = std.sys.Fs.read(path)?
         corrupted.push_byte(0)
         atom(path,corrupted.view_of())?
