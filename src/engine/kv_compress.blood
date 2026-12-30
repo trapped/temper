@@ -531,8 +531,13 @@ priv fn xkv_read(group: XkvGroup, layer: u64, t: u64, mut k: [f32], mut v: [f32]
         fail bad("Invalid cross-layer KV row")
     }
     let columns = xkv_columns(group)?
-    xkv_row(group.keys,columns,layer,t,mut k)?
-    xkv_row(group.values,columns,layer,t,mut v)?
+    // Both projections can overflow on conversion to FP32 even with
+    // finite factors. Only publish a complete, validated key/value pair.
+    let d = group.width
+    let pair = zeros(2*d)
+    xkv_row(group.keys,columns,layer,t,mut pair.slice_mut(0,d))?
+    xkv_row(group.values,columns,layer,t,mut pair.slice_mut(d,2*d))?
+    for j in 0..d { k[j] = pair[j]; v[j] = pair[d+j] }
 }
 
 priv fn xkv_space(group: XkvGroup) -> KvSpace fails { Problem } {
@@ -544,12 +549,17 @@ priv fn xkv_space(group: XkvGroup) -> KvSpace fails { Problem } {
 
 priv fn xkv_attention(group: XkvGroup, layer: u64, s: Shape, q: [f32], route: KvRoute)
     -> Vec<f32> fails { Problem } {
+    let columns = xkv_columns(group)?
+    if layer >= group.layers { fail bad("Invalid cross-layer KV row") }
     let d = group.width
     let state = kv_begin(s,q,d,group.tokens,route)?
+    // kv_begin checked every row ID. Decode directly into private,
+    // reusable scratch without per-token allocations or shape checks.
     let k = zeros(d)
     let v = zeros(d)
     for id in route.ids {
-        xkv_read(group,layer,id,mut k.slice_mut(0,d),mut v.slice_mut(0,d))?
+        xkv_row(group.keys,columns,layer,id,mut k.slice_mut(0,d))?
+        xkv_row(group.values,columns,layer,id,mut v.slice_mut(0,d))?
         kv_accumulate(mut state,s,q,k,v)?
     }
     kv_finish(state,s.hd)?
@@ -591,6 +601,24 @@ test "KV boundary malformed TriAttention statistics and xKV storage cannot be re
     let x = xkv_group([[1.0,2.0]],[[1.0,2.0]],2,1)?
     x.values.b.truncate(1)
     assert (try xkv_space(x)).is_err()
+}
+
+test "KV boundary nonfinite xKV projections leave both destination rows untouched" {
+    let group = xkv_group([[1.0,2.0]],[[1.0,2.0]],2,1)?
+    let k = Vec.filled(2,42.0f32)
+    let v = Vec.filled(2,43.0f32)
+    let shape = tiny_shape()
+    shape.heads = 1
+    shape.kv = 1
+    shape.hd = 2
+    let route = kv_route([1.0],1,1)?
+    assert (try xkv_attention(group,1,shape,[0.0,1.0],route)).is_err()
+    for bad_value in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY,std.f32.MAX] {
+        group.values.b[1] = bad_value
+        assert (try xkv_read(group,0,0,mut k.slice_mut(0,2),mut v.slice_mut(0,2))).is_err()
+        assert k == [42.0,42.0] && v == [43.0,43.0]
+        assert (try xkv_attention(group,0,shape,[0.0,1.0],route)).is_err()
+    }
 }
 
 test "KV boundary singleton and window one preserve causal selection and padded zero rows" {
