@@ -68,7 +68,11 @@ priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated
 // gradients. Include the same label shift and example weights as the loss.
 priv fn batch_divisor(c: Config, data: Vec<Example>, indices: [u64]) -> f32 fails { Problem } {
     if c.accumulation == 1 { return 1.0 }
-    let count: f32 = 0.0
+    batch_weight(c,data,indices,0.0)?
+}
+
+priv fn batch_weight(c: Config, data: Vec<Example>, indices: [u64], initial: f32) -> f32 fails { Problem } {
+    let count = initial
     for i in indices {
         let ex = data[i]
         let n: u64 = 0
@@ -379,8 +383,13 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
                 if c.recipe == "embedding" {
                     retrieval_step(mut w,s,c,mut o,data,order.view_of()[first..last],0,p.records,true,mut batch)?
                 } else {
-                    let divisor = batch_divisor(c,data,order.view_of()[first..last])?
-                    for pos in first..last {
+                    let indices = order.view_of()[first..last]
+                    let divisor = batch_divisor(c,data,indices)?
+                    let prior = batch.count
+                    let packs = if legacy { [] } else { packed_examples(w,s,c,data,indices)? }
+                    let n = if packs.is_empty() { last-first } else { packs.len() }
+                    let unused: u64 = 0
+                    for j in 0..n {
                         // With no earlier pending gradient we can roll back
                         // this batch by restoring the pre-batch RNG.
                         if o.pending == 0 && exists("$dir/cancel") {
@@ -390,7 +399,17 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
                             save_checkpoint(dir,mut run,w.tuning,o,-1.0,.None,guard)?
                             return cancelled(dir,mut run)?
                         }
-                        accumulate(mut w,s,c,mut o,mut data[order[pos]],mut batch,mut remaining,true,divisor)?
+                        if packs.is_empty() {
+                            accumulate(mut w,s,c,mut o,mut data[indices[j]],mut batch,mut remaining,true,divisor)?
+                        } else {
+                            accumulate(mut w,s,c,mut o,mut packs[j],mut batch,mut unused,true,divisor)?
+                        }
+                    }
+                    if !packs.is_empty() {
+                        // Preserve the exact sequence of FP32 additions for
+                        // fractional weights and one RNG draw per source row.
+                        batch.count = batch_weight(c,data,indices,prior)?
+                        for _ in n..indices.len { let _ = o.rng.next() }
                     }
                 }
                 o.pending += 1

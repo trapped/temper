@@ -114,7 +114,7 @@ priv fn muse_attention_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, t
     let (dy,dg) = paired_grad(mut b,b.m.gate_dx,t.context,t.gate,dc)?
     b.retire(dc)
     b.retire(t.gate)
-    let grads = encode_attention_grad(mut b,s,dims,t.q,t.k,t.v,t.context,dy,t.stats)?
+    let grads = encode_attention_grad(mut b,s,dims,t.q,t.k,t.v,t.context,dy,t.stats,t.packed)?
     let ctx = t.context
     if t.stats is .Some(view) { ctx.bytes += view.bytes }
     b.retire(ctx)
@@ -132,12 +132,12 @@ priv fn muse_attention_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, t
 
 priv fn encode_muse_grad(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
                          input: Binding, angles: Binding, g: Binding, mut factors: FactorBatch,
-                         destination: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+                         destination: Option<Binding> = .None, local: [u64] = []) -> Binding needs { Apple } fails { Problem } {
     let p = "layers.$layer"
     let d = s.hidden
     let h = s.inter
     b.keep_rank = true
-    let t = encode_muse(mut b,w,s,layer,input,angles,LayerState {},0,.None,.None,true)?
+    let t = encode_muse(mut b,w,s,layer,input,angles,LayerState {},0,.None,.None,true,local)?
     let df = encode_centered_dx(mut b,w,"$p.post_feedforward_layernorm.weight",t.mlp,g,d,s.post_eps,.None)?
     b.retire(t.mlp)
     let dh = encode_muse_pull(mut b,w,"$p.mlp.down_proj",t.product,df,h,d,mut factors)?

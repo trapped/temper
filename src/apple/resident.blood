@@ -6,6 +6,7 @@ namespace temper
 // touching this storage, which grows to the largest eligible example.
 priv struct DecoderTape {
     device: Metal, buffer: Obj, plane: u64, planes: u64, angles: Binding,
+    local_pos: Vec<u64> = [],
     factors: Vec<Binding> = [], lexical: Option<Binding> = .None, sums_at: u64 = 0,
 }
 
@@ -30,15 +31,16 @@ priv fn write_plane(view: Binding, src: [f32]) needs { Apple } fails { Problem }
     let _ = Apple.fill(Apple.contents(view.buffer)+view.offset,src,view.bytes)
 }
 
-priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false) -> Option<DecoderTape> needs { Apple } fails { Problem } {
-    let .Metal(m) = w.backend else { return .None }
-    if !prefill && s.family == "qwen4" { return reserve_qwen(m,w,s,n,record)? }
+@derive(Copy)
+priv struct MuseStorage { plane: u64, planes: u64, staged: u64, bytes: u64 }
+
+// Check the same limits before combining documents and before allocation.
+priv fn muse_storage(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false) -> Option<MuseStorage> {
     let first = w.tuning.first
     if !muse_eligible(s) || n == 0 || first >= s.layers ||
        (w.tuning.params.is_empty() && (!prefill || record)) ||
        (!w.tuning.params.is_empty() && w.tuning.params[0].rank == 0) || muse_tile(w,s,first,n,0) != n ||
        (record && !muse_grad_fits(w,s,n)) { return .None }
-    if n > s.context { fail bad("Invalid Muse context length") }
     let plane = n*s.hidden*4
     let planes = if record { s.layers-first+2 } else { 2u64 }
     let bytes = plane*planes+n*128*4
@@ -47,10 +49,21 @@ priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool =
     // Leave room for per-layer replay. Longer examples retain the bounded,
     // host-checkpointed fallback when a device cannot hold the full tape.
     if bytes > activation_budget(w)/2 { return .None }
+    .Some(MuseStorage { plane,planes,staged,bytes })
+}
+
+priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false, local: [u64] = [])
+    -> Option<DecoderTape> needs { Apple } fails { Problem } {
+    let .Metal(m) = w.backend else { return .None }
+    if local.len > 0 && (local.len != n || prefill || !muse_eligible(s) || !flash_extent(s,n) ||
+                         separate_documents(w,s)) { return .None }
+    if !prefill && s.family == "qwen4" { return reserve_qwen(m,w,s,n,record)? }
+    let MuseStorage { plane,planes,staged,bytes } = muse_storage(w,s,n,record,prefill) ?? return .None
+    if n > s.context { fail bad("Invalid Muse context length") }
     let buf = tape_buffer(m,bytes)? ?? return .None
     let angles = Binding { buffer: buf,offset: planes*plane,bytes: n*128*4 }
-    write_plane(angles,rotary_angles(s,0,n))?
-    let store = DecoderTape { device: m,buffer: buf,plane,planes,angles }
+    write_plane(angles,rotary_angles(s,0,n,false,local))?
+    let store = DecoderTape { device: m,buffer: buf,plane,planes,angles,local_pos: local.to_vec() }
     if staged > 0 { store.factors = stage_factors(w.tuning,buf,angles.offset+angles.bytes)? }
     else if w.tuning.enabled { store.factors = w.tuning.resident.clone() }
     let stats = load_stats(m)
@@ -140,7 +153,7 @@ priv fn resident_chain(store: DecoderTape, w: Weights, s: Shape, start: u64, end
                 page.prefill = true
                 history = .Some(page)
             }
-            let t = encode_muse(mut b,w,s,i,x,store.angles,LayerState {},0,history,.Some(dest))?
+            let t = encode_muse(mut b,w,s,i,x,store.angles,LayerState {},0,history,.Some(dest),false,store.local_pos)?
             retire_pass(mut b,t)
             i += 1
         }
@@ -213,7 +226,7 @@ priv fn resident_reverse(store: DecoderTape, w: Weights, s: Shape, tape: Checkpo
             // Descending order frees x[i+1] before the gradient of x[i] is
             // produced. Reuse that plane, keeping x[i] and dy disjoint.
             let _ = encode_muse_grad(mut b,w,s,i,tape_plane(store,slot)?,store.angles,
-                                     tape_plane(store,slot+2)?,mut factors,.Some(tape_plane(store,slot+1)?))?
+                                     tape_plane(store,slot+2)?,mut factors,.Some(tape_plane(store,slot+1)?),store.local_pos)?
             if accumulate {
                 sum_factors(mut b,w.tuning,factors,mut u.sums)?
                 factors = FactorBatch {}

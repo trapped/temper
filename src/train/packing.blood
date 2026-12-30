@@ -52,6 +52,43 @@ priv fn pack_sequences(rows: [Sequence], max_length: u64) -> Vec<Sequence> fails
     move bins
 }
 
+// Keep the optimizer's microbatch and token divisor. A shared forward is
+// valid only for a common loss weight and without example-keyed dropout.
+// Repeated epochs can instead reuse an individual frozen prefix.
+priv fn packed_examples(w: Weights, s: Shape, c: Config, data: Vec<Example>, indices: [u64])
+    -> Vec<Example> fails { Problem } {
+    if indices.len < 2 || !(w.backend is .Metal(_)) || (c.recipe != "sft" && c.recipe != "cpt") ||
+       (s.family != "lfm3" && s.family != "qwen3.5" && !muse_eligible(s)) || c.rank == 0 || c.dropout != 0.0 ||
+       (w.tuning.first > 0 && c.cache_mib > 0 && c.epochs > 1) { return [] }
+    // Bound masked attention work and recurrent checkpoints even if the
+    // caller chose a very long context for occasional outliers.
+    let limit = std.num.min(1024u64,std.num.min(c.max_length,s.context))
+    let weight = data[indices[0]].weight
+    let shortest = limit
+    let fits = false
+    for i in indices {
+        let ex = data[i]
+        let length = ex.choice.ids.len()
+        if ex.weight != weight || !ex.cached.x.is_empty() || length > limit { return [] }
+        if length+shortest <= limit { fits = true }
+        shortest = std.num.min(shortest,length)
+    }
+    if !fits { return [] }
+    let rows = Vec.from_fn(indices.len,{ j => data[indices[j]].choice.clone() })
+    let packs = pack_sequences(rows,limit)?
+    let out: Vec<Example> = []
+    for bin in packs {
+        let n = bin.ids.len()-1
+        let seq = bin.clone()
+        if seq.seq_idx[0] == seq.seq_idx[n] {
+            seq.seq_idx = []
+            seq.local_pos = []
+        } else if !flash_extent(s,n) || (muse_eligible(s) && muse_storage(w,s,n,true) is .None) { return [] }
+        out.push(Example { choice: move seq,other: Sequence {},weight })
+    }
+    move out
+}
+
 priv struct PackedLayout { seq_idx: Vec<u64> = [], local_pos: Vec<u64> = [] }
 
 priv fn validate_packing(seq: Sequence, context: u64) fails { Problem } {
@@ -80,10 +117,16 @@ priv fn separate_documents(w: Weights, s: Shape) -> bool {
     false
 }
 
-priv fn packed_forward(w: Weights, s: Shape, seq: Sequence, mut tape: Checkpoints, mut blocks: Vec<DocumentTape>)
+priv fn packed_forward(w: Weights, s: Shape, seq: Sequence, mut tape: Checkpoints, mut blocks: Vec<DocumentTape>,
+                       resident: Option<DecoderTape>, rows: [u64] = [])
     -> Vec<f32> needs { Apple } fails { Problem } {
     let n = seq.ids.len()-1
     let ids = seq.ids.view_of()
+    // A cross-example prefix cache is never valid for a newly packed bin.
+    let prefix = Prefix {}
+    if resident is .Some(store) {
+        return resident_forward(store,w,s,ids[0..n],mut prefix,mut tape,rows)?
+    }
     if separate_documents(w,s) {
         let y = zeros(n*s.hidden)
         let start: u64 = 0
@@ -99,8 +142,6 @@ priv fn packed_forward(w: Weights, s: Shape, seq: Sequence, mut tape: Checkpoint
         }
         return move y
     }
-    // A cross-example prefix cache is never valid for a newly packed bin.
-    let prefix = Prefix {}
     tape.layout = PackedLayout { seq_idx: seq.seq_idx.slice(0,n), local_pos: seq.local_pos.slice(0,n) }
     dense_suffix(w,s,ids[0..n],mut prefix,mut tape)?
 }

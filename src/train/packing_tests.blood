@@ -14,7 +14,9 @@ priv fn packing_grad_error(ref: Updates, got: Updates) -> f32 {
 priv fn packing_logits(w: Weights, s: Shape, bin: Sequence) -> Vec<f32> needs { Apple } fails { Problem } {
     let tape = Checkpoints {}
     let blocks: Vec<DocumentTape> = []
-    let y = packed_forward(w,s,bin,mut tape,mut blocks)?
+    let n = bin.ids.len()-1
+    let resident = reserve_tape(w,s,n,false,false,bin.local_pos.view_of()[0..n])?
+    let y = packed_forward(w,s,bin,mut tape,mut blocks,resident)?
     base_scores(w,s,y)?
 }
 
@@ -44,7 +46,9 @@ priv fn verify_packing(mut w: Weights, s: Shape, length: u64, frozen: u64 = 0, d
         residual(mut ref.states[i].a.grad,second.states[i].a.grad)
         residual(mut ref.states[i].b.grad,second.states[i].b.grad)
     }
+    clear_stats(w.backend)
     let z = decoder_objective(w,s,bin,mut cache,mut got,1.0)?
+    if w.backend is .Metal(m) && muse_eligible(s) { assert load_stats(m)[10] > 0 }
     let err = packing_grad_error(ref,got)
     if err > 0.00001 || (z.total_nll-x.total_nll-y.total_nll).abs() > 0.00001 || (z.loss-(x.loss+y.loss)).abs() > 0.00001 ||
        z.tokens != x.tokens+y.tokens || z.correct != x.correct+y.correct {
@@ -99,6 +103,72 @@ test "sequence packing isolates Muse sliding and full attention with sandwich no
         let w = derivative_fixture(s)?
         defer w.close()
         verify_packing(mut w,s,9)?
+    }
+}
+
+test "sequence packing isolates resident Metal Muse checkpoints and replay in both directions" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        verify_packing(mut w,s,37)?
+        verify_packing(mut w,s,37,1)?
+    }
+}
+
+test "automatic packing preserves SFT and CPT microbatches and falls back for incompatible examples" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        let c = Config { max_length: 40, num_layers: 1, batch_size: 3, accumulation: 2 }
+        w.tuning = build_tuning(s,c)?
+        let data: Vec<Example> = []
+        for n in [19u64,36u64,21u64] {
+            let seq = Sequence { ids: Vec.filled(n,n),mask: Vec.filled(n,true) }
+            seq.mask[0] = false
+            data.push(Example { choice: move seq,other: Sequence {},weight: 0.3 })
+        }
+        let indices: [u64;3] = [2,0,1]
+        assert packed_examples(w,s,c,data,indices)?.is_empty()
+        let m = open_metal()?
+        defer close_metal(m)
+        w.backend = .Metal(m)
+        for recipe in ["sft","cpt"] {
+            c.recipe = recipe.clone()
+            let packs = packed_examples(w,s,c,data,indices)?
+            assert packs.len() == 2 && packs[0].choice.ids == data[1].choice.ids
+            assert packs[0].choice.seq_idx.is_empty() && packs[0].choice.local_pos.is_empty()
+            let seq = packs[1].choice
+            validate_packing(seq,40)?
+            assert seq.ids.len() == 40 && seq.ids[20] == 21 && seq.ids[21] == 19
+            assert !seq.mask[0] && !seq.mask[21] && seq.mask[20] && seq.mask[22]
+            assert packs[1].weight == data[0].weight && data[0].choice.seq_idx.is_empty()
+            let weight = 20.0f32*data[2].weight+18.0*data[0].weight+35.0*data[1].weight
+            assert batch_divisor(c,data,indices)? == weight
+        }
+        assert packed_examples(w,s,c,data,[0])?.is_empty()
+        assert packed_examples(w,s,c,data,[1,2])?.is_empty()
+        c.epochs = 2
+        assert packed_examples(w,s,c,data,indices)?.is_empty()
+        c.cache_mib = 0
+        assert packed_examples(w,s,c,data,indices)?.len() == 2
+        c.recipe = "simpo"
+        assert packed_examples(w,s,c,data,indices)?.is_empty()
+        c.recipe = "sft"
+        c.dropout = 0.1
+        assert packed_examples(w,s,c,data,indices)?.is_empty()
+        c.dropout = 0.0
+        data[1].weight = 0.300001
+        assert packed_examples(w,s,c,data,indices)?.is_empty()
+        data[1].weight = 0.3
+        data[0].cached.x = [1.0]
+        assert packed_examples(w,s,c,data,indices)?.is_empty()
     }
 }
 

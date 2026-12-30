@@ -4,6 +4,7 @@ namespace temper
 // A separately bound output may persist across submissions.
 priv struct MusePass {
     input: Binding, raw_q: Binding, raw_k: Binding, q: Binding, k: Binding, v: Binding,
+    packed: Option<Binding> = .None,
     stats: Option<Binding> = .None, gate: Binding, context: Binding, gated: Binding, attention: Binding, mid: Binding,
     pre: Binding, left: Binding, right: Binding, product: Binding, mlp: Binding, result: Binding,
 }
@@ -33,13 +34,13 @@ priv fn muse_working_set(w: Weights, s: Shape, layer: u64, n: u64, prior: u64) -
     4*floats+65536
 }
 
-priv fn rotary_angles(s: Shape, pos: u64, n: u64, parallel: bool = false) -> Vec<f32> {
+priv fn rotary_angles(s: Shape, pos: u64, n: u64, parallel: bool = false, local: [u64] = []) -> Vec<f32> {
     let width = s.rotary
     let a = zeros(n*width)
     for j in 0..width/2 {
         let frequency = s.theta.pow(-2.0*j.to_f32()/width.to_f32())
         for t in 0..n {
-            let angle = (if parallel { pos } else { pos+t }).to_f32()*frequency
+            let angle = (if local.len > 0 { local[t] } else if parallel { pos } else { pos+t }).to_f32()*frequency
             a[width*t+j] = angle.cos()
             a[width*t+width/2+j] = angle.sin()
         }
@@ -72,7 +73,7 @@ priv fn encode_previous(mut b: MetalBatch, history: [f32], tail: Binding) -> Bin
 
 priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
                     x: Binding, angles: Binding, state: LayerState, offset: u64 = 0, group: Option<KVStep> = .None,
-                    destination: Option<Binding> = .None, replay: bool = false)
+                    destination: Option<Binding> = .None, replay: bool = false, local: [u64] = [])
     -> MusePass needs { Apple } fails { Problem } {
     b.replay = layer >= w.tuning.first
     if b.factors.is_empty() && w.tuning.enabled && layer >= w.tuning.first && !w.tuning.resident.is_empty() {
@@ -98,13 +99,15 @@ priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     let q = dispatch_fields(mut b,b.m.head_norm,[raw_q,angles],[s.heads.to_u32(),s.eps.to_bits(),rope],s.heads,n,128,3)?
     let k = dispatch_fields(mut b,b.m.head_norm,[raw_k,angles],[s.kv.to_u32(),s.eps.to_bits(),rope],s.kv,n,128,3)?
     let scale = s.qscale/s.hd.to_f32().sqrt()
+    let packed: Option<Binding> = .None
     let pass = if group is .Some(kv) {
         AttentionContext { value: group_context(mut b,s,q,k,v,kv,window,n,scale)? }
     } else {
         let keys = encode_previous(mut b,state.keys,k)?
         let values = encode_previous(mut b,state.values,v)?
         let dims: [u32;7] = [s.heads.to_u32(),s.kv.to_u32(),128,window.to_u32(),scale.to_bits(),(prior+n).to_u32(),n.to_u32()]
-        encode_context(mut b,s,q,keys,values,dims)?
+        packed = packed_flash_dims(mut b,s,dims,local)?
+        encode_context(mut b,s,q,keys,values,dims,packed)?
     }
     let context = pass.value
     let gated = dispatch_fields(mut b,b.m.gate,[context,gate],[],qd*n,1,1,2,false)?
@@ -118,7 +121,7 @@ priv fn encode_muse(mut b: MetalBatch, w: Weights, s: Shape, layer: u64,
     // The adjoint of the last RMS uses its input, never its output.
     let result = if replay { mlp }
         else { encode_centered(mut b,w,"$p.post_feedforward_layernorm.weight",mlp,d,s.post_eps,.Some(mid),destination)? }
-    MusePass { input,raw_q,raw_k,q,k,v,gate,stats: pass.stats,context,gated,attention,mid,pre,left,right,product,mlp,result }
+    MusePass { input,raw_q,raw_k,q,k,v,gate,packed,stats: pass.stats,context,gated,attention,mid,pre,left,right,product,mlp,result }
 }
 
 priv fn trace_slice(b: MetalBatch, from: Binding, mut values: Vec<f32>, n: u64, step: u64, at: u64)
