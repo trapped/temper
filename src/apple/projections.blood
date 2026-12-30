@@ -166,7 +166,8 @@ priv fn metal_siblings(device: Metal, w: Weights, names: [str], x: [f32], d: u64
 
 // The normal forward pass needs only the post-MLP residual. During
 // checkpoint replay the activation trace is downloaded after the chain.
-priv fn metal_mlp(m: Metal, w: Weights, p: str, x: [f32], d: u64, h: u64, mut t: DenseTrace, limit: u64 = 0)
+priv fn metal_mlp(m: Metal, w: Weights, p: str, x: [f32], d: u64, h: u64, mut t: DenseTrace,
+                  limit: u64 = 0, relu2: bool = false)
     -> Vec<f32> needs { Apple } fails { Problem } {
     let n = x.len/d
     let result = zeros(x.len)
@@ -186,7 +187,8 @@ priv fn metal_mlp(m: Metal, w: Weights, p: str, x: [f32], d: u64, h: u64, mut t:
         let a = batch.upload(x[at*d..end*d])?
         let gate = encode_projection(mut batch,w,"$p.gate_proj",a,d,h,at)?
         let up = encode_projection(mut batch,w,"$p.up_proj",a,d,h,at)?
-        let product = dispatch_fields(mut batch,m.swiglu,[gate,up],[],gate.bytes/4,1,1,2,false)?
+        let pipe = if relu2 { m.pre.relu2 } else { m.swiglu }
+        let product = dispatch_fields(mut batch,pipe,[gate,up],[],gate.bytes/4,1,1,2,false)?
         let out = encode_projection(mut batch,w,"$p.down_proj",product,h,d,at)?
         batch.finish()?
         if t.record {

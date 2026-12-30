@@ -2349,10 +2349,19 @@ pub fn update_pre_embed(mut grad: [f32], dy: [f32], table: [u32], dims: [u32], i
     grad[index] = acc
 }
 
-pub fn map_pre_norm(x: [f32], weight: [f32], sums: [f32], dims: [u32], index: u32) -> f32 {
+// Apply RoPE directly to the scaled channels. The half split can cover
+// only a prefix, as in partial rotary configurations.
+pub fn map_pre_norm(x: [f32], weight: [f32], sums: [f32], angles: [f32], dims: [u32], index: u32) -> f32 {
     let d = dims[0]
     let inv = 1.0/(sums[index/d]/as_float(d)+float_bits(dims[1])).sqrt()
-    return x[index]*inv*(weight[index%d]+float_bits(dims[2]))
+    let c = index%d
+    let bias = float_bits(dims[2])
+    let v = x[index]*inv*(weight[c]+bias)
+    if c >= dims[3] { return v }
+    let h = dims[3]/2
+    let at = index/(d*dims[4])*dims[3]+c%h
+    if c < h { return v*angles[at]-x[index+h]*inv*(weight[c+h]+bias)*angles[at+h] }
+    return v*angles[at]+x[index-h]*inv*(weight[c-h]+bias)*angles[at+h]
 }
 
 pub fn reduce_pre_dot(x: [f32], dy: [f32], weight: [f32], dims: [u32],
@@ -2379,18 +2388,60 @@ pub fn map_pre_dx(x: [f32], dy: [f32], weight: [f32], sums: [f32], dots: [f32], 
     return v
 }
 
-pub fn reduce_pre_dw(x: [f32], dy: [f32], sums: [f32], dims: [u32],
+priv fn gpu_pre_unrotate(dy: [f32], angles: [f32], dims: [u32], index: u32) -> f32 {
+    let c = index%dims[0]
+    if c >= dims[3] { return dy[index] }
+    let h = dims[3]/2
+    let at = index/(dims[0]*dims[4])*dims[3]+c%h
+    if c < h { return dy[index]*angles[at]+dy[index+h]*angles[at+h] }
+    return dy[index]*angles[at]-dy[index-h]*angles[at+h]
+}
+
+priv fn gpu_pre_channel(x: [f32], dy: [f32], weight: [f32], angles: [f32], dims: [u32],
+                        inv: f32, proj: f32, index: u32) -> f32 {
+    let v = gpu_pre_unrotate(dy,angles,dims,index)*(weight[index%dims[0]]+float_bits(dims[2]))
+    return (v-proj*x[index])*inv
+}
+
+// Rotation preserves the inner product. Use the already rotated Q/K
+// and their upstream adjoints for the projection term, then rotate back
+// inside the per-channel derivative without staging inverse-RoPE planes.
+pub fn simd_pre_head_dx(x: [f32], y: [f32], dy: [f32], weight: [f32], sums: [f32], angles: [f32], dims: [u32],
+                        row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let d = dims[0]
+    let base = sample*d
+    let inv = 1.0/(sums[sample]/as_float(d)+float_bits(dims[1])).sqrt()
+    let proj = simd_dot(y,dy,base,base,d,lane)*inv/as_float(d)
+    let j = base+row*128+lane*4
+    return [gpu_pre_channel(x,dy,weight,angles,dims,inv,proj,j),
+            gpu_pre_channel(x,dy,weight,angles,dims,inv,proj,j+1),
+            gpu_pre_channel(x,dy,weight,angles,dims,inv,proj,j+2),
+            gpu_pre_channel(x,dy,weight,angles,dims,inv,proj,j+3)]
+}
+
+pub fn reduce_pre_dw(x: [f32], dy: [f32], sums: [f32], angles: [f32], dims: [u32],
                      row: u32, sample: u32, lane: u32) -> f32 {
     let d = dims[0]
-    let i = lane
+    let i = sample*256+lane
+    let end = std.num.min(dims[2],sample*256+256)
     let v = 0.0
-    while i < dims[2] {
-        let j = i*d+row+sample
+    while i < end {
+        let j = i*d+row
         let inv = 1.0/(sums[i]/as_float(d)+float_bits(dims[1])).sqrt()
-        v = mul_add(x[j]*inv,dy[j],v)
+        v = mul_add(x[j]*inv,gpu_pre_unrotate(dy,angles,dims,j),v)
         i += 32
     }
     return v
+}
+
+pub fn map_pre_columns(part: [f32], dims: [u32], index: u32) -> f32 {
+    let i = index
+    let sum = 0.0
+    while i < dims[0]*dims[1] {
+        sum += part[i]
+        i += dims[0]
+    }
+    return sum
 }
 
 // Online cross-entropy keeps a maximum, the first winning index, the
@@ -2583,4 +2634,16 @@ pub fn matmul_transposed_epilogue_train_linear(dims: [u32], skip: [f32], index: 
 
 pub fn matmul_outer_epilogue_train_linear(dims: [u32], skip: [f32], index: u32, value: f32) -> f32 {
     return gpu_pre_blend(dims,skip,index,value)
+}
+
+pub fn map_pre_relu2(gate: [f32], up: [f32], index: u32) -> f32 {
+    let v = std.num.max(gate[index],0.0)
+    return v*v*up[index]
+}
+
+pub fn map_pre_relu2_dx(gate: [f32], up: [f32], dy: [f32], dims: [u32], index: u32) -> f32 {
+    let i = index%dims[0]
+    let v = std.num.max(gate[i],0.0)
+    if index >= dims[0] || dims[1] == 1 { return dy[i]*v*v }
+    return dy[i]*2.0*v*up[i]
 }

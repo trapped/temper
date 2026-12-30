@@ -501,7 +501,9 @@ test "pretrain resident Metal checkpoint restores every slot and resumes with id
             let s = pre_flash_fixture("tiny")
             s.hidden = 128
             s.inter = 256
-            atom("$input/config.json",pre_config(s))?
+            s.relu2 = true
+            s.softcap = 3.0
+            atom("$input/config.json",pre_config(s,PreMath { z_loss: 0.0001 }))?
             let raw = std.text.repeat("{\"text\":\"abc def ghi jklm\"}\n",8)
             let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",seed: 43,
                              batch_size: 2,accumulation: 2,iters: 4,max_length: 32,save_every: 2,eval_every: 2,
@@ -519,6 +521,20 @@ test "pretrain resident Metal checkpoint restores every slot and resumes with id
             assert metrics[3].eval_tokens == 128 && metrics[3].eval_loss > 0.0
             assert read_checkpoint(dir,4)?.sha256 == read_checkpoint(resumed,4)?.sha256
             assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
+            let exported = "$dir/artifact"
+            let saved = read_shape(local_model(exported)?,exported)?
+            assert saved.relu2 && saved.softcap == s.softcap
+            let w = load_verified("$exported/model.safetensors",read_artifact(dir)?.sha256)?
+            defer w.close()
+            let ids: [u64;4] = [3,20,7,9]
+            let a = History.create(saved,false)
+            let cpu = dense_decoder(w,saved,ids,mut a)?
+            let device = open_metal()?
+            defer close_metal(device)
+            w.backend = .Metal(device)
+            let b = History.create(saved,false)
+            let gpu = dense_decoder(w,saved,ids,mut b)?
+            assert max_difference(cpu,gpu) < 0.0001
         }
     }
 }
@@ -694,6 +710,45 @@ test "pretrain logit settings survive snapshots and capped z-loss differentiates
             pre_submit(m,resident,s,mut group,Config {})?
             for i in 0..model.params.len() { model.params[i].opt.grad = pre_read_view(resident.resident[i].grad)? }
             let fd = pre_probes(s,.Cpu,bins[0],mut model)?
+            assert fd.first <= 0.01 && fd.fit <= 0.01
+        }
+    }
+}
+
+priv fn pre_replay_test(m: Metal, s: Shape, model: PreModel, keep: u64)
+    -> (Vec<f32>,u64,u64) needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    let inputs = PreTokens {}
+    let bins = pack_sequences(pre_examples(),s.context)?
+    pre_append(mut inputs,s,bins[0],[1.0,1.0])?
+    let ctx = pre_context(mut b,s,mut inputs)?
+    let result = pre_encode(mut b,model,s,ctx,true,false,keep)?
+    b.finish()?
+    let values = read_result(b,result)?
+    for t in model.resident { values.append_copy(pre_read_view(t.grad)?) }
+    (move values,b.dispatches,b.cursor+b.overflow_bytes)
+}
+
+test "pretrain squared ReLU gate and selective rematerialization preserve all parameter gradients" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let s = pre_flash_fixture("tiny")
+            s.relu2 = true
+            let model = pre_init(s,731)?
+            let owners: Vec<Obj> = []
+            defer release_buffers(owners)
+            pre_resident(m,mut model,mut owners)?
+            let (all,fast,peak) = pre_replay_test(m,s,model,2)?
+            let (part,mid,_) = pre_replay_test(m,s,model,1)?
+            let (none,slow,small) = pre_replay_test(m,s,model,0)?
+            assert all == part && part == none && fast < mid && mid < slow && small < peak
+            let cpu = pre_init(s,731)?
+            let bins = pack_sequences(pre_examples(),s.context)?
+            for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
+            let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
             assert fd.first <= 0.01 && fd.fit <= 0.01
         }
     }

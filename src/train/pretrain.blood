@@ -278,6 +278,25 @@ priv fn pre_delta(w: Weights, mut model: PreModel, s: Shape, layer: u64,
     move dx
 }
 
+priv fn squared_gate(mut g: Vec<f32>, up: [f32]) {
+    for i in 0..g.len() {
+        let v = std.num.max(0.0f32,g[i])
+        g[i] = v*v*up[i]
+    }
+}
+
+priv fn dense_gate_adjoint(gate: [f32], up: [f32], dy: [f32], relu2: bool) -> GateGradient {
+    if !relu2 { return gated_adjoint(gate,up,dy,false) }
+    let dg = zeros(gate.len)
+    let du = zeros(gate.len)
+    for i in 0..gate.len {
+        let v = std.num.max(0.0f32,gate[i])
+        dg[i] = 2.0*v*up[i]*dy[i]
+        du[i] = v*v*dy[i]
+    }
+    GateGradient { gate: move dg,up: move du }
+}
+
 priv fn pre_block_backward(w: Weights, mut model: PreModel, s: Shape, layer: u64,
                            x: [f32], dy: [f32], layout: PackedLayout) -> Vec<f32> needs { Apple } fails { Problem } {
     let t = DenseTrace { record: true }
@@ -290,7 +309,7 @@ priv fn pre_block_backward(w: Weights, mut model: PreModel, s: Shape, layer: u64
     let df = if names.post_ffn.is_empty() { dy.to_vec() }
         else { pre_norm(mut model,"$p.${names.post_ffn}.weight",t.pre_out,dy,d,s.post_eps,bias)? }
     let dg = pre_linear(w.backend,mut model,"$p.${names.down}",t.product,df)?
-    let g = gated_adjoint(t.gate,t.up,dg,false)
+    let g = dense_gate_adjoint(t.gate,t.up,dg,s.relu2)
     let dv = pre_linear(w.backend,mut model,"$p.${names.gate}",t.v,g.gate)?
     residual(mut dv,pre_linear(w.backend,mut model,"$p.${names.up}",t.v,g.up)?)
     let dx = pre_norm(mut model,"$p.${names.mid}.weight",t.mid,dv,d,s.eps,bias)?
@@ -460,6 +479,7 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
         vocab: number(c,"unpadded_vocab_size",number(c,"vocab_size",width)),
         inter: number(c,"intermediate_size",4*d), context: number(c,"max_position_embeddings",4096),
         softcap: decimal(c,"final_logit_softcapping",0.0),logit_scale: decimal(c,"output_multiplier",1.0),
+        relu2: get_text(c,"hidden_act") == "relu2",
         eps: if lfm { decimal(c,"norm_eps",0.00001) } else { eps },
         theta: decimal(full,"rope_theta",1000000.0),rotary: (hd.to_f32()*frac).to_u64(),
         window: number(c,"sliding_window",number(c,"sliding_window_size",if lfm { 256 } else { 0 })),
@@ -626,6 +646,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     // Keep the canonical default configuration and checkpoint fingerprint
     // byte-identical to earlier exports.
     let extra = ""
+    if s.relu2 { extra.push(",\"hidden_act\":\"relu2\"") }
     if s.softcap != 0.0 { extra.push(",\"final_logit_softcapping\":${std.json.encode(s.softcap)}") }
     if s.logit_scale != 1.0 { extra.push(",\"output_multiplier\":${std.json.encode(s.logit_scale)}") }
     if math.z_loss > 0.0 { extra.push(",\"z_loss\":${std.json.encode(math.z_loss)}") }

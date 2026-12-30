@@ -87,13 +87,13 @@ priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: 
     let v = norm(w,"$p.${names.mid}.weight",y,d,s.eps,bias)?
     if t.record { t.mid = y.clone() }
     let f = if w.backend is .Metal(m) && s.family != "lfm3" {
-        metal_mlp(m,w,"$p.mlp",v,d,s.inter,mut t)?
+        metal_mlp(m,w,"$p.mlp",v,d,s.inter,mut t,0,s.relu2)?
     } else {
         let projs = siblings(w,["$p.${names.gate}","$p.${names.up}"],v,d,[s.inter,s.inter])?
         let g = take_projection(mut projs)?
         let up = take_projection(mut projs)?
         if t.record { t.gate = g.clone() }
-        gated(mut g,up)
+        if s.relu2 { squared_gate(mut g,up) } else { gated(mut g,up) }
         let down = project(w,"$p.${names.down}",g,s.inter,d)?
         if t.record { t.up = move up; t.product = move g }
         move down
@@ -123,7 +123,7 @@ priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mu
     let h = s.inter
     let df = if !names.post_ffn.is_empty() { norm_adjoint(w,"$p.${names.post_ffn}.weight",t.pre_out,dy,d,s.post_eps,bias)? } else { dy.to_vec() }
     let dg = project_adjoint(w,"$p.${names.down}",t.product,df,h,d,mut u)?
-    let g = gated_adjoint(t.gate,t.up,dg,false)
+    let g = dense_gate_adjoint(t.gate,t.up,dg,s.relu2)
     let dv = project_adjoint(w,"$p.${names.gate}",t.v,g.gate,d,h,mut u)?
     residual(mut dv,project_adjoint(w,"$p.${names.up}",t.v,g.up,d,h,mut u)?)
     let dx = norm_adjoint(w,"$p.${names.mid}.weight",t.mid,dv,d,s.eps,bias)?
