@@ -1,0 +1,51 @@
+namespace temper
+
+// Single-chip profiles. HBM here is physical capacity, not the memory
+// JAX may already have reserved for XLA, collectives and the runtime.
+priv fn tpu_hardware(kind: str) -> Accelerator fails { Problem } {
+    match lower(kind) {
+        "v6e-1" | "tpu v6e" | "tpu v6 lite" | "trillium" =>
+            Accelerator { runtime: "v6e-1", nominal_gib: 32, bytes: 32*COLAB_GIB, bf16_tflops: 918 }
+        "v5e-1" | "tpu v5e" | "tpu v5 lite" =>
+            Accelerator { runtime: "v5e-1", nominal_gib: 16, bytes: 16*COLAB_GIB, bf16_tflops: 197 }
+        _ => fail bad("Expected a single v6e-1 or v5e-1 TPU")
+    }
+}
+
+priv shareable extern service PjrtCall {
+    @indirect fn api(get_pjrt_api: u64) -> u64
+}
+
+@derive(Copy, std.Json)
+priv struct PjrtVersion { table_bytes: u64, major: i32, minor: i32 }
+
+// OpenXLA pjrt_c_api.h, LP64. The table starts with size and extension
+// pointer, then PJRT_Api_Version (size, extension pointer, two int32s).
+// Read each size before following fields. No plugin-owned pointer escapes
+// the library lifetime. Version probing deliberately creates no TPU client.
+priv fn pjrt_header(ptr: u64) -> PjrtVersion needs { std.Unsafe } fails { Problem } {
+    if ptr < 4096 || ptr%8 != 0 || ptr > 0xffffffffffffffffu64-128 {
+        fail bad("GetPjrtApi returned a null or misaligned PJRT table")
+    }
+    let table = std.ffi.Ptr.from_raw<u64>(ptr)
+    let size = table.read()
+    // 40-byte prefix, three error, two plugin, five event, then client create.
+    if size < 128 { fail bad("Truncated PJRT_Api table ($size bytes)") }
+    if table.read_at(2) != 24 { fail bad("Unsupported PJRT_Api_Version size") }
+    let version = std.ffi.Ptr.from_raw<i32>(ptr+32)
+    let major = version.read()
+    let minor = version.read_at(1)
+    if major != 0 || minor < 0 { fail bad("Unsupported PJRT ABI $major.$minor") }
+    if table.read_at(5) == 0 || table.read_at(8) == 0 || table.read_at(15) == 0 {
+        fail bad("Incomplete PJRT error, plugin or client entry")
+    }
+    PjrtVersion { table_bytes: size, major, minor }
+}
+
+priv fn pjrt_probe() -> PjrtVersion needs { AcceleratorLink, PjrtCall, std.Unsafe } fails { Problem } {
+    if !std.os.linux() { fail bad(accelerator_hint("tpu")) }
+    let lib = device_library([c"libtpu.so"])?
+    defer close_library(move lib)
+    let get = library_symbol(lib,c"GetPjrtApi")?
+    pjrt_header(PjrtCall.api(get))?
+}
