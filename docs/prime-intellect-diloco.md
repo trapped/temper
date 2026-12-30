@@ -1,6 +1,6 @@
 # DiLoCo and TOPLOC on one host
 
-The [DiLoCo module](../src/dist/diloco.blood) and [activation verifier](../src/dist/toploc.blood) are native Blood APIs. The tests serialize each update, exercise the receiver and check every replica in one CPU process. To run today's synchronous network workers, use the [distributed guide](distributed.md). Those workers still use per-step synchronization.
+The [DiLoCo module](../src/dist/diloco.blood) and [activation verifier](../src/dist/toploc.blood) are native Blood APIs. The tests serialize each update, exercise the receiver and check every replica in one CPU process. For separate processes, use [DiLoCo over TCP](../src/dist/diloco.md) to synchronize after local steps or [synchronous workers](distributed.md) for per-step reduction.
 
 ## Reproduce the measurements
 
@@ -39,7 +39,7 @@ A separate decoupled run rotated one stalled island out of each round. The synce
 
 **Update rule.** Upload `Δᵢ = global − localᵢ` using the [block codec](../src/train/quant_opt.blood) with 64 or 256 values per absmax. A block size of zero selects the FP32 control. The syncer combines reports in island-ID order with FP64 sums. It compresses the mean again for transmission. Given the decoded update `g`, Nesterov computes `v ← μv + g` and `global ← global − η(g + μv)`. The test checks these against two hand-computed updates.
 
-**Decoupled lane.** With quorum below the island count, a learner can take more than the minimum local interval. The syncer weights each snapshot by `tokens² / steps`. The first quorum starts a half-open grace period capped by the original deadline. All islands arriving early ends the wait immediately. A timeout without quorum leaves the model unchanged. A retry uses a fresh attempt ID. A broadcast supersedes any speculative local work since capture. The caller schedules fragment offsets and chooses the grace budget. Adaptive network scheduling and durable recovery are future work.
+**Decoupled lane.** With quorum below the island count, a learner can take more than the minimum local interval. The syncer weights each snapshot by `tokens² / steps`. The first quorum starts a half-open grace period capped by the original deadline. All islands arriving early ends the wait immediately. A timeout without quorum leaves the model unchanged. A retry uses a fresh attempt ID. A broadcast supersedes any speculative local work since capture. The caller schedules fragment offsets and chooses the grace budget. The [TCP implementation](../src/dist/diloco.md#restart) persists fragment updates for catch-up and restart.
 
 In the simulated clock test the second report arrived at 103 ns. A third at 112 ns joined the update. A fourth at the 113 ns cutoff missed it. The next quorum published at its hard deadline without that island. Replaying both updates restored the stalled island exactly. Tests also cover replay, duplicate sender, cross-fragment substitution, bad authentication, checksum failure and truncation.
 

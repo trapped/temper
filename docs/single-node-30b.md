@@ -2,7 +2,7 @@
 
 **The 8,192-token design uses 39.578 GiB with Int4 routed experts or 78.390 GiB with BF16 routed experts, before reserves.** Both keep the shared expert, attention, embeddings, router, norms and rank-8 factors trainable. Full updates to every expert require a separate backing store.
 
-These are sums of specified tensor buffers. Temper implements the math as [CPU reference units](#cpu-reference-checks) and exposes a planning-only profile. The [NVMe store and streamed AdamW8 update](#aligned-nvme-streaming) run on CPU. Integrating them and the tiled loss schedule into the GPU trainer remains future work. There is no 30B hardware benchmark or CUDA backend implied by this estimate.
+These are sums of specified tensor buffers. Temper implements the math as [CPU reference units](#cpu-reference-checks) and exposes a planning-only profile. The [NVMe store and streamed AdamW8 update](#aligned-nvme-streaming) have CPU tests. A separate [7.68M-parameter Metal sweep](metal-ablation-results.md#sparse-moe-streaming) exercises routed and shared experts with two optimizer slabs. The 30B profile has no measured training run.
 
 ## Reproduce the plan
 

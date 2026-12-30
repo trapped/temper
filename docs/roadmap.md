@@ -1,83 +1,127 @@
 # Temper research roadmap
 
-Measure how much wall time and memory it takes to hit a held-out quality target. For language models, compare bits per byte (BPB) on identical scored bytes. For decisions, report calibration and loss. For control, measure closed-loop outcomes. Keep hardware, seeds, training data and evaluation budgets visible. Gains from different experiments cannot simply be multiplied.
+Measure wall time, memory and quality on the same task. Language-model runs report bits per byte (BPB) on the same 961,928 held-out FineWeb-Edu text bytes. Decision tests report calibration. Control tests report closed-loop tracking error. Results below identify the device and workload because speedups from different experiments cannot simply be multiplied.
 
-**Status key** · **CLI** runs through Temper. **Reference** means an executable Blood implementation with a CPU test. **Projection** means a model of cost. **Planned** means the experiment or integration remains open. **Separate revision** identifies work measured outside this branch.
+**CLI** identifies a command you can run. **Reference** identifies a tested Blood API or experimental path. **Projection** identifies a cost model. **Open pending cloud hardware** applies to the two live accelerator checks in section 2.
 
 ## 1. Tokenization
 
-**Separate revision.** Byte-level BPE, SuperBPE and lossless evaluation landed at `58e7427`. Plain decoder training and export with fitted vocabularies followed at `2cc9187`. Read `docs/tokenization.md` and `docs/compute-multipliers.md` at `9598a35` for the matched comparisons. This branch descends from the earlier byte-model baseline.
+**CLI.** [Byte BPE and SuperBPE](tokenization.md#local-matched-vocabulary-results) encode and decode losslessly. On M1 CPU, the 8,192-entry SuperBPE tokenizer reduced a held-out technical corpus from 1,074,158 to 769,893 tokens (28.33%). At 16,384 entries the reduction was 33.69%.
 
-With 8,192 entries on one FineWeb-Edu seed, final validation BPB was 6.70% worse at equal training bytes and 8.72% better at equal token count. The latter consumed 4.47× the text with 31.28% more parameters. **Next** — compare multiple seeds at fixed compute and include fitting time, model size and the first checkpoint to hit a predeclared BPB target.
+**M4 Max.** [B2 at 8,192 entries](compute-multipliers.md#final-exports-at-step-1024) took 4.072 s to fit on training data alone. At 1,048,576 training bytes, B2 finished in 78.076840 s at 2.426897023 BPB, 6.70% worse than B1. At 1,048,576 training tokens, it finished in 113.221800 s at 2.076115931 BPB, 8.72% better. The latter run saw 4,691,881 text bytes and used 8,123,392 more embedding and output parameters (+31.28%). Training times exclude fitting and scoring.
 
 ## 2. Metal Turbo
 
-**CLI here, separate pretraining results.** The [Blood-to-Metal compiler](../pkg/metal/README.md) and [resident adapter tape](../src/apple/resident.blood) are in this tree. The later single-tape dense pretrainer uses Apple9-class SIMD-group matrix (SGM) kernels, half or BF16 panels with FP32 accumulators, device optimizers and cut cross-entropy (CCE). See the B0/B1 receipt at `9598a35`.
+**CLI.** [Dense pretraining](compute-multipliers.md#m4-max-byte-level-results) uses the [Blood-to-Metal compiler](../pkg/metal/README.md), resident weights, mixed-precision matrix products, FP32 accumulation and device optimizers. The matched M4 Max byte-level runs used the same 1,024 updates.
 
-That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,894 tokens/s. Peak memory grew by 246.734 MiB and BPB rose by 0.000470537. **Next** — rerun the [gradient gates](validation.md), full-step timings and peak memory after integrating new layers. Keep numerical fallback paths for unsupported shapes.
+| Run | Wall s | Tokens/s | Submissions/step | Peak MiB | Validation BPB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B0 | 1,049.367064 | 1,001.138 | 372 | 831.626 | 2.274055685 |
+| B1 | 98.389435 | 10,893.730 | 1 | 1,078.361 | 2.274526222 |
 
-### Colab GPUs and TPUs
+B1 ran 10.6654× faster by wall time. Peak footprint rose 246.734 MiB and BPB regressed by 0.000470537. [Cut cross-entropy](compute-multipliers.md#precision-and-coverage) at 64 rows and 32,768 classes used 480,512 bytes against 8,388,608 bytes for dense FP32 logits (17.46×), with maximum loss error 1.114e−5.
 
-**Reference and projection.** The [Colab guide](colab.md) pairs G4, A100 and L4 with PyTorch and v6e-1 and v5e-1 with JAX. Local tests cover both notebook training loops, restart and export, Blood's CUDA and PJRT ABI checks, NVRTC compilation and StableHLO forward and gradient graphs. **Next** — measure live accelerator memory, throughput, Drive recovery and compute units per run. Native accelerator dispatch from the trainer remains open.
+### Cloud accelerators
+
+[Local checks](colab.md#local-evidence) covered both notebook loops, recovery, checkpoint interchange, CUDA and PJRT interfaces, 13 compiled PTX entries per architecture and eight StableHLO modules on CPU XLA. Both CPU notebooks reduced training NLL from 5.55979 to 1.17369 in 16 steps.
+
+**Open pending cloud hardware**
+
+- Live Colab G4, A100 and v6e-1 runs to measure throughput, accelerator memory, Drive recovery, cost and held-out quality.
+- Live Blackwell [NVFP4](https://developer.nvidia.com/nvfp4) GPU kernels with gradient checks and matched-quality timings. CPU FP4 cache storage, Int4 quantization and simulated QAT provide no NVFP4 kernel measurements.
 
 ## 3. Pretraining architecture and optimization
 
-**CLI.** [Dense pretraining](../examples/pretrain.yaml) uses [Muon](../src/train/muon.blood) for matrix weights and AdamW for other parameters. [Sequence packing](../src/train/packing.blood) isolates documents.
+**CLI.** [Packed pretraining](../examples/pretrain.yaml) uses [Muon and AdamW](../src/train/muon.blood). The [54-run screen](compute-multipliers.md#b3-ablations-and-numerical-checks) used a training-only selection split. B3 kept [Block AttnRes](https://arxiv.org/abs/2603.15031), three minimax polar iterations, four-to-eight-layer depth stacking and a 0.001 WSD peak. The screen also measured gated attention, hashed memory, two-token prediction, RHO-1 and sampled softmax. The linked tables report every inclusion and exclusion.
 
-**Planned ablations.** Establish single-change wins before combining them.
-
-| Candidate | Experiment | Cost to include |
-| --- | --- | --- |
-| [modded-nanogpt record #92](https://github.com/KellerJordan/modded-nanogpt/pull/360) | Separately test early sampled softmax, hashed n-gram features and optimizer changes | Full-vocabulary evaluation, embedding storage and update time |
-| [AttnRes](https://arxiv.org/abs/2603.15031) | Attend across block outputs | Retained states and backward bandwidth |
-| [Engram](https://arxiv.org/abs/2601.07372) | Add conditional memory lookups | Table size, collision rate and lookup latency |
-| [Multi-token prediction (MTP)](https://arxiv.org/abs/2404.19737) | Predict multiple future offsets | Extra head work and document-boundary masking |
-| [RHO-1](https://arxiv.org/abs/2404.07965) | Select labels by excess loss | Reference scoring, discarded bytes and selection bias |
+**M4 Max.** [Paired B2 and B3](compute-multipliers.md#same-update-and-token-budgets) used identical windows, 1,024 updates and 1,048,576 labels. B3 improved 2.076115930845 to 2.014318865718 BPB and reduced wall time from 112.478988 to 86.633112 s (1.298337×). Peak memory grew by 128.109 MiB. On a separate 64-step checkpoint grid, B3 first reached B1 quality at step 384 in 23.614662 s and B2 quality at step 896 in 79.888677 s. The [44.437098× ratio](compute-multipliers.md#cumulative-wall-time-to-b1-quality) compares B0's full endpoint with B3's observed B1 crossing. B0 had no intermediate probes.
 
 ## 4. One-device sparse pretraining
 
-**Reference and projection.** The [30B-A3B planner](single-node-30b.md) models 30,485,198,848 total and 3,306,108,928 active parameters. Its CLI path is plan-only. Small tests cover top-k plus shared experts, bias balancing, 8-bit AdamW and Muon states, Int4 and E4M3 QAT, ReLoRA resets and Ouro-style shared-depth recurrence. Two-slab `F_NOCACHE` streaming has CPU parity and measured SSD receipts.
+**Projection.** The [30B-A3B CLI profile](single-node-30b.md) is **plan-only**. Its 30,485,198,848 total and 3,306,108,928 active parameters are design counts. Track total storage, active compute, routing imbalance and bytes moved separately.
 
-**Measured.** The [Metal sparse training sweep](metal-ablation-results.md#sparse-moe-streaming) updated six top-2 plus shared-expert layers through two aligned slots. A killed writer and retry reproduced the entire checkpoint byte for byte. Next, measure larger layers and reduce the write cost of cleared gradient slots.
+**M4 Max Metal reference.** The [7.68M-parameter synthetic sweep](metal-ablation-results.md#sparse-moe-streaming) trained six layers with top-2 routing, one shared expert per layer, AdamW8 and Muon8. Each step routed all 6,144 assignments, used two 12 MiB slabs, submitted 12 command buffers and peaked at 14,364,160 scratch bytes excluding the slabs. Maximum load divided by mean load fell from 1.468750 to 1.359375. Step two took 168.148 ms in the published pair and 185.946 ms in a repeat. Each update read 151,027,712 and wrote 75,513,856 logical file bytes. After a mid-sweep kill the retry matched every checkpoint byte, including optimizer state.
+
+**SSD measurements.** The [1 GiB `F_NOCACHE` test](single-node-30b.md#m1-internal-ssd-measurements) compares two streamed slots with 128 retained slots. Rates are median decimal GB/s. The verified update includes reading, editing, hashing and publication. These short storage tests exclude optimizer work.
+
+| Device | Raw read | Raw write | Verified update | Streamed peak RSS, B | Retained peak RSS, B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M1 | 3.114004 | 3.149089 | 1.131271 | 24,592,384 | 1,087,324,160 |
+| M4 Max (`ac597de`) | 5.434705 | 1.695010 | 1.178175 | 24,805,376 | 1,087,553,536 |
 
 ## 5. Post-training
 
-**CLI and reference.** [Training](training.md) covers decoder adapters, preference losses and verifier-driven rollouts. [Distillation](posttrain-multipliers.md) supports a live teacher or offline CPU or Metal training from an NVMe top-k and tail cache. The Blood API also supports hidden targets. [Checkpoint conversion](usage.md#quantize-a-checkpoint) covers MLX Q4/Q8, FP8 and block Int4. Policy objectives include DAPO dynamic sampling, SAPO, GSPO, CISPO, IPO probability masks, IcePop ratio masks and label-free TTRL.
+**CLI.** [Training](training.md) supports adapters, preferences and verifier-driven rollouts. [Quantization](usage.md#quantize-a-checkpoint) covers MLX Q4/Q8, FP8 and block Int4. [Distillation](posttrain-multipliers.md) can use live teacher scores or an offline top-k cache. The student can run on CPU or Metal after the teacher exits.
 
-**Measured.** [Cached top-64 training](metal-ablation-results.md#cached-distillation) ran 22.14× faster per warmed step on Metal than CPU. The dense teacher comparison separates numerical error from the information lost inside the tail. Next, include teacher generation cost, verifier accuracy and rejected group counts in policy comparisons. Test asynchronous lag against real transport.
+**M4 Max.** [B3 teacher to B2 student](metal-ablation-results.md#cached-distillation) took 1.636 s to cache 256 targets at top 64 plus one tail bin. Median replay time for steps 2–10 fell from 2,894.274 ms on CPU to 130.710 ms on Metal (22.14×). The largest CPU/Metal loss difference was 3.89e−8. The dense marginal KL was 0.124968285 versus 0.266330470 for the full vocabulary. The tail preserves total mass and loses the within-tail preferences. With Q4 Qwen3.5-2B and 0.8B, the two warmed steps averaged 7,702.154 and 442.355 ms (17.41×). Both devices reduced first-batch KL from 0.711181 to 0.254011.
+
+**Policy checks.** [M1 CPU tests](posttrain-multipliers.md#m1-measurements) produced 15,408 finite coefficients across 7,704 cases. M4 Max Metal exercised dynamic DAPO, SAPO, GSPO, CISPO, IPO, IcePop and label-free TTRL. The default GRPO control reproduced token and adapter hashes. These checks cover numerical stability and replay, with no claim about answer quality.
 
 ## 6. Prefill-only decisions
 
-**Reference.** [Shared-state decisions](decision-models.md) pack choice, binary and ordered score questions into one pass. Tests cover two-way isolation, full gradient parity, scalar temperature fitting, Brier score and ECE. Eight questions shared the prefix work exactly eight ways. The measured whole-training-call ratio was 6.63× on M1.
+**Reference.** [Eight questions over a shared prefix](decision-models.md#m1-cpu-measurements) gave 6.85× prediction and 6.63× forward/backward speedups on M1 CPU. The largest absolute gradient difference was 2.78e−16. Existing single-question `temper train --recipe decision` produced byte-identical adapters against `724e275` in a three-step CPU check.
 
-**Measured.** [Frozen Qwen3.5-0.8B on M4 Max](metal-ablation-results.md#pretrained-decisions) scored three uneven branches in one GPU submission, 2.23× faster than separate calls. Temperature scaling improved Brier score and ECE for department and recommendation but worsened both for ordered stars. The single-question decision recipe remains unchanged.
+**M4 Max Metal.** [Frozen Q4 Qwen3.5-0.8B](metal-ablation-results.md#pretrained-decisions) shared one causal prefill across 49/23/41-token branches. Median latency fell from 90.717646 to 40.712480 ms (2.228×) across 24 pairs. Submissions fell from three to one and peak scratch rose from 23,839,256 to 37,402,132 bytes. Six directed perturbations left sibling logits unchanged.
+
+The calibration and evaluation sets contained 256 and 512 reviews from disjoint products. Fitting one temperature per task improved Brier score and expected calibration error (ECE) on two tasks and worsened both on ordered stars.
+
+| Question | Correct | Brier before → fitted | ECE before → fitted |
+| --- | ---: | ---: | ---: |
+| Department, six choices | 368/512 | 0.379460 → 0.374207 | 0.062495 → 0.044154 |
+| Recommendation, binary | 272/512 | 0.613898 → 0.491227 | 0.242430 → 0.076730 |
+| Stars, five ordered levels | 228/512 | 0.624803 → 0.625893 | 0.095825 → 0.116487 |
 
 ## 7. Continuous control
 
-**Reference.** [Numeric state control](control-models.md) covers a sensor MLP, fixed KV and short-convolution history, factored policy and value heads, PPO, DAgger and PFSP. The student drives a deterministic synthetic plant. Held-out tracking and label quality improved in that fixture.
+**CPU reference.** The [numeric controller](control-models.md) combines a sensor MLP, bounded KV and convolution history, factored policy and value heads, PPO, DAgger and PFSP. On held-out student trajectories, mean squared residual fell from 2.030304 to 0.095904. The 586-tick ring and 320-tick delayed replay both matched their independent controls exactly.
 
-**Stress results.** A frozen policy ran against three plants with 0, 1, 2 and 4 ticks of sensor delay. The 49,152 measured M1 ticks allocated nothing on the hot path. Nominal tracking MSE increased from 0.1125 to 0.8498 at four ticks. Next, evaluate delay-aware training and a larger simulator.
+**M1 and M4 Max.** The same frozen policy drove [three synthetic plants](control-models.md#delayed-sensors-and-unseen-dynamics) at four sensor delays. Each machine recorded zero hot-path allocations across 49,152 ticks. Delays of 0, 1, 2 and 4 ticks raised nominal tracking MSE from 0.1125 through 0.2481 and 0.4401 to 0.8498. Nominal p99 latency at zero and four ticks was 1,250/1,250 ns on M1 and 875/834 ns on M4 Max. The timer excludes simulation and sorting.
 
 ## 8. Distributed training and verification
 
-**CLI and reference.** [Synchronous workers](distributed.md) support weighted reduction and rollout dispatch. [DiLoCo and TOPLOC](prime-intellect-diloco.md) add compressed outer updates, independent quorum windows and approximate activation checks in process. Four simulated islands exchanged 89.37× fewer application bytes than the FP32 ring payload estimate. Real network speed and fault recovery remain unmeasured.
+**CLI.** [Synchronous workers](distributed.md) reduce weighted gradients and dispatch rollouts. [`temper worker diloco NODE.json`](../src/dist/diloco.md) runs CPU islands and a coordinator with per-island authentication, compressed outer updates, TOPLOC checks and a durable journal. Use encrypted tunnels between hosts.
 
-**Ultra-sparse MoE lesson.** [Prime Intellect reports](https://www.primeintellect.ai/pretraining) 87B total and 3.6B active parameters per token for INTELLECT-5-mini. Track active compute separately from total weight storage, expert imbalance and bytes moved. No checkpoint support or matching training result is implied.
+**TCP recovery.** The [three-island loopback test](../src/dist/di_live_tests.blood) killed an island after acknowledgement and restarted it after the next round. Quorums of 3/2/3 contributed eight verified updates and nine deliveries. Weights, momentum and cursors matched an independent replay of 512 local steps. Poll counts vary. The comparison uses a 31,457,280-byte analytical FP32 ring with the same participation.
 
-**Planned** — integrate multi-node fragment transport, authenticated membership, replayable checkpoints and measured failure recovery. In a separate CUDA backend, test Blackwell [NVFP4](https://developer.nvidia.com/nvfp4) kernels against high-precision gradients and matched-quality runs. The current Int4 storage and simulated QAT tests provide no NVFP4 performance evidence.
+| CPU | Connections | Received B | Sent B | Total TCP payload B | Ring bytes / measured bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M1 | 55 | 128,423 | 138,388 | 266,811 | 117.90× |
+| M4 Max | 54 | 127,937 | 138,077 | 266,014 | 118.25× |
+
+The [four-island in-process test](prime-intellect-diloco.md) separately measured 563,168 INT8 bytes against a 50,331,648-byte ring estimate (89.37×). A TOPLOC digest for 32 × 4,096 FP32 activations occupied 408 bytes. It checks probe consistency only. **WAN throughput and latency are unmeasured.**
 
 ## 9. KV cache compression and cross-layer / last-layer KV
 
-**Measured.** The [matched-compute FineWeb-Edu runs](metal-ablation-results.md#cross-layer-kv) scored 2.110793 BPB without sharing, 2.095861 and 2.089437 with adjacent-layer [CLA](https://arxiv.org/abs/2405.12981), 2.085646 with midpoint [YOCO](https://arxiv.org/abs/2405.05254), and 2.198363 and 2.218159 with last-layer [LCKV](https://arxiv.org/abs/2405.10637).
+**M4 Max Metal training reference.** [Matched-compute ablations](metal-ablation-results.md#cross-layer-kv) rounded to the nearest update for 483.818 trillion contraction FLOPs. Each method therefore saw a different token count. All six scored the same 218,130 validation tokens at seed 42. The byte column measures logical retained FP32 capacity per token at context 512. Wall time excludes validation.
 
-**Reference.** [CPU cache operations](../src/engine/kv_compress.blood) cover grouped E2M1 storage with E4M3 scales, bounded sliding-window replay, pre-RoPE key scoring with [TriAttention](https://arxiv.org/abs/2604.04921), joint cross-layer SVD with [xKV](https://arxiv.org/abs/2503.18893) and a shared [CLSA](https://arxiv.org/abs/2606.06467) routing index. Sparse decode reads only the selected rows. Standard CLI generation still uses its existing cache.
+| Method | Updates | Validation BPB | KV B/token | Train s | Tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unshared | 880 | 2.110793 | 32,768 | 86.767 | 10,385.6 |
+| [CLA](https://arxiv.org/abs/2405.12981) g=2 | 959 | 2.095861 | 16,384 | 87.207 | 11,260.8 |
+| CLA g=4 | 1,003 | 2.089437 | 8,192 | 96.576 | 10,634.8 |
+| [YOCO](https://arxiv.org/abs/2405.05254) SWA | 948 | 2.085646 | 8,192 | 98.147 | 9,890.8 |
+| [LCKV](https://arxiv.org/abs/2405.10637) m=1 | 748 | 2.198363 | 4,096 | 101.817 | 7,522.9 |
+| LCKV m=2 | 701 | 2.218159 | 4,096 | 100.499 | 7,142.6 |
 
-**[CPU measurements](../src/engine/kv_compress_tests.blood).** A key or value row of width `d` uses `9 ceil(d/16)` payload bytes. On 96 tiny-decoder tokens, keys and values together used 36 B/token versus 96 B/token in FP16. Reconstruction SNR was 20.92 dB and 20.82 dB respectively. Sliding replay matched persistent attention over 512 ticks. It reprojects up to `W−1` prior hidden inputs per tick, which can cost more memory than KV with grouped queries. A synthetic four-layer rank-two cache used 3,584 bytes of FP32 factors versus 49,152 dense FP16 bytes, excluding SVD workspace. Real savings depend on rank.
+YOCO had the lowest BPB. CLA g=2 had the highest throughput. LCKV minimized retained KV and worsened BPB. Across 492 independent gradient probes, maximum relative error was 2.716e−8 on CPU, 1.243e−6 on FP32 Metal and 0.001663 on mixed Metal.
 
-The training runs and CPU cache tests measure different paths. Neither measures [CSA2 with FP4](https://arxiv.org/abs/2609.19969) decode throughput on a deployed model.
+**M1 and M4 Max CPU reference.** [Inference tests](../src/engine/kv_compress_tests.blood) cover grouped E2M1 storage with E4M3 scales, [TriAttention](https://arxiv.org/abs/2604.04921) pre-RoPE scoring and shared [CLSA](https://arxiv.org/abs/2606.06467) routes. On 96 tiny-decoder tokens, keys and values together used 36 B/token versus 96 in FP16. Key/value SNR was 20.92/20.82 dB. Sliding replay matched all 512 ticks exactly. A synthetic four-layer rank-two [xKV](https://arxiv.org/abs/2503.18893) cache used 3,584 bytes of FP32 factors versus 49,152 dense FP16 bytes, excluding SVD workspace. Standard CLI generation retains its existing cache. These tests establish no deployed [CSA2 and FP4](https://arxiv.org/abs/2609.19969) decode speedup.
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 
-**CLI.** [Weight-space editing](editing.md) projects residual writers against measured contrast directions. Reasoning suppression includes an orthogonal control matched by update norm. Targeted edits protect a retain subspace and must pass both target and retain checks on reloaded checkpoints before publication.
+**CLI.** [`temper edit`](editing.md) projects residual writers, constructs a matched orthogonal control for `thinkingless` and protects a retain subspace for `lobotomize`. Publication of a targeted edit requires a positive target NLL increase of at least 0.01 nats by default, a larger increase than the control, and at most 0.05 nats of absolute drift on every retain row. Both candidates are reloaded before the checks.
 
-**Next** — measure behavior on independent held-out tasks and track collateral regressions across layers and ranks.
+**M1 and M4 Max CPU checks.** The [tiny fixtures](../src/edit/edit_tests.blood) cover rank-two projection, Q4 controls and rollback when either gate fails. On the merged M4 Max build the Q4 primary/control update norms were 1.255316592 and 1.255316591, with absolute cosine 2.963e−9. The targeted edit raised forget NLL by 0.170403117 versus 0.020435795 for the control. Worst retain drift was 0.005816972. Those examples also supplied the directions. The results verify the gates and give no evidence of general capability removal.
+
+## 11. Speculative draft model training
+
+**CLI.** In the [speculative workflow](speculative-drafts.md), `temper draft cache` streams frozen target taps and top-k logits plus the omitted logsumexp to NVMe. `temper draft train` needs only the cache. `temper draft eval` checks each greedy token against a separate target-only run. Eagle unrolls predicted features, DFlash predicts a masked block in parallel and standalone exports a causal Qwen3.5 decoder. Across all three architectures and three losses, [independent CPU central differences](../scripts/verify_draft.py) checked 31,542 scalars in 180 tensors. Maximum per-tensor relative L2 errors were 4.857e−7 for Eagle, 2.754e−6 for DFlash and 8.521e−6 for standalone.
+
+**M4 Max Metal.** Two-layer Eagle trained against Q4 Qwen3.5-0.8B for 192 updates in 59.868 s. Draft weights were 10.325% of target file bytes. On 12 disjoint prompts with lookahead four, τ counts accepted draft tokens per verification and excludes target seeds, corrections and bonuses.
+
+| Updates | Accepted / verifies | τ | Greedy match | Speculative s | Target-only s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 3 / 370 | 0.008108 | 384/384 | 22.360751 | 7.163350 |
+| 192 | 80 / 294 | 0.272109 | 384/384 | 18.286675 | 7.242826 |
+
+After training, the four positions accepted 62/294, 15/61, 2/14 and 1/2 proposals among blocks that reached each position. Both runs matched the independent target decoder token for token. **Speculation remained slower at 192 updates.** The standalone export loaded with Temper, MLX-LM and Inferrax `decode` and passed Temper quantization verification. [Inferrax 0.1.1 `batch --draft`](speculative-drafts.md#loader-compatibility) requires a DFlash2 companion or supported MTP format and rejects generic standalone drafts. Temper verifies all three formats locally.

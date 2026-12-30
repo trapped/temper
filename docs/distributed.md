@@ -2,6 +2,8 @@
 
 One `temper train` process coordinates a set of `temper worker` processes. Every participant needs the same Temper build, base checkpoint and tokenizer. Only the coordinator needs the dataset, initial adapter and run directory. Each worker holds the whole base model. The fleet splits work across Macs, so each Mac still needs enough memory for its own copy.
 
+For independent local training intervals and compressed outer updates, use [`temper worker diloco NODE.json`](../src/dist/diloco.md). The commands below use the synchronous protocol.
+
 ## Try two workers
 
 Use a password manager to generate one random, high-entropy secret for the cluster. In **each** worker and coordinator terminal, run these lines and paste the same secret at the hidden prompt. Keep it out of shell history, YAML, command arguments and logs.
