@@ -1,0 +1,86 @@
+namespace temper
+
+test "tpu Trillium and v5e size a single HBM pool with headroom" {
+    provide { std.sys.Host } {
+        let v6 = tpu_hardware("TPU v6e")?
+        let v5 = tpu_hardware("TPU v5 lite")?
+        assert v6.runtime == "v6e-1" && v6.bytes == 32*COLAB_GIB && v6.bf16_tflops == 918
+        assert v5.runtime == "v5e-1" && v5.bytes == 16*COLAB_GIB && v5.bf16_tflops == 197
+        assert_colab_size(v6,420166400,1280,8,19210799104)?
+        assert_colab_size(v5,218156032,1024,8,11678195712)?
+        assert colab_plan(v6,16*COLAB_GIB)?.hidden == 1024
+        assert (try tpu_hardware("v6e-8")).is_err()
+        assert (try tpu_hardware("unknown")).is_err()
+    }
+}
+
+test "tpu PJRT version probe enforces the LP64 table prefix before reading entries" {
+    provide { std.Unsafe } {
+        provide { AcceleratorLink } {
+            // memmove(., ., 0) exposes a live, aligned test buffer. No
+            // function in this fixture is ever called through the stub.
+            let words: [u64;16] = [0;16]
+            let addr = AcceleratorLink.address(mut words,[0u64],0)
+            assert (try pjrt_header(0)).is_err()
+            assert (try pjrt_header(addr+1)).is_err()
+            assert (try pjrt_header(addr)).is_err()
+            words[0] = 128
+            assert (try pjrt_header(addr)).is_err()
+            words[2] = 24
+            words[4] = 71u64 << 32
+            assert (try pjrt_header(addr)).is_err()
+            words[5] = 1
+            words[8] = 1
+            words[15] = 1
+            let api = pjrt_header(addr)?
+            assert api.table_bytes == 128 && api.major == 0 && api.minor == 71
+            words[4] += 1
+            assert (try pjrt_header(addr)).is_err()
+            assert words[4] == (71u64 << 32)+1
+        }
+    }
+}
+
+test "tpu explicit device suggests both Colab generations and preserves macOS auto" {
+    assert accelerator_hint("tpu").contains("libtpu")
+    if std.os.macos() {
+        let .Err(e) = try resolve_device("tpu") else { fail bad("TPU unexpectedly accepted on macOS") }
+        assert e.message.contains("v6e-1") && e.message.contains("v5e-1") && resolve_device("auto")? == "metal"
+        provide { std.Unsafe } {
+            provide { AcceleratorLink, PjrtCall } { assert (try pjrt_probe()).is_err() }
+        }
+    } else if std.os.linux() {
+        assert resolve_device("tpu")? == "tpu"
+    }
+}
+
+test "tpu StableHLO inference has block residuals, causal GQA and gated SwiGLU" {
+    let ir = stablehlo_decoder(4,4,2,4,32,3,false)?
+    assert ir.starts_with("module @temper {") && ir.contains("func.func public @main(")
+    assert ir.contains("%blocks: tensor<3x4x16xf32>") && ir.contains("%block_query: tensor<16xf32>")
+    assert ir.contains("%k_proj: tensor<8x16xf32>") && ir.contains("%q_proj: tensor<16x16xf32>")
+    assert ir.contains("%signed_sin: tensor<4x4xf32>") && ir.contains("%q_gate: tensor<16x16xf32>")
+    assert ir.contains("stablehlo.compare GE") && ir.contains("stablehlo.select")
+    assert std.text.count(ir,"stablehlo.dot_general") == 10
+    assert std.text.count(ir,"batching_dims = [0] x [0]") == 2
+    assert std.text.count(ir,"applies stablehlo.maximum") == 2
+    assert std.text.count(ir,"stablehlo.logistic") == 2 && std.text.count(ir,"stablehlo.rsqrt") == 5
+    assert ir.contains(") -> (tensor<4x16xf32>) {") && !ir.contains("%dy")
+    assert !ir.contains("custom_call") && !ir.contains("unrealized_conversion_cast")
+}
+
+test "tpu StableHLO reverse preserves all 14 parameter and block input shapes in order" {
+    let ir = stablehlo_decoder(4,4,2,4,32,3,true)?
+    let outputs = "tensor<4x16xf32>, tensor<3x4x16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16x16xf32>, tensor<16x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>, tensor<16x16xf32>, tensor<4xf32>, tensor<4xf32>, tensor<16xf32>, tensor<32x16xf32>, tensor<32x16xf32>, tensor<16x32xf32>"
+    assert ir.contains("%dy: tensor<4x16xf32>) -> ($outputs)")
+    assert ir.ends_with(" : $outputs\n  }\n}\n")
+    assert std.text.count(ir,"stablehlo.dot_general") == 30
+    assert std.text.count(ir,"stablehlo.reverse") == 4 && !ir.contains("%v0 ")
+    let full = stablehlo_decoder(1024,20,5,64,3840,10,true)?
+    assert full.contains("%blocks: tensor<10x1024x1280xf32>") && full.len() < 65536
+    assert (try stablehlo_decoder(0,4,2,4,32,2,true)).is_err()
+    assert (try stablehlo_decoder(8,4,0,4,32,2,true)).is_err()
+    assert (try stablehlo_decoder(8,4,3,4,32,2,true)).is_err()
+    assert (try stablehlo_decoder(8,4,2,3,32,2,true)).is_err()
+    assert (try stablehlo_decoder(8,4,2,4,32,0,true)).is_err()
+}

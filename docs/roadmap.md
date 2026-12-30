@@ -16,6 +16,10 @@ With 8,192 entries on one FineWeb-Edu seed, final validation BPB was 6.70% worse
 
 That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,894 tokens/s. Peak memory grew by 246.734 MiB and BPB rose by 0.000470537. **Next** — rerun the [gradient gates](validation.md), full-step timings and peak memory after integrating new layers. Keep numerical fallback paths for unsupported shapes.
 
+### Colab GPUs and TPUs
+
+**Reference and projection.** The [Colab guide](colab.md) pairs G4, A100 and L4 with PyTorch and v6e-1 and v5e-1 with JAX. Local tests cover both notebook training loops, restart and export, Blood's CUDA and PJRT ABI checks, NVRTC compilation and StableHLO forward and gradient graphs. **Next** — measure live accelerator memory, throughput, Drive recovery and compute units per run. Native accelerator dispatch from the trainer remains open.
+
 ## 3. Pretraining architecture and optimization
 
 **CLI.** [Dense pretraining](../examples/pretrain.yaml) uses [Muon](../src/train/muon.blood) for matrix weights and AdamW for other parameters. [Sequence packing](../src/train/packing.blood) isolates documents.
