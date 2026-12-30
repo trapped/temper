@@ -55,3 +55,46 @@ worker's lifetime maximum physical footprint reported by Darwin.
 | Run | Revision | BPB | tok/s | FP32 MFU | Peak MiB | Submissions/step | GPU ms/step | Wall s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | B0 | `4686783` | 2.274055685 | 1,001.138 | 1.206575% | 831.626 | 372 | 293.856 | 1,049.367 |
+| B1 | `4375b27` | 2.274526222 | 10,893.730 | 13.129171% | 1,078.361 | 1 | 91.928 | 98.389 |
+
+B1 delivered **10.8814× throughput** and **10.6654× wall-clock speedup**.
+Validation NLL rose from 1,516,244.095093 to 1,516,557.829420 nats.
+That is a small regression of 0.000470537 BPB on this one paired seed.
+The corpus, windows, learning rates and token counts matched across all
+1,024 optimizer steps. Scoring took 8.453 s for B0 and 9.078 s for B1.
+
+| Per step | B0 | B1 |
+| --- | ---: | ---: |
+| Step ms | 1,022.836436 | 93.999027 |
+| Upload bytes | 1,437,734,400 | 545,836 |
+| Readback bytes | 908,091,392 | 12 |
+| Peak scratch bytes | 19,398,656 | 391,397,120 |
+
+Every B1 step submitted one command buffer. Resident state and retained
+layer traces increased the worker peak by 246.734 MiB. The tape replays
+layers that exceed its trace budget. Checkpoint writes stream from the
+FP32 master weights and optimizer state.
+
+## Precision and coverage
+
+B1 uses FP16 projection panels with FP32 accumulation. The decoder config
+can set `torch_dtype` to `bfloat16` or `float32`. Muon, the vocabulary
+projection and its gradients stay in FP32. The optional `hidden_act` value
+`relu2` selects `max(gate, 0)^2 * up`. Soft caps and z-loss use
+`final_logit_softcapping` and `z_loss`. The benchmark uses SwiGLU with
+both penalties off. Packed LFM3 convolutions and Qwen3.5 DeltaNet reset
+at document boundaries. Custom DeltaNet key or value widths above 128
+use the original implementation.
+
+On 872 parameter probes the maximum first-pair and fitted-slope relative
+errors were 0.00092108 and 0.00058027. The 2,048 × 512 FP32 Muon test
+measured a Frobenius orthogonality residual of 0.0000139733.
+
+| Cut cross-entropy, 64 rows | Max loss error | Max dX error | Max dW error | Dense bytes | Cut bytes | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| V = 32,768 | 1.114e-5 | 1.818e-6 | 3.5763e-7 | 8,388,608 | 480,512 | 17.46× |
+| V = 32,771, cap 1.5, z-loss 0.001 | 3.9944e-5 | 2.265e-6 | 5.9605e-7 | 8,389,376 | 481,536 | 17.42× |
+
+The dense lower bound counts one FP32 logits matrix. The cut measurement
+includes the input, token metadata, tile workspace and input gradient.
+Both exclude the weights and parameter gradients.
