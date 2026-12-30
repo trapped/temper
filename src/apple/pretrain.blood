@@ -43,6 +43,10 @@ pub struct PrePipelines {
     filter_dx: Obj,
     head_gate_dx: Obj,
     filter_dw: Obj,
+    delta_width: Obj,
+    reset: Obj,
+    rates_dx: Obj,
+    rates_dw: Obj,
 }
 
 priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
@@ -88,6 +92,10 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         filter_dx: session_kernel(device,lib,cache,"blood_map_pre_filter_dx")?,
         head_gate_dx: session_kernel(device,lib,cache,"blood_reduce_pre_head_gate")?,
         filter_dw: session_kernel(device,lib,cache,"blood_reduce_pre_filter_dw")?,
+        delta_width: session_kernel(device,lib,cache,"blood_map_pre_delta_width")?,
+        reset: session_kernel(device,lib,cache,"blood_update_pre_reset")?,
+        rates_dx: session_kernel(device,lib,cache,"blood_map_pre_rates_dx")?,
+        rates_dw: session_kernel(device,lib,cache,"blood_reduce_pre_rates_dw")?,
     }
 }
 
@@ -335,7 +343,7 @@ priv fn pre_width(mut b: MetalBatch, x: Binding, from: u64, to: u64) -> Binding 
     dispatch_fields(mut b,b.m.pre.width,[x],[from.to_u32(),to.to_u32()],n*to,1,1,2,false)?
 }
 
-priv enum PreOperator { Full(PreAttention), Conv(PreConv) }
+priv enum PreOperator { Full(PreAttention), Conv(PreConv), Delta(PreDelta) }
 
 priv struct PreBlock {
     input: PreNorm, op: PreOperator, post: Option<PreNorm>, mid: PreNorm,
@@ -350,6 +358,7 @@ priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContex
     let input = pre_rms(mut b,x,pre_tensor(model,"$p.${names.input}")?,s.eps,bias)?
     let (proj,op) = match s.kinds[layer] {
         "conv" => pre_conv(mut b,model,ctx,layer,input.y)?
+        "linear_attention" => pre_recurrent(mut b,s,model,ctx,layer,input.y)?
         _ => pre_full(mut b,s,model,ctx,layer,input.y)?
     }
     let post: Option<PreNorm> = if names.post.is_empty() { .None }
@@ -391,6 +400,7 @@ priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreConte
     let dx = match t.op {
         .Full(a) => pre_full_back(mut b,s,model,ctx,layer,t.input.y,a,da,add)?
         .Conv(c) => pre_conv_back(mut b,model,ctx,layer,t.input.y,c,da,add)?
+        .Delta(r) => pre_recurrent_back(mut b,s,model,ctx,layer,t.input.y,r,da,add)?
     }
     let _ = pre_rms_back(mut b,t.input,dx,s.eps,bias,add,.Some(branch),.Some(dest))?
 }
@@ -456,6 +466,8 @@ priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding
 priv fn pre_keep(m: Metal, s: Shape, n: u64) -> u64 {
     let budget = std.num.min(m.working_set/32,m.slab_limit*ARENA_BYTES/2)
     let width = 8*s.hidden+3*s.inter+4*(s.heads+s.kv)*((s.hd+127)/128*128)+4*(s.heads+s.kv)+8
+    if s.family == "lfm3" { width += 6*s.hidden }
+    if s.family == "qwen3.5" { width += 128*(6*s.key_heads+9*s.value_heads)+2*s.heads*s.hd }
     let layer = 4*n*width
     let base = 4*n*(s.layers+4)*s.hidden+2*layer
     if base >= budget { return 0 }
@@ -544,7 +556,11 @@ priv fn pre_extent(s: Shape, c: Config) -> u64 {
     let n = std.num.max(16u64,c.max_length-1)
     let attn = s.clone()
     attn.hd = (s.hd+127)/128*128
-    if s.family == "qwen3.5" { return 0 }
+    // The existing native DeltaNet sweeps have 128-channel state.
+    // Preserve the generic implementation for wider custom layouts.
+    if s.kd > 128 || s.vd > 128 {
+        for kind in s.kinds { if kind == "linear_attention" { return 0 } }
+    }
     let limit = std.num.max(2048u64,n)
     while limit > n && !flash_extent(attn,limit) { limit = std.num.max(n,limit/2) }
     limit

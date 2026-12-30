@@ -2767,3 +2767,66 @@ pub fn reduce_pre_filter_dw(raw: [f32], local: [u32], dy: [f32], dims: [u32],
     }
     return sum
 }
+
+// The native recurrence uses 128-wide keys and values. Keep the two
+// widths independent when expanding or cropping a smaller QKV row.
+pub fn map_pre_delta_width(x: [f32], dims: [u32], index: u32) -> f32 {
+    let width = dims[0]*dims[4]+dims[1]*dims[5]
+    let base = index/width*(dims[0]*dims[2]+dims[1]*dims[3])
+    let i = index%width
+    if i < dims[0]*dims[4] {
+        if i%dims[4] >= dims[2] { return 0.0 }
+        return x[base+i/dims[4]*dims[2]+i%dims[4]]
+    }
+    i -= dims[0]*dims[4]
+    if i%dims[5] >= dims[3] { return 0.0 }
+    return x[base+dims[0]*dims[2]+i/dims[5]*dims[3]+i%dims[5]]
+}
+
+// A zero decay clears both the forward state and the reverse carry
+// exactly at a document boundary. Beta remains live at the first token.
+pub fn update_pre_reset(mut rates: [f32], local: [u32], dims: [u32], index: u32) {
+    if index%2 == 0 && local[index/(2*dims[1])] == 0 { rates[index] = 0.0 }
+}
+
+pub fn map_pre_rates_dx(terms: [f32], rates: [f32], a: [f32], bias: [f32], log_a: [f32],
+                        local: [u32], dims: [u32], index: u32) -> f32 {
+    let heads = dims[1]
+    let count = heads*dims[2]
+    if index >= count {
+        let i = 2*(index-count)+1
+        let beta = rates[i]
+        return terms[i]*beta*(1.0-beta)
+    }
+    let sum = 0.0
+    let i = index
+    while i < count && local[i/heads] != 0 {
+        sum += terms[i*2]
+        i += heads
+    }
+    let h = index%heads
+    return -sum*log_a[h].exp()*gpu_logistic(a[index]+bias[h])
+}
+
+pub fn reduce_pre_rates_dw(da: [f32], a: [f32], bias: [f32], dims: [u32],
+                           row: u32, sample: u32, lane: u32) -> f32 {
+    let sum = 0.0
+    let t = lane+sample
+    while t < dims[2] {
+        let i = t*dims[1]+row
+        let g = da[i]
+        if dims[0] != 0 {
+            let x = a[i]+bias[row]
+            if x > 20.0 { g *= x }
+            else if x >= -20.0 {
+                let v = x.exp()
+                let sp = v*(1.0-v*(0.5-v/3.0))
+                if v >= 0.001 { sp = (1.0+v).ln() }
+                g *= sp/gpu_logistic(x)
+            }
+        }
+        sum += g
+        t += 32
+    }
+    return sum
+}
