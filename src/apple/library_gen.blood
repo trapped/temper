@@ -7833,6 +7833,13 @@ kernel void blood_dkv_flash_256_causal(
         result[n*ks+at] = pair.x; result[n*ks+at+1] = pair.y;
     }
 }
+inline uint b_gpu_first_visible(device const uint *v_dims, uint v_visible, uint v_pos) {
+    uint v_first = b_attention_start(v_visible, (v_dims[3u] & 0x7fffffffu));
+    if ((v_dims[3u] > 0x7fffffffu)) {
+        return max(v_first, (v_pos - v_dims[(8u + v_pos)]));
+    }
+    return v_first;
+}
 inline float4 b_simd_context(device const float *v_q, device const float *v_k, device const float *v_v, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
     uint v_heads = v_dims[0u];
     uint v_kv = v_dims[1u];
@@ -7851,7 +7858,7 @@ inline float4 b_simd_context(device const float *v_q, device const float *v_k, d
     } else {
         v_visible = (((v_visible - v_dims[6u]) + v_sample) + 1u);
     }
-    uint v_start = b_attention_start(v_visible, v_dims[3u]);
+    uint v_start = b_gpu_first_visible(v_dims, v_visible, v_sample);
     float v_peak = (-3.4e38f);
     float v_mass = 0.0f;
     float v_a = 0.0f;
@@ -7901,7 +7908,7 @@ inline float b_reduce_attention_stats(device const float *v_q, device const floa
         float v_peak = (-3.4e38f);
         float v_sum = 0.0f;
         uint v_key = (v_head / (v_heads / v_kv));
-        uint v_start = b_attention_start((v_sample + 1u), v_dims[3u]);
+        uint v_start = b_gpu_first_visible(v_dims, (v_sample + 1u), v_sample);
         for (uint v_j = v_start, end_j = (v_sample + 1u); v_j < end_j; ++v_j) {
             uint v_at = (((v_j * v_kv) + v_key) * v_h);
             float v_logit = (cooperative_dot(v_q, v_k, v_query, v_at, v_h, v_lane) * as_type<float>(v_dims[4u]));
@@ -7942,13 +7949,21 @@ inline float4 b_simd_attention_grad(device const float *v_q, device const float 
     uint v_channel = (((v_row * 128u) % v_h) + (v_lane * 4u));
     uint v_mode = (v_sample / v_n);
     uint v_pos = (v_sample % v_n);
-    uint v_start = b_attention_start((v_pos + 1u), v_dims[3u]);
+    uint v_start = b_gpu_first_visible(v_dims, (v_pos + 1u), v_pos);
     uint v_end = (v_pos + 1u);
     if ((v_mode != 0u)) {
         v_start = v_pos;
         v_end = v_n;
-        if ((v_dims[3u] != 0u)) {
-            v_end = min(v_n, (v_pos + v_dims[3u]));
+        uint v_window = (v_dims[3u] & 0x7fffffffu);
+        if ((v_window != 0u)) {
+            v_end = min(v_n, (v_pos + v_window));
+        }
+        if ((v_dims[3u] > 0x7fffffffu)) {
+            uint v_i = (v_pos + 1u);
+            while (((v_i < v_end) && (v_dims[(8u + v_i)] != 0u))) {
+                v_i = (v_i + 1u);
+            }
+            v_end = v_i;
         }
     }
     float v_a = 0.0f;
@@ -14604,7 +14619,22 @@ kernel void blood_map_pre_relu2_dx(
     float value = b_map_pre_relu2_dx(v_gate, v_up, v_dy, v_dims, pos);
     result[pos] = value;
 }
+inline float b_map_pre_width(device const float *v_x, device const uint *v_dims, uint v_index) {
+    uint v_c = (v_index % v_dims[1u]);
+    if ((v_c >= v_dims[0u])) {
+        return 0.0f;
+    }
+    return v_x[(((v_index / v_dims[1u]) * v_dims[0u]) + v_c)];
+}
+kernel void blood_map_pre_width(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_width(v_x, v_dims, pos);
+    result[pos] = value;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 202
+pub const METAL_KERNEL_COUNT: u64 = 203

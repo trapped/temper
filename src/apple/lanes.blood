@@ -803,6 +803,12 @@ pub fn flash_256_causal(dims: [u32], query: u32, key: u32) -> bool {
     flash_128_causal(dims,query,key)
 }
 
+priv fn gpu_first_visible(dims: [u32], visible: u32, pos: u32) -> u32 {
+    let first = attention_start(visible,dims[3]&0x7fffffff)
+    if dims[3] > 0x7fffffff { return std.num.max(first,pos-dims[8+pos]) }
+    return first
+}
+
 pub fn simd_context(q: [f32], k: [f32], v: [f32], dims: [u32],
                     row: u32, sample: u32, lane: u32) -> [f32;4] {
     let heads = dims[0]
@@ -822,7 +828,7 @@ pub fn simd_context(q: [f32], k: [f32], v: [f32], dims: [u32],
     } else {
         visible = visible-dims[6]+sample+1
     }
-    let start = attention_start(visible,dims[3])
+    let start = gpu_first_visible(dims,visible,sample)
     let peak = -3.4e38
     let mass = 0.0
     let a = 0.0
@@ -863,7 +869,7 @@ pub fn reduce_attention_stats(q: [f32], k: [f32], ctx: [f32], dy: [f32], dims: [
         let peak = -3.4e38
         let sum = 0.0
         let key = head/(heads/kv)
-        let start = attention_start(sample+1,dims[3])
+        let start = gpu_first_visible(dims,sample+1,sample)
         for j in start..sample+1 {
             let at = (j*kv+key)*h
             let logit = simd_dot(q,k,query,at,h,lane)*float_bits(dims[4])
@@ -894,13 +900,17 @@ pub fn simd_attention_grad(q: [f32], k: [f32], v: [f32], dy: [f32], stats: [f32]
     let channel = row*128%h+lane*4
     let mode = sample/n
     let pos = sample%n
-    let start = attention_start(pos+1,dims[3])
+    let start = gpu_first_visible(dims,pos+1,pos)
     let end = pos+1
     if mode != 0 {
         start = pos
         end = n
-        if dims[3] != 0 {
-            end = std.num.min(n,pos+dims[3])
+        let window = dims[3]&0x7fffffff
+        if window != 0 { end = std.num.min(n,pos+window) }
+        if dims[3] > 0x7fffffff {
+            let i = pos+1
+            while i < end && dims[8+i] != 0 { i += 1 }
+            end = i
         }
     }
     let a = 0.0
@@ -2646,4 +2656,12 @@ pub fn map_pre_relu2_dx(gate: [f32], up: [f32], dy: [f32], dims: [u32], index: u
     let v = std.num.max(gate[i],0.0)
     if index >= dims[0] || dims[1] == 1 { return dy[i]*v*v }
     return dy[i]*2.0*v*up[i]
+}
+
+// Zero channels contribute neither to QK nor to its adjoints. Pad only
+// the attention contraction, preserving the original RoPE and scale.
+pub fn map_pre_width(x: [f32], dims: [u32], index: u32) -> f32 {
+    let c = index%dims[1]
+    if c >= dims[0] { return 0.0 }
+    return x[index/dims[1]*dims[0]+c]
 }

@@ -57,11 +57,17 @@ priv fn flash_extent(s: Shape, n: u64) -> bool {
 priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64])
     -> Option<Binding> needs { Apple } fails { Problem } {
     if local.len == 0 { return .None }
-    if dims.len != 7 || local.len != dims[6].to_u64() || dims[5] != dims[6] || !flash_extent(s,local.len) {
+    if dims.len != 7 || local.len != dims[6].to_u64() || dims[5] != dims[6] ||
+       s.hd == 0 || s.hd%128 != 0 || dims[3] > 0x7fffffffu32 {
         fail bad("Invalid packed attention extent")
     }
     let bytes = std.bytes.Bytes.new()
-    for x in dims { bytes.push_u32_le(x) }
+    // The cooperative fallback ordinarily receives only seven words.
+    // Mark an extended local-position table in the spare window bit.
+    let cooperative = !flash_extent(s,local.len)
+    for i in 0..dims.len {
+        bytes.push_u32_le(if cooperative && i == 3 { dims[i]|0x80000000u32 } else { dims[i] })
+    }
     bytes.push_u32_le(1)
     for i in 0..local.len {
         if local[i] > i { fail bad("Invalid document position") }
@@ -104,7 +110,11 @@ priv fn encode_context(mut b: MetalBatch, s: Shape, q: Binding, k: Binding, v: B
     if keys < n || s.kv == 0 || s.heads%s.kv != 0 || q.bytes != n*s.heads*s.hd*4 ||
        k.bytes < keys*s.kv*s.hd*4 || k.bytes != v.bytes { fail bad("Invalid grouped attention buffers") }
     if !flash_extent(s,n) {
-        if packed is .Some(_) { fail bad("Packed attention requires a tiled dispatch") }
+        if packed is .Some(table) {
+            if table.bytes != 4*(8+n) || keys != n || s.hd%128 != 0 { fail bad("Invalid packed attention table") }
+            let value = dispatch_fields(mut b,b.m.attend,[q,k,v,table],[],s.heads*s.hd/128,n,128,4)?
+            return AttentionContext { value }
+        }
         let value = dispatch_fields(mut b,b.m.attend,[q,k,v],dims,s.heads*s.hd/128,n,128,4)?
         return AttentionContext { value }
     }
@@ -157,9 +167,13 @@ priv fn encode_attention_grad(mut b: MetalBatch, s: Shape, dims: [u32], q: Bindi
     if dims[5] != dims[6] || q.bytes != n*s.heads*s.hd*4 || k.bytes != n*s.kv*s.hd*4 ||
        v.bytes != k.bytes || ctx.bytes != q.bytes || g.bytes != q.bytes { fail bad("Invalid attention gradient buffers") }
     if flash_extent(s,n) { return flash_grad(mut b,s,dims,q,k,v,ctx,g,saved,packed)? }
-    if packed is .Some(_) { fail bad("Packed gradients require a tiled dispatch") }
-    let stats = dispatch_fields(mut b,b.m.partition,[q,k,ctx,g],dims,s.heads*2,n,1,2)?
-    let partial = dispatch_fields(mut b,b.m.attn_dx,[q,k,v,g,stats],dims,s.heads*s.hd/128,n*3,128,6)?
+    let stats = if packed is .Some(table) {
+        if table.bytes != 4*(8+n) || s.hd%128 != 0 { fail bad("Invalid packed gradient table") }
+        dispatch_fields(mut b,b.m.partition,[q,k,ctx,g,table],[],s.heads*2,n,1,2)?
+    } else { dispatch_fields(mut b,b.m.partition,[q,k,ctx,g],dims,s.heads*2,n,1,2)? }
+    let partial = if packed is .Some(table) {
+        dispatch_fields(mut b,b.m.attn_dx,[q,k,v,g,stats,table],[],s.heads*s.hd/128,n*3,128,6)?
+    } else { dispatch_fields(mut b,b.m.attn_dx,[q,k,v,g,stats],dims,s.heads*s.hd/128,n*3,128,6)? }
     let kv = dispatch_fields(mut b,b.m.collect,[partial],dims,2*k.bytes/4,1,1,2,false)?
     b.retire(stats)
     AttentionBuffers {

@@ -473,18 +473,7 @@ test "pretrain resident tape preserves masks, tied weights, accumulation, clippi
                     let err = max_difference(pre_read_view(t.value)?,p.value)
                     if err > 0.0001 { fail bad("Resident optimizer ${p.name} $err") }
                 }
-                for j in 0..rows[0].ids.len() { bins[0].mask[j] = false }
-                let first = PreGroup { backward: true }
-                pre_append(mut first.data,s,bins[0],[1.0,1.0])?
-                pre_submit(m,model,s,mut first,c)?
-                let grads: Vec<Vec<f32>> = []
-                for t in model.resident { grads.push(pre_read_view(t.grad)?) }
-                for j in 0..rows[0].ids.len() { bins[0].ids[j] = 100+j }
-                let second = PreGroup { backward: true }
-                pre_append(mut second.data,s,bins[0],[1.0,1.0])?
-                pre_submit(m,model,s,mut second,c)?
-                assert first.total.nll == second.total.nll
-                for i in 0..grads.len() { assert pre_read_view(model.resident[i].grad)? == grads[i] }
+                pre_resident_isolation(m,s,model)?
             }
         }
     }
@@ -750,6 +739,66 @@ test "pretrain squared ReLU gate and selective rematerialization preserve all pa
             for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
             let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
             assert fd.first <= 0.01 && fd.fit <= 0.01
+        }
+    }
+}
+
+priv fn pre_compare_tape(m: Metal, s: Shape) needs { Apple } fails { Problem } {
+    let model = pre_init(s,93)?
+    let cpu = pre_init(s,93)?
+    let owners: Vec<Obj> = []
+    defer release_buffers(owners)
+    pre_resident(m,mut model,mut owners)?
+    let rows = pre_examples()
+    let bins = pack_sequences(rows,s.context)?
+    let w = pre_weights(cpu,.Cpu)?
+    defer w.close()
+    let ref = pre_objective(w,s,bins[0],mut cpu,true,[0.25,1.5])?
+    let group = PreGroup { backward: true }
+    pre_append(mut group.data,s,bins[0],[0.25,1.5])?
+    clear_stats(.Metal(m))
+    pre_submit(m,model,s,mut group,Config {})?
+    assert load_stats(m)[0] == 1
+    let loss = (ref.nll-group.total.nll).abs()
+    if !(loss < 0.0001) { fail bad("Resident ${s.family} loss error $loss") }
+    for i in 0..model.resident.len() {
+        let grad = pre_read_view(model.resident[i].grad)?
+        let err = max_difference(grad,cpu.params[i].opt.grad)
+        if !(err < 0.0001) { fail bad("Resident ${s.family} ${cpu.params[i].name} error $err") }
+    }
+    pre_resident_isolation(m,s,model)?
+}
+
+priv fn pre_resident_isolation(m: Metal, s: Shape, model: PreModel) needs { Apple } fails { Problem } {
+    let rows = pre_examples()
+    let bins = pack_sequences(rows,s.context)?
+    for j in 0..rows[0].ids.len() { bins[0].mask[j] = false }
+    let first = PreGroup { backward: true }
+    pre_append(mut first.data,s,bins[0],[1.0,1.0])?
+    pre_submit(m,model,s,mut first,Config {})?
+    let grads: Vec<Vec<f32>> = []
+    for t in model.resident { grads.push(pre_read_view(t.grad)?) }
+    for j in 0..rows[0].ids.len() { bins[0].ids[j] = 100+j }
+    let second = PreGroup { backward: true }
+    pre_append(mut second.data,s,bins[0],[1.0,1.0])?
+    pre_submit(m,model,s,mut second,Config {})?
+    assert first.total.nll == second.total.nll
+    for i in 0..grads.len() {
+        if pre_read_view(model.resident[i].grad)? != grads[i] { fail bad("Leak in ${model.params[i].name}") }
+    }
+}
+
+test "pretrain resident attention keeps the true scale and document boundaries at custom head widths" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            for width in [8u64,64,96,128,160,256,300,512] {
+                let s = pre_fixture("tiny")
+                s.hd = width
+                s.rotary = width/2
+                pre_compare_tape(m,s)?
+            }
         }
     }
 }
