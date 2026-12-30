@@ -103,3 +103,29 @@ test "CLI documentation tracks the generated Metal count independently of histor
         assert read_text("docs/compute-multipliers.md")?.contains("Historical AOT executable at `dbd08fb` (223 kernels")
     }
 }
+
+test "CLI documentation distinguishes SuperBPE tokenizers from unmarked Qwen notebook exports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-doc-bpe")?
+        defer tmp.close_quiet()
+        let config = tmp.join("config.json")?
+        let sample = "New York City"
+        let corpus = bpe_corpus(std.text.repeat("{\"text\":\"$sample\"}\n",24),true)?
+        let fitted = train_bpe(corpus,"superbpe",272,265,["<|startoftext|>","<|im_end|>"])?
+        atom(tmp.join("tokenizer.json")?,fitted.json)?
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.vocab = fitted.vocab_size
+        atom(config,r#"{"model_type":"qwen3_5_text","temper_pretrained":true}"#)?
+        let generic = tokenizer(tmp.path(),s)?
+        let regular = encode(generic,sample)
+        atom(config,r#"{"model_type":"qwen3_5_text","temper_tokenizer_family":"superbpe"}"#)?
+        let tagged = tokenizer(tmp.path(),s)?
+        let merged = encode(tagged,sample)
+        assert regular.len() == 5 && merged.len() == 1
+        assert decode(tagged,merged) == sample && decode(generic,regular) == sample
+        let guide = read_text("docs/colab.md")?
+        assert guide.contains("temper_tokenizer_family") && guide.contains("--token-ids")
+        assert guide.contains("[SuperBPE](tokenization.md)")
+    }
+}

@@ -4,6 +4,8 @@
 
 Use `--json` for a single result on stdout, including errors. `temper chat --json` takes `--prompt TEXT` or piped input. Foreground `serve` and `server` return `"stopped"` on graceful shutdown. `--quiet` hides progress and keeps errors visible. Use `--progress-jsonl` on training commands for a stream of events. With `--json` the [DiLoCo coordinator](../src/dist/diloco.md) reports its listening address on stderr and reserves stdout for the final outcome. In scripts, put options before `--` to pass the remaining arguments literally.
 
+The dashboard, inference API and training HTTP server accept connections from local processes without authentication. [Distributed workers](distributed.md) use separate credential checks. Use encrypted tunnels between hosts.
+
 ## Devices
 
 Run `temper doctor` to check local backends. On macOS, `--device auto` prefers Metal. Choose `--device mlx` for the MLX GPU stream, `--device ane` for Core ML projections with a verified Neural Engine plan, or `--device cpu` for host kernels. Core ML controls final placement. The CPU also handles control flow and operations outside the selected accelerator path.

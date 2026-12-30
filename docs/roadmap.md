@@ -1,6 +1,6 @@
 # Temper research roadmap
 
-Measure wall time, memory and quality on the same task. Language-model runs report bits per byte (BPB) on the same 961,928 held-out FineWeb-Edu text bytes. Decision tests report calibration. Control tests report closed-loop tracking error. Results below identify the device and workload because speedups from different experiments cannot simply be multiplied.
+Measure wall time, memory and quality on the same task. The B0–B3 final evaluations and cross-layer KV ablations report bits per byte (BPB) on the same 961,928 held-out FineWeb-Edu text bytes. Decision tests report calibration. Control tests report closed-loop tracking error. Results below identify the device and workload because speedups from different experiments cannot simply be multiplied.
 
 **CLI** identifies a command you can run. **Reference** identifies a tested Blood API or experimental path. **Projection** identifies a cost model. **Open pending cloud hardware** applies to the two live accelerator checks in section 2.
 
