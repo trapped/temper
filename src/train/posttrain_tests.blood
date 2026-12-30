@@ -364,3 +364,118 @@ test "posttrain bounded multi-epoch top-k distillation streams two shards withou
         if large { assert initial > 0 && peak >= initial && peak-initial < 4194304 && reads > 1500 }
     }
 }
+
+priv fn post_rules() -> Vec<Frontier> {
+    [Frontier { objective: .Sapo },Frontier { objective: .Gspo },Frontier { objective: .Cispo },
+     Frontier { objective: .Ipo },Frontier { objective: .Ipo,trust: .Ratio },Frontier { objective: .Ipo,trust: .Both }]
+}
+
+// Anchor is the value of stop_gradient(log p) in this computation graph.
+// Perturb the differentiable log probability only. Recomputing a detached
+// IS weight on either side would test a different objective.
+priv fn post_policy_fd(mut stats: ScaleFd, rule: Frontier, beta: f32, a: f32, anchor: [f32], old: [f32])
+    fails { Problem } {
+    let now = anchor.to_vec()
+    let p = Policy { kl: beta,epsilon: 0.2 }
+    let base = Vec.filled(anchor.len,-1.5f32)
+    let v = frontier_loss(rule,p,now,old,base,a,anchor)?
+    for i in 0..now.len() {
+        let slopes: Vec<f64> = []
+        for h in [0.000244140625f32,0.00048828125f32] {
+            now[i] = anchor[i]-h
+            let hi = frontier_loss(rule,p,now,old,base,a,anchor)?.loss
+            now[i] = anchor[i]+h
+            let lo = frontier_loss(rule,p,now,old,base,a,anchor)?.loss
+            now[i] = anchor[i]
+            slopes.push((hi-lo)/(2.0*h.to_f64()))
+        }
+        scale_fd(mut stats,"policy $i at ${now[i]}/${old[i]} advantage=$a beta=$beta",v.coefficients[i].to_f64(),slopes)?
+    }
+}
+
+test "posttrain SAPO GSPO CISPO IPO and ratio masks match central pairs and fitted slopes" {
+    provide { std.sys.Host } {
+        let names = ["SAPO","GSPO","CISPO","IPO","IPO-ratio","IPO-both"]
+        let rules = post_rules()
+        for i in 0..rules.len() {
+            let stats = ScaleFd {}
+            for beta in [0.0f32,0.0625f32] {
+                for a in [-0.75f32,1.25f32] {
+                    let x: Vec<f32> = [-2.0,-0.5,-1.0,-1.75]
+                    let y: Vec<f32> = [-1.0,-3.0,-1.125,-1.875]
+                    post_policy_fd(mut stats,rules[i],beta,a,x,y)?
+                    post_policy_fd(mut stats,rules[i],beta,a,y,x)?
+                    post_policy_fd(mut stats,rules[i],beta,a,[-2.0,-1.0],[-1.0,-2.0])?
+                    post_policy_fd(mut stats,rules[i],beta,a,[-1.25],[-1.25])?
+                }
+            }
+            if rules[i].objective is .Ipo { post_policy_fd(mut stats,rules[i],0.0,1.0,[-10.0],[-30.0])? }
+            post_fd(names[i],stats)?
+        }
+    }
+}
+
+test "posttrain stable policy gradients from log ratio minus twenty to plus twenty" {
+    provide { std.sys.Host } {
+        let calls = 0u64
+        for rule in post_rules() {
+            for j in 0..321u64 {
+                let shift = j.to_f32()/8.0-20.0
+                let low = 0.5f32+std.num.max(0.0f32,-shift)
+                let high = 0.5f32+std.num.max(0.0f32,shift)
+                let x: Vec<f32> = [-low,-low-10.0]
+                let y: Vec<f32> = [-high,-high-10.0]
+                for beta in [0.0f32,0.05f32] {
+                    for a in [1.0f32,-1.0f32] {
+                        let v = frontier_loss(rule,Policy { kl: beta },x,y,y,a,x)?
+                        assert v.loss.is_finite() && v.kl.is_finite() && v.clipped <= v.count
+                        for g in v.coefficients { assert g.is_finite() }
+                        calls += 1
+                    }
+                }
+            }
+        }
+        assert calls == 7704
+        say("stability objectives=$calls tokens=${calls*2}")?
+    }
+}
+
+test "posttrain asymmetric SAPO gates and sequence-level GSPO differ from token clipping" {
+    let rule = Frontier { objective: .Sapo,tau_pos: 0.5,tau_neg: 2.0 }
+    let plus = sapo_term(rule,1.0,1.0)
+    let minus = sapo_term(rule,1.0,-1.0)
+    assert plus.coefficient > -minus.coefficient && minus.coefficient < 0.0
+    assert sapo_term(rule,0.0,1.0).coefficient == 1.0 && sapo_term(rule,0.0,-1.0).coefficient == -1.0
+    assert (try frontier_check(Frontier { objective: .Sapo,tau_neg: 0.0 })).is_err()
+    let policy = Policy { kl: 0.0 }
+    let seq = Frontier { objective: .Gspo }
+    let x: Vec<f32> = [-0.5,-2.5]
+    let old: Vec<f32> = [-1.5,-1.5]
+    let v = frontier_loss(seq,policy,x,old,[],1.0,x)?
+    assert v.count == 1.0 && v.loss == -1.0 && v.clipped == 0.0 && v.coefficients == [0.5,0.5]
+    let more = frontier_loss(seq,policy,x,[-2.0,-2.0],[],1.0,x)?
+    let less = frontier_loss(seq,policy,x,[-1.0,-1.0],[],-1.0,x)?
+    assert more.clipped == 1.0 && more.coefficients == [0.0,0.0]
+    assert less.clipped == 1.0 && less.coefficients == [0.0,0.0]
+}
+
+test "posttrain CISPO keeps clipped gradients and IPO masks both probability directions regardless of sign" {
+    for a in [-1.0f64,1.0f64] {
+        let hi = cispo_term(-1.0,-3.0,-1.0,a,0.2)
+        let lo = cispo_term(-3.0,-1.0,-3.0,a,0.2)
+        assert hi.clipped && lo.clipped && hi.coefficient == a*1.2 && lo.coefficient == a*0.8
+        let p = Frontier { objective: .Ipo }
+        let r = Frontier { objective: .Ipo,trust: .Ratio }
+        let narrow = 0.01f64.ln()
+        let rare = 0.06f64.ln()
+        let likely = 0.9f64.ln()
+        let other = 0.2f64.ln()
+        assert ipo_term(p,likely,other,likely,a).masked && ipo_term(p,other,likely,other,a).masked
+        assert !ipo_term(r,other,likely,other,a).masked
+        assert !ipo_term(p,rare,narrow,rare,a).masked
+        assert ipo_term(r,rare,narrow,rare,a).masked && ipo_term(r,narrow,rare,narrow,a).masked
+        let x: Vec<f32> = [-0.125,-2.0]
+        let z = frontier_loss(p,Policy { kl: 1.0 },x,[-2.0,-2.0],[-3.0,-2.0],a.to_f32(),x)?
+        assert z.count == 2.0 && z.clipped == 1.0 && z.kl == 0.0 && z.coefficients == [0.0,a.to_f32()]
+    }
+}

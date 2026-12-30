@@ -1,0 +1,131 @@
+namespace temper
+
+// The normal policy loss stays on its existing fused path. These rules
+// score a whole trajectory first so a ratio can span vocabulary tiles.
+@derive(Copy)
+priv enum FrontierObjective { Dapo, Sapo, Gspo, Cispo, Ipo }
+
+@derive(Copy)
+priv enum FrontierTrust { Probability, Ratio, Both }
+
+@derive(Copy)
+priv struct Frontier {
+    objective: FrontierObjective, dynamic: bool = false, ttrl: bool = false,
+    backfill: u64 = 8, max_off_policy_steps: u64 = 8,
+    tau_pos: f64 = 1.0, tau_neg: f64 = 1.05,
+    trust: FrontierTrust = .Probability, probability_gap: f64 = 0.3,
+}
+
+@derive(Copy)
+priv struct FrontierTerm {
+    loss: f64, coefficient: f64, clipped: bool = false, masked: bool = false,
+}
+
+priv struct FrontierLoss {
+    loss: f64 = 0.0, kl: f64 = 0.0, clipped: f64 = 0.0, count: f64,
+    coefficients: Vec<f32>,
+}
+
+priv fn frontier_check(rule: Frontier) fails { Problem } {
+    if !(rule.tau_pos > 0.0 && rule.tau_neg > 0.0 && rule.tau_pos.is_finite() && rule.tau_neg.is_finite()) ||
+       !(rule.probability_gap > 0.0 && rule.probability_gap <= 1.0) || rule.backfill > 64 {
+        fail bad("Invalid policy temperature, trust region or retry limit")
+    }
+}
+
+// Use exp(-|x|) on either side. Computing sigma * (1-sigma) in
+// positive saturation would erase the gradient much earlier.
+priv fn sapo_term(rule: Frontier, log_r: f64, a: f64) -> FrontierTerm {
+    let tau = if a > 0.0 { rule.tau_pos } else { rule.tau_neg }
+    let r = log_r.exp()
+    let x = tau*log_r.expm1()
+    let e = (-x.abs()).exp()
+    let v = 1.0+e
+    let gate = if x < 0.0 { e/v } else { 1.0/v }
+    FrontierTerm { loss: -a*4.0*gate/tau,coefficient: a*4.0*r*e/(v*v) }
+}
+
+priv fn gspo_term(now: [f32], old: [f32], a: f64, epsilon: f64) -> FrontierTerm {
+    let sum = 0.0f64
+    for i in 0..now.len { sum += now[i].to_f64()-old[i].to_f64() }
+    let ratio = (sum/now.len.to_f64()).exp()
+    let clipped = (a > 0.0 && ratio > 1.0+epsilon) || (a < 0.0 && ratio < 1.0-epsilon)
+    let selected = if !clipped { ratio } else if a > 0.0 { 1.0+epsilon } else { 1.0-epsilon }
+    FrontierTerm { loss: -a*selected,coefficient: if clipped { 0.0 } else { a*ratio },clipped }
+}
+
+// 'anchor' is stop_gradient(log p) at the point being differentiated.
+// CISPO clips the importance weight on BOTH sides, not the policy score.
+priv fn cispo_term(logp: f64, old: f64, anchor: f64, a: f64, epsilon: f64) -> FrontierTerm {
+    let delta = anchor-old
+    let lo = (-epsilon).log1p()
+    let hi = epsilon.log1p()
+    let weight = if delta < lo { 1.0-epsilon } else if delta > hi { 1.0+epsilon } else { delta.exp() }
+    FrontierTerm { loss: -a*weight*logp,coefficient: a*weight,clipped: delta < lo || delta > hi }
+}
+
+// IPO uses the symmetric change in absolute probability. Also support
+// the two-sided IcePop ratio band independently or in conjunction. A
+// rejected token contributes neither reward nor reference penalty.
+priv fn ipo_term(rule: Frontier, logp: f64, old: f64, anchor: f64, a: f64) -> FrontierTerm {
+    let delta = anchor-old
+    let gap = std.num.max(anchor,old).exp()*(-(-delta.abs()).expm1())
+    let probability = gap > rule.probability_gap
+    let ratio = delta < 0.2f64.ln() || delta > 5.0f64.ln()
+    let masked = match rule.trust {
+        .Probability => probability,
+        .Ratio => ratio,
+        .Both => probability || ratio,
+    }
+    if masked { return FrontierTerm { loss: 0.0,coefficient: 0.0,clipped: true,masked: true } }
+    // Straight-through cap on the log importance weight. Its local
+    // derivative is the capped ratio, even for an extremely rare token.
+    let capped = std.num.min(delta,10000.0f64.ln())
+    let gain = a*(capped+(logp-anchor)).exp()
+    FrontierTerm { loss: -gain,coefficient: gain }
+}
+
+// The decoder accepts dL/d(-log p). GSPO and SAPO average over responses,
+// with a 1/length factor INSIDE each response. CISPO and IPO average all
+// sampled tokens. IPO trust masks do not shrink the denominator.
+priv fn frontier_loss(rule: Frontier, p: Policy, now: [f32], old: [f32], reference: [f32],
+                      advantage: f32, anchor: [f32]) -> FrontierLoss fails { Problem } {
+    frontier_check(rule)?
+    let n = now.len
+    if n == 0 || old.len != n || anchor.len != n || (p.kl != 0.0 && reference.len != n) ||
+       !(p.kl >= 0.0 && p.kl.is_finite()) || !(p.epsilon > 0.0 && p.epsilon < 1.0) ||
+       !advantage.is_finite() { fail bad("Invalid policy trajectory or coefficients") }
+    let a = advantage.to_f64()
+    let eps = p.epsilon.to_f64()
+    let sequence = rule.objective is .Gspo || rule.objective is .Sapo
+    let scale = if sequence { 1.0/n.to_f64() } else { 1.0f64 }
+    let out = FrontierLoss { count: if sequence { 1.0 } else { n.to_f64() },coefficients: zeros(n) }
+    let group = if rule.objective is .Gspo { gspo_term(now,old,a,eps) }
+        else { FrontierTerm { loss: 0.0,coefficient: 0.0 } }
+    for i in 0..n {
+        let x = now[i].to_f64()
+        let y = old[i].to_f64()
+        let saved = anchor[i].to_f64()
+        let base = if p.kl == 0.0 { x } else { reference[i].to_f64() }
+        if !(x <= 0.0 && y <= 0.0 && saved <= 0.0 && base <= 0.0 && x.is_finite() &&
+             y.is_finite() && saved.is_finite() && base.is_finite()) { fail bad("Invalid policy log probability") }
+        let v = match rule.objective {
+            .Sapo => sapo_term(rule,x-y,a),
+            .Gspo => group,
+            .Cispo => cispo_term(x,y,saved,a,eps),
+            .Ipo => ipo_term(rule,x,y,saved,a),
+            .Dapo => fail bad("DAPO uses the native clipped objective"),
+        }
+        if v.clipped { out.clipped += scale }
+        if v.masked { continue }
+        let delta = base-x
+        let ratio = delta.expm1()
+        let kl = std.num.max(0.0f64,ratio-delta)
+        out.loss += scale*(v.loss+p.kl.to_f64()*kl)
+        out.kl += scale*kl
+        out.coefficients[i] = (scale*(v.coefficient+p.kl.to_f64()*ratio)).to_f32()
+        if !out.coefficients[i].is_finite() { fail bad("Unstable policy ratio. Nonfinite adjoint") }
+    }
+    if !out.loss.to_f32().is_finite() || !out.kl.to_f32().is_finite() { fail bad("Nonfinite policy loss") }
+    move out
+}
