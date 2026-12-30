@@ -5,6 +5,15 @@ namespace temper
 // Only this tile and the small low-rank factors need to be on the GPU.
 priv struct AffineTile { data: Vec<u8>, scales: Vec<u8>, biases: Vec<u8> }
 
+// Shared by checkpoint conversion and MLX fusion. Plane widths are
+// measured in U32 words for the codes and in scalars for each grid.
+priv fn affine_widths(cols: u64, bits: u64, group: u64) -> (u64,u64) fails { Problem } {
+    if (bits != 4 && bits != 8) || (group != 32 && group != 64 && group != 128) || cols == 0 || cols%group != 0 {
+        fail bad("Invalid MLX affine row layout")
+    }
+    (cols/(32/bits),cols/group)
+}
+
 priv fn mlx_mergeable(m: Matrix, p: Patch, t: Tuning) -> bool {
     std.os.macos() && (m.kind == 4 || m.kind == 8) && mlx_native(m) &&
         !p.combined && p.a < t.params.len() && t.params[p.a].rank > 0
@@ -35,12 +44,13 @@ priv fn affine_tile(stream: u64, m: Matrix, q: [u8], s: [u8], b: [u8], left: u64
     let d = m.cols
     let r = l.rank
     let dtype = mlx_type(m.scale_kind)
-    if first+count > l.output || count == 0 || d != l.input || q.len != count*d*m.kind/8 ||
-       s.len != count*d/m.group*(if m.scale_kind == 1 { 4u64 } else { 2u64 }) || b.len != s.len {
+    let (packed_width,groups) = affine_widths(d,m.kind,m.group)?
+    if first+count > l.output || count == 0 || d != l.input || q.len != count*packed_width*4 ||
+       s.len != count*groups*(if m.scale_kind == 1 { 4u64 } else { 2u64 }) || b.len != s.len {
         fail bad("Invalid MLX affine tile dimensions")
     }
-    let words: [i32;2] = [count.to_i32(),(d*m.kind/32).to_i32()]
-    let fields: [i32;2] = [count.to_i32(),(d/m.group).to_i32()]
+    let words: [i32;2] = [count.to_i32(),packed_width.to_i32()]
+    let fields: [i32;2] = [count.to_i32(),groups.to_i32()]
     let packed = Apple.raw_array(q,words,2,3)
     defer { let _ = Apple.release(packed) }
     let scales = Apple.raw_array(s,fields,2,dtype)
@@ -99,7 +109,7 @@ priv fn affine_tile(stream: u64, m: Matrix, q: [u8], s: [u8], b: [u8], left: u64
     }
     let tile = AffineTile { data: affine_bytes(result,0,3,q.len)?,scales: affine_bytes(result,1,dtype,s.len)?,
                             biases: affine_bytes(result,2,dtype,b.len)? }
-    for i in 0..count*d/m.group {
+    for i in 0..count*groups {
         if !scalar(tile.scales,m.scale_kind,i).is_finite() || !scalar(tile.biases,m.scale_kind,i).is_finite() {
             fail bad("Nonfinite MLX affine parameters")
         }

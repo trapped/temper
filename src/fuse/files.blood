@@ -18,6 +18,24 @@ priv fn copy_checkpoint_file(source: str, dest: str) needs { Apple, std.sys.Fs }
     let _ = std.sys.Fs.copy_file_with(path,dest,opts) ?? fail bad("Cannot copy $path into $dest. Check free space and permissions.")
 }
 
+// All large exports are assembled beside the destination on the same
+// volume. Exclusive publication also covers two jobs racing to create it.
+priv fn export_target(raw: str) -> str needs { std.sys.Env } fails { Problem } {
+    let path = expand_home(raw)
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    let leaf = std.path.file_name(path) ?? fail bad("Expected an output directory")
+    if leaf.is_empty() || leaf == "." || leaf == ".." || path.contains("\0") { fail bad("Invalid output directory") }
+    move path
+}
+
+priv fn export_stage(dest: str, prefix: str) -> str needs { std.sys.Random, std.sys.Fs } fails { Problem } {
+    let parent = std.path.parent(dest) ?? fail bad("Invalid output path")
+    if !parent.is_empty() { make_dir(parent)? }
+    let stage = "$dest.${new_id(prefix)?}"
+    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot stage the export beside $dest")
+    move stage
+}
+
 priv fn publish_directory(stage: str, dest: str) needs { Apple, std.sys.Fs } fails { Problem } {
     if std.os.macos() {
         provide { std.mem.Arena } {

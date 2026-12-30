@@ -67,6 +67,10 @@ test "quantize plan matches written Q4 Q8 FP8 and Int4 and each decoder reloads 
             defer s.close()
             let m = matrix(s.weights,"layers.1.mlp.down_proj.weight",96)?
             assert m.kind == kind && m.group == 32 && m.scale_kind == (if i%2 == 0 { 3u64 } else { 2u64 })
+            let repeated = quant_tile(s.weights,m,quant_options(live)?,true,0,m.rows)?
+            assert repeated.data.view_of() == parts(s.weights,m.data)
+            assert repeated.scales.view_of() == parts(s.weights,m.scales)
+            assert repeated.biases.view_of() == parts(s.weights,m.biases)
             let h = History.create(s.shape,false)
             assert logits(s,[1,5,9],mut h)?.len() == 259
             for key in ["embed_tokens.weight","layers.1.input_layernorm.weight","norm.weight"] {

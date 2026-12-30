@@ -46,6 +46,7 @@ priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut re
     needs { std.sys.Fs, Apple } fails { Problem } {
     let result = load_weights(dir)?
     defer result.close()
+    if read_text("$dir/config.json")? != p.config { fail bad("Quantized configuration changed during export") }
     let all = ErrorSums {}
     for shard in p.shards {
         if shard.fields.is_empty() { continue }
@@ -59,7 +60,7 @@ priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut re
             if f.matrix is .Some(m) {
                 let actual = matrix(result,f.key,m.cols)?
                 let kind = if !f.quantize { scalar_format(p.options.dtype) }
-                    else if p.options.format == "mlx" { p.options.bits } else { p.options.bits+20 }
+                    else if p.options.format == "mlx" { p.options.bits } else { block_kind(p.options.bits) }
                 if actual.kind != kind || (f.quantize && (actual.group != p.options.group_size ||
                    actual.scale_kind != scalar_format(p.options.dtype))) { fail bad("Incorrect output layout for ${f.name}") }
                 let s = quant_measure(w,result,m,actual,f.name)?
@@ -84,6 +85,7 @@ priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut re
         let h = History.create(shape,false)
         let z = decoder_logits(result,shape,[0],mut h)?
         if z.len() != shape.vocab { fail bad("Failed to reload the quantized decoder") }
+        for value in z { if !value.is_finite() { fail bad("Nonfinite logits from the quantized decoder") } }
         report.decoder_verified = true
     }
     report.verified = true

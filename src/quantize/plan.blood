@@ -205,10 +205,12 @@ priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantP
                 if f.quantize {
                     let mlx = q.format == "mlx"
                     let dtype = if mlx { "U32" } else if q.bits == 8 { "F8_E4M3" } else { "U8" }
-                    shape[last] = m.cols*q.bits/(if mlx { 32u64 } else { 8u64 })
+                    let (width,groups) = if mlx { affine_widths(m.cols,q.bits,q.group_size)? }
+                        else { (m.cols/(8/q.bits),m.cols/q.group_size) }
+                    shape[last] = width
                     item.weight = quant_place(mut p,file,f.name,dtype,shape.clone())?
                     let base = f.name[0..f.name.len()-7]
-                    shape[last] = m.cols/q.group_size
+                    shape[last] = groups
                     item.scales = quant_place(mut p,file,"$base.scales",q.dtype,shape.clone())?
                     if mlx { item.biases = quant_place(mut p,file,"$base.biases",q.dtype,move shape)? }
                     p.report.quantized_tensors += 1

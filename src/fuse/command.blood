@@ -5,10 +5,7 @@ priv fn merge_model(session: Session, move plan: FusionPlan, reference: str) -> 
     let w = session.weights
     let dest = info.output.clone()
     if exists(dest) { fail bad("Refusing to overwrite $dest. Choose a new output directory.") }
-    let parent = std.path.parent(dest) ?? fail bad("Invalid output directory")
-    if !parent.is_empty() { make_dir(parent)? }
-    let stage = "$dest.${new_id("fuse")?}"
-    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot create $stage")
+    let stage = export_stage(dest,"fuse")?
     errdefer std.sys.Fs.remove_tree(stage) ?? ()
     let expected = info.parameters
     info.parameters = 0

@@ -18,24 +18,6 @@ priv const QUANTIZE_HELP: str = r#"temper quantize MODEL -o DIR [--plan] [--veri
   full groups stay in floating point. Sizes exclude headers unless labeled.
   Example  temper quantize ./model -o ./model-q4 --group-size 64 --verify"#
 
-// All large exports are assembled beside the destination on the same
-// volume. Exclusive publication also covers two jobs racing to create it.
-priv fn export_target(raw: str) -> str needs { std.sys.Env } fails { Problem } {
-    let path = expand_home(raw)
-    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len()-1].clone() }
-    let leaf = std.path.file_name(path) ?? fail bad("Expected an output directory")
-    if leaf.is_empty() || leaf == "." || leaf == ".." || path.contains("\0") { fail bad("Invalid output directory") }
-    move path
-}
-
-priv fn export_stage(dest: str, prefix: str) -> str needs { std.sys.Random, std.sys.Fs } fails { Problem } {
-    let parent = std.path.parent(dest) ?? fail bad("Invalid output path")
-    if !parent.is_empty() { make_dir(parent)? }
-    let stage = "$dest.${new_id(prefix)?}"
-    std.sys.Fs.create_dir_mode(stage,0o700) ?? fail bad("Cannot stage the export beside $dest")
-    move stage
-}
-
 priv fn quant_destination(source: str, path: str, force: bool) -> bool needs { std.sys.Fs } fails { Problem } {
     if !exists(path) { return false }
     if !force { fail bad("Output $path exists. Choose a new directory or use --force to keep a backup.") }

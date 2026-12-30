@@ -20,6 +20,10 @@ priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first:
     let tile = FusedTile {}
     let row = zeros(m.cols)
     let kind = scalar_format(q.dtype)
+    // The existing grid already has zero reconstruction error. Fitting
+    // endpoints again can move a group that uses only interior codes.
+    let target = if q.format == "mlx" { q.bits } else { block_kind(q.bits) }
+    let reuse = convert && m.kind == target && m.group == q.group_size && m.scale_kind == kind
     for i in first..last {
         unpack(w,m,i,mut row.slice_mut(0,m.cols))
         for x in row {
@@ -29,14 +33,19 @@ priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first:
                 emit_float(mut tile.data,x,kind)
             }
         }
-        if !convert { continue }
+        if !convert || reuse { continue }
         for g in 0..m.cols/q.group_size {
             let group = row.view_of()[g*q.group_size..(g+1)*q.group_size]
             if q.format == "mlx" {
                 let grid = fit_affine(group,(1u64<<q.bits)-1,kind)?
                 pack_grid(mut tile,group,grid,q.bits,kind)
-            } else { encode_block(mut tile,group,q.bits+20,kind)? }
+            } else { encode_block(mut tile,group,block_kind(q.bits),kind)? }
         }
+    }
+    if reuse {
+        tile.data.push_bytes(parts(w,row_span(m.data,first,last-first,m.rows)))
+        tile.scales.push_bytes(parts(w,row_span(m.scales,first,last-first,m.rows)))
+        tile.biases.push_bytes(parts(w,row_span(m.biases,first,last-first,m.rows)))
     }
     move tile
 }

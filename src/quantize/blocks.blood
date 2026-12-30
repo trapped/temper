@@ -5,6 +5,8 @@ namespace temper
 priv const BLOCK_INT4: u64 = 24
 priv const BLOCK_FP8: u64 = 28
 
+priv fn block_kind(bits: u64) -> u64 { if bits == 4 { BLOCK_INT4 } else { BLOCK_FP8 } }
+
 priv fn block_format(kind: u64) -> bool { kind == BLOCK_INT4 || kind == BLOCK_FP8 }
 
 priv fn block_matrix(t: Tensor, st: Tensor, d: u64, rows: u64, name: str) -> Matrix fails { Problem } {
@@ -18,7 +20,7 @@ priv fn block_matrix(t: Tensor, st: Tensor, d: u64, rows: u64, name: str) -> Mat
     }
     let group = d/st.shape[last]
     if group != 32 && group != 64 && group != 128 { fail bad("Invalid block size in $name") }
-    Matrix { data: span(t), kind: bits+20, cols: d, rows, scales: span(st), group, scale_kind: kind }
+    Matrix { data: span(t), kind: block_kind(bits), cols: d, rows, scales: span(st), group, scale_kind: kind }
 }
 
 priv fn unpack_block(data: [u8], start: u64, kind: u64, scale: f32, mut dest: [f32]) {
