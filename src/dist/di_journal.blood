@@ -1,0 +1,168 @@
+namespace temper
+
+priv fn di_contribution(p: DiProgram, req: DiRequest, body: [u8]) -> DiContribution {
+    DiContribution { island: req.island,steps: req.steps,tokens: req.tokens,
+        delta_sha256: digest(body[0..p.payload]),proof_sha256: digest(body[p.payload..body.len]) }
+}
+
+priv fn di_check_entry(p: DiProgram, entry: DiEntry, bytes: [u8]) fails { Problem } {
+    let c = p.job.lane
+    if entry.job != p.id || entry.fragment != c.fragment || entry.version >= p.job.rounds ||
+       entry.members.len() < c.quorum || entry.members.len() > c.islands ||
+       entry.previous.len() != 64 || entry.before.len() != 64 || entry.after.len() != 64 ||
+       bytes.len != p.payload || !std.crypto.ct_eq(entry.delta_sha256,digest(bytes)) {
+        fail bad("Invalid DiLoCo journal header or checksum")
+    }
+    let next = 0u64
+    for m in entry.members {
+        if m.island < next || m.island >= c.islands || m.steps != c.inner_steps ||
+           m.tokens < m.steps || m.tokens > 9007199254740991 ||
+           m.delta_sha256.len() != 64 || m.proof_sha256.len() != 64 { fail bad("Invalid DiLoCo contribution receipt") }
+        next = m.island+1
+    }
+}
+
+priv fn di_read_entry(store: DiStore, p: DiProgram, version: u64) -> (DiEntry,std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Problem } {
+    let bytes = di_read("${store.dir}/update-$version.bin",DIST_HEADER+DI_META_MAX+p.payload)?
+    let log = di_unpack(store.key,DI_COMMITTED,bytes.view_of(),p.payload)?
+    let entry = wire_json<DiEntry>(log.meta)?
+    if entry.version != version { fail bad("Incorrect DiLoCo journal position") }
+    di_check_entry(p,entry,log.body.view_of())?
+    (move entry,move log.body)
+}
+
+priv fn di_check_head(store: DiStore, p: DiProgram, state: DiState) needs { std.sys.Fs } fails { Problem } {
+    let base = state.learner.base
+    if base.version == 0 { return }
+    let (entry,_) = di_read_entry(store,p,base.version-1)?
+    if digest(std.json.encode(entry)) != state.head || entry.after != base.anchor { fail bad("Broken DiLoCo journal head") }
+}
+
+priv fn di_advance(store: DiStore, p: DiProgram, mut state: DiState, entry: DiEntry, bytes: [u8])
+    needs { std.sys.Fs } fails { Problem } {
+    di_check_entry(p,entry,bytes)?
+    if state.learner.base.version != entry.version || entry.previous != state.head ||
+       entry.before != state.learner.base.anchor { fail bad("Stale, skipped or duplicate DiLoCo outer step") }
+    let next = state.clone()
+    for m in entry.members {
+        if m.island == store.owner {
+            // Recover an accepted-but-unacknowledged upload exactly once.
+            // If we missed quorum the local cursor instead stays put.
+            if m.steps != state.learner.steps || m.tokens != state.learner.tokens ||
+               m.delta_sha256 != digest(di_difference(state.learner)?.view_of()) {
+                fail bad("Published DiLoCo contribution differs from the island checkpoint")
+            }
+        }
+        next.progress[m.island] += m.steps
+    }
+    let delta = di_decode(bytes,p.width,p.job.lane.block)?
+    di_apply_delta(mut next.learner,delta)?
+    if next.learner.base.anchor != entry.after { fail bad("DiLoCo replay anchor drift") }
+    next.head = digest(std.json.encode(entry))
+    di_save(store,mut next)?
+    state = move next
+}
+
+priv struct DiSync {
+    state: DiState, round: DiRound, receipts: Vec<Option<DiContribution>>,
+    counters: Vec<u64>, finished: Vec<bool>, restored: u64 = 0, proofs: u64 = 0,
+}
+
+priv fn di_report(p: DiProgram, mut w: Weights, sync: DiSync, req: DiRequest, body: [u8])
+    -> DiReport needs { Apple } fails { Problem } {
+    let base = sync.state.learner.base
+    if req.op != "offer" || req.job != p.id || req.fragment != p.job.lane.fragment ||
+       req.version != base.version || req.anchor != base.anchor || req.head != sync.state.head ||
+       req.island >= p.job.lane.islands || req.steps != p.job.lane.inner_steps ||
+       req.tokens < req.steps || req.tokens > 9007199254740991 || sync.round.slots[req.island].is_some() {
+        fail bad("DiLoCo sender, interval or base mismatch")
+    }
+    let delta = di_verify_offer(mut w,p,base,req.island,body)?
+    let meta = DiMeta { anchor: req.anchor.clone(),sender: req.island,round: sync.round.started,
+                        steps: req.steps,tokens: req.tokens }
+    DiReport { meta,delta }
+}
+
+// Pending files are bounded to one per island. Accepted reports are
+// durable before their ACK. A new coordinator re-verifies their proofs and
+// admits only records belonging to its current committed anchor.
+priv fn di_restore(store: DiStore, p: DiProgram, mut w: Weights, move state: DiState, move counters: Vec<u64>)
+    -> DiSync needs { std.sys.Fs,std.sys.Clock,Apple } fails { Problem } {
+    di_check_head(store,p,state)?
+    let n = p.job.lane.islands
+    let round = di_begin(state.learner.base,std.sys.Clock.now(),store.key)?
+    let sync = DiSync { state,round,counters,receipts: Vec.filled(n,.None),finished: Vec.filled(n,false) }
+    if sync.state.learner.base.version == p.job.rounds { return move sync }
+    let limit = p.payload+p.proof
+    for id in 0..n {
+        let path = "${store.dir}/pending-$id.bin"
+        if !exists(path) { continue }
+        let bytes = di_read(path,DIST_HEADER+DI_META_MAX+limit)?
+        let saved = di_unpack(store.key,DI_PENDING,bytes.view_of(),limit)?
+        let req = wire_json<DiRequest>(saved.meta)?
+        if req.island != id || req.nonce == 0 || req.nonce > sync.counters[id] { fail bad("Invalid pending DiLoCo sender or nonce") }
+        if req.version < sync.state.learner.base.version { continue }
+        let report = di_report(p,mut w,sync,req,saved.body.view_of())?
+        // The entire recovered set was accepted before the interruption.
+        let now = sync.round.started
+        if !di_admit(sync.state.learner.base,mut sync.round,id,now,move report,bytes.len())? {
+            fail bad("Closed restored DiLoCo quorum")
+        }
+        sync.receipts[id] = .Some(di_contribution(p,req,saved.body.view_of()))
+        sync.restored += 1
+    }
+    // A kill between the journal rename and manifest rename leaves a
+    // sealed quorum. Finish exactly that update before taking new work.
+    // Recompute it from the authenticated slots and keep its original
+    // round ID so a restart cannot change the receipt chain.
+    let version = sync.state.learner.base.version
+    if exists("${store.dir}/update-$version.bin") {
+        let (sealed,_) = di_read_entry(store,p,version)?
+        if exists("${store.dir}/update-${version+1}.bin") { fail bad("DiLoCo manifest fell behind the journal") }
+        sync.round.cutoff = sync.round.started
+        let _ = di_publish(store,p,mut sync,std.sys.Clock.now(),.Some(move sealed))?
+    }
+    move sync
+}
+
+// Write the update and the new weights before moving the manifest. No
+// broadcast can expose the next version until that manifest is durable.
+priv fn di_publish(store: DiStore, p: DiProgram, mut sync: DiSync, now: u64, sealed: Option<DiEntry> = .None)
+    -> DiEntry needs { std.sys.Fs,std.sys.Clock } fails { Problem } {
+    let next = sync.state.clone()
+    let old = sync.state.learner.base
+    let merged = di_commit(mut next.learner.base,mut sync.round,now)?
+    let members: Vec<DiContribution> = []
+    for id in merged.members {
+        let .Some(receipt) = sync.receipts[id] else { fail bad("Missing DiLoCo receipt") }
+        members.push(receipt.clone())
+        next.progress[id] += receipt.steps
+    }
+    let bytes = merged.frame.view_of()
+    let payload = bytes[bytes.len-p.payload..bytes.len]
+    let entry = DiEntry {
+        job: p.id.clone(),fragment: p.job.lane.fragment,version: old.version,round: sync.round.started,
+        previous: next.head.clone(),before: old.anchor.clone(),after: next.learner.base.anchor.clone(),
+        members,delta_sha256: digest(payload),
+    }
+    di_check_entry(p,entry,payload)?
+    if sealed is .Some(saved) {
+        entry.round = saved.round
+        if std.json.encode(entry) != std.json.encode(saved) {
+            fail bad("Sealed DiLoCo update differs from recovered contributions")
+        }
+    } else {
+        let path = "${store.dir}/update-${entry.version}.bin"
+        if exists(path) { fail bad("Refusing to overwrite an existing DiLoCo journal entry") }
+        let record = di_packet(store.key,DI_COMMITTED,std.json.encode(entry),payload)?
+        atom(path,record.view_of())?
+    }
+    let json = std.json.encode(entry)
+    next.head = digest(json)
+    di_save(store,mut next)?
+    sync.state = move next
+    sync.receipts = Vec.filled(p.job.lane.islands,.None)
+    sync.round = di_begin(sync.state.learner.base,std.sys.Clock.now(),store.key)?
+    move entry
+}

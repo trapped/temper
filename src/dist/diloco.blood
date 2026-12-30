@@ -1,8 +1,8 @@
 namespace temper
 
 // One lane represents a whole model or a disjoint fragment. Lanes have
-// independent versions, quorums and clocks. Nothing here opens a socket.
-// Use a monotonic clock at the syncer and one session key per trusted group.
+// independent versions, quorums and clocks. The TCP syncer adds per-peer
+// authentication, activation checks and durable replay around this core.
 @derive(std.Json, Copy)
 priv struct DiConfig {
     islands: u64, quorum: u64, inner_steps: u64,
@@ -147,15 +147,19 @@ priv fn di_parse(base: DiModel, key: [u8], kind: u32, bytes: [u8]) -> DiReport f
     DiReport { meta: move meta,delta: move delta }
 }
 
-priv fn di_upload(learner: DiIsland, round: u64, key: [u8]) -> std.bytes.Bytes fails { Problem } {
+priv fn di_difference(learner: DiIsland) -> std.bytes.Bytes fails { Problem } {
     let base = learner.base
     if learner.steps < base.config.inner_steps || learner.weights.len() != base.weights.len() {
         fail bad("DiLoCo island has not completed its local interval")
     }
     let delta = zeros(learner.weights.len())
     for i in 0..delta.len() { delta[i] = base.weights[i]-learner.weights[i] }
-    let body = di_payload(delta,base.config.block)?
-    let meta = DiMeta { anchor: base.anchor.clone(),round,sender: learner.id,steps: learner.steps,tokens: learner.tokens }
+    di_payload(delta,base.config.block)?
+}
+
+priv fn di_upload(learner: DiIsland, round: u64, key: [u8]) -> std.bytes.Bytes fails { Problem } {
+    let body = di_difference(learner)?
+    let meta = DiMeta { anchor: learner.base.anchor.clone(),round,sender: learner.id,steps: learner.steps,tokens: learner.tokens }
     di_frame(key,DI_UP,meta,body.view_of())?
 }
 
@@ -194,18 +198,27 @@ priv fn di_ready(base: DiModel, r: DiRound, now: u64) -> bool fails { Problem } 
 
 priv fn di_offer(base: DiModel, mut r: DiRound, sender: u64, now: u64, frame: [u8])
     -> bool fails { Problem } {
+    if di_ready(base,r,now)? { return false }
+    let report = di_parse(base,r.key,DI_UP,frame)?
+    di_admit(base,mut r,sender,now,move report,frame.len)?
+}
+
+// Both transports arrive here only after verifying the frame and decoding
+// its delta. The TCP path also checks the independent TOPLOC witness.
+priv fn di_admit(base: DiModel, mut r: DiRound, sender: u64, now: u64, move report: DiReport, bytes: u64)
+    -> bool fails { Problem } {
     let c = base.config
     if di_ready(base,r,now)? { return false }
     if sender >= c.islands || r.slots[sender] is .Some(_) { fail bad("Unknown or duplicate DiLoCo sender") }
-    let report = di_parse(base,r.key,DI_UP,frame)?
     let m = report.meta
-    if m.sender != sender || m.round != r.started || m.steps < c.inner_steps || m.steps > 1000000000 ||
+    if m.anchor != base.anchor || report.delta.len() != base.weights.len() ||
+       m.sender != sender || m.round != r.started || m.steps < c.inner_steps || m.steps > 1000000000 ||
        (c.quorum == c.islands && m.steps != c.inner_steps) || m.tokens < m.steps || m.tokens > 9007199254740991 {
         fail bad("Wrong DiLoCo sender, interval or attempt")
     }
     r.slots[sender] = .Some(move report)
     r.received += 1
-    r.uploads += frame.len
+    r.uploads += bytes
     r.last = now
     if r.received == c.quorum { r.cutoff = now+std.num.min(c.grace_ns,r.deadline-now) }
     true
@@ -271,7 +284,11 @@ priv fn di_follow(mut learner: DiIsland, round: u64, key: [u8], frame: [u8]) fai
        report.meta.steps != learner.base.config.inner_steps || report.meta.tokens != 0 {
         fail bad("Wrong DiLoCo broadcast")
     }
-    let next = di_nesterov(learner.base,report.delta)?
+    di_apply_delta(mut learner,report.delta)?
+}
+
+priv fn di_apply_delta(mut learner: DiIsland, delta: [f32]) fails { Problem } {
+    let next = di_nesterov(learner.base,delta)?
     learner.weights = next.weights.clone()
     learner.base = move next
     learner.steps = 0

@@ -124,13 +124,19 @@ priv fn client_handshake(fd: std.os.Fd, token: str, until: u64) -> [u8;32]
 priv fn worker_handshake(fd: std.os.Fd, token: str, until: u64) -> [u8;32]
     needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     let hello = dist_read(fd,40,until)?
-    if !std.crypto.ct_eq(hello.view_range(0,8),DIST_MAGIC) { fail bad("Unsupported cluster protocol") }
+    let (answer,key) = cluster_challenge(token,hello.view_of())?
+    dist_write(fd,answer.view_of(),until)?
+    key
+}
+
+priv fn cluster_challenge(token: str, hello: [u8]) -> (std.bytes.Bytes,[u8;32])
+    needs { std.sys.Random } fails { Problem } {
+    if hello.len != 40 || !std.crypto.ct_eq(hello[0..8],DIST_MAGIC) { fail bad("Unsupported cluster protocol") }
     let nonce = std.sys.Random.bytes(32) ?? fail bad("Cannot generate cluster nonce")
     let answer = std.bytes.Bytes.new()
     answer.push_bytes(nonce)
-    answer.push_bytes(cluster_mac(token,"worker",hello.view_of(),nonce))
-    dist_write(fd,answer.view_of(),until)?
-    cluster_mac(token,"frames",hello.view_of(),nonce)
+    answer.push_bytes(cluster_mac(token,"worker",hello,nonce))
+    (move answer,cluster_mac(token,"frames",hello,nonce))
 }
 
 priv struct DistFrame { meta: str, body: std.bytes.Bytes, sha256: str }

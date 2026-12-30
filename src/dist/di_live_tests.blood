@@ -1,0 +1,196 @@
+namespace temper
+
+// Exercise the installed protocol through the actual CLI. Only the test
+// harness knows all credentials. Each process owns a separate directory.
+priv fn di_spawn(root: str, job: DiJob, token: str, id: u64, address: str = "") -> std.sys.IoChild
+    needs { std.sys.Fs,std.sys.Process } fails { Problem } {
+    let path = "$root/node-$id.json"
+    let node = DiNode { job: job.clone(),state: "$root/node-$id" }
+    let leader = id == job.lane.islands
+    if !leader {
+        node.island = .Some(id)
+        node.coordinator = address.clone()
+        node.data = "$root/data-$id.jsonl"
+    }
+    atom(path,std.json.encode(node))?
+    let cmd = std.sys.command(".build/temper")
+    for arg in ["worker","diloco",path,"--model","test/tiny-qwen3","--json"] { std.sys.arg(mut cmd,arg) }
+    if leader {
+        std.sys.arg(mut cmd,"--port")
+        let port = if address.is_empty() { 0u16 }
+                   else { (std.sys.SocketAddr.parse(address) ?? fail bad("Invalid coordinator restart address")).port() }
+        std.sys.arg(mut cmd,"$port")
+    }
+    cmd.env = .Some(["TEMPER_WORKER_HOST=127.0.0.1","TEMPER_CLUSTER_TOKEN=$token","TEMPER_HOME=$root","PATH=/usr/bin:/bin"])
+    let opts = std.sys.SpawnOptions { stdin: .Null,stdout: .Capture,stderr: .Inherit,own_group: true,reset_sigpipe: true }
+    std.sys.spawn_io(cmd,opts) ?? fail bad("Build .build/temper before testing DiLoCo over TCP")
+}
+
+priv fn di_stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (child.try_wait() ?? .None).is_some() { let _ = try child.close_exit() }
+    else { child.abort() }
+}
+
+priv fn di_exit(mut child: std.sys.IoChild, expected: std.sys.Exit = .Code(0)) fails { Problem } {
+    let status = child.wait_within(20_000_000_000) ?? fail bad("Cannot wait for DiLoCo process")
+    let .Some(actual) = status else { fail bad("DiLoCo subprocess timed out") }
+    if actual != expected { fail bad("Unexpected DiLoCo exit $actual, expected $expected") }
+}
+
+priv fn di_kill(mut child: std.sys.IoChild) needs { std.sys.Process } fails { Problem } {
+    std.sys.Process.kill(child.pid().to_u64(),9) ?? fail bad("Could not interrupt DiLoCo process")
+    di_exit(mut child,.Signal(9))?
+}
+
+priv fn di_bound(mut child: std.sys.IoChild, p: DiProgram) -> Peer fails { Problem } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut buf,10_000_000_000) ?? fail bad("DiLoCo startup deadline")
+        if n == 0 || buf.len() > 4096 { fail bad("Missing DiLoCo startup record") }
+        if buf.view_of()[buf.len()-1] == 10 { break }
+    }
+    let data = std.json.Cursor.new(buf.view_of()).field("data") ?? fail bad("DiLoCo startup failed")
+    let info = data.decode<WorkerInfo>() ?? fail bad("Missing DiLoCo address")
+    if !info.address.starts_with("127.0.0.1:") || info.device != "cpu" || info.model != p.id {
+        fail bad("Wrong DiLoCo test endpoint or model")
+    }
+    Peer { address: info.address.clone() }
+}
+
+priv fn di_wait_progress(leader: DiStore, version: u64) needs { std.sys.Fs,std.sys.Clock } fails { Problem } {
+    let until = std.sys.Clock.now()+12_000_000_000
+    while std.sys.Clock.now() < until {
+        if version == 0 {
+            // The lone island has already received its ACK and is polling
+            // for the first update. There is still no quorum.
+            if exists("${leader.dir}/pending-2.bin") && di_counters(leader,3)?[2] >= 3 { return }
+        } else if di_manifest(leader)?.version == version { return }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    fail bad("Timed out waiting for DiLoCo test checkpoint $version")
+}
+
+priv fn di_result(store: DiStore) -> DiOutcome needs { std.sys.Fs } fails { Problem } {
+    wire_json<DiOutcome>(di_text("${store.dir}/result.json")?)?
+}
+
+// Independently repeat all 512 local SGD steps using the original in-process
+// reducer, in another arrival order. Require identical contribution hashes,
+// aggregate INT8 payloads, weights, velocities and dataset cursors at each step.
+priv fn di_reference(mut w: Weights, p: DiProgram, move base: DiModel, server: DiStore, shards: Vec<DiShard>)
+    -> (DiModel,u64) needs { std.sys.Fs,Apple } fails { Problem } {
+    let c = p.job.lane
+    let cursors = Vec.filled(c.islands,0u64)
+    let ring = 0u64
+    let head = p.id.clone()
+    for version in 0..p.job.rounds {
+        let (entry,bytes) = di_read_entry(server,p,version)?
+        let count = if version == 1 { 2u64 } else { 3u64 }
+        if entry.previous != head || entry.before != base.anchor || entry.members.len() != count {
+            fail bad("Wrong committed chain or quorum")
+        }
+        let key = di_key(version)
+        let r = di_begin(base,version+1,key)?
+        for j in 0..count {
+            let id = count-1-j
+            let local = di_island(base,id)?
+            for _ in 0..c.inner_steps { di_train_step(mut w,p,shards[id],cursors[id],mut local)? }
+            cursors[id] += c.inner_steps
+            let proof = di_prove(mut w,p,local)?
+            let receipt = entry.members[id]
+            if receipt.island != id || receipt.steps != local.steps || receipt.tokens != local.tokens ||
+               receipt.delta_sha256 != digest(proof.view_range(0,p.payload)) ||
+               receipt.proof_sha256 != digest(proof.view_range(p.payload,proof.len())) {
+                fail bad("Incorrect island $id contribution in outer step $version")
+            }
+            let frame = di_upload(local,r.started,key)?
+            if !di_offer(base,mut r,id,version+1,frame.view_of())? { fail bad("Reference round closed") }
+        }
+        let end = r.cutoff
+        let merged = di_commit(mut base,mut r,end)?
+        let frame = merged.frame.view_of()
+        if entry.after != base.anchor || frame[frame.len-p.payload..frame.len] != bytes.view_of() {
+            fail bad("Outer update differs from ordered reference")
+        }
+        head = digest(std.json.encode(entry))
+        // Analytical FP32 ring: reduce-scatter + all-gather, summed over
+        // all directed links, with exactly the active membership this step.
+        ring += 2*(count-1)*4*p.width*c.inner_steps
+    }
+    let cp = di_manifest(server)?
+    if cp.progress != cursors || cp.head != head { fail bad("Incorrect final DiLoCo cursor") }
+    (move base,ring)
+}
+
+test "diloco transport loopback SIGKILL preserves accepted work, skips the stalled island and replays exactly once" {
+    provide { Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-di-tcp")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let w = tiny_weights()?
+        defer w.close()
+        let job = di_test_job()
+        job.lane.inner_steps = 64
+        job.lane.grace_ns = 1_000_000_000
+        let (p,base) = di_program(job,tiny_shape(),cluster_base(w,tiny_shape(),"")?)?
+        let keys: Vec<str> = [di_test_secret()?,di_test_secret()?,di_test_secret()?]
+        let all = "${keys[0]},${keys[1]},${keys[2]}"
+        let server = di_test_store(root,p,di_keys(all,p.id,3,3)?,3)?
+        let stores: Vec<DiStore> = []
+        let shards: Vec<DiShard> = []
+        for id in 0..3u64 {
+            let data = di_shard(di_test_data(root,id)?,p,Tokenizer { family: "tiny" })?
+            stores.push(di_test_store(root,p,di_keys(keys[id],p.id,id,3)?,id,data.sha256)?)
+            shards.push(move data)
+        }
+        let leader = di_spawn(root,job,all,3)?
+        defer di_stop(move leader)
+        let addr = di_bound(mut leader,p)?.address
+        let stalled = di_spawn(root,job,keys[2],2,addr)?
+        defer di_stop(move stalled)
+        di_wait_progress(server,0)?
+        assert di_manifest(stores[2])?.steps == job.lane.inner_steps
+        let a = di_spawn(root,job,keys[0],0,addr)?
+        defer di_stop(move a)
+        let b = di_spawn(root,job,keys[1],1,addr)?
+        defer di_stop(move b)
+        di_kill(mut stalled)?
+        assert di_manifest(server)?.version == 0
+        di_wait_progress(server,2)?
+        assert di_manifest(stores[2])?.version == 0
+        let resumed = di_spawn(root,job,keys[2],2,addr)?
+        defer di_stop(move resumed)
+        di_exit(mut resumed)?
+        di_exit(mut a)?
+        di_exit(mut b)?
+        di_exit(mut leader)?
+
+        let receipt = di_result(server)?
+        let wire = receipt.socket
+        assert receipt.version == 3 && receipt.proofs == 8 && receipt.completed == 3
+        assert receipt.progress.view_of() == [192u64,192,128]
+        assert wire.rejected == 0 && wire.advances == 9 && wire.historical >= 1
+        let (reference,matched) = di_reference(mut w,p,base.clone(),server,shards)?
+        let saved = di_load(server,p,base.clone())?
+        assert saved.learner.base.weights == reference.weights && saved.learner.base.velocity == reference.velocity
+        assert receipt.anchor == reference.anchor && receipt.anchor != base.anchor
+        let adapter = read_external_tuning("${server.dir}/adapter-3",p.shape)?
+        assert parameter_bytes(adapter)?.view_of() == parameter_bytes(di_tuning(p,reference.weights)?)?.view_of()
+        for store in stores {
+            let local = di_load(store,p,base.clone())?
+            let result = di_result(store)?
+            assert result.replayed == 3 && local.learner.base.version == receipt.version
+            assert local.learner.steps == 0 && local.learner.tokens == 0
+            assert local.progress == receipt.progress && local.head == receipt.head
+            assert local.learner.base.weights == reference.weights && local.learner.base.velocity == reference.velocity
+            assert local.learner.base.anchor == reference.anchor
+        }
+        let bytes = wire.received+wire.sent
+        let full = 2*(job.lane.islands-1)*4*p.width*job.lane.inner_steps*job.rounds
+        assert wire.received > receipt.proofs*(p.payload+p.proof) && wire.sent > wire.advances*p.payload
+        assert bytes*50 < matched
+        say("DiLoCo TCP loopback N=3 H=64 params=${p.width} proofs=${receipt.proofs} quorum=3/2/3 exact=true")?
+        say("TCP rx=${wire.received} tx=${wire.sent} bytes=$bytes connections=${wire.connections} requests=${wire.requests} advances=${wire.advances}")?
+        say("FP32 ring active=$matched ratio=${matched.to_f64()/bytes.to_f64()} full=$full ratio=${full.to_f64()/bytes.to_f64()}")?
+    }
+}

@@ -1,0 +1,131 @@
+namespace temper
+
+// One job is one independently synchronized adapter fragment. Both sides
+// derive its shape from the pinned decoder and target list. Paths and all
+// optimizer inputs stay local.
+@derive(std.Json)
+priv struct DiJob {
+    name: str, lane: DiConfig, rounds: u64,
+    probe: Vec<u64>, k: u64 = 32, rank: u64 = 8, alpha: f32 = 16.0,
+    layers: u64 = 2, targets: str = "all", seed: u64 = 42,
+    learning_rate: f32 = 0.01, max_length: u64 = 512,
+}
+
+@derive(std.Json)
+priv struct DiNode {
+    job: DiJob, state: str, island: Option<u64> = .None, coordinator: str = "", data: str = "",
+}
+
+priv struct DiProgram {
+    job: DiJob, id: str, shape: Shape, training: Config,
+    width: u64, payload: u64, proof: u64,
+}
+
+priv fn di_program(job: DiJob, s: Shape, fingerprint: str) -> (DiProgram,DiModel) fails { Problem } {
+    let c = job.lane
+    if !safe_name(job.name) || job.rounds == 0 || job.rounds > 10000000 || job.rank > s.hidden ||
+       job.probe.is_empty() || job.probe.len() > std.num.min(8192u64,s.context) ||
+       job.max_length > std.num.min(8192u64,s.context) || job.targets.len() > 4096 ||
+       c.islands > 128 || c.timeout_ns > 86400000000000 || c.grace_ns > c.timeout_ns {
+        fail bad("Invalid DiLoCo job, timeout, model or proof window")
+    }
+    for id in job.probe { if id >= s.vocab { fail bad("TOPLOC probe token outside vocabulary") } }
+    let _ = toploc_trace(std.crypto.sha256(fingerprint),job.probe,0,s.layers,s.hidden,job.k)?
+    let training = Config { dataset: "island",device: "cpu",num_layers: job.layers,rank: job.rank,alpha: job.alpha,
+        seed: job.seed,learning_rate: job.learning_rate,target_modules: job.targets.clone(),max_length: job.max_length }
+    validate_config(training)?
+    let n = parameter_count(decoder_targets(s,training)?,training.rank)?
+    if n == 0 || n > DIST_BODY_MAX/12 || n*c.islands > 134217728 { fail bad("Choose a smaller DiLoCo fragment") }
+    let raw = parameter_bytes(build_tuning(s,training)?)?
+    let initial = zeros(n)
+    let at = 0u64
+    read_dist_floats(raw.view_of(),mut at,mut initial,false)?
+    let base = di_init(c,initial)?
+    let id = digest("temper-diloco-job-v1/$fingerprint/${base.anchor}/${std.json.encode(job)}")
+    let bytes = if c.block == 0 { 4*n } else { opt8_bytes(n,c.block) }
+    (DiProgram { job: job.clone(),id,shape: s.clone(),training,width: n,payload: bytes,proof: TOP_HEADER+2*job.k+32 },move base)
+}
+
+priv struct DiShard { rows: Vec<DistItem>, sha256: str }
+
+priv fn di_shard(path: str, p: DiProgram, tok: Tokenizer) -> DiShard needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_regular_bounded(path,67108864) ?? fail bad("Cannot read island JSONL shard (64 MiB limit)")
+    let sha256 = digest(text.view_of())
+    let rows = parse_dataset(text.into_str() ?? fail bad("Expected UTF-8 island data"),"sft")?
+    let items: Vec<DistItem> = []
+    let extent = 0u64
+    for row in rows {
+        let seq = prepare(tok,row,p.training.max_length,false)?
+        if seq.truncated { fail bad("Island record exceeds max_length") }
+        let count = 0u64
+        for label in seq.mask { if label { count += 1 } }
+        if count == 0 || !(row.weight > 0.0 && row.weight.is_finite()) { fail bad("Invalid island example") }
+        extent += seq.ids.len()
+        if extent > 16777216 { fail bad("Split the island shard into smaller files") }
+        items.push(DistItem { index: items.len(),seed: p.job.seed,weight: row.weight,divisor: count.to_f32(),
+            ids: move seq.ids,mask: move seq.mask })
+    }
+    if items.is_empty() { fail bad("Empty island training shard") }
+    DiShard { rows: move items,sha256 }
+}
+
+priv fn di_tuning(p: DiProgram, values: [f32]) -> Tuning fails { Problem } {
+    if values.len != p.width { fail bad("Wrong DiLoCo fragment extent") }
+    let bytes = std.bytes.Bytes.new()
+    dist_floats(mut bytes,values)?
+    read_parameters(p.training,p.shape,bytes.view_of())?
+}
+
+// One deterministic decoder SGD step. The durable cursor counts only
+// work in committed updates. A superseded local interval reuses its rows.
+priv fn di_train_step(mut w: Weights, p: DiProgram, data: DiShard, cursor: u64, mut learner: DiIsland)
+    needs { Apple } fails { Problem } {
+    let row = data.rows[(cursor+learner.steps)%data.rows.len()]
+    w.tuning = di_tuning(p,learner.weights)?
+    let batch = Batch {}
+    let bytes = gradient_shard(mut w,p.shape,p.training,[row.clone()],mut batch)?
+    if batch.tokens == 0 || !batch.loss.is_finite() { fail bad("Invalid DiLoCo local gradient") }
+    let g = zeros(p.width)
+    let at = 0u64
+    read_dist_floats(bytes.view_of(),mut at,mut g,false)?
+    di_sgd(mut learner,g,p.job.learning_rate,batch.tokens)?
+}
+
+priv struct DiWitness { trace: TopTrace, values: Vec<f32> }
+
+// The witness covers the effective candidate after INT8 transport. Both
+// parties decode the same bytes and run their own pinned model on trusted
+// tokens. Never use a peer-supplied activation or fingerprint as ground truth.
+priv fn di_witness(mut w: Weights, p: DiProgram, base: DiModel, id: u64, delta: [f32])
+    -> DiWitness needs { Apple } fails { Problem } {
+    if id >= p.job.lane.islands || delta.len != p.width || base.weights.len() != p.width {
+        fail bad("Invalid TOPLOC candidate")
+    }
+    let candidate = Vec.from_fn(p.width,{ i => base.weights[i]-delta[i] })
+    let original = std.mem.replace(mut w.tuning,di_tuning(p,candidate)?)
+    defer w.tuning = move original
+    let effective = digest(parameter_bytes(w.tuning)?.view_of())
+    let fingerprint = std.crypto.sha256("temper-toploc-diloco-v1/${p.id}/${base.anchor}/$id/$effective")
+    let trace = toploc_trace(fingerprint,p.job.probe,0,p.shape.layers,p.shape.hidden,p.job.k)?
+    let values = decoder(w,p.shape,p.job.probe)?
+    DiWitness { trace,values }
+}
+
+priv fn di_prove(mut w: Weights, p: DiProgram, learner: DiIsland) -> std.bytes.Bytes needs { Apple } fails { Problem } {
+    let body = di_difference(learner)?
+    let delta = di_decode(body.view_of(),p.width,p.job.lane.block)?
+    let witness = di_witness(mut w,p,learner.base,learner.id,delta)?
+    let proof = toploc_digest(witness.trace,witness.values)?
+    body.push_bytes(proof.view_of())
+    move body
+}
+
+priv fn di_verify_offer(mut w: Weights, p: DiProgram, base: DiModel, id: u64, body: [u8])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if body.len != p.payload+p.proof { fail bad("Invalid DiLoCo update or TOPLOC proof size") }
+    let delta = di_decode(body[0..p.payload],p.width,p.job.lane.block)?
+    let witness = di_witness(mut w,p,base,id,delta)?
+    let check = toploc_verify(witness.trace,body[p.payload..body.len],witness.values)?
+    if !check.accepted { fail bad("Rejected DiLoCo TOPLOC proof — ${check.reason}") }
+    move delta
+}
