@@ -2,6 +2,8 @@
 
 Start in the repository root. Tests use synthetic inputs checked into `examples/` and `tests/fixtures/`. Hardware checks require local checkpoints and `jq`. They fail if the chosen prerequisites are missing. They write reports, model paths, generated tokens and sometimes full checkpoints to private temporary directories under `.build/`. Keep these out of published artifacts. Save any reports you need before `make clean`.
 
+The [M4 Max adversarial audit](adversarial-audit.md) compares Metal gradients and held-out scores with independent PyTorch FP64 calculations. It also covers corpus overlap, synchronized benchmarks, crash recovery and checkpoint integrity.
+
 ## Core checks
 
 ```sh
