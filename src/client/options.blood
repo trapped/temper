@@ -92,7 +92,7 @@ priv fn check_action(a: Args) fails { Problem } {
 
 // A plan, an empty list, or a detached job can return before the consumer
 // reads its options. Check those inputs before any I/O or job creation.
-priv fn check_cli_inputs(a: Args) fails { Problem } {
+priv fn check_cli_inputs(a: Args, tty: bool = false) fails { Problem } {
     let cmd = a.word(0)
     if a.has("timeout") { let _ = a.uint("timeout")? }
     if a.has("port") {
@@ -121,6 +121,9 @@ priv fn check_cli_inputs(a: Args) fails { Problem } {
     }
     if (cmd == "chat" || cmd == "serve" || cmd == "deploy") && a.has("model") && a.pos.len() > 1 {
         fail bad("Pass the model only once")
+    }
+    if cmd == "chat" && tty && a.has("json") && !a.has("list") && !a.has("prompt") {
+        fail bad("For chat --json pass --prompt TEXT or pipe the prompt on stdin")
     }
     if cmd == "infer" {
         let positional = a.pos.len() > (if a.has("model") { 1u64 } else { 2u64 })

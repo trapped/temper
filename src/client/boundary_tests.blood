@@ -88,6 +88,12 @@ test "CLI boundary validate deferred numbers before plans, detached jobs and emp
 }
 
 test "CLI boundary stop strings, aliases and unambiguous prompt sources" {
+    let chat = parse_args(["chat","model","--json"])?
+    assert (try check_cli_inputs(chat,true)).is_err()
+    check_cli_inputs(chat,false)?
+    check_cli_inputs(parse_args(["chat","model","--prompt=hello","--json"])?,true)?
+    check_cli_inputs(parse_args(["chat","--list","--json"])?,true)?
+    check_cli_inputs(parse_args(["chat","model"])?,true)?
     for cmd in ["infer","chat"] {
         let a = parse_args([cmd.clone(),"--no_thinking","--stop","END 🐙"])?
         assert !sampling(a)?.thinking && sampling(a)?.stops == ["END 🐙"]
@@ -106,6 +112,41 @@ test "CLI boundary stop strings, aliases and unambiguous prompt sources" {
     assert (try check_cli_inputs(parse_args(["infer","model","--raw","--system=ignored"])?)).is_err()
     check_cli_inputs(parse_args(["infer","model","--token-ids=1","--raw"])?)?
     check_cli_inputs(parse_args(["infer","-m","model","--","--json"])?)?
+}
+
+test "CLI boundary foreground servers report a single result on graceful shutdown" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-cli-stop")?
+        defer tmp.close_quiet()
+        for service in ["serve","server"] {
+            let port = {
+                let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+                defer std.sys.Net.close_quiet(move socket)
+                std.sys.Net.local_port(socket)?
+            }
+            let cmd = std.sys.command(".build/temper")
+            std.sys.arg(mut cmd,service)
+            if service == "serve" {
+                for arg in ["test/tiny-qwen3","--device","cpu"] { std.sys.arg(mut cmd,arg) }
+            }
+            for arg in ["--port","$port","--json"] { std.sys.arg(mut cmd,arg) }
+            cmd.env = .Some(["TEMPER_HOME=${tmp.path()}","PATH=/usr/bin:/bin"])
+            let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+                stdin: .Null,stdout: .Capture,stderr: .Capture,own_group: true,reset_sigpipe: true
+            })?
+            defer child.abort()
+            let ready = std.bytes.Bytes.new()
+            while ready.is_empty() || ready.view_of()[ready.len()-1] != 10 {
+                assert ready.len() < 4096 && child.read_stderr_within(mut ready,5_000_000_000)? > 0
+            }
+            assert ready.to_str()?.contains("127.0.0.1:$port")
+            std.sys.Process.kill(child.pid().to_u64(),15)?
+            assert child.wait_within(5_000_000_000)? == .Some(.Code(0))
+            let out = std.bytes.Bytes.new()
+            while child.read_stdout_within(mut out,1_000_000_000)? > 0 { assert out.len() < 4096 }
+            assert out.to_str()?.trim() == "{\"ok\":true,\"data\":\"stopped\"}"
+        }
+    }
 }
 
 test "CLI boundary dataset tools use the training record schema and preserve unusual paths" {

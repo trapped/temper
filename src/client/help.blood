@@ -216,6 +216,7 @@ temper chat --list [--search TEXT]
 temper chat --resume [ID]
 
   Use --prompt TEXT for one turn and --stop TEXT for a stop string.
+  For --json pass --prompt TEXT or pipe the prompt on stdin.
   In the chat, /clear starts over and /exit leaves.
   Use --ephemeral to keep the conversation off disk."#
         "embed" => r#"temper embed MODEL_OR_RUN "Text" [--input-type query|document] [--dimensions N]
