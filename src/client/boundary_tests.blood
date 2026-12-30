@@ -87,6 +87,33 @@ test "CLI boundary validate deferred numbers before plans, detached jobs and emp
     }
 }
 
+test "CLI boundary validates dimensions and plan settings even without rendering or inference" {
+    for arg in ["--width=0","--width=513","--height=0","--height=257","--height=18446744073709551615"] {
+        assert (try check_cli_inputs(parse_args(["runs","view","run","--json",arg.clone()])?)).is_err()
+    }
+    for pair in [["--width=1","--height=1"],["--width=512","--height=256"]] {
+        check_cli_inputs(parse_args(["runs","view","run","--json",pair[0].clone(),pair[1].clone()])?)?
+    }
+    for arg in ["--device=missing","--min-confidence=-0.01","--min-confidence=1.01","--reasoning-effort=unknown"] {
+        assert (try check_cli_inputs(parse_args(["eval","--plan",arg.clone()])?)).is_err()
+    }
+    for date in ["2023-02-29","1900-02-29","2024-02-31","2024-04-31","2025-11-31","2024-2-1","2024-00-01"] {
+        for cmd in ["eval","infer","serve","chat"] {
+            assert (try check_cli_inputs(parse_args([cmd.clone(),"--current-date",date.clone()])?)).is_err()
+        }
+        let file = training_file("model: test/tiny-qwen3\ndataset: d\ncurrent_date: $date")?
+        assert (try training_config(file)).is_err()
+    }
+    for date in ["none","2000-02-29","2024-02-29","2024-04-30","2025-12-31"] {
+        check_cli_inputs(parse_args(["eval","plan","--current-date",date.clone(),"--device=cpu"])?)?
+    }
+    for level in std.text.split_whitespace(EFFORT_NAMES) {
+        check_cli_inputs(parse_args(["infer","--reasoning-effort",level.clone()])?)?
+        let _ = ink_effort(Tokenizer { family: "neutrino" },true,level)?
+        assert (try muse_strength(Tokenizer { family: "muse" },true,level)).is_ok() == (level != "minimal")
+    }
+}
+
 test "CLI boundary stop strings, aliases and unambiguous prompt sources" {
     let chat = parse_args(["chat","model","--json"])?
     assert (try check_cli_inputs(chat,true)).is_err()

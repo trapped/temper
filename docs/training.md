@@ -117,6 +117,8 @@ Muse combines the Meta identity, optional date, user instructions, reasoning str
 
 `<|eom|>` closes a recipient message. Generation continues until the final `<|eot|>` or end of text. Inkling and Neutrino separate `<|content_thinking|>` and `<|content_text|>` blocks and stop at `<|content_model_end_sampling|>`. JSON inference and streaming chat responses separate the reasoning field from the answer. Muse defaults to the current UTC date. Pin `--current-date YYYY-MM-DD` for comparisons or use `none` to omit it. See [the token fixtures](../tests/fixtures/README.md).
 
+For Muse, Inkling and Neutrino, `--reasoning-effort` accepts `none`, `low`, `medium`, `high`, `xhigh` or `max`. Inkling and Neutrino also accept `minimal`. These levels map to different values in each template. The CLI checks calendar dates, including leap days, before planning a run or evaluating a model.
+
 ## Recipes, schedules and checkpoint selection
 
 [The Muse example](../examples/muse-sft.yaml) uses MLX-LM YAML. File options can be overridden on the command line. Existing input paths are looked up in the working directory, beside the file and one directory above it. A direct dataset argument overrides a recipe's training input. Set `--eval-dataset` or `--eval-split` explicitly to override validation.

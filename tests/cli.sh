@@ -41,6 +41,7 @@ if command -v bash >/dev/null; then
         check_temper cpu worker diloco node.json --device c
         check_temper wsd train --schedule w
         check_temper --lookahead=1 draft eval --lookahead=1
+        check_temper xhigh chat --reasoning-effort x
         check_temper 2 draft eval --lookahead = 2
         check_temper --ephemeral chat --resume --ep
         check_temper --step train --resume trial --st
@@ -82,6 +83,7 @@ if command -v zsh >/dev/null; then
         check_temper cpu worker diloco node.json --device c
         check_temper fp8 quantize --format f
         check_temper --lookahead=2 draft eval --lookahead=2
+        check_temper xhigh eval --reasoning-effort x
         check_temper --ephemeral chat --resume --ep
         check_temper --step runs create --resume trial --st
         check_temper cache help draft ca
@@ -110,6 +112,7 @@ if command -v fish >/dev/null; then
         contains -- mlx (complete -C "temper quantize --format "); or exit 1
         contains -- --bits (complete -C "temper quantize MODEL --bi"); or exit 1
         contains -- --lookahead=1 (complete -C "temper draft eval --lookahead=1"); or exit 1
+        contains -- xhigh (complete -C "temper infer --reasoning-effort x"); or exit 1
         contains -- --ephemeral (complete -C "temper chat --resume --ep"); or exit 1
         contains -- --step (complete -C "temper train --resume trial --st"); or exit 1
         contains -- cache (complete -C "temper help draft ca"); or exit 1

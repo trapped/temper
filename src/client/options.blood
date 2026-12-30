@@ -90,6 +90,20 @@ priv fn check_action(a: Args) fails { Problem } {
     }
 }
 
+// Plans and saved configurations should not accept a date that cannot
+// appear on the calendar. Family-specific templates further restrict effort.
+priv const EFFORT_NAMES: str = "none minimal low medium high xhigh max"
+
+priv fn check_template_options(a: Args) fails { Problem } {
+    let date = a.opt("current-date","none")
+    if date != "none" && (!valid_date(date) || (try std.time.parse_rfc3339("${date}T00:00:00Z")).is_err()) {
+        fail bad("Expected a valid --current-date YYYY-MM-DD or none")
+    }
+    if a.has("reasoning-effort") && !std.text.split_whitespace(EFFORT_NAMES).contains(lower(a.opt("reasoning-effort"))) {
+        fail bad("Unknown --reasoning-effort. Choose from $EFFORT_NAMES")
+    }
+}
+
 // A plan, an empty list, or a detached job can return before the consumer
 // reads its options. Check those inputs before any I/O or job creation.
 priv fn check_cli_inputs(a: Args, tty: bool = false) fails { Problem } {
@@ -102,10 +116,15 @@ priv fn check_cli_inputs(a: Args, tty: bool = false) fails { Problem } {
         }
     }
     if cmd == "runs" && a.word(1) == "view" {
-        let _ = a.uint("width")?
-        let _ = a.uint("height")?
+        let w = a.uint("width",100)?
+        let h = a.uint("height",28)?
+        if w == 0 || w > 512 || h == 0 || h > 256 { fail bad("Expected 1–512 columns and 1–256 rows") }
+    }
+    if cmd == "eval" || cmd == "infer" || cmd == "chat" || cmd == "serve" || cmd == "deploy" {
+        check_template_options(a)?
     }
     if cmd == "eval" {
+        let _ = resolve_device(a.opt("device","auto"))?
         let c = sampling(a)?
         if c.max_tokens < 1 || c.max_tokens > 4096 || c.temperature < 0.0 ||
            c.top_p <= 0.0 || c.top_p > 1.0 || c.top_k == 0 || c.top_k > 1024 {
@@ -117,7 +136,8 @@ priv fn check_cli_inputs(a: Args, tty: bool = false) fails { Problem } {
             fail bad("Use --max-length 2–8192 and --verifier-timeout 1–600")
         }
         let _ = a.real("pass-threshold",0.0)?
-        let _ = a.real("min-confidence",0.0)?
+        let threshold = a.real("min-confidence",0.0)?
+        if threshold < 0.0 || threshold > 1.0 { fail bad("Expected --min-confidence in [0,1]") }
     }
     if (cmd == "chat" || cmd == "serve" || cmd == "deploy") && a.has("model") && a.pos.len() > 1 {
         fail bad("Pass the model only once")
@@ -404,6 +424,7 @@ pub fn on_off(value: str) -> bool fails { Problem } {
 }
 
 priv fn text_config(a: Args) -> Config fails { Problem } {
+    check_template_options(a)?
     let recipe = a.opt("recipe","sft")
     if recipe == "decision-model" { recipe = "decision" }
     let c = Config {}

@@ -248,6 +248,7 @@ priv fn completion_values(fish: bool) -> str {
         ("*:*:--schedule","constant cosine linear wsd"),
         ("edit:*:--thinking",""),
         ("*:*:--thinking","on off"),
+        ("*:*:--reasoning-effort",EFFORT_NAMES),
         ("train:*:--compute","local remote"),
         ("runs:*:--compute","local remote"),
         ("distill:*:--compute","local remote"),
