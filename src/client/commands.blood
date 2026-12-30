@@ -2,6 +2,125 @@ namespace temper
 
 pub const WATCH_KEYS: str = "wait detach progress-jsonl timeout no-tui"
 
+priv fn training_help() -> str {
+    r#"temper train DATA.jsonl --model MODEL [options]
+temper train -f RECIPE.yaml [options]
+
+Golden Path
+  -m, --model NAME|PATH          Catalog ID or local checkpoint
+      --recipe NAME              sft (default), cpt, decision, dpo, simpo,
+                                 embedding, router, grpo, rlvr or distill
+      --teacher MODEL|DIR        Frozen teacher for distill, same tokenizer
+      --epochs N | --iters N     Passes over the data or optimizer updates
+      --name NAME                Name the run
+      --eval-dataset FILE        Held-out data, or --eval-split FRACTION
+      --plan | --preflight       Preview settings or also verify token masks
+      --device DEVICE            auto (default), metal, mlx, ane or cpu
+
+  temper train examples/support.jsonl --model test/tiny-qwen3 --plan
+  Remove --plan to train. Use --plan --yaml to save a resolved recipe.
+
+Advanced / Compatibility Overrides
+  Inputs and output
+    -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid folder or saved data
+    -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
+    --model-dir PATH  --project NAME  --home DIR
+    --local | --remote URL  --compute local|remote
+    --wait | --detach  --timeout SECONDS  --no-tui
+    --plain | --json | --progress-jsonl  --no-color
+
+  Adapters and checkpoints
+    --lora  --rank N  --lora-alpha N | --lora-scale N  --lora-dropout P
+    --num-layers N  --target-modules all|q,k,v,o,gate,up,down
+    --grad-checkpoint (default)  --dense (dense decoder deltas)
+    --adapter-from RUN|DIR  --adapter-path DIR|none
+    --resume RUN [--step N]    Restore weights, AdamW and random state
+    LoRA scale equals alpha / rank. Layers count from the top of the decoder.
+
+  Optimizer and scheduling
+    --batch-size N  --accumulation N (also --grad-accumulation-steps)
+    --max-steps N  --learning-rate LR  --schedule constant|cosine|linear|wsd
+    --warmup-steps N  --warmup-init LR  --min-lr LR  --schedule-steps N
+    --max-grad-norm N  --weight-decay N  --seed N  --beta N  --cache-mib N
+    --eval-every N  --val-batches N  --save-every N  --report-every N
+    --steps-per-eval and --steps-per-report are MLX-LM aliases.
+    Iterations, intervals and learning rate schedules count optimizer updates.
+
+  Sequences
+    --max-length N  --mask-prompt | --no-mask-prompt  --thinking on|off
+    --reasoning-effort LEVEL  --current-date YYYY-MM-DD|none
+
+  GRPO, RLVR and distillation
+    --group-size N  --rollout-batch-size N  --max-new-tokens N  --temperature N
+
+  GRPO and RLVR only
+    --verifier PROGRAM  --verifier-args JSON  --verifier-timeout SECONDS
+    --clip-epsilon N  --grpo-beta N  --policy-steps N  --kl-ref initial|base
+
+  Embeddings and routing
+    --pool mean|last|cls  --temp N  --matryoshka-dims N,N  --query-prefix TEXT
+    --doc-prefix TEXT  --rubric NAME  --max-quality-drop N  --candidates ID,ID
+    --fallback MODEL  --pricing JSON  --score-range LOW,HIGH"#
+}
+
+test "Golden Path help lists every canonical training option" {
+    let words = std.text.split_whitespace(training_help())
+    for name in std.text.split_whitespace("$TRAIN_KEYS $WATCH_KEYS") {
+        assert words.contains("--$name")
+    }
+}
+
+// Keep presentation metadata out of the training config, run snapshots
+// and YAML. Both plan formats describe the same resolved submission.
+priv fn report_training_plan(p: Plan, info: TrainingDefaults, json: bool) needs { std.sys.Stdio } fails { Problem } {
+    if json {
+        let data = std.json.decode<Map<str,std.json.Value>>(std.json.encode(p)) ?? fail bad("Cannot encode plan")
+        let detail = std.json.decode<std.json.Value>(std.json.encode(info)) ?? fail bad("Cannot encode plan defaults")
+        data.insert("defaults",move detail)
+        json_out(data)?
+        return
+    }
+    print_plan(p)?
+    print_defaults(p.config,info)?
+}
+
+priv fn print_defaults(c: Config, info: TrainingDefaults) needs { std.sys.Stdio } fails { Problem } {
+    say("Defaults    ${info.reason}")?
+    if info.lengths is .Some(stats) {
+        say("Lengths     ${stats.rows} rows   p95 ${stats.p95_tokens}   longest ${stats.max_tokens} tokens")?
+    }
+    let settings: Vec<(str,str)> = [
+        ("learning_rate","lr ${c.learning_rate}"), ("schedule",c.schedule.clone()),
+        ("warmup_steps","warmup ${c.warmup_steps}"), ("min_lr","min lr ${c.min_lr}"),
+        ("max_length","length ${c.max_length}"), ("num_layers","layers ${c.num_layers}"),
+        ("rank",if c.rank > 0 { "rank ${c.rank}" } else { "dense" }),
+        ("cache_mib","cache ${c.cache_mib} MiB"), ("batch_size","batch ${c.batch_size}"),
+        ("accumulation","accumulation ${c.accumulation}"),
+    ]
+    if c.iters > 0 { settings.push(("iters","iters ${c.iters}")) }
+    else { settings.push(("epochs","epochs ${c.epochs}")) }
+    if info.sources.contains("max_steps") { settings.push(("max_steps","max steps ${c.max_steps}")) }
+    if info.sources.contains("schedule_steps") { settings.push(("schedule_steps","schedule steps ${c.schedule_steps}")) }
+    if info.sources.contains("warmup_init") { settings.push(("warmup_init","warmup init ${c.warmup_init}")) }
+    if on_policy(c.recipe) {
+        settings.push(("group_size","group ${c.policy.group_size}"))
+        settings.push(("rollout_batch_size","rollout batch ${c.policy.rollout_batch_size}"))
+        settings.push(("max_new_tokens","new tokens ${c.policy.max_new_tokens}"))
+    }
+    for source in ["auto","set"] {
+        let line = ""
+        for field in settings {
+            let (key,value) = field
+            if (info.sources.get(key) ?? "") != source { continue }
+            if line.len()+value.len()+3 > 78 { say(line)?; line = "            " }
+            if line.is_empty() { line = if source == "auto" { "auto        " } else { "set         " } }
+            else if !line.ends_with(" ") { line.push("   ") }
+            line.push(value)
+        }
+        if !line.is_empty() { say(line)? }
+    }
+}
+
 pub fn resume_opts(a: Args) -> Resume fails { Problem } {
     Resume { iters: a.uint("iters")?, step: a.uint("step")?, epochs: a.uint("epochs")?, max_steps: a.uint("max-steps")?, name: a.opt("name"), device: a.opt("device") }
 }
@@ -47,14 +166,28 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
         if !explicit.is_empty() { fail bad("Register the model on the server with temper models add") }
         cfg.dataset = shared_dataset(cfg.dataset)
     }
-    let data = Submission { config: move cfg, raw: move raw, validation: move validation, adapter_from: move prior, preflight: a.has("preflight") }
+    let m = lookup(cfg.model)?
+    let local = e.remote.is_empty()
+    let dir = if local { model_path(e.root,m,explicit)? } else { "" }
+    if local && m.family == "muse" && cfg.current_date.is_empty() { cfg.current_date = utc_date() }
+    let uma = if local { unified_memory_gib() } else { 0u64 }
+    let info = resolve_defaults(a,mut cfg,m,raw,validation,dir,uma)?
+    if !a.has("num-layers") && a.has("adapter-from") {
+        cfg.num_layers = if initial.is_empty() { run_get(e,prior)?.config.num_layers }
+            else { adapter_depth(initial,read_shape(m,dir)?)? }
+        info.reason.push(" · layers from starting adapter")
+    }
+    // No local tokenizer for a remote checkpoint. Have the worker check
+    // the full inputs before starting an automatically sized submission.
+    let verify = a.has("preflight") || (!local && !a.has("plan") && !a.has("max-length") && m.family != "tiny")
+    let data = Submission { config: move cfg, raw: move raw, validation: move validation, adapter_from: move prior, preflight: verify }
     if a.has("plan") {
         let p = plan(e,data,explicit,initial,dest)?
         if a.has("yaml") {
             let config = p.config.clone()
             config.dataset = a.opt("dataset",a.word(1))
             say(recipe_yaml(config,explicit,a.opt("eval-dataset"),a.opt("adapter-from")).trim_end())?
-        } else if a.has("json") { json_out(p)? } else { print_plan(p)? }
+        } else { report_training_plan(p,info,a.has("json"))? }
         return 0
     }
     let run = submit(e,data,explicit,initial,dest)?

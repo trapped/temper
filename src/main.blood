@@ -39,50 +39,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   For a remote run, export the adapter first and run fuse beside the base model."#)?
         return
     }
-    if topic == "train" {
-        say(r#"temper train [DATA.jsonl] [options]
-
-  -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid directory or saved dataset
-  -m, --model NAME|PATH              Model ID or local checkpoint
-      --model-dir PATH               Local checkpoint directory
-  -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
-      --name NAME --project NAME     Name the run and group it
-      --recipe sft|cpt|decision|router|dpo|embedding|grpo|rlvr
-      --rubric resolved --max-quality-drop 0.02 --candidates MODEL1,MODEL2
-      --fallback MODEL --pricing JSON --score-range 0,1
-      --pool mean|last|cls --temp 0.05 --matryoshka-dims 64,128,256
-      --verifier PROGRAM [--verifier-args JSON] [--verifier-timeout 30]
-      --group-size 4 --rollout-batch-size 4 --max-new-tokens 64 --temperature 1
-      --clip-epsilon 0.2 --grpo-beta 0.02 --policy-steps 2
-      --kl-ref initial|base          Freeze the starting policy by default
-      --device auto|metal|mlx|ane|cpu
-      --lora --rank 8 --lora-alpha 16 --lora-dropout 0
-      --num-layers 2                 Train the last N decoder layers
-      --target-modules all           Or q,k,v,o,gate,up,down
-      --lora-scale 2                 Equivalent to --lora-alpha (scale × rank)
-      --grad-checkpoint              Replay layers on backward (default)
-      --dense                        Train dense decoder deltas
-      --epochs 1 --batch-size 1 --max-length 512 --max-steps N
-      --iters N --grad-accumulation-steps N --steps-per-report N
-      Iterations, save/eval intervals and LR schedules count optimizer updates.
-      --val-batches N --warmup-init LR --min-lr LR --schedule-steps N
-      --learning-rate 0.001 --schedule constant|cosine|linear --warmup-steps N
-      --max-grad-norm 1 --weight-decay 0.01 --seed 42 --beta 0.1
-      --eval-split FRACTION | --eval-dataset FILE
-      --save-every 10 --eval-every 10 --cache-mib 128 --thinking on|off
-      --mask-prompt | --no-mask-prompt
-      --reasoning-effort LEVEL --current-date YYYY-MM-DD
-      --resume RUN [--step N]        Restore weights, AdamW and random state
-      --adapter-from RUN|DIR         Initial MLX or PEFT weights
-      --adapter-path DIR|none        Export the promoted MLX adapter
-      --plan [--yaml]                Validate and print the plan
-      --preflight                    Also verify all token lengths and masks
-      --local                        Use this machine (default)
-      --remote URL                   Send the dataset to your Temper server
-      --wait | --detach              Watch by default or return a run ID
-      --plain | --json | --progress-jsonl"#)?
-        return
-    }
+    if topic == "train" { say(training_help())?; return }
     say(r#"temper  ·  train and serve language models
 
   temper metal info

@@ -1,0 +1,5 @@
+name: support
+model: qwen3.5
+dataset: support.jsonl
+recipe: sft
+eval_split: 0.25

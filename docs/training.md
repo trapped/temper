@@ -1,15 +1,38 @@
 # Training on Apple Silicon
 
-Start with `temper train --help`. For every recipe the model can be a catalog ID or a directory containing a supported text checkpoint. For a first job with a large model run `--preflight` before allocating training state.
+## Golden path
+
+Point Temper at a local checkpoint or use a registered model ID. SFT needs just the data and model.
 
 ```sh
-m="$HOME/models/Muse-Glimmer-1.5-30B-MLX-4bit"
-temper train examples/reasoning.jsonl --name muse --model "$m" --device metal \
-  --rank 8 --lora-scale 2 --num-layers 2 --learning-rate 0.00005 \
-  --grad-checkpoint --mask-prompt --current-date 2026-02-28 --epochs 4 --preflight
+model="$HOME/models/Qwen3.5-0.8B-4bit"
+temper train examples/support.jsonl --model "$model" --plan
+temper train examples/support.jsonl --model "$model"
 ```
 
-Remove `--preflight` to train. `--plan` checks the configuration and counts parameters when the checkpoint is present. `--preflight` also tokenizes the full training and evaluation inputs. It checks lengths, prompt boundaries and available generation space. Use this check to catch examples that would otherwise be truncated to `--max-length`.
+`--plan` previews the job without training. `auto` marks settings Temper chose. `set` marks values from the command line or YAML, including explicit zeros. Command-line options win over the file. `--preflight` also verifies the tokenizer, label boundaries and generation budget. Use `temper train --help` for the full list of overrides.
+
+| Recipe | Try it with a registered `qwen3.5` checkpoint |
+| --- | --- |
+| [SFT](../examples/sft.yaml) on support tickets | `temper train -f examples/sft.yaml --plan` |
+| [DPO](../examples/dpo.yaml) on preference pairs | `temper train -f examples/dpo.yaml --plan` |
+| [RLVR](../examples/rlvr.yaml) with the bundled arithmetic verifier | `temper train -f examples/rlvr.yaml --plan` |
+
+Remove `--plan` to run. Use `--model "$model"` to switch checkpoints. The RLVR recipe runs `temper verify` as a subprocess, so put the trusted Temper executable on `PATH`.
+
+### How automatic settings work
+
+- **Every row counts.** When `--max-length` is omitted, Temper measures training and validation sequences after chat formatting. It includes both preference answers, all retrieval inputs and prefixes, and the completion budget for policy runs. The longest sequence sets the limit, rounded up to a multiple of 64 within the model and 8,192-token trainer limits. Oversized rows stop planning. Setting `--max-length` explicitly keeps the recipe’s truncation behavior.
+- **Memory shapes the job.** Temper reserves at least 3 GiB or 20% of unified memory for macOS, whichever is larger. Checkpoint size and context length guide decoder depth, cache, accumulation and rollout parallelism. Other apps can reduce available memory. With `--adapter-from`, the starting adapter supplies the layer count unless you set it.
+- **Model size and recipe set the peak learning rate.** Schedules of four or more updates default to cosine decay down to 10% of the peak. Warmup spans 10% of updates, rounded up and capped at 100. Shorter runs keep a constant rate. Policy recipes use one accumulation step. The tiny test model keeps its fixed defaults with a 512-token minimum automatic length.
+- **Resume keeps saved settings.** To repeat a new plan, export its resolved YAML. In `--plan --json`, inspect `.data.config` for values and `.data.defaults` for `sources`, `reason`, `uma_gib`, `checkpoint_mib` and `lengths`. When measured, `lengths` reports the row count, 95th percentile and maximum in tokens.
+
+```sh
+temper train examples/support.jsonl --model "$model" --plan --yaml > resolved.yaml
+temper train -f resolved.yaml --preflight
+```
+
+Without a tokenizer, an offline preview labels the 8,192-token ceiling and leaves `lengths` empty. Re-run the plan with the checkpoint present before saving a recipe. See [remote training](remote.md) for worker-side checks.
 
 ## Classify support tickets
 
@@ -18,10 +41,7 @@ The [support dataset](../examples/support.jsonl) pairs short requests with `orde
 ```sh
 temper models pull qwen3.5 --quantization q4 --plan
 temper models pull qwen3.5 --quantization q4 --max-download-gb 1
-temper train examples/support.jsonl --name tickets --model qwen3.5 \
-  --device metal --rank 8 --lora-scale 2 --num-layers 2 \
-  --learning-rate 0.0006 --schedule cosine --warmup-steps 3 --epochs 12 \
-  --eval-split 0.25 --eval-every 9 --save-every 36
+temper train -f examples/sft.yaml --name tickets
 temper eval tickets --metric exact --baseline base --max-tokens 8
 temper infer tickets "My card was charged twice." --max-tokens 8
 ```
@@ -53,7 +73,7 @@ LFM3 defaults to thinking on. Generation begins after `<think>`, or after `<thin
 
 ## Decoder updates
 
-The pretrained model is read-only. Temper trains the last `--num-layers N` physical decoder layers, two by default. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.
+The pretrained model is read-only. Temper trains a suffix of the physical decoder layers. Set `--num-layers N` to choose its depth. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.
 
 - Dense attention uses query, key, value and output projections. Muse, Inkling and Neutrino also have an attention gate. The feed-forward updates cover gate, up and down projections.
 - A Qwen linear attention block has a fused QKV projection. Selecting q, k or v selects that whole projection. Selecting all includes its z, a and b projections as well as output.

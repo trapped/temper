@@ -297,3 +297,60 @@ lr_schedule:
         assert read_artifact(initial)?.sha256 == read_artifact(dir)?.sha256
     }
 }
+
+test "Golden settings respect MLX-LM arguments, CLI aliases and explicit zeros" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-overrides")?
+        defer tmp.close() ?? ()
+        let path = "${tmp.path()}/recipe.yaml"
+        atom(path,r#"model: Qwen3.5-0.8B
+dataset: d
+iters: 120
+grad_accumulation_steps: 4
+batch_size: 1
+num_layers: 2
+max_seq_length: 512
+cache_mib: 256
+lr_schedule:
+  name: cosine_decay
+  warmup: 0
+  warmup_init: 0.0
+  arguments: [0.001, 120, 0.0]
+steps_per_eval: 30
+save_every: 24
+lora_parameters: {rank: 8, scale: 2.0, dropout: 0.0}"#)?
+        let a = with_training_file(parse_args(["train","--config",path.clone(),"--cache-mib","0","--layers","3"])?)?
+        let c = training_config(a)?
+        let original = std.json.encode(c)
+        let raw = std.text.repeat("{\"text\":\"abc\"}\n",30)
+        let info = resolve_defaults(a,mut c,lookup(c.model)?,raw,"","",36)?
+        assert c.cache_mib == 0 && c.num_layers == 3 && c.max_length == 512
+        assert c.warmup_init == 0.0 && c.warmup_steps == 0 && c.min_lr == 0.0
+        assert c.learning_rate == 0.001 && c.schedule == "cosine" && c.schedule_steps == 120
+        assert c.iters == 120 && c.accumulation == 4 && c.eval_every == 30 && c.save_every == 24
+        assert std.json.encode(c) == original
+        for key in ["learning_rate","warmup_steps","min_lr","schedule","max_length","num_layers",
+                    "accumulation","cache_mib","rank","batch_size"] {
+            assert info.sources.get(key)? == "set"
+        }
+        let override = with_training_file(parse_args(["train","-f",path,"--lr","0.00005","--schedule","constant",
+            "--grad-accumulation-steps","1","--max-seq-length","128"])?)?
+        let cli = training_config(override)?
+        let _ = resolve_defaults(override,mut cli,lookup(c.model)?,raw,"","",16)?
+        assert cli.schedule == "constant" && cli.learning_rate == 0.00005
+        assert cli.accumulation == 1 && cli.max_length == 128 && cli.cache_mib == 256
+    }
+}
+
+test "Golden policy sizing keeps explicit serial rollout mode and accepts long completion budgets" {
+    provide { std.sys.MemFs } {
+        let a = training_file("recipe: rlvr\ndata: d\nverifier: [temper, verify]\npolicy:\n  rollout_batch_size: 0\n  max_new_tokens: 896")?
+        let c = training_config(a)?
+        let m = lookup(c.model)?
+        let info = resolve_defaults(a,mut c,m,r#"{"prompt":"q"}"#,"","",36)?
+        assert c.policy.max_new_tokens == 896 && c.policy.rollout_batch_size == 0
+        assert c.accumulation == 1 && info.sources.get("rollout_batch_size")? == "set"
+        assert info.sources.get("learning_rate")? == "auto"
+        assert std.json.encode(training_config(training_file(recipe_yaml(c))?)?) == std.json.encode(c)
+    }
+}

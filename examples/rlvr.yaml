@@ -1,0 +1,5 @@
+name: arithmetic
+model: qwen3.5
+dataset: rlvr.jsonl
+recipe: rlvr
+verifier: [temper, verify]

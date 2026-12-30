@@ -1,0 +1,4 @@
+name: preferences
+model: qwen3.5
+dataset: preferences.jsonl
+recipe: dpo

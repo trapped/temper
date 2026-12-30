@@ -237,6 +237,7 @@ pub fn training_config(a: Args) -> Config fails { Problem } {
     c.eval_every = a.uint("eval-every",c.eval_every)?
     c.save_every = a.uint("save-every",c.save_every)?
     c.cache_mib = a.uint("cache-mib",c.cache_mib)?
+    initial_defaults(a,mut c)?
     validate_config(c)?
     move c
 }
