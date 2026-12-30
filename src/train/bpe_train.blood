@@ -119,12 +119,13 @@ priv fn ranked_bpe(tok: Tokenizer, bytes: [u8], mut out: Vec<u64>) {
     }
 }
 
-priv fn encode_bpe_text(tok: Tokenizer, text: str) -> Vec<u64> {
+priv fn encode_bpe_text(tok: Tokenizer, text: str, recognize_specials: bool = true) -> Vec<u64> {
     let out: Vec<u64> = []
     let bytes: [u8] = text
     let at = 0u64
     while at < text.len() {
-        let (end,next) = bpe_section(text,at,tok.special.keys_view())
+        let (end,next) = if recognize_specials { bpe_section(text,at,tok.special.keys_view()) }
+            else { (text.len(),text.len()) }
         if tok.family == "superbpe" { ranked_bpe(tok,bytes[at..end],mut out) }
         else {
             let i = at
@@ -403,9 +404,8 @@ priv fn bpe_artifact(vocab: BpeVocabulary, specials: Vec<str>, relaxed: bool) ->
     move text
 }
 
-// Infer the family only for a standalone tokenizer, never for a model
-// checkpoint. Reuse the engine's exact byte alphabet, merge table and
-// added-token handling. Reject transforms that could hide lost bytes.
+// Standalone files and plain transformers share the ByteLevel loader.
+// Other model families keep their own pre-tokenization and templates.
 pub fn load_bpe_tokenizer(raw: str) -> Tokenizer fails { Problem } {
     let stream = std.json.Cursor.new(raw)
     let .Some(root) = stream.next_doc() ?? fail bad("Invalid tokenizer JSON") else { fail bad("Empty tokenizer") }

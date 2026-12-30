@@ -122,7 +122,9 @@ priv fn special(mut seq: Sequence, tok: Tokenizer, name: str, learn: bool) fails
 }
 
 priv fn content(mut seq: Sequence, tok: Tokenizer, text: str, learn: bool) {
-    add_ids(mut seq,encode(tok,text),learn)
+    if tok.family == "bpe" || tok.family == "superbpe" {
+        add_ids(mut seq,encode_bpe_text(tok,text,false),learn)
+    } else { add_ids(mut seq,encode(tok,text),learn) }
 }
 
 pub fn eos(tok: Tokenizer) -> u64 {
@@ -139,7 +141,7 @@ pub fn eos(tok: Tokenizer) -> u64 {
 // special-token recognition, even if it contains a literal control delimiter.
 priv fn start_turn(mut seq: Sequence, t: Tokenizer, role: str, thinking: bool) fails { Problem } {
     match t.family {
-        "tiny" => content(mut seq,t,"$role> ",false)
+        "tiny" | "bpe" | "superbpe" => content(mut seq,t,"$role> ",false)
         _ => {
             special(mut seq,t,"<|im_start|>",false)?
             content(mut seq,t,"$role\n",false)
@@ -157,7 +159,7 @@ priv fn start_turn(mut seq: Sequence, t: Tokenizer, role: str, thinking: bool) f
 
 priv fn end_turn(mut seq: Sequence, t: Tokenizer, learn: bool) fails { Problem } {
     match t.family {
-        "tiny" => if learn { add_ids(mut seq,[257],true) } else { content(mut seq,t,"\n",false) }
+        "tiny" | "bpe" | "superbpe" => if learn { add_ids(mut seq,[eos(t)],true) } else { content(mut seq,t,"\n",false) }
         _ => {
             special(mut seq,t,"<|im_end|>",learn)?
             content(mut seq,t,"\n",false)
@@ -190,6 +192,7 @@ pub fn chat_sequence(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: b
 priv fn standard_chat(t: Tokenizer, turns: Vec<Turn>, generate: bool, thinking: bool) -> Sequence fails { Problem } {
     let seq = Sequence {}
     if t.family == "tiny" { add_ids(mut seq,[256],false) }
+    if t.family == "bpe" || t.family == "superbpe" { special(mut seq,t,"<|startoftext|>",false)? }
     if t.family == "qwen4" {
         start_turn(mut seq,t,"system",false)?
         content(mut seq,t,if thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." },false)

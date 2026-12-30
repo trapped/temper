@@ -95,8 +95,23 @@ pub fn tokenizer_json(raw: str, family: str, vocab: u64) -> Tokenizer fails { Pr
     move tok
 }
 
+// Checkpoints created without an external tokenizer store a canonical
+// byte table. Never silently reinterpret a fitted tokenizer as that table.
+priv fn plain_tokenizer(raw: str, s: Shape) -> Tokenizer fails { Problem } {
+    if raw == pre_byte_tokenizer(s) { return Tokenizer { family: "tiny" } }
+    let t = load_bpe_tokenizer(raw)?
+    if t.pieces.len() != s.vocab { fail bad("Tokenizer size must match the transformer vocabulary") }
+    let start = t.special.get("<|startoftext|>") ?? fail bad("Reserve <|startoftext|> for the transformer")
+    let end = t.special.get("<|im_end|>") ?? fail bad("Reserve <|im_end|> for the transformer")
+    if start == end { fail bad("Expected distinct start and end tokens") }
+    move t
+}
+
 pub fn tokenizer(dir: str, s: Shape) -> Tokenizer needs { std.sys.Fs } fails { Problem } {
-    if s.family == "tiny" { return Tokenizer { family: "tiny" } }
+    if s.family == "tiny" {
+        if dir.is_empty() { return Tokenizer { family: "tiny" } }
+        return plain_tokenizer(pre_tokenizer_text(dir,s)?,s)?
+    }
     let path = if exists("$dir/tokenizer.json") { "$dir/tokenizer.json" } else { "$dir/tokenizer-compat/tokenizer.json" }
     let text = read_text(path)?
     tokenizer_json(text,s.family,s.vocab)?

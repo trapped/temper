@@ -503,8 +503,7 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
        s.window > 1048576 || s.kernel == 0 || s.kernel > 64 || number(c,"num_experts",0) > 0 {
         fail bad("Invalid or unsupported pretraining decoder dimensions")
     }
-    // The byte decoder uses 0–255 for text, 256 for BOS and 257 for EOS.
-    // Larger tables are permitted for vocabulary padding.
+    // Both the byte fallback and a fitted tokenizer need BOS and EOS.
     if family == "tiny" && s.vocab < 258 { fail bad("The plain transformer needs 258 byte and control token entries") }
     if (c.get_field("layer_types") ?? .None) is .Some(k) {
         s.kinds = k.decode<Vec<str>>() ?? fail bad("Invalid layer_types")
@@ -660,13 +659,19 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
 // A config by itself is sufficient. The fallback is a lossless byte BPE
 // with no merges and the chat/stop tokens used by the selected decoder.
 priv fn pre_tokenizer_text(dir: str, s: Shape) -> str needs { std.sys.Fs } fails { Problem } {
-    if s.family != "tiny" {
+    if !dir.is_empty() {
         for name in ["tokenizer.json","tokenizer-compat/tokenizer.json"] {
             if exists("$dir/$name") { return read_text("$dir/$name")? }
         }
+    }
+    if s.family != "tiny" {
         let minimum = if s.family == "lfm3" { 261u64 } else { 260u64 }
         if s.vocab < minimum { fail bad("The default byte tokenizer needs $minimum vocabulary entries") }
     }
+    pre_byte_tokenizer(s)
+}
+
+priv fn pre_byte_tokenizer(s: Shape) -> str {
     let text = r#"{"model":{"type":"BPE","vocab":{"#
     let alphabet = byte_alphabet()
     for i in 0..256u64 {
@@ -685,7 +690,7 @@ priv fn pre_tokenizer_text(dir: str, s: Shape) -> str needs { std.sys.Fs } fails
 }
 
 priv fn pre_tokenizer(raw: str, s: Shape) -> Tokenizer fails { Problem } {
-    let t = if s.family == "tiny" { Tokenizer { family: "tiny" } } else { tokenizer_json(raw,s.family,s.vocab)? }
+    let t = if s.family == "tiny" { plain_tokenizer(raw,s)? } else { tokenizer_json(raw,s.family,s.vocab)? }
     if eos(t) >= s.vocab { fail bad("Missing document terminator in pretraining tokenizer") }
     t.mask_prompt = false
     move t

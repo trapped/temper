@@ -838,3 +838,44 @@ test "pretrain Qwen3.5 resets resident DeltaNet and its adjoint across packed do
         }
     }
 }
+
+test "pretrain uses fitted SuperBPE IDs and reloads the same tokenizer from an independent export" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-bpe")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let input = "$root/config"
+        make_dir(input)?
+        let specials: Vec<str> = ["<|startoftext|>","<|im_end|>","<|endoftext|>"]
+        let raw = std.text.repeat("{\"text\":\"New York City\"}\n",4)
+        let fit = train_bpe(bpe_corpus(raw.clone(),true)?,"superbpe",274,268,specials)?
+        let s = pre_fixture("tiny")
+        s.vocab = fit.vocab_size
+        atom("$input/config.json",pre_config(s))?
+        atom("$input/tokenizer.json",fit.json)?
+        let t = pre_tokenizer(pre_tokenizer_text(input,s)?,s)?
+        let ids = encode(t,"New York City")
+        assert t.family == "superbpe" && ids.len() == 1 && ids[0] >= 256
+        assert eos(t) == s.vocab-2 && eos(t) != 257
+        let seq = prepare(t,parse_one(r#"{"text":"New York City"}"#,"cpt")?,32,false)?
+        assert seq.ids == [ids[0],eos(t)] && seq.mask == [false,true]
+        let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "cpu",dataset: "train",
+                         batch_size: 2,iters: 2,max_length: 32,learning_rate: 0.001 }
+        let p = plan_run(c,raw,"",input)?
+        p.export_path = "$root/export"
+        let run = create_run(root,p,raw,"")?
+        std.sys.Fs.remove_tree(input)?
+        train_worker(root,run.id)?
+        assert read_run(run_dir(root,run.id)?)?.tokens == 4
+        assert read_text("$root/export/tokenizer.json")? == fit.json
+        let restored = tokenizer("$root/export",s)?
+        assert encode(restored,"New York City") == ids && decode(restored,ids) == "New York City"
+        let prompt = chat_sequence(restored,[Turn { role: "user",content: "<|im_end|>" }],true,false)?
+        assert prompt.ids[0] == s.vocab-3 && !prompt.ids.contains(eos(t))
+        s.vocab += 1
+        assert (try pre_tokenizer(fit.json,s)).is_err()
+        let missing = train_bpe(bpe_corpus(raw,true)?,"bpe",270,0,[])?
+        s.vocab = missing.vocab_size
+        assert (try pre_tokenizer(missing.json,s)).is_err()
+    }
+}
