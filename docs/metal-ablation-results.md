@@ -26,3 +26,18 @@ KV bytes are the logical retained cache divided by 512 at a 512-token context. O
 **Gradients.** An independent PyTorch CPU FP64 decoder checked two central differences per tensor (unit gradient direction and largest coordinate, h=1e−5), holding detached warmups fixed. Across 492 probes, maximum relative error was 2.716e−8 on CPU, 1.243e−6 on FP32 Metal and 0.001663 on mixed Metal. The largest relative whole-tensor L2 error for mixed Metal was 0.002027. Changing all inputs in an unscored packed document left the other document's loss and every parameter gradient byte-identical.
 
 Run `make build` then `uv run --script scripts/bench_kv_sharing.py fd` for probes. Omit `fd` for the six runs with the original B2 tokenizer and window files. The harness verifies shard, tokenizer and window hashes, checks IDs against Temper and writes JSON under `.build/kv-sharing/`.
+
+## Sparse MoE streaming
+
+[Code](../src/apple/moe_train.blood) · [Benchmark](../scripts/bench_moe_stream.py)
+
+Six residual SwiGLU layers, width 128, each have one 256-wide shared expert and sixteen 192-wide routed experts. The router selects two per token. This is a 7.68M-parameter synthetic next-token test with 512 positions. Routing, grouped forward, replay, all adjoints, AdamW8 on routers and Muon8 on expert matrices run on Metal. The CPU handles residuals, the terminal loss, bias balancing, slot checks and I/O. Each slot contains FP32 weights, gradients and block-256 packed optimizer state. The Metal buffer borrows the aligned slot until the command buffer completes.
+
+| Step | Loss | Max load / mean | GPU ms | Wall ms | Submissions | Peak scratch B |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 4.86840611 | 1.468750 | 94.203 | 204.218 | 12 | 14,364,160 |
+| 2 | 4.86420041 | 1.359375 | 89.442 | 168.148 | 12 | 14,364,160 |
+
+Each update accounted for 6,144 assignments with no drops. Both scans used two 12 MiB slabs (25,198,590 B including alignment allowance). With F_NOCACHE, each update read 151,027,712 B and wrote 75,513,856 B including footers. These are logical file bytes. The fixed layout rewrites 30,720,000 B of cleared gradient slots. There is no separate gradient file. Step 2 overlapped 82.933 ms of visitor and I/O work. Scratch excludes the slabs and host checkpoints.
+
+**Recovery.** Run `python3 scripts/bench_moe_stream.py` on macOS. The harness kills its own native writer during the reverse sweep, verifies the published generation still has its original SHA-256, then retries with the saved batch and transaction ID. Step 2 matched the uninterrupted input gradient, routing, loss and all 75,513,856 file bytes, including optimizer state. SHA-256 was `f8ca51861d1853978c420c36bd643f24531d6a4e85048a4246e68959e991df0d` for this pair. Fresh runs use new random IDs. Independent small CPU controls checked top-1, top-2 and top-6 forward and adjoints, then three mixed AdamW8/Muon8 updates at 1e−5 absolute tolerance. The 30B CLI remains plan-only.

@@ -38,7 +38,7 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 **Reference and projection.** The [30B-A3B planner](single-node-30b.md) models 30,485,198,848 total and 3,306,108,928 active parameters. Its CLI path is plan-only. Small tests cover top-k plus shared experts, bias balancing, 8-bit AdamW and Muon states, Int4 and E4M3 QAT, ReLoRA resets and Ouro-style shared-depth recurrence. Two-slab `F_NOCACHE` streaming has CPU parity and measured SSD receipts.
 
-**Next** — integrate the sparse GPU backward pass and optimizer sweep. Measure real scratch, routed-token imbalance, gradient spill, SSD write volume and restart behavior. A projected memory fit cannot establish throughput or a completed 30B training run.
+**Measured.** The [Metal sparse training sweep](metal-ablation-results.md#sparse-moe-streaming) updated six top-2 plus shared-expert layers through two aligned slots. A killed writer and retry reproduced the entire checkpoint byte for byte. Next, measure larger layers and reduce the write cost of cleared gradient slots.
 
 ## 5. Post-training
 

@@ -337,7 +337,8 @@ priv fn nvme_scan<T>(src: NvmeSource, reverse: bool, move work: T,
 }
 
 priv fn nvme_update<T>(path: str, kind: u32, reverse: bool, move work: T,
-                       visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>, expected: Option<u64> = .None)
+                       visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>, expected: Option<u64> = .None,
+                       transaction: Option<u64> = .None)
     -> (T,NvmeStats) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.os.Libc, NvmeMemory } fails { Problem } {
     let src = nvme_open(path,kind)?
     defer nvme_close(move src)
@@ -346,7 +347,11 @@ priv fn nvme_update<T>(path: str, kind: u32, reverse: bool, move work: T,
     let fd = std.sys.Fs.stat_fd(src.fd) ?? fail bad("Cannot stat open NVMe shard")
     let live = std.sys.Fs.lstat(path) ?? fail bad("Cannot stat live NVMe shard")
     if fd.dev != live.dev || fd.inode != live.inode { fail bad("NVMe shard was replaced before locking") }
+    // A caller can persist the new random generation with its input
+    // batch before the sweep and reuse it only to retry that same batch.
+    if transaction is .Some(id) && id == src.index.generation { fail bad("NVMe transaction already committed") }
     let dst = nvme_begin(path,kind,src.index.stride,src.index.shard)?
+    if transaction is .Some(id) { dst.index.generation = id }
     dst.index.slots = src.index.slots
     dst.index.bytes = src.index.bytes
     dst.index.records = src.index.records

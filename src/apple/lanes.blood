@@ -1349,7 +1349,7 @@ pub fn map_orthogonal(x: [f32], q: [f32], dims: [u32], index: u32) -> f32 {
     result
 }
 
-// Pick eight distinct experts per token. Insertion in increasing expert
+// Pick up to eight distinct experts per token. Insertion in increasing expert
 // order breaks equal scores the same way as the host's first argmax.
 // The correction bias ranks the experts but never scales their outputs.
 pub fn pack_route_picks(logits: [f32], bias: [f32], dims: [u32], index: u32) -> [f32;16] {
@@ -1360,9 +1360,13 @@ pub fn pack_route_picks(logits: [f32], bias: [f32], dims: [u32], index: u32) -> 
     for e in 0..count {
         let v = logits[index*count+e]
         let score = v
-        if dims[2] == 1 {
-            v = 1.0/(1.0+(-v).exp())
-            score = v+bias[e]
+        if dims[2] != 0 {
+            let affinity = 1.0/(1.0+(-v).exp())
+            score = affinity+bias[e]
+            if dims[2] == 1 { v = affinity }
+            // Pretraining normalizes log(sigmoid(z)) even for an
+            // underflowed selected set. Correction affects rank only.
+            else { v = std.num.min(0.0,v)-(1.0+(-v.abs()).exp()).ln() }
         }
         let j = e
         if j > 8 { j = 8 }
@@ -1383,14 +1387,18 @@ pub fn pack_route_picks(logits: [f32], bias: [f32], dims: [u32], index: u32) -> 
     let sum: f32 = 0.0
     if dims[2] == 1 { sum = 1.0e-20 }
     let peak = value[0]
-    for i in 0..8u32 {
-        if dims[2] == 0 { value[i] = (value[i]-peak).exp() }
+    if dims[2] == 2 {
+        for i in 0..dims[3] { peak = std.num.max(peak,value[i]) }
+        for i in dims[3]..8u32 { ids[i] = count }
+    }
+    for i in 0..dims[3] {
+        if dims[2] != 1 { value[i] = (value[i]-peak).exp() }
         sum += value[i]
     }
     let gain = 1.0/sum
     if dims[2] == 1 { gain *= 8.0 }
     // Scatter and the router adjoint visit selected rows in expert order.
-    for i in 1..8u32 {
+    for i in 1..dims[3] {
         let e = ids[i]
         let v = value[i]
         let j = i
@@ -1471,9 +1479,9 @@ pub fn pack_route_rows(picks: [u32], prefix: [u32], bounds: [u32], dims: [u32], 
     [0.0,0.0,0.0,0.0]
 }
 
-pub fn map_route_order(picks: [u32], routes: [u32], bounds: [u32], index: u32) -> f32 {
-    let t = index/8
-    let e = picks[t*16+index%8]
+pub fn map_route_order(picks: [u32], routes: [u32], bounds: [u32], dims: [u32], index: u32) -> f32 {
+    let t = index/dims[3]
+    let e = picks[t*16+index%dims[3]]
     let lo = bounds[e]
     let hi = bounds[e+1]
     while lo < hi {
@@ -2102,7 +2110,7 @@ pub fn map_route_dx(scores: [f32], routes: [u32], order: [u32], logits: [f32], d
     for i in 0..dims[1] {
         let j = order[start+i]
         let mix = float_bits(routes[4*j+3])
-        if dims[2] == 0 { avg = mul_add(scores[j],mix,avg) }
+        if dims[2] != 1 { avg = mul_add(scores[j],mix,avg) }
         else { avg = mul_add(scores[j],mix/8.0,avg) }
         if routes[4*j+2] == expert {
             selected = scores[j]
@@ -2110,6 +2118,7 @@ pub fn map_route_dx(scores: [f32], routes: [u32], order: [u32], logits: [f32], d
         }
     }
     if dims[2] == 0 { return (selected-avg)*weight }
+    if dims[2] == 2 { return (selected-avg)*weight/(1.0+logits[index].exp()) }
     (selected-avg)*weight*(1.0-1.0/(1.0+(-logits[index]).exp()))
 }
 
@@ -2926,4 +2935,65 @@ pub fn reduce_pre_res_dq(h: [f32], score: [f32], delta: [f32], dims: [u32],
 
 pub fn update_pre_clear(mut w: [f32], index: u32) {
     w[index] = 0.0
+}
+
+// A grouped projection follows fixed-stride weight views in the current
+// aligned training slot. Bounds are the GPU router's exclusive offsets.
+pub fn matmul_grouped_moe_train(w: [f32], dims: [u32], groups: [u32], group: u32, k: u32, row: u32) -> f32 {
+    w[group*dims[2]+row*dims[0]+k]
+}
+
+pub fn matmul_transposed_grouped_moe_train(w: [f32], dims: [u32], groups: [u32], group: u32, k: u32, row: u32) -> f32 {
+    w[group*dims[2]+k*dims[1]+row]
+}
+
+// One writer per coefficient. Sum only this expert's rows in stable
+// token order, including a zero gradient when the expert has no rows.
+pub fn map_moe_outer(dy: [f32], x: [f32], bounds: [u32], dims: [u32], index: u32) -> f32 {
+    let sum = 0.0
+    for i in bounds[dims[2]]..bounds[dims[2]+1] {
+        sum = mul_add(dy[i*dims[0]+index/dims[1]],x[i*dims[1]+index%dims[1]],sum)
+    }
+    sum
+}
+
+pub fn map_opt8_read(codes: [u8], scales: [f32], dims: [u32], index: u32) -> f32 {
+    let a = scales[index/dims[0]]
+    let code = as_uint(codes[index])
+    if dims[1] == 1 {
+        let v = code.to_f32()/255.0
+        return a*((v*v)*(v*v))
+    }
+    let signed = code.to_f32()
+    if code > 127 { signed -= 256.0 }
+    let m = signed/127.0
+    a*(m*m.abs())
+}
+
+pub fn map_opt8_scale(values: [f32], dims: [u32], index: u32) -> f32 {
+    let first = index*dims[0]
+    let end = std.num.min(first+dims[0],dims[1])
+    let peak = 0.0
+    for i in first..end { peak = std.num.max(peak,values[i].abs()) }
+    return peak
+}
+
+// The disk format stores four consecutive byte codes per aligned word.
+pub fn map_opt8_codes(values: [f32], scales: [f32], dims: [u32], index: u32) -> f32 {
+    let a = scales[4*index/dims[0]]
+    if a == 0.0 { return 0.0 }
+    let word = 0u32
+    for i in 0..4u32 {
+        let x = values[4*index+i]
+        let u = (x.abs()/a).sqrt()
+        let raw = 127.0*u
+        if dims[1] == 1 { raw = 255.0*u.sqrt() }
+        let code = raw.to_u32()
+        let part = raw-code.to_f32()
+        if part > 0.5 || (part == 0.5 && (code&1) != 0) { code += 1 }
+        if dims[1] == 1 && x > 0.0 && code == 0 { code = 1 }
+        if dims[1] == 0 && x < 0.0 && code != 0 { code = 256-code }
+        word = word | code << (8*i)
+    }
+    float_bits(word)
 }
