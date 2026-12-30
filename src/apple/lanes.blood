@@ -796,7 +796,10 @@ pub fn attention_start(visible: u32, window: u32) -> u32 {
 // including a cached prefix. Only FlashAttention appends a packing flag
 // and, for packed training, the number of preceding keys in this document.
 pub fn flash_128_causal(dims: [u32], query: u32, key: u32) -> bool {
-    key <= query && key >= attention_start(query+1,dims[3]) && (dims[7] == 0 || query-key <= dims[8+query])
+    // Mode 2 excludes the diagonal. A document's empty first row has
+    // zero mass and therefore zero output and adjoint in all three passes.
+    key <= query && (dims[7] != 2 || key < query) && key >= attention_start(query+1,dims[3]) &&
+        (dims[7] == 0 || query-key <= dims[8+query])
 }
 
 pub fn flash_256_causal(dims: [u32], query: u32, key: u32) -> bool {

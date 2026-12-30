@@ -1,0 +1,162 @@
+namespace temper
+
+// Training experiments only. A shared decoder cannot be exported as a
+// conventional checkpoint with a different KV projection in every layer.
+@derive(Copy)
+priv enum KvSharing { Baseline, Cla(u64), Yoco(u64), Last(u64) }
+
+priv struct KvPlan {
+    owner: Vec<u64> = [], warmup: u64 = 0, banks: u64 = 0,
+}
+
+priv fn kv_plan(mut s: Shape, sharing: KvSharing) -> KvPlan fails { Problem } {
+    if s.family != "tiny" || s.layers < 2 || s.layers != s.kinds.len() || s.block_attnres || s.hd > 256 {
+        fail bad("KV ablations require a plain pre-norm transformer")
+    }
+    let plan = KvPlan {}
+    for i in 0..s.layers {
+        if s.kinds[i] != "full_attention" { fail bad("Expected full attention before KV sharing") }
+        let owner = match sharing {
+            .Baseline => i
+            .Cla(group) => {
+                if group < 2 || s.layers%group != 0 { fail bad("Incomplete CLA group") }
+                i-i%group
+            }
+            .Yoco(window) => {
+                if s.layers%2 != 0 || window == 0 { fail bad("YOCO needs two equal halves and a local window") }
+                if i < s.layers/2 { s.kinds[i] = "sliding_attention"; s.window = window }
+                std.num.min(i,s.layers/2)
+            }
+            .Last(m) => {
+                if m != 1 && m != 2 { fail bad("Expected one or two parallel warmup iterations") }
+                plan.warmup = m
+                s.layers-1
+            }
+        }
+        plan.owner.push(owner)
+        if i == owner { plan.banks += 1 }
+    }
+    move plan
+}
+
+// Draw in baseline order so all common weights start bit-identically.
+// Drop non-producers before allocating GPU weights or optimizer slots.
+priv fn kv_init(s: Shape, plan: KvPlan, seed: u64) -> PreModel fails { Problem } {
+    let model = pre_init(s,seed)?
+    let remove = Vec.filled(model.params.len(),false)
+    for i in 0..s.layers {
+        if plan.owner[i] == i { continue }
+        for suffix in ["k_norm","k_proj","v_proj"] {
+            remove[pre_id(model,"layers.$i.self_attn.$suffix.weight")?] = true
+        }
+    }
+    model.index = Map.new()
+    let i = model.params.len()
+    while i > 0 {
+        i -= 1
+        if remove[i] { let _ = model.params.remove(i) ?? fail bad("Missing KV parameter") }
+    }
+    for j in 0..model.params.len() { model.index.insert(model.params[j].name.clone(),j) }
+    move model
+}
+
+priv fn kv_pass(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext, plan: KvPlan,
+                input: Binding, prior: Option<PreKV>, end: u64, mut blocks: Vec<PreBlock>, record: bool)
+    -> Binding needs { Apple } fails { Problem } {
+    let x = input
+    let bank = prior
+    for i in 0..end {
+        let out = b.reserve(x.bytes)?
+        // In the parallel last-layer scheme even the top queries use
+        // the previous iteration. No same-iteration edge closes a cycle.
+        if plan.warmup == 0 && plan.owner[i] == i { bank = .None }
+        let t = pre_forward(mut b,s,model,ctx,i,x,.Some(out),bank)?
+        if bank is .None {
+            if t.op is .Full(a) { bank = .Some(PreKV { k: a.planes.k,v: a.planes.v }) }
+            else { fail bad("Missing KV producer") }
+        }
+        if record { blocks.push(move t) }
+        x = out
+    }
+    x
+}
+
+priv fn kv_reverse(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext, plan: KvPlan,
+                   mut blocks: Vec<PreBlock>, seed: Binding, add: bool, grad: Option<PreKV>)
+    needs { Apple } fails { Problem } {
+    let dy = seed
+    let next = b.reserve(seed.bytes)?
+    let i = blocks.len()
+    while i > 0 {
+        i -= 1
+        // Adjacent consumers reduce into one pair of planes. The producer
+        // runs last in reverse order and pulls that sum through K and V once.
+        if grad is .Some(g) {
+            if i+1 == s.layers || plan.owner[i] != plan.owner[i+1] {
+                pre_change(mut b,b.m.pre.clear,g.k,[],[])?
+                pre_change(mut b,b.m.pre.clear,g.v,[],[])?
+            }
+        }
+        let t = blocks.pop() ?? fail bad("Missing KV reverse trace")
+        pre_backward(mut b,s,model,ctx,i,t,dy,next,add,grad)?
+        let old = dy
+        dy = next
+        next = old
+        b.end_replay_layer()
+    }
+    let embed = pre_tensor(model,"embed_tokens")?
+    let dims: [u32;3] = [s.hidden.to_u32(),ctx.n.to_u32(),if add || s.tied { 1 } else { 0 }]
+    pre_change(mut b,b.m.pre.scatter,embed.grad,[dy,ctx.table],dims)?
+}
+
+priv fn kv_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext, plan: KvPlan,
+                  backward: bool, add: bool) -> Binding needs { Apple } fails { Problem } {
+    let embed = pre_tensor(model,"embed_tokens")?
+    let head = if s.tied { embed } else { pre_tensor(model,"lm_head")? }
+    let size = ctx.n*s.hidden*4
+    let x = b.reserve(size)?
+    let _ = dispatch_fields(mut b,b.m.pre.embed,[embed.value,ctx.table],[s.hidden.to_u32()],size/4,1,1,3,false,.Some(x))?
+    let prefix: Vec<PreBlock> = []
+    let prior: Option<PreKV> = .None
+    let producer: Option<PreNorm> = .None
+    let key: Option<PreNorm> = .None
+    let top = "layers.${s.layers-1}"
+    if plan.warmup > 0 {
+        let zero = b.reserve(ctx.n*s.kv*ctx.attention.hd*4)?
+        pre_change(mut b,b.m.pre.clear,zero,[],[])?
+        prior = .Some(PreKV { k: zero,v: zero })
+        // m detached warmups, then two differentiable iterations. Only
+        // the last needs the top block's query, MLP and language head.
+        for pass in 0..plan.warmup+1 {
+            let z = kv_pass(mut b,model,s,ctx,plan,x,prior,s.layers-1,mut prefix,backward && pass == plan.warmup)?
+            let input = pre_rms(mut b,z,pre_tensor(model,"$top.input_layernorm")?,s.eps,0.0)?
+            let (kv,k) = pre_bank(mut b,s,model,"$top.self_attn",input.y,ctx.angles,ctx.attention.hd)?
+            prior = .Some(kv)
+            producer = .Some(input)
+            key = .Some(k)
+        }
+    }
+    let blocks: Vec<PreBlock> = []
+    let out = kv_pass(mut b,model,s,ctx,plan,x,prior,s.layers,mut blocks,backward)?
+    b.recycle_layers = true
+    let last = pre_rms(mut b,out,pre_tensor(model,"norm")?,s.eps,0.0)?
+    let (loss,dh) = pre_head(mut b,ctx,head,last.y,backward,add,s.logit_scale,s.softcap,model.math.z_loss)?
+    if backward {
+        let buf = b.reserve(size)?
+        let dy = pre_rms_back(mut b,last,dh,s.eps,0.0,add,.None,.Some(buf))?
+        b.end_replay_layer()
+        let bytes = ctx.n*s.kv*s.hd*4
+        let grad = PreKV { k: b.reserve(bytes)?,v: b.reserve(bytes)? }
+        kv_reverse(mut b,model,s,ctx,plan,mut blocks,dy,add,.Some(grad))?
+        if plan.warmup > 0 {
+            let t = producer ?? fail bad("Missing top layer input")
+            let k = key ?? fail bad("Missing top layer keys")
+            let dp = pre_bank_back(mut b,s,model,"$top.self_attn",t.y,k,grad,add)?
+            let dz = pre_rms_back(mut b,t,dp,s.eps,0.0,true,.None,.Some(buf))?
+            b.end_replay_layer()
+            kv_reverse(mut b,model,s,ctx,plan,mut prefix,dz,true,.None)?
+        }
+    }
+    b.end_replay_layer()
+    loss
+}

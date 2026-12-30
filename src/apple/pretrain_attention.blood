@@ -24,13 +24,39 @@ priv fn pre_angles(mut b: MetalBatch, s: Shape, local: [u64], sliding: bool)
     b.upload(table)?
 }
 
+// Shared consumers receive post-RoPE K and V. Only their producer
+// retains the pre-rotation trace and owns the projection gradients.
+@derive(Copy)
+priv struct PreKV { k: Binding, v: Binding }
+
+priv fn pre_bank(mut b: MetalBatch, s: Shape, model: PreModel, a: str, x: Binding, angles: Binding, h: u64)
+    -> (PreKV,PreNorm) needs { Apple } fails { Problem } {
+    let rk = pre_project(mut b,pre_tensor(model,"$a.k_proj")?,x)?
+    let v = pre_project(mut b,pre_tensor(model,"$a.v_proj")?,x)?
+    let rotary = if s.family == "lfm3" { s.hd } else { s.rotary }
+    let k = pre_rms(mut b,rk,pre_tensor(model,"$a.k_norm")?,s.eps,pre_bias(s),.Some(angles),rotary,s.kv)?
+    let kv = PreKV { k: pre_width(mut b,k.y,s.hd,h)?, v: pre_width(mut b,v,s.hd,h)? }
+    if h != s.hd { b.retire(v) }
+    (kv,k)
+}
+
+priv fn pre_bank_back(mut b: MetalBatch, s: Shape, model: PreModel, a: str, x: Binding,
+                       norm: PreNorm, grad: PreKV, add: bool, query: Option<Binding> = .None)
+    -> Binding needs { Apple } fails { Problem } {
+    let kr = pre_rms_back(mut b,norm,grad.k,s.eps,pre_bias(s),add)?
+    let k = pre_pullback(mut b,pre_tensor(model,"$a.k_proj")?,x,kr,add)?
+    let v = pre_pullback(mut b,pre_tensor(model,"$a.v_proj")?,x,grad.v,add)?
+    let qk = if query is .Some(q) { metal_add(mut b,q,k,1.0)? } else { k }
+    metal_add(mut b,qk,v,1.0)?
+}
+
 priv struct PreAttention {
-    q: PreNorm, k: PreNorm, planes: AttentionBuffers, pass: AttentionContext,
+    q: PreNorm, k: Option<PreNorm>, planes: AttentionBuffers, pass: AttentionContext,
     raw: Binding, gate: Option<Binding>, value: Binding,
 }
 
 priv fn pre_full(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
-                 x: Binding) -> (Binding,PreOperator) needs { Apple } fails { Problem } {
+                 x: Binding, shared: Option<PreKV> = .None) -> (Binding,PreOperator) needs { Apple } fails { Problem } {
     let a = "layers.$layer.self_attn"
     let sliding = s.kinds[layer] == "sliding_attention"
     let bias = pre_bias(s)
@@ -48,14 +74,16 @@ priv fn pre_full(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, 
     } else if s.family == "lfm3" {
         gate = .Some(pre_project(mut b,pre_tensor(model,"$a.gate_proj")?,x)?)
     }
-    let rk = pre_project(mut b,pre_tensor(model,"$a.k_proj")?,x)?
-    let v = pre_project(mut b,pre_tensor(model,"$a.v_proj")?,x)?
-    let q = pre_rms(mut b,rq,pre_tensor(model,"$a.q_norm")?,s.eps,bias,.Some(angles),rotary,s.heads)?
-    let k = pre_rms(mut b,rk,pre_tensor(model,"$a.k_norm")?,s.eps,bias,.Some(angles),rotary,s.kv)?
-    let dims = pre_attention_dims(ctx.attention,ctx.n,if sliding { std.num.min(s.window,ctx.span) } else { ctx.span })
     let h = ctx.attention.hd
-    let planes = AttentionBuffers { q: pre_width(mut b,q.y,s.hd,h)?,k: pre_width(mut b,k.y,s.hd,h)?,v: pre_width(mut b,v,s.hd,h)? }
-    if h != s.hd { b.retire(v) }
+    let k: Option<PreNorm> = .None
+    let bank = if shared is .Some(kv) { kv } else {
+        let (kv,t) = pre_bank(mut b,s,model,a,x,angles,h)?
+        k = .Some(t)
+        kv
+    }
+    let q = pre_rms(mut b,rq,pre_tensor(model,"$a.q_norm")?,s.eps,bias,.Some(angles),rotary,s.heads)?
+    let dims = pre_attention_dims(ctx.attention,ctx.n,if sliding { std.num.min(s.window,ctx.span) } else { ctx.span })
+    let planes = AttentionBuffers { q: pre_width(mut b,q.y,s.hd,h)?,k: bank.k,v: bank.v }
     let pass = encode_context(mut b,ctx.attention,planes.q,planes.k,planes.v,dims,if sliding { ctx.sliding } else { ctx.full })?
     let raw = pre_width(mut b,pass.value,h,s.hd)?
     let value = raw
@@ -70,7 +98,7 @@ priv fn pre_full(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, 
 }
 
 priv fn pre_full_back(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
-                      x: Binding, t: PreAttention, dy: Binding, add: bool)
+                      x: Binding, t: PreAttention, dy: Binding, add: bool, bank_grad: Option<PreKV> = .None)
     -> Binding needs { Apple } fails { Problem } {
     let a = "layers.$layer.self_attn"
     let dc = pre_pullback(mut b,pre_tensor(model,"$a.o_proj")?,t.value,dy,add)?
@@ -97,16 +125,21 @@ priv fn pre_full_back(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreCont
     let dk = pre_width(mut b,g.k,h,s.hd)?
     let dv = pre_width(mut b,g.v,h,s.hd)?
     let qr = pre_rms_back(mut b,t.q,dq,s.eps,pre_bias(s),add)?
-    let kr = pre_rms_back(mut b,t.k,dk,s.eps,pre_bias(s),add)?
     if s.family == "qwen3.5" {
         let gate = dg ?? fail bad("Missing query gate gradient")
         qr = dispatch_fields(mut b,b.m.pre.join_q,[qr,gate],[s.hd.to_u32()],qr.bytes/2,1,1,3,false)?
     }
     let q = pre_pullback(mut b,pre_tensor(model,"$a.q_proj")?,x,qr,add)?
-    let k = pre_pullback(mut b,pre_tensor(model,"$a.k_proj")?,x,kr,add)?
-    let v = pre_pullback(mut b,pre_tensor(model,"$a.v_proj")?,x,dv,add)?
-    let qk = metal_add(mut b,q,k,1.0)?
-    let qkv = metal_add(mut b,qk,v,1.0)?
+    let grad = PreKV { k: dk,v: dv }
+    if bank_grad is .Some(dst) {
+        pre_change(mut b,b.m.pre.accum,dst.k,[dk],[])?
+        pre_change(mut b,b.m.pre.accum,dst.v,[dv],[])?
+        grad = dst
+    }
+    let qkv = q
+    if t.k is .Some(norm) {
+        qkv = pre_bank_back(mut b,s,model,a,x,norm,grad,add,.Some(q))?
+    }
     if s.family == "lfm3" {
         let gate = dg ?? fail bad("Missing scalar head gate gradient")
         let dr = pre_pullback(mut b,pre_tensor(model,"$a.gate_proj")?,x,gate,add)?

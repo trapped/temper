@@ -68,9 +68,9 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 ## 9. KV cache compression and cross-layer / last-layer KV
 
-**Planned.** Compare adjacent-layer KV sharing in [CLA](https://arxiv.org/abs/2405.12981), a shared global cache in [YOCO](https://arxiv.org/abs/2405.05254) and last-layer keys and values in [LCKV](https://arxiv.org/abs/2405.10637). Test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969).
+**Measured.** The [matched-compute FineWeb-Edu runs](metal-ablation-results.md#cross-layer-kv) scored 2.110793 BPB without sharing, 2.095861 and 2.089437 with adjacent-layer [CLA](https://arxiv.org/abs/2405.12981), 2.085646 with midpoint [YOCO](https://arxiv.org/abs/2405.05254), and 2.198363 and 2.218159 with last-layer [LCKV](https://arxiv.org/abs/2405.10637).
 
-**Next** — ablate CLA, YOCO and LCKV separately on FineWeb-Edu at matched compute. Score BPB on identical held-out bytes. At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
+**Next** — test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969). At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 

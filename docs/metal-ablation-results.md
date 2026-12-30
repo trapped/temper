@@ -1,0 +1,28 @@
+# Metal training measurements
+
+Measured on one 36 GiB M4 Max. Release builds use Blood 0.0.25. Timings describe the workloads below. The training experiments use native Blood tests so they can exercise architectures without advertising incompatible checkpoint formats.
+
+## Cross-layer KV
+
+[Code](../src/train/kv_sharing.blood) · [Benchmark](../scripts/bench_kv_sharing.py)
+
+All six runs used the same seed (42), eight 512-wide layers, four 128-channel heads, SwiGLU width 1,408, untied V=8,192 SuperBPE and the same ordered [B2 windows](compute-multipliers.md). Only producers have key/value weights and key normalization. Every common parameter starts bit-identically. Each update takes two 512-token examples, with WSD warmup over 1/16 of the run and the last fifth decaying from 0.0005 to 0.00005. GEMMs use FP16 inputs with FP32 accumulation, FP32 master weights, attention and vocabulary projection.
+
+**Budget.** Round each run to the nearest update for 483.818 trillion contraction FLOPs. The estimate counts two FLOPs per multiply-add, including both vocabulary passes, forward and reverse attention on visible pairs, extra LCKV passes and the five Muon polar iterations. It excludes padding, reductions, elementwise work and transfers. Matching this budget changes the number of examples each method sees. Wall time includes input assembly, forward, backward and optimizer synchronization. It excludes initialization, tokenization and validation.
+
+| Method | Parameters | Steps | Train tokens | TFLOP | Val BPB ↓ | FP32 KV B/token | Train s | Tokens/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unshared | 34,089,472 | 880 | 901,120 | 483.818 | 2.110793 | 32,768 | 86.767 | 10,385.6 |
+| CLA g=2 | 31,991,808 | 959 | 982,016 | 484.004 | 2.095861 | 16,384 | 87.207 | 11,260.8 |
+| CLA g=4 | 30,942,976 | 1,003 | 1,027,072 | 483.594 | 2.089437 | 8,192 | 96.576 | 10,634.8 |
+| YOCO SWA | 32,516,224 | 948 | 970,752 | 483.974 | 2.085646 | 8,192 | 98.147 | 9,890.8 |
+| LCKV m=1 | 30,418,560 | 748 | 765,952 | 483.644 | 2.198363 | 4,096 | 101.817 | 7,522.9 |
+| LCKV m=2 | 30,418,560 | 701 | 717,824 | 483.639 | 2.218159 | 4,096 | 100.499 | 7,142.6 |
+
+KV bytes are the logical retained cache divided by 512 at a 512-token context. One bank is 2 × 4 × 128 × 4 = 4,096 bytes per position. [CLA](https://arxiv.org/abs/2405.12981) uses the first layer in each group. [YOCO](https://arxiv.org/abs/2405.05254) writes 20,480 bytes per token across four 128-position local windows and one global midpoint bank. Its retained capacity averages 8,192. [LCKV](https://arxiv.org/abs/2405.10637) excludes the diagonal and starts each document with a zero attention output. Both training and scoring use m detached warmup iterations followed by two parallel passes, with gradients through both during training. Sequential decoding and physical inference memory were outside this test.
+
+**Scoring.** Sum validation NLL and divide by 961,928 UTF-8 bytes × ln(2). Each run scored all 218,130 tokens, starting each document with BOS and carrying one token across window boundaries. Validation SHA-256 was `ea12ba760ec85c00899c27f0532f1117cead9e2b6f438fb7f46b59a1be676f34`. The held-out shard supplied no training or tokenizer data. This single-seed screen found the lowest BPB with YOCO and the highest throughput with CLA g=2.
+
+**Gradients.** An independent PyTorch CPU FP64 decoder checked two central differences per tensor (unit gradient direction and largest coordinate, h=1e−5), holding detached warmups fixed. Across 492 probes, maximum relative error was 2.716e−8 on CPU, 1.243e−6 on FP32 Metal and 0.001663 on mixed Metal. The largest relative whole-tensor L2 error for mixed Metal was 0.002027. Changing all inputs in an unscored packed document left the other document's loss and every parameter gradient byte-identical.
+
+Run `make build` then `uv run --script scripts/bench_kv_sharing.py fd` for probes. Omit `fd` for the six runs with the original B2 tokenizer and window files. The harness verifies shard, tokenizer and window hashes, checks IDs against Temper and writes JSON under `.build/kv-sharing/`.

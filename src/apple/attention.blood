@@ -54,7 +54,7 @@ priv fn flash_extent(s: Shape, n: u64) -> bool {
 // The flash compiler lowers a single predicate to forward, dQ and dKV.
 // A contiguous document starts at query-local_pos[query]. Ship that bound
 // in a device buffer: even a modest bin exceeds setBytes' inline limit.
-priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64])
+priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64], strict: bool = false)
     -> Option<Binding> needs { Apple } fails { Problem } {
     if local.len == 0 { return .None }
     if dims.len != 7 || local.len != dims[6].to_u64() || dims[5] != dims[6] ||
@@ -68,7 +68,8 @@ priv fn packed_flash_dims(mut b: MetalBatch, s: Shape, dims: [u32], local: [u64]
     for i in 0..dims.len {
         bytes.push_u32_le(if cooperative && i == 3 { dims[i]|0x80000000u32 } else { dims[i] })
     }
-    bytes.push_u32_le(1)
+    if strict && cooperative { fail bad("Strict prior-token attention requires FlashAttention") }
+    bytes.push_u32_le(if strict { 2 } else { 1 })
     for i in 0..local.len {
         if local[i] > i { fail bad("Invalid document position") }
         bytes.push_u32_le(local[i].to_u32())

@@ -1,0 +1,199 @@
+namespace temper
+
+priv fn kv_arm(name: str, window: u64) -> KvSharing fails { Problem } {
+    match name {
+        "baseline" => .Baseline
+        "cla2" => .Cla(2)
+        "cla4" => .Cla(4)
+        "yoco" => .Yoco(window)
+        "last1" => .Last(1)
+        "last2" => .Last(2)
+        _ => fail bad("Unknown KV experiment")
+    }
+}
+
+priv fn kv_fixture() -> Shape {
+    Shape { family: "tiny",hidden: 32,inter: 64,layers: 4,heads: 2,kv: 1,hd: 128,rotary: 128,
+            vocab: 259,context: 17,kinds: Vec.filled(4,"full_attention") }
+}
+
+test "KV sharing owns precisely one bank per producer with identical common initialization" {
+    let base = pre_init(kv_fixture(),731)?
+    for name in ["baseline","cla2","cla4","yoco","last1","last2"] {
+        let s = kv_fixture()
+        let plan = kv_plan(mut s,kv_arm(name,5)?)?
+        let expected: Vec<u64> = match name {
+            "baseline" => [0,1,2,3]
+            "cla2" => [0,0,2,2]
+            "cla4" => [0,0,0,0]
+            "yoco" => [0,1,2,2]
+            _ => [3,3,3,3]
+        }
+        assert plan.owner == expected
+        let model = kv_init(s,plan,731)?
+        assert model.params.len()+3*(s.layers-plan.banks) == base.params.len()
+        for p in model.params { assert p.value == base.params[pre_id(base,p.name)?].value }
+    }
+    let s = kv_fixture()
+    assert (try kv_plan(mut s,.Cla(3))).is_err()
+    assert (try kv_plan(mut s,.Yoco(0))).is_err()
+    assert (try kv_plan(mut s,.Last(0))).is_err()
+}
+
+// The first 16 tokens are a separate document. A masked duplicate test
+// changes every token in it while scoring only the second document.
+priv fn kv_fixture_group(mask: bool, perturb: bool) -> PreGroup {
+    let g = PreGroup { backward: true }
+    for i in 0..32u64 {
+        let w = if mask && i < 16 { 0.0f32 } else { 1.0f32 }
+        g.data.ids.push(if perturb && i < 16 { 128+i } else { 1+i })
+        g.data.targets.push(2+i)
+        g.data.local.push(i%16)
+        g.data.weights.push(w)
+        if w > 0.0 { g.data.score.labels += 1; g.data.score.mass += 1.0 }
+    }
+    move g
+}
+
+priv fn kv_snapshot(model: PreModel, loss: f64) -> std.bytes.Bytes needs { Apple } fails { Problem } {
+    let file = TensorFile {}
+    file.put("loss",[1],[loss.to_f32()])
+    for i in 0..model.params.len() {
+        let p = model.params[i]
+        file.put(p.name,p.dims,pre_read_view(model.resident[i].value)?)
+        file.put("grad.${p.name}",p.dims,pre_read_view(model.resident[i].grad)?)
+    }
+    file.finish()
+}
+
+priv fn kv_probe(m: Metal, name: str, dir: str, half: bool) needs { Apple,std.sys.Fs } fails { Problem } {
+    let s = kv_fixture()
+    let plan = kv_plan(mut s,kv_arm(name,5)?)?
+    let model = kv_init(s,plan,731)?
+    model.math.precision = if half { .Half } else { .Float }
+    let owners: Vec<Obj> = []
+    defer release_buffers(owners)
+    pre_resident(m,mut model,mut owners)?
+    let sharing: Option<KvPlan> = .Some(plan)
+    let g = kv_fixture_group(false,false)
+    pre_submit(m,model,s,mut g,Config {},0,0.0,sharing)?
+    let all = kv_snapshot(model,g.total.nll)?
+    if !dir.is_empty() {
+        let dtype = if half { "half" } else { "float" }
+        atom("$dir/$name-$dtype.safetensors",all.view_of())?
+    }
+    if name == "baseline" {
+        let base = kv_fixture_group(false,false)
+        pre_submit(m,model,s,mut base,Config {})?
+        assert digest(kv_snapshot(model,base.total.nll)?.view_of()) == digest(all.view_of())
+    }
+    let a = kv_fixture_group(true,false)
+    pre_submit(m,model,s,mut a,Config {},0,0.0,sharing)?
+    let hash = digest(kv_snapshot(model,a.total.nll)?.view_of())
+    let b = kv_fixture_group(true,true)
+    pre_submit(m,model,s,mut b,Config {},0,0.0,sharing)?
+    assert a.total.nll == b.total.nll && hash == digest(kv_snapshot(model,b.total.nll)?.view_of())
+}
+
+test "KV sharing Metal probes preserve packed isolation and the unshared decoder" {
+    provide { Apple,std.sys.Host } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let dir = std.sys.Env.var("TEMPER_KV_PROBES") ?? ""
+            for name in ["baseline","cla2","cla4","yoco","last1","last2"] {
+                kv_probe(m,name,dir,false)?
+                if !dir.is_empty() { kv_probe(m,name,dir,true)? }
+            }
+        }
+    }
+}
+
+// Length-prefixed u16 token windows prepared and round-trip checked by
+// scripts/bench_kv_sharing.py. Each includes the one-token lookbehind.
+priv fn kv_windows(raw: [u8], mut offset: u64, training: bool) -> PreGroup fails { Problem } {
+    let g = PreGroup { backward: training }
+    for _ in 0..2u64 {
+        if offset == raw.len && !training { break }
+        if offset+2 > raw.len { fail bad("Short KV benchmark input") }
+        let count = le16(raw,offset).to_u64()
+        offset += 2
+        if count < 2 || count > 513 || (training && count != 513) || offset+2*count > raw.len {
+            fail bad("Invalid KV window length")
+        }
+        let x = le16(raw,offset).to_u64()
+        for i in 0..count-1 {
+            let y = le16(raw,offset+2*i+2).to_u64()
+            if x >= 8192 || y >= 8192 { fail bad("Invalid KV token") }
+            g.data.ids.push(x)
+            g.data.targets.push(y)
+            g.data.local.push(i)
+            g.data.weights.push(1.0)
+            x = y
+        }
+        offset += 2*count
+    }
+    let n = g.data.ids.len()
+    g.data.score = PreScore { positions: n,labels: n,mass: n.to_f64() }
+    move g
+}
+
+@derive(std.Json)
+priv struct KvTiming {
+    steps: u64, parameters: u64, banks: u64, wall_ns: u64, eval_ns: u64,
+    train_tokens: u64, first_loss: f64, last_loss: f64, val_tokens: u64, nll: f64,
+}
+
+test "KV sharing matched compute FineWeb benchmark" {
+    provide { Apple,std.sys.Host } {
+        if std.sys.Env.var("TEMPER_KV_BENCH") is .Some(dir) {
+            let spec = read_text("$dir/model.json")?
+            let opts = std.json.Cursor.new(spec)
+            let steps = number(opts,"steps",0)
+            assert steps > 0 && steps <= 1024
+            let s = pre_shape(spec)?
+            let plan = kv_plan(mut s,kv_arm(get_text(opts,"arm"),128)?)?
+            assert s.context == 513 && s.vocab == 8192 && s.layers == 8
+            let c = Config { learning_rate: 0.0005,min_lr: 0.00005,schedule: "wsd",warmup_steps: (steps+8)/16,
+                             schedule_steps: steps,batch_size: 2,max_length: 513 }
+            let p = Plan { config: c.clone(),model: lookup("test/tiny-qwen3")?,device: "metal",sha256: "",
+                           eval_sha256: "",records: steps*2,eval_records: 0,steps,per_epoch: steps,microbatches: steps,
+                           bytes: 0,trainable: 0,weights_available: false,base_path: "" }
+            let m = open_metal()?
+            defer close_metal(m)
+            let owners: Vec<Obj> = []
+            defer release_buffers(owners)
+            let model = kv_init(s,plan,c.seed)?
+            pre_resident(m,mut model,mut owners)?
+            let parameters: u64 = 0
+            for t in model.resident { parameters += t.value.bytes/4 }
+            let banks = plan.banks
+            let sharing: Option<KvPlan> = .Some(plan)
+            let train = std.sys.Fs.read("$dir/train.bin")?
+            let cursor: u64 = 0
+            let first_loss = 0.0f64
+            let last_loss = 0.0f64
+            let start = std.perf.now_ns()
+            for step in 1..steps+1 {
+                let g = kv_windows(train.view_of(),mut cursor,true)?
+                pre_submit(m,model,s,mut g,c,step,learning_rate(p,step),sharing)?
+                assert g.total.labels == 1024 && g.norm.is_finite()
+                last_loss = g.total.nll/g.total.mass
+                if step == 1 { first_loss = last_loss }
+            }
+            let wall_ns = std.perf.now_ns()-start
+            let valid = std.sys.Fs.read("$dir/val.bin")?
+            cursor = 0
+            let total = PreScore {}
+            let eval_start = std.perf.now_ns()
+            while cursor < valid.len() {
+                let g = kv_windows(valid.view_of(),mut cursor,false)?
+                pre_submit(m,model,s,mut g,c,0,0.0,sharing)?
+                pre_add(mut total,g.total)
+            }
+            let result = KvTiming { steps,parameters,banks,wall_ns,eval_ns: std.perf.now_ns()-eval_start,
+                                    train_tokens: steps*1024,first_loss,last_loss,val_tokens: total.labels,nll: total.nll }
+            atom("$dir/measured.json",std.json.encode(result))?
+        }
+    }
+}
