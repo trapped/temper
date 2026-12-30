@@ -1,0 +1,58 @@
+namespace temper
+
+priv fn di_message(store: DiStore, state: DiState, nonce: u64, round: u64 = 0) -> DiRequest {
+    let member = state.learner
+    let offer = round != 0
+    DiRequest {
+        op: if offer { "offer" } else { "poll" },job: store.job.clone(),fragment: member.base.config.fragment,
+        island: store.owner,version: member.base.version,anchor: member.base.anchor.clone(),head: state.head.clone(),
+        nonce,round,steps: if offer { member.steps } else { 0u64 },tokens: if offer { member.tokens } else { 0u64 },
+    }
+}
+
+// One request per authenticated connection. The identity used here was
+// fixed by the handshake, before reading any peer-provided JSON.
+priv fn di_dispatch(store: DiStore, p: DiProgram, mut sync: DiSync, mut w: Weights, id: u64, req: DiRequest, body: [u8])
+    -> DiResponse needs { std.sys.Fs,std.sys.Clock,Apple } fails { Problem } {
+    let base = sync.state.learner.base
+    if id >= p.job.lane.islands || req.island != id || req.job != p.id || req.fragment != p.job.lane.fragment ||
+       req.nonce <= sync.counters[id] || req.version > base.version {
+        fail bad("Invalid DiLoCo peer, job, fragment, nonce or step")
+    }
+    if req.op == "poll" {
+        if req.round != 0 || req.steps != 0 || req.tokens != 0 || body.len != 0 { fail bad("Malformed DiLoCo poll") }
+        if req.version < base.version {
+            let (entry,bytes) = di_read_entry(store,p,req.version)?
+            if entry.previous != req.head || entry.before != req.anchor { fail bad("Incorrect DiLoCo catch-up anchor") }
+            let response = di_answer(req,"advance")
+            response.reply.entry = .Some(move entry)
+            response.body = move bytes
+            di_nonce(store,mut sync.counters,id,req.nonce)?
+            return move response
+        }
+        if req.anchor != base.anchor || req.head != sync.state.head { fail bad("Incorrect DiLoCo state anchor") }
+        di_nonce(store,mut sync.counters,id,req.nonce)?
+        if base.version == p.job.rounds { return di_answer(req,"done") }
+        if sync.round.slots[id].is_some() || di_ready(base,sync.round,std.sys.Clock.now())? {
+            return di_answer(req,"wait")
+        }
+        return di_answer(req,"work",sync.round.started)
+    }
+    if req.op != "offer" { fail bad("Invalid DiLoCo operation") }
+    // A worker that trained through a deadline must poll for the missed
+    // broadcast. Never rebase an old local delta onto a new outer step.
+    if req.version != base.version || req.round != sync.round.started || base.version >= p.job.rounds {
+        fail bad("Stale DiLoCo upload")
+    }
+    let report = di_report(p,mut w,sync,req,body)?
+    let receipt = di_contribution(p,req,body)
+    let packet = di_packet(store.key,DI_PENDING,std.json.encode(req),body)?
+    let now = std.sys.Clock.now()
+    if di_ready(base,sync.round,now)? { fail bad("Late DiLoCo upload") }
+    di_nonce(store,mut sync.counters,id,req.nonce)?
+    atom("${store.dir}/pending-$id.bin",packet.view_of())?
+    if !di_admit(base,mut sync.round,id,now,move report,packet.len())? { fail bad("Closed DiLoCo round") }
+    sync.receipts[id] = .Some(move receipt)
+    sync.proofs += 1
+    di_answer(req,"accepted")
+}

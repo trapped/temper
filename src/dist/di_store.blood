@@ -1,0 +1,145 @@
+namespace temper
+
+// The checkpoint manifest is the single publication point. The inactive
+// tensor slot and the immutable next journal entry are written first. A
+// crash before the atomic manifest rename leaves the old slot readable.
+priv struct DiStore {
+    dir: str, owner: u64, job: str, data: str, key: [u8;32],
+}
+
+priv struct DiState {
+    learner: DiIsland, head: str, progress: Vec<u64>, revision: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct DiCheckpoint {
+    format: u64 = 1, job: str, owner: u64, fragment: u64, data_sha256: str,
+    revision: u64, version: u64, anchor: str, head: str, width: u64,
+    steps: u64, tokens: u64, progress: Vec<u64>, tensor_sha256: str,
+}
+
+@derive(std.Json)
+priv struct DiManifest { checkpoint: DiCheckpoint, sha256: str, mac: str }
+
+@derive(std.Json)
+priv struct DiCounters { highest: Vec<u64>, mac: str }
+
+// Separate the persisting key from session keys. Bind each record to its
+// local identity. No credentials or input rows are written to checkpoints.
+priv fn di_seal(store: DiStore, domain: str, data: str) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(store.key,"temper-diloco-$domain-v1/${store.job}/${store.owner}/$data"))
+}
+
+priv fn di_read(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? fail bad("Unreadable or oversized DiLoCo record")
+}
+
+priv fn di_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    di_read(path,DI_META_MAX)?.into_str() ?? fail bad("Malformed DiLoCo state")
+}
+
+priv fn di_save_counters(store: DiStore, highest: Vec<u64>) needs { std.sys.Fs } fails { Problem } {
+    let mac = di_seal(store,"nonce",std.json.encode(highest))
+    atom("${store.dir}/counters.json",std.json.encode(DiCounters { highest: highest.clone(),mac }))?
+}
+
+priv fn di_counters(store: DiStore, n: u64) -> Vec<u64> needs { std.sys.Fs } fails { Problem } {
+    let path = "${store.dir}/counters.json"
+    if !exists(path) {
+        if exists("${store.dir}/manifest.json") { fail bad("Missing DiLoCo nonce history") }
+        let fresh = Vec.filled(n,0u64)
+        di_save_counters(store,fresh)?
+        return move fresh
+    }
+    let history = wire_json<DiCounters>(di_text(path)?)?
+    let mac = di_seal(store,"nonce",std.json.encode(history.highest))
+    if history.highest.len() != n || !std.crypto.ct_eq(mac,history.mac) { fail bad("Invalid DiLoCo nonce history") }
+    move history.highest
+}
+
+// Advance the durable high-water mark before a send or a side effect.
+// Crashes may skip numbers. They must never recycle one.
+priv fn di_nonce(store: DiStore, mut counters: Vec<u64>, slot: u64, value: u64)
+    needs { std.sys.Fs } fails { Problem } {
+    if slot >= counters.len() || value <= counters[slot] { fail bad("Replayed DiLoCo nonce") }
+    let next = counters.clone()
+    next[slot] = value
+    di_save_counters(store,next)?
+    counters = move next
+}
+
+priv fn di_save(store: DiStore, mut state: DiState) needs { std.sys.Fs } fails { Problem } {
+    let member = state.learner
+    let base = member.base
+    if state.revision == std.u64.MAX || member.id != store.owner ||
+       base.velocity.len() != base.weights.len() || (member.steps > 0 && member.weights.len() != base.weights.len()) {
+        fail bad("Invalid DiLoCo state for checkpoint")
+    }
+    let bytes = std.bytes.Bytes.new()
+    dist_floats(mut bytes,base.weights)?
+    dist_floats(mut bytes,base.velocity)?
+    if member.steps > 0 { dist_floats(mut bytes,member.weights)? }
+    let revision = state.revision+1
+    let checkpoint = DiCheckpoint {
+        job: store.job.clone(),owner: store.owner,fragment: base.config.fragment,data_sha256: store.data.clone(),
+        revision,version: base.version,anchor: base.anchor.clone(),head: state.head.clone(),width: base.weights.len(),
+        steps: member.steps,tokens: member.tokens,progress: state.progress.clone(),tensor_sha256: digest(bytes.view_of()),
+    }
+    let sha256 = digest(std.json.encode(checkpoint))
+    let mac = di_seal(store,"checkpoint",sha256)
+    let manifest = DiManifest { checkpoint,sha256,mac }
+    atom("${store.dir}/state-${revision%2}.bin",bytes.view_of())?
+    atom("${store.dir}/manifest.json",std.json.encode(manifest))?
+    state.revision = revision
+}
+
+priv fn di_manifest(store: DiStore) -> DiCheckpoint needs { std.sys.Fs } fails { Problem } {
+    let m = wire_json<DiManifest>(di_text("${store.dir}/manifest.json")?)?
+    let sha = digest(std.json.encode(m.checkpoint))
+    if !std.crypto.ct_eq(m.mac,di_seal(store,"checkpoint",sha)) || !std.crypto.ct_eq(m.sha256,sha) ||
+       m.checkpoint.format != 1 || m.checkpoint.job != store.job || m.checkpoint.owner != store.owner ||
+       m.checkpoint.data_sha256 != store.data { fail bad("DiLoCo checkpoint, owner or dataset fingerprint mismatch") }
+    move m.checkpoint
+}
+
+priv fn di_load(store: DiStore, p: DiProgram, move initial: DiModel) -> DiState needs { std.sys.Fs } fails { Problem } {
+    let c = p.job.lane
+    if store.owner > c.islands || store.job != p.id { fail bad("Invalid DiLoCo store identity") }
+    let learner = DiIsland { id: store.owner,base: move initial,weights: [] }
+    let leader = store.owner == c.islands
+    if !exists("${store.dir}/manifest.json") {
+        if exists("${store.dir}/state-0.bin") || exists("${store.dir}/state-1.bin") {
+            fail bad("Missing DiLoCo manifest for existing tensors")
+        }
+        if !leader { learner.weights = learner.base.weights.clone() }
+        let fresh = DiState { learner,head: p.id.clone(),progress: Vec.filled(c.islands,0u64) }
+        di_save(store,mut fresh)?
+        return move fresh
+    }
+    let cp = di_manifest(store)?
+    if cp.width != p.width || cp.fragment != c.fragment || cp.version > p.job.rounds || cp.revision == 0 ||
+       cp.progress.len() != c.islands || cp.steps > c.inner_steps || cp.tokens < cp.steps ||
+       cp.tokens > 9007199254740991 || (cp.steps == 0 && cp.tokens != 0) || (cp.steps > 0 && (leader || cp.version == p.job.rounds)) ||
+       cp.head.len() != 64 || (cp.version == 0 && (cp.head != p.id || cp.anchor != learner.base.anchor)) {
+        fail bad("Invalid DiLoCo checkpoint dimensions or progress")
+    }
+    for count in cp.progress {
+        if count%c.inner_steps != 0 || count > cp.version*c.inner_steps { fail bad("Invalid DiLoCo island cursor") }
+    }
+    let size = p.width*(if cp.steps == 0 { 8u64 } else { 12u64 })
+    let bytes = di_read("${store.dir}/state-${cp.revision%2}.bin",size)?
+    if bytes.len() != size || !std.crypto.ct_eq(cp.tensor_sha256,digest(bytes.view_of())) { fail bad("Corrupt DiLoCo tensor checkpoint") }
+    let at = 0u64
+    read_dist_floats(bytes.view_of(),mut at,mut learner.base.weights,false)?
+    read_dist_floats(bytes.view_of(),mut at,mut learner.base.velocity,false)?
+    learner.base.anchor = di_anchor(c,cp.version,learner.base.weights,learner.base.velocity)?
+    if learner.base.anchor != cp.anchor { fail bad("DiLoCo anchor does not match tensors") }
+    learner.base.version = cp.version
+    if !leader {
+        learner.weights = learner.base.weights.clone()
+        if cp.steps > 0 { read_dist_floats(bytes.view_of(),mut at,mut learner.weights,false)? }
+    }
+    learner.steps = cp.steps
+    learner.tokens = cp.tokens
+    DiState { learner,head: cp.head.clone(),progress: cp.progress.clone(),revision: cp.revision }
+}

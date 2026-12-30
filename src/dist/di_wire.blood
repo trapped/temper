@@ -1,0 +1,130 @@
+namespace temper
+
+// The fixed prefix selects a credential, never an identity on its own.
+// Each peer has a different secret. Bind the shared challenge/response to
+// this job and island before authenticating either frame.
+priv const DI_HELLO: str = "TMPDIL01"
+priv const DI_REQUEST: u32 = 11
+priv const DI_REPLY: u32 = 12
+priv const DI_PENDING: u32 = 13
+priv const DI_COMMITTED: u32 = 14
+priv const DI_META_MAX: u64 = 131072
+
+priv struct DiKeys { peers: Vec<str>, disk: [u8;32] }
+
+priv fn di_keys(raw: str, job: str, owner: u64, islands: u64) -> DiKeys fails { Problem } {
+    let keys = std.text.split(raw,",")
+    if owner > islands || islands == 0 || keys.len() != (if owner == islands { islands } else { 1u64 }) {
+        fail bad("Expected one private credential per DiLoCo peer on the coordinator and only the local credential on an island")
+    }
+    let peers: Vec<str> = []
+    let material = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.len() != 64 || !std.enc.is_lower_hex(key) { fail bad("Expected independent 32-byte lowercase hex DiLoCo credentials") }
+        for j in 0..i {
+            if std.crypto.ct_eq(key,keys[j]) { fail bad("Duplicate DiLoCo peer credential") }
+        }
+        let id = if owner == islands { i } else { owner }
+        peers.push(std.enc.hex_str(std.crypto.hmac_sha256(key,"temper-diloco-peer-v1/$job/$id")))
+        material.push_str(key)
+    }
+    let disk = std.crypto.hmac_sha256(material.view_of(),"temper-diloco-local-v1/$job/$owner")
+    DiKeys { peers,disk }
+}
+
+@derive(std.Json)
+priv struct DiRequest {
+    op: str, job: str, fragment: u64, island: u64, nonce: u64, version: u64,
+    anchor: str, head: str, round: u64 = 0, steps: u64 = 0, tokens: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct DiContribution {
+    island: u64, steps: u64, tokens: u64, delta_sha256: str, proof_sha256: str,
+}
+
+@derive(std.Json)
+priv struct DiEntry {
+    job: str, fragment: u64, version: u64, round: u64, previous: str,
+    before: str, after: str, members: Vec<DiContribution>, delta_sha256: str,
+}
+
+@derive(std.Json)
+priv struct DiReply {
+    op: str, request_sha256: str, nonce: u64, round: u64 = 0,
+    entry: Option<DiEntry> = .None,
+}
+
+priv struct DiResponse { reply: DiReply, body: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn di_answer(req: DiRequest, op: str, round: u64 = 0) -> DiResponse {
+    DiResponse { reply: DiReply { op: op.clone(),nonce: req.nonce,request_sha256: digest(std.json.encode(req)),round } }
+}
+
+priv fn di_packet(key: [u8], kind: u32, meta: str, body: [u8]) -> std.bytes.Bytes fails { Problem } {
+    if key.len != 32 || meta.len() > DI_META_MAX { fail bad("Invalid DiLoCo frame metadata") }
+    let out = frame_header(key,kind,meta,body)?
+    out.push_str(meta)
+    out.push_bytes(body)
+    move out
+}
+
+priv fn di_packet_size(key: [u8], kind: u32, header: [u8], limit: u64) -> u64 fails { Problem } {
+    if key.len != 32 || limit > DIST_BODY_MAX { fail bad("Invalid DiLoCo frame key or limit") }
+    let (a,b) = frame_sizes(key,kind,header)?
+    if a > DI_META_MAX || b > limit { fail bad("DiLoCo packet exceeds the pinned job dimensions") }
+    DIST_HEADER+a+b
+}
+
+priv fn di_unpack(key: [u8], kind: u32, bytes: [u8], limit: u64) -> DistFrame fails { Problem } {
+    if bytes.len < DIST_HEADER || di_packet_size(key,kind,bytes[0..DIST_HEADER],limit)? != bytes.len {
+        fail bad("Truncated or oversized DiLoCo packet")
+    }
+    let offset = DIST_HEADER+le32(bytes,12).to_u64()
+    let meta = bytes[DIST_HEADER..offset]
+    let body = bytes[offset..bytes.len]
+    let sha = std.crypto.sha256(body)
+    if !std.crypto.ct_eq(std.crypto.sha256(meta),bytes[20..52]) || !std.crypto.ct_eq(sha,bytes[52..84]) {
+        fail bad("DiLoCo packet SHA-256 mismatch")
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(body)
+    DistFrame { meta: std.bytes.to_str(meta) ?? fail bad("Invalid DiLoCo header"),body: move data,sha256: std.enc.hex_str(sha) }
+}
+
+priv fn di_prefix(id: u64) -> std.bytes.Bytes {
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str(DI_HELLO)
+    prefix.push_u64_le(id)
+    move prefix
+}
+
+priv fn di_client_key(fd: std.os.Fd, token: str, island: u64, until: u64) -> [u8;32]
+    needs { std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Problem } {
+    let prefix = di_prefix(island)
+    dist_write(fd,prefix.view_of(),until)?
+    client_handshake(fd,token,until)?
+}
+
+priv fn di_rpc(peer: Peer, token: str, req: DiRequest, body: [u8], limit: u64, timeout: u64)
+    -> DiResponse needs { std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Problem } {
+    let fd = open_peer(peer)?
+    defer std.sys.Net.close_quiet(move fd)
+    let until = std.sys.Clock.now()+timeout
+    let key = di_client_key(fd,token,req.island,std.num.min(until,std.sys.Clock.now()+DIST_HANDSHAKE_NS))?
+    write_frame(fd,key,DI_REQUEST,std.json.encode(req),body,until)?
+    let header = dist_read(fd,DIST_HEADER,until)?
+    let size = di_packet_size(key,DI_REPLY,header.view_of(),limit)?
+    let rest = dist_read(fd,size-DIST_HEADER,until)?
+    header.push_bytes(rest.view_of())
+    let response = di_unpack(key,DI_REPLY,header.view_of(),limit)?
+    let reply = wire_json<DiReply>(response.meta)?
+    if reply.nonce != req.nonce || reply.request_sha256 != digest(std.json.encode(req)) {
+        fail bad("DiLoCo reply does not match the request")
+    }
+    if reply.op != "advance" && (response.body.len() != 0 || reply.entry.is_some()) {
+        fail bad("Unexpected data in DiLoCo status reply")
+    }
+    DiResponse { reply,body: move response.body }
+}
