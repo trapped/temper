@@ -4,6 +4,8 @@ namespace temper
 pub struct TokenStats {
     records: u64 = 0, min_tokens: u64 = 0, max_tokens: u64 = 0, total_tokens: u64 = 0,
     mean_tokens: f32 = 0.0, supervised: u64 = 0, prefix_checks: u64 = 0,
+    truncated: u64 = 0, truncation_rate: f32 = 0.0, thinking_tokens: u64 = 0,
+    min_completion_tokens: u64 = 0,
 }
 
 @derive(std.Json)
@@ -11,6 +13,49 @@ pub struct Preflight { train: TokenStats = TokenStats {}, validation: TokenStats
 
 priv fn print_token_stats(label: str, s: TokenStats) needs { std.sys.Stdio } fails { Problem } {
     say("${label} tokens   ${s.min_tokens}–${s.max_tokens}   mean ${fixed(s.mean_tokens,1)}   ${digits(s.supervised)} labels   ${s.prefix_checks} prompt prefixes verified")?
+    if s.min_completion_tokens > 0 { say("Thinking needs at least ${s.min_completion_tokens} completion tokens")? }
+    if s.thinking_tokens > 0 { say("${digits(s.thinking_tokens)} explicit reasoning tokens")? }
+}
+
+// Use the actual chat protocol to budget one thought, one answer, their
+// separators, and the stop token. Do not count trailing template padding.
+priv fn thinking_minimum(t: Tokenizer, c: Config) -> u64 fails { Problem } {
+    if !on_policy(c.recipe) || t.family == "tiny" { return 0 }
+    let thinking = c.thinking
+    if t.family == "inkling" || t.family == "neutrino" { thinking = ink_effort(t,c.thinking,t.reasoning_effort)? != "0" }
+    if t.family == "muse" && !t.reasoning_effort.is_empty() { thinking = t.reasoning_effort != "none" }
+    if !thinking { return 0 }
+    let row = pair_record("a","a")
+    row.messages[1].reasoning_content = "a"
+    let prompt = chat_sequence(t,row.messages.slice(0,1),true,thinking)?
+    let completed = chat_sequence(t,row.messages,false,thinking)?
+    let start = prompt.ids.len()
+    for i in start..completed.ids.len() {
+        if stop_token(t,completed.ids[i]) {
+            let needed = i-start+1
+            if c.policy.max_new_tokens < needed {
+                fail bad("Thinking, an answer and the stop token need at least $needed tokens. Increase --max-new-tokens or disable thinking.")
+            }
+            return needed
+        }
+    }
+    fail bad("Missing stop token in the thinking template")
+}
+
+priv fn check_labels(t: Tokenizer, seq: Sequence, first: u64) -> u64 fails { Problem } {
+    if seq.ids.len() < 2 || seq.mask.len() != seq.ids.len() || seq.mask[0] { fail bad("Invalid next-token mask") }
+    let count: u64 = 0
+    let content = false
+    let stopped = false
+    for i in 1..seq.mask.len() {
+        if !seq.mask[i] { continue }
+        count += 1
+        if i < first || stopped { continue }
+        if stop_token(t,seq.ids[i]) { stopped = true } else { content = true }
+    }
+    if count == 0 { fail bad("Empty supervision mask after the next-token shift") }
+    if !content { fail bad("Degenerate supervision mask. The final target has no content before the stop token.") }
+    count
 }
 
 priv fn check_sequence(t: Tokenizer, c: Config, row: Record, mut stats: TokenStats) fails { Problem } {
@@ -34,11 +79,16 @@ priv fn check_sequence(t: Tokenizer, c: Config, row: Record, mut stats: TokenSta
     } else {
         let seq = prepare(t,row,std.u64.MAX,c.thinking)?
         n = seq.ids.len()
+        let first = 1u64
         if !row.messages.is_empty() {
             let turns = row.messages.slice(0,row.messages.len()-1)
             let thinking = reason_in_example(row.messages,c.thinking)
             let prompt = chat_sequence(t,turns,true,thinking,"",row.context)?
             let count = prompt.ids.len()
+            first = count
+            for turn in row.messages {
+                if !turn.reasoning_content.is_empty() { stats.thinking_tokens += encode(t,turn.reasoning_content).len() }
+            }
             if count >= n || seq.ids.slice(0,count) != prompt.ids || !seq.mask[count] {
                 fail bad("The generation prompt does not end at the start of the final supervised response")
             }
@@ -49,14 +99,15 @@ priv fn check_sequence(t: Tokenizer, c: Config, row: Record, mut stats: TokenSta
             }
             stats.prefix_checks += 1
         }
-        for label in seq.mask { if label { stats.supervised += 1 } }
-        if n > c.max_length { fail bad("Sequence needs $n tokens. Increase --max-length above ${c.max_length} or shorten the example.") }
+        stats.supervised += check_labels(t,seq,first)?
+        if n > c.max_length { stats.truncated += 1 }
     }
     if stats.records == 0 || stats.min_tokens > n { stats.min_tokens = n }
     stats.records += 1
     stats.max_tokens = std.num.max(stats.max_tokens,n)
     stats.total_tokens += n
     stats.mean_tokens = stats.total_tokens.to_f32()/stats.records.to_f32()
+    stats.truncation_rate = stats.truncated.to_f32()/stats.records.to_f32()
 }
 
 priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.sys.Fs } fails { Problem } {
@@ -64,6 +115,7 @@ priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.s
     let s = read_shape(p.model,p.base_path)?
     let t = training_tokenizer(p,s)?
     let check = Preflight {}
+    let minimum = thinking_minimum(t,c)?
     for part in 0..2u64 {
         let source = if part == 0 { raw } else { validation }
         if source.is_empty() { continue }
@@ -71,6 +123,8 @@ priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.s
         for i in 0..rows.len() {
             let label = if part == 0 && i < p.records { "Train" } else { "Validation" }
             let stats = if label == "Train" { check.train } else { check.validation }
+            stats.min_completion_tokens = minimum
+            let before = stats.truncated
             let row = rows[i]
             check_sequence(t,c,row,mut stats) catch { Problem { message } => fail bad("$label row ${i+1} — $message") }
             if preference_recipe(c.recipe) {
@@ -78,12 +132,30 @@ priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.s
                 let tmp = TokenStats {}
                 check_sequence(t,c,other,mut tmp) catch { Problem { message } => fail bad("$label rejected row ${i+1} — $message") }
                 stats.max_tokens = std.num.max(stats.max_tokens,tmp.max_tokens)
+                stats.min_tokens = std.num.min(stats.min_tokens,tmp.min_tokens)
                 stats.supervised += tmp.supervised
-                stats.prefix_checks += 1
+                stats.total_tokens += tmp.total_tokens
+                stats.mean_tokens = stats.total_tokens.to_f32()/stats.records.to_f32()
+                stats.prefix_checks += tmp.prefix_checks
+                if tmp.truncated > 0 { stats.truncated = before+1 }
+                stats.truncation_rate = stats.truncated.to_f32()/stats.records.to_f32()
+            }
+            if on_policy(c.recipe) && stats.max_tokens+c.policy.max_new_tokens > s.context {
+                fail bad("$label row ${i+1} and completion budget exceed model context ${s.context}")
             }
             if stats.max_tokens > s.context { fail bad("$label row ${i+1} exceeds model context ${s.context}") }
             if label == "Train" { check.train = stats } else { check.validation = stats }
         }
+    }
+    // Refuse truncation as before, but measure both splits and count each
+    // preference pair only once even when both answers are too long.
+    if check.train.truncated+check.validation.truncated > 0 {
+        let a = check.train
+        let b = check.validation
+        let needed = std.num.max(a.max_tokens,b.max_tokens)
+        let detail = "Train ${a.truncated}/${a.records} (${fixed(100.0*a.truncation_rate,1)}%)"
+        if b.records > 0 { detail.push(", validation ${b.truncated}/${b.records} (${fixed(100.0*b.truncation_rate,1)}%)") }
+        fail bad("$detail would be truncated. Set --max-length to at least $needed to fit prompts, thinking and targets.")
     }
     move check
 }
@@ -205,4 +277,51 @@ test "distillation rejects different token IDs, merge ranks or special tokens" {
     b = a.clone()
     b.bytes = [2,1]
     assert !matching_tokens(a,b)
+}
+
+test "preflight measures truncation per record in both splits including rejected preferences" {
+    provide { std.sys.MemFs } {
+        let short = r#"{"prompt":"q","chosen":"yes","rejected":"no"}"#
+        let one = r#"{"prompt":"q","chosen":"yes","rejected":"an answer much too long to fit"}"#
+        let both = r#"{"prompt":"q","chosen":"also too long for this budget","rejected":"an answer much too long to fit"}"#
+        let raw = "$short\n$one\n"
+        let c = Config { dataset: "example",model: "test/tiny-qwen3",recipe: "simpo",max_length: 28 }
+        let p = plan_run(c,raw,both,"")?
+        let detail = ""
+        let _ = preflight(p,raw,both) catch { Problem { message } => { detail = move message; Preflight {} } }
+        assert detail.contains("Train 1/2 (50.0%)") && detail.contains("validation 1/1 (100.0%)")
+        p.config.max_length = 96
+        let stats = preflight(p,raw,both)?
+        assert stats.train.truncation_rate == 0.0 && stats.train.prefix_checks == 4 && stats.validation.prefix_checks == 2
+    }
+}
+
+test "preflight rejects empty, shifted, stop-only and missing final-response labels" {
+    let t = Tokenizer { family: "tiny" }
+    let seq = Sequence { ids: [256,97,257],mask: [false,false,false] }
+    assert (try check_labels(t,seq,1)).is_err()
+    seq.mask = [true,false,false]
+    assert (try check_labels(t,seq,1)).is_err()
+    seq.mask = [false,false,true]
+    assert (try check_labels(t,seq,1)).is_err()
+    seq.mask = [false,true,true]
+    assert (try check_labels(t,seq,2)).is_err() && check_labels(t,seq,1)? == 2
+}
+
+test "preflight budgets thinking delimiters, a final response and a stop in the model's own tokens" {
+    provide { std.sys.Host } {
+        for family in ["qwen3.5","qwen4","inkling","neutrino","muse"] {
+            let key = if family == "qwen3.5" { "qwen35" } else if family == "neutrino" { "inkling" } else { family.clone() }
+            let t = tokenizer_json(read_text("tests/fixtures/$key-bpe.json")?,family,248320)?
+            let c = Config { recipe: "distill",thinking: true }
+            let minimum = thinking_minimum(t,c)?
+            assert minimum >= 4
+            c.policy.max_new_tokens = minimum-1
+            assert (try thinking_minimum(t,c)).is_err()
+            c.policy.max_new_tokens = minimum
+            assert thinking_minimum(t,c)? == minimum
+            c.thinking = false
+            assert thinking_minimum(t,c)? == 0
+        }
+    }
 }

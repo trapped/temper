@@ -29,6 +29,7 @@ priv fn record_recipe(recipe: str) -> str {
 
 priv fn examples(t: Tokenizer, p: Plan, raw: str, validation: str, mut truncated: u64) -> Vec<Example> fails { Problem } {
     let c = p.config
+    let _ = thinking_minimum(t,c)?
     let out: Vec<Example> = []
     for part in 0..2u64 {
         let source = if part == 0 { raw } else { validation }
@@ -230,9 +231,11 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
     teacher.tuning.enabled = false
     let truncated: u64 = 0
     let data = examples(t,p,raw,val,mut truncated)?
-    if distill {
+    if on_policy(c.recipe) {
         for ex in data {
-            if ex.choice.ids.len()+c.policy.max_new_tokens > target.context { fail bad("Prompt and completion budget exceed the teacher context") }
+            if ex.choice.ids.len()+c.policy.max_new_tokens > std.num.min(s.context,target.context) {
+                fail bad("Prompt and completion budget exceed the available model context")
+            }
         }
     }
     if truncated > 0 { event(dir,run,"Truncated $truncated records at ${c.max_length} tokens")? }
