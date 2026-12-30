@@ -1,0 +1,161 @@
+namespace temper
+
+priv const SANDBOX_HELP: str = r#"temper sandbox shell 'COMMAND' [--timeout SECONDS]
+temper sandbox code INTERPRETER 'SOURCE'
+temper sandbox test ['SHELL SOURCE'] 'SHELL TESTS'
+temper sandbox -- PROGRAM [ARGS...]
+
+  Run in a fresh macOS Seatbelt workspace. No network. Each output stream
+  retains its first 65536 bytes. The default time limit is 10 seconds.
+  test writes solution.sh and runs the tests with sh -eu. Exit zero passes.
+
+  Omit the source in test mode to read a verifier request on stdin and
+  return a JSON reward for its completion. Only run trusted test scripts.
+
+  temper train --recipe rlvr --env retry
+  --env also accepts a JSON argv array for a sandboxed JSONL environment.
+  Read {"op":"reset","record":...} then {"op":"step","action":"..."}.
+  Flush one {"observation":"...","info":{}} line per request, including
+  numeric reward and boolean done on steps. Exit on EOF. Limit 16 turns."#
+
+// Use a parameter, never interpolate untrusted text into the profile.
+// Permit the loader to open / itself, not arbitrary descendants. Keep
+// descendants in the owned group, including across exec and spawn.
+priv const SEATBELT: str = r#"(version 1)
+(deny default)
+(deny network*)
+(allow process-exec process-fork sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))
+(deny syscall-unix (syscall-number SYS_setpgid SYS_setsid SYS_posix_spawn))
+(allow file-read* (literal "/") (literal "/private/var/select/sh") (literal "/dev/null"))
+(allow file-read* file-map-executable
+    (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
+    (subpath "/System/Library") (subpath (param "WORK")))
+(allow file-write-data (literal "/dev/null"))
+(allow file-write-data file-write-create file-write-unlink (subpath (param "WORK")))"#
+
+priv const PIPE_LIMIT: u64 = 65536
+priv const SECOND_NS: u64 = 1000000000
+
+@derive(std.Json)
+pub struct SandboxResult {
+    passed: bool, exit: u64, stdout: str, stderr: str, timed_out: bool, truncated: bool,
+}
+
+priv fn workspace_dir() -> str needs { std.sys.Random, std.sys.Fs } fails { Problem } {
+    let path = "/private/tmp/${new_id("temper")?}"
+    std.sys.Fs.create_dir_mode(path,0o700) ?? fail bad("Cannot create private rollout directory")
+    move path
+}
+
+priv fn sandbox_child(dir: str, argv: Vec<str>, seconds: u64, interactive: bool)
+    -> std.sys.IoChild needs { std.sys.Process } fails { Problem } {
+    if seconds == 0 || seconds > 600 { fail bad("Expected a time limit of 1–600 seconds") }
+    if argv.is_empty() || argv[0].is_empty() || argv[0].starts_with("-") { fail bad("Expected a sandbox program") }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([])
+    cmd.args = ["-i","PATH=/usr/bin:/bin","/usr/bin/sandbox-exec","-D","WORK=$dir","-p",SEATBELT]
+    for arg in argv {
+        if arg.contains("\0") { fail bad("Invalid sandbox argument") }
+        std.sys.arg(mut cmd,arg)
+    }
+    std.sys.timeout(mut cmd,seconds*SECOND_NS)
+    let opts = std.sys.SpawnOptions {
+        stdin: if interactive { .Pipe } else { .Null }, stdout: .Capture,
+        stderr: if interactive { .Null } else { .Capture }, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd,opts) ?? fail bad("Cannot launch sandbox")
+}
+
+// Poll each pipe once, even after its cap. Waiting on one stream can
+// otherwise accumulate unbounded sibling bytes in IoChild's read buffer.
+priv fn drain_stream(mut child: std.sys.IoChild, err: bool, mut out: std.bytes.Bytes, mut truncated: bool)
+    -> bool fails { Problem } {
+    let chunk = std.bytes.Bytes.new()
+    let read = if err { try child.read_stderr_within(mut chunk,0) } else { try child.read_stdout_within(mut chunk,0) }
+    if read is .Err(e) && e.kind != .TimedOut { fail bad("Sandbox output failed") }
+    let n = std.num.min(chunk.len(),PIPE_LIMIT-out.len())
+    out.push_bytes(chunk.view_of()[0..n])
+    if n < chunk.len() { truncated = true }
+    !chunk.is_empty()
+}
+
+priv fn capped_text(raw: std.bytes.Bytes) -> str {
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    if text.len() <= PIPE_LIMIT { return move text }
+    let n = PIPE_LIMIT
+    while (text.byte(n) & 0xC0) == 0x80 { n -= 1 }
+    text[0..n].clone()
+}
+
+priv fn capture_sandbox(mut child: std.sys.IoChild, deadline: u64) -> SandboxResult
+    needs { std.sys.Clock } fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let truncated = false
+    let status: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let code = loop {
+        if std.sys.Clock.now() >= deadline { timed_out = true; break 124u64 }
+        let a = drain_stream(mut child,false,mut out,mut truncated)?
+        let b = drain_stream(mut child,true,mut err,mut truncated)?
+        if a || b { continue }
+        if status is .Some(exit) {
+            break match exit {
+                .Code(n) => n.to_u64()
+                .Signal(n) => 128+n.to_u64()
+                .Unknown => 255u64
+            }
+        }
+        status = child.try_wait() ?? fail bad("Cannot wait for sandbox")
+        if status is .None { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    SandboxResult { passed: code == 0, exit: code, stdout: capped_text(out), stderr: capped_text(err),
+                    timed_out, truncated }
+}
+
+pub fn sandbox_run(argv: Vec<str>, seconds: u64, solution: Option<str> = .None) -> SandboxResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = workspace_dir()?
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    if solution is .Some(source) { atom("$dir/solution.sh",source)? }
+    let start = std.sys.Clock.now()
+    let child = sandbox_child(dir,argv,seconds,false)?
+    let result = try capture_sandbox(mut child,start+seconds*SECOND_NS)
+    // Also terminate group members left behind by a successful leader.
+    child.abort()
+    std.sys.Fs.remove_tree(dir) ?? fail bad("Cannot clean sandbox workspace")
+    result?
+}
+
+priv fn sandbox_cli(a: Args) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let source: Option<str> = .None
+    let verifier = a.word(1) == "test" && a.pos.len() == 3
+    let argv: Vec<str> = match a.required(1,"a sandbox command")? {
+        "shell" => { a.accept(3,"timeout")?; ["/bin/sh","-c",a.required(2,"shell command")?] }
+        "code" => {
+            a.accept(4,"timeout")?
+            source = .Some(a.required(3,"source")?)
+            [a.required(2,"interpreter")?,"solution.sh"]
+        }
+        "test" => {
+            a.accept(4,"timeout")?
+            if verifier {
+                let input = std.sys.Stdio.read_all_bytes(4194304) ?? fail bad("Cannot read verifier request")
+                let raw = input.to_str() ?? fail bad("Invalid verifier request")
+                let value = std.json.Cursor.new(raw).field("completion") ?? fail bad("Missing completion")
+                source = .Some(value.as_str() ?? fail bad("Expected a text completion"))
+            } else { source = .Some(a.required(2,"solution")?) }
+            ["/bin/sh","-eu","-c",a.required(a.pos.len()-1,"tests")?]
+        }
+        _ => { a.accept(a.pos.len(),"timeout")?; a.pos.slice(1,a.pos.len()) }
+    }
+    let result = sandbox_run(argv,a.uint("timeout",10)?,source)?
+    if verifier {
+        say(if result.passed { r#"{"reward":1}"# } else { r#"{"reward":0}"# })?
+        return 0
+    }
+    say(std.json.encode(result))?
+    if result.passed { 0 } else { 1 }
+}

@@ -1,0 +1,248 @@
+namespace temper
+
+priv fn observation_text(text: str) -> str {
+    "<tool_response>\n$text\n</tool_response>"
+}
+
+priv fn reset_prompt(t: Tokenizer, row: Record, text: str, thinking: bool, limit: u64) -> Sequence fails { Problem } {
+    let prompt = row.clone()
+    prompt.messages[prompt.messages.len()-1].content.push("\n${observation_text(text)}")
+    policy_prompt(t,prompt,thinking,limit)?
+}
+
+// Append the next generation prefix without re-tokenizing a sampled ID.
+// Termination inserted for a capped action is context, never a label.
+priv fn next_prompt(mut seq: Sequence, t: Tokenizer, text: str, thinking: bool) fails { Problem } {
+    if !stop_token(t,seq.ids[seq.ids.len()-1]) { add_ids(mut seq,[eos(t)],false) }
+    let body = observation_text(text)
+    match t.family {
+        "muse" => {
+            muse_message(mut seq,t,"user",muse_escape(body))?
+            special(mut seq,t,"<|start|>",false)?
+            content(mut seq,t,"assistant",false)
+        }
+        "inkling" | "neutrino" => {
+            ink_part(mut seq,t,"user","","text",body,false)?
+            if t.family == "neutrino" && ink_effort(t,thinking,t.reasoning_effort)? == "0" {
+                special(mut seq,t,"<|message_model|>",false)?
+                special(mut seq,t,"<|content_text|>",false)?
+            }
+        }
+        _ => {
+            content(mut seq,t,"\n",false)
+            start_turn(mut seq,t,"user",thinking)?
+            content(mut seq,t,body,false)
+            end_turn(mut seq,t,false)?
+            start_turn(mut seq,t,"assistant",thinking)?
+        }
+    }
+}
+
+priv fn episode(w: Weights, s: Shape, t: Tokenizer, c: Config, row: Record, dir: str, mut rng: Generator,
+                mut child: std.sys.IoChild, deadline: u64) -> Rollout
+    needs { Apple, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let p = c.policy
+    let limit = std.num.min(c.max_length,s.context)
+    let initial = exchange(mut child,"{\"op\":\"reset\",\"record\":${row.source}}",true,deadline)?
+    let seq = reset_prompt(t,row,initial.observation,c.thinking,limit)?
+    let history = History.create(s,true)
+    let reward = 0.0f32
+    let trace: Vec<str> = []
+    for _ in 0..TURN_LIMIT {
+        if seq.ids.len() >= limit { fail bad("Environment filled the context. Increase --max-length.") }
+        let budget = std.num.min(limit-seq.ids.len(),p.max_new_tokens)
+        let first = seq.ids.len()
+        let visible: Vec<u64> = []
+        let state = Recipient { header: t.family == "muse", reasoning: think_tags(t.family) && c.thinking }
+        for _ in 0..budget {
+            if exists("$dir/cancel") { fail bad("Cancelled") }
+            if std.sys.Clock.now() >= deadline { fail bad("Environment rollout timed out") }
+            let logits = decoder_logits(w,s,seq.ids.view_of()[history.pos..seq.ids.len()],mut history)?
+            let id = policy_token(mut logits.slice_mut(0,s.vocab),p.temperature,rng.uniform())
+            add_ids(mut seq,[id],true)
+            if stop_token(t,id) { break }
+            if route_token(mut state,t,id) && !state.reasoning { visible.push(id) }
+        }
+        let action = std.json.encode(decode(t,visible))
+        let step = exchange(mut child,"{\"op\":\"step\",\"action\":$action}",false,deadline)?
+        reward += step.reward
+        // Frame by position and length, including terminal feedback. Exclude
+        // process metadata, JSON key order, workspace paths and timing.
+        trace.push("$first/${seq.ids.len()}/${std.json.encode(step.reward)}/${digest(step.observation)}")
+        if step.done {
+            finish_env(mut child,deadline)?
+            trace.push(digest(std.json.encode(seq.ids)))
+            trace.push(digest(std.json.encode(seq.mask)))
+            let hash = digest(std.json.encode(trace))
+            return Rollout { seq: move seq, reward, weight: row.weight, ids_sha256: move hash }
+        }
+        next_prompt(mut seq,t,step.observation,c.thinking)?
+    }
+    fail bad("Environment exceeded 16 turns")
+}
+
+priv fn env_rollout(w: Weights, s: Shape, t: Tokenizer, c: Config, row: Record, dir: str, mut rng: Generator)
+    -> Rollout needs { Apple, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let spec = c.policy.verifier
+    let argv: Vec<str> = if spec == [ENV_TAG,"retry"] { ["/usr/bin/perl","-e",RETRY_ENV] }
+        else { spec.slice(1,spec.len()) }
+    let work = workspace_dir()?
+    errdefer std.sys.Fs.remove_tree(work) ?? ()
+    let deadline = std.sys.Clock.now()+c.policy.timeout*SECOND_NS
+    let child = sandbox_child(work,argv,c.policy.timeout,true)?
+    let result = try episode(w,s,t,c,row,dir,mut rng,mut child,deadline)
+    child.abort()
+    std.sys.Fs.remove_tree(work) ?? fail bad("Cannot clean environment workspace")
+    result?
+}
+
+priv fn env_group(w: Weights, s: Shape, t: Tokenizer, c: Config, row: Record, dir: str, mut rng: Generator,
+                  mut draws: Vec<Rollout>, mut batch: Batch)
+    needs { Apple, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let first = draws.len()
+    for _ in 0..c.policy.group_size {
+        let r = env_rollout(w,s,t,c,row,dir,mut rng)?
+        for label in r.seq.mask { if label { batch.tokens += 1 } }
+        if r.reward > 0.0 { batch.correct += 1 }
+        batch.decisions += 1
+        draws.push(move r)
+    }
+    let (mean,sigma) = normalize_rewards(mut draws,first)
+    let weight = row.weight*c.policy.group_size.to_f32()
+    batch.reward += mean*weight
+    batch.reward_std += sigma*weight
+    batch.count += weight
+}
+
+// Environment jobs use the normal snapshot, permutation, objective,
+// optimizer and checkpoint formats. Only the source of Rollout differs.
+priv fn env_steps(root: str, dir: str, p: Plan, mut run: Run, start: u64)
+    needs { Apple, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let c = p.config
+    if p.serial || p.device != "cpu" || !reinforcement(c.recipe) || c.policy.verifier.len() < 2 {
+        fail bad("Environment training requires a local CPU policy job")
+    }
+    validate_config(c)?
+    let raw = read_text("$dir/train.jsonl")?
+    let val = read_text("$dir/eval.jsonl")?
+    if digest(raw) != p.sha256 || digest(val) != p.eval_sha256 { fail bad("Input snapshot checksum mismatch") }
+    let rows = parse_dataset(raw,c.recipe)?
+    if !val.is_empty() { for row in parse_dataset(val,c.recipe)? { rows.push(row.clone()) } }
+    if rows.len() != p.records+p.eval_records { fail bad("Incorrect snapshot record count") }
+    let s = read_shape(p.model,p.base_path)?
+    let t = training_tokenizer(p,s)?
+    let w = base_weights(p)?
+    defer w.close()
+    w.tuning = starting_tuning(root,dir,p,s)?
+    let u = updates(w.tuning,c.seed)
+    if !p.reference_sha256.is_empty() { u.reference = w.tuning.clone() }
+    let guard = HealthWindow {}
+    if !p.resume_from.is_empty() {
+        let _ = restore_checkpoint(root,p,mut run,mut w.tuning,mut u,mut guard)?
+    }
+    let order: Vec<u64> = []
+    phase(dir,mut run,"Training")?
+    while run.step < p.steps {
+        let tick = std.sys.Clock.now()
+        let pass = run.microbatch/p.per_epoch
+        let first = run.microbatch%p.per_epoch*c.batch_size
+        let last = std.num.min(first+c.batch_size,p.records)
+        if first == 0 || order.is_empty() { order = permutation(p.records,c.seed,pass) }
+        let draws: Vec<Rollout> = []
+        let b = Batch {}
+        let previous = u.rng.state
+        w.tuning.training = false
+        for i in first..last {
+            env_group(w,s,t,c,rows[order[i]],dir,mut u.rng,mut draws,mut b) catch { Problem { message } => {
+                if message != "Cancelled" { fail bad(move message) }
+                u.rng.state = previous
+                save_checkpoint(dir,mut run,w.tuning,u,-1.0,.None,guard)?
+                return cancelled(dir,mut run)?
+            } }
+        }
+        let lr = learning_rate(p,u.step+1)
+        let norm = optimize_rollouts(mut w,s,c,mut u,lr,mut draws,mut b)?
+        let dt = std.num.max(1u64,std.sys.Clock.now()-tick).to_f32()
+        run.microbatch += 1
+        run.step = u.step
+        run.tokens += b.tokens
+        run.loss = b.loss/b.count
+        run.reward = b.reward/b.reward_weight
+        let m = Metric {
+            step: run.step, optimizer_step: u.step, microbatch: run.microbatch, policy_updates: u.policy_updates,
+            epoch: pass.to_f32()+last.to_f32()/p.records.to_f32(), tokens: run.tokens,
+            elapsed_ms: elapsed(start), step_ms: dt/1e6, tok_s: b.tokens.to_f32()*1e9/dt,
+            loss: run.loss, lr, grad_norm: norm, accuracy: b.correct.to_f32()/b.decisions.to_f32(),
+            active: b.active, skipped_tied: b.skipped_tied, generations: b.decisions,
+            reward: run.reward, reward_std: b.reward_std/b.reward_weight, kl: b.kl/b.count,
+            kl_before_update: b.kl_before_update/b.count, clip_fraction: b.clip_fraction/b.count,
+        }
+        for r in draws { m.rollout_sha256.push(r.ids_sha256.clone()) }
+        if !m.loss.is_finite() || !norm.is_finite() || !m.kl.is_finite() || !m.reward.is_finite() { fail bad("Nonfinite policy metric") }
+        m.health = training_health(mut guard,c.recipe,m,b)
+        for warning in m.health { record_warning(dir,mut run,warning)? }
+        if !run.stop_reason.is_empty() {
+            append_line("$dir/metrics.jsonl",std.json.encode(m))?
+            fail bad("Training stopped by ${run.stop_reason}")
+        }
+        let final_step = run.step == p.steps
+        let best = false
+        if p.eval_records > 0 && (final_step || run.step%c.eval_every == 0) {
+            let eval = Batch {}
+            let rng = Generator { state: c.seed ^ 0x517cc1b727220a95 }
+            let n = if c.val_batches == 0 { p.eval_records } else { std.num.min(p.eval_records,c.val_batches*c.batch_size) }
+            for i in p.records..p.records+n {
+                let unused: Vec<Rollout> = []
+                env_group(w,s,t,c,rows[i],dir,mut rng,mut unused,mut eval)?
+            }
+            m.eval_tokens = eval.tokens
+            m.eval_accuracy = eval.correct.to_f32()/eval.decisions.to_f32()
+            m.eval_reward = eval.reward/eval.count
+            m.eval_loss = if m.eval_reward < -20.0 { -m.eval_reward } else { (-m.eval_reward).exp().log1p() }
+            run.eval_loss = m.eval_loss
+            run.eval_reward = m.eval_reward
+            if run.best_step == 0 || run.eval_reward > run.best_reward {
+                run.best_step = run.step
+                run.best_reward = run.eval_reward
+                run.best_loss = run.eval_loss
+                best = true
+            }
+        }
+        run.elapsed_ms = elapsed(start)
+        m.elapsed_ms = run.elapsed_ms
+        append_line("$dir/metrics.jsonl",std.json.encode(m))?
+        if best || final_step || run.step%c.save_every == 0 || exists("$dir/cancel") {
+            save_checkpoint(dir,mut run,w.tuning,u,m.eval_loss,.None,guard)?
+        } else { save_run(dir,run)? }
+        if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    }
+    publish_adapter(dir,mut run,p,mut w.tuning)?
+    if !p.export_path.is_empty() { publish_mlx(dir,p.export_path,run.id)? }
+    run.status = "succeeded"
+    phase(dir,mut run,"Completed")?
+}
+
+priv fn policy_worker(root: str, id: str)
+    needs { Apple, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let dir = run_dir(root,id)?
+    let p = read_plan(dir)?
+    let spec = p.config.policy.verifier
+    if spec.is_empty() || spec[0] != ENV_TAG { return train_worker(root,id)? }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$dir/worker") ?? fail bad("Cannot lock worker") else { fail bad("Worker already active") }
+    defer lock.release()
+    let run = read_run(dir)?
+    if run.status != "queued" || run.id != id { fail bad("Run is no longer queued") }
+    let start = std.sys.Clock.now()
+    run.status = "running"
+    phase(dir,mut run,"Starting")?
+    env_steps(root,dir,p,mut run,start) catch { Problem { message } => {
+        run.elapsed_ms = elapsed(start)
+        if message == "Cancelled" && exists("$dir/cancel") { return cancelled(dir,mut run)? }
+        run.status = "failed"
+        run.error = message.clone()
+        protect_best(dir,mut run,message) catch { Problem { message: detail } => run.error.push(". Recovery failed — $detail") }
+        phase(dir,mut run,"Failed")?
+        event(dir,run,run.error)?
+        fail bad(run.error.clone())
+    } }
+}

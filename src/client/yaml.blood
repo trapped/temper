@@ -29,6 +29,7 @@ priv fn sequence_fields(doc: yaml.Doc, value: yaml.NodeId, key: str, mut out: Ar
             for n in v { if !dims.is_empty() { dims.push(",") }; dims.push(n) }
             out.put("matryoshka-dims",dims)?
         }
+        "policy.env" | "env" => out.put("env",std.json.encode(v))?
         "policy.verifier" | "verifier" => out.put("verifier",std.json.encode(v))?
         "policy.verifier_args" | "verifier_args" => out.put("verifier-args",std.json.encode(v))?
         _ => fail bad("Unexpected sequence for $key")
@@ -89,7 +90,7 @@ priv fn train_fields(doc: yaml.Doc, node: yaml.NodeId, prefix: str, mut out: Arg
             "policy.epsilon" => out.put("clip-epsilon",text)?
             "policy.updates" => out.put("policy-steps",text)?
             "policy.timeout" => out.put("verifier-timeout",text)?
-            "policy.verifier" | "policy.verifier_args" | "policy.group_size" | "policy.rollout_batch_size" | "policy.temperature" | "policy.max_new_tokens" => out.put(name,text)?
+            "policy.env" | "policy.verifier" | "policy.verifier_args" | "policy.group_size" | "policy.rollout_batch_size" | "policy.temperature" | "policy.max_new_tokens" => out.put(name,text)?
             _ => {
                 if flag(k) || !prefix.is_empty() { fail bad("Unexpected key $k in training file") }
                 out.put(k,text)?
@@ -163,6 +164,8 @@ pub fn with_training_file(a: Args) -> Args needs { std.sys.Fs, std.sys.Env } fai
             result.put(key,value)?
         }
     }
+    // The automatic single-completion estimate cannot see future observations.
+    if result.has("env") && !result.has("max-length") { result.put("max-length","8192")? }
     if result.has("teacher") { resolve_teacher(mut result,if a.has("teacher") { "" } else { file })? }
     if result.has("dataset") && result.pos.len() == 2 { fail bad("Pass the dataset only once") }
     let path = result.opt("dataset",a.word(1))

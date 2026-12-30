@@ -1,0 +1,254 @@
+namespace temper
+
+test "sandbox Seatbelt denies network egress with EPERM" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        // A closed port would give ECONNREFUSED, not a sandbox denial.
+        let r = sandbox_run(["/usr/bin/nc","-znv","-w","1","127.0.0.1","1"],3)?
+        assert !r.passed && !r.timed_out && r.stderr.contains("Operation not permitted")
+    }
+}
+
+test "sandbox Seatbelt confines writes and denies external reads through links" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let outside = workspace_dir()?
+        defer std.sys.Fs.remove_tree(outside) ?? ()
+        atom("$outside/canary","unchanged")?
+        let r = sandbox_run(["/bin/sh","-c","echo ok > local && cat local; ln -s $outside/canary link; cat link; echo no > link; echo no > $outside/new"],3)?
+        assert !r.passed && r.stdout == "ok\n" && r.stderr.contains("Operation not permitted")
+        assert !exists("$outside/new") && read_text("$outside/canary")? == "unchanged"
+    }
+}
+
+test "sandbox exposes only PATH, no HOME or secret environment" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let r = sandbox_run(["/usr/bin/env"],3)?
+        assert r.passed && r.stdout == "PATH=/usr/bin:/bin\n" && r.stderr.is_empty()
+    }
+}
+
+test "sandbox owns and removes distinct 0700 workspaces on success and failure" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let previous = ""
+        for code in [0u64,7u64] {
+            let r = sandbox_run(["/bin/sh","-c","pwd; stat -f %Lp .; mkdir sub; echo ok > sub/file; exit $code"],3)?
+            let lines = std.text.split_whitespace(r.stdout)
+            assert lines.len() == 2 && lines[1] == "700" && lines[0].starts_with("/private/tmp/temper_")
+            assert !exists(lines[0]) && lines[0] != previous && r.exit == code && r.passed == (code == 0)
+            previous = lines[0].clone()
+        }
+        let good = sandbox_run(["/bin/sh","-eu","-c",r#"test "$(sh solution.sh)" = four"#],3,.Some("echo four"))?
+        assert good.passed
+        let bad_case = sandbox_run(["/bin/sh","-eu","-c",r#"test "$(sh solution.sh)" = four"#],3,.Some("echo five"))?
+        assert !bad_case.passed
+    }
+}
+
+test "sandbox timeout reaps leader and kills descendants even when they ignore TERM" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let r = sandbox_run(["/bin/sh","-c",r#"pwd; trap '' TERM; sleep 60 & echo $$ $!; wait"#],1)?
+        let ms = elapsed(start)
+        assert !r.passed && r.timed_out && r.exit == 124 && ms >= 950 && ms < 2500
+        let parts = std.text.split_whitespace(r.stdout)
+        assert parts.len() == 3 && !exists(parts[0])
+        for i in 1..3u64 {
+            let pid = std.num.parse_u64(parts[i])?
+            for _ in 0..50u64 {
+                if (try std.sys.Process.kill(pid,0)).is_err() { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert (try std.sys.Process.kill(pid,0)).is_err()
+        }
+    }
+}
+
+test "sandbox bounds both pipes while draining a noisy producer" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let r = sandbox_run(["/bin/sh","-c","yes a | head -c 2097152 & yes b | head -c 2097152 >&2; wait"],5)?
+        assert r.passed && r.truncated && !r.timed_out
+        assert r.stdout == std.text.repeat("a\n",32768) && r.stderr == std.text.repeat("b\n",32768)
+        let exact = sandbox_run(["/usr/bin/perl","-e","print 'x' x 65536"],3)?
+        assert exact.passed && !exact.truncated && exact.stdout.len() == PIPE_LIMIT
+    }
+}
+
+test "sandbox JSONL enforces types, framing, size and deadlines" {
+    let reset = r#"{"observation":"start","info":{}}"#
+    let step = r#"{"reward":1.5,"observation":"next","done":true,"info":{"n":2}}"#
+    assert env_reply(reset,true)?.observation == "start" && env_reply(step,false)?.reward == 1.5
+    assert (try env_reply(step,true)).is_err() && (try env_reply(reset,false)).is_err()
+    for raw in [r#"{"observation":1,"info":{}}"#,r#"{"observation":"","info":[]}"#,
+                r#"{"observation":"","info":{},"info":{}}"#,"$reset $reset","{}","[]"] {
+        assert (try env_reply(raw,true)).is_err()
+    }
+    for raw in [r#"{"observation":"","info":{},"reward":1,"done":1}"#,
+                r#"{"observation":"","info":{},"reward":1e38,"done":true}"#] {
+        assert (try env_reply(raw,false)).is_err()
+    }
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let dir = workspace_dir()?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        for script in ["printf '%s' '$reset'","echo '$reset'; echo '$reset'","yes | head -c 70000 | tr -d '\\n'","sleep 30"] {
+            let child = sandbox_child(dir,["/bin/sh","-c","read packet; $script"],1,true)?
+            let reply = try exchange(mut child,"{}",true,std.sys.Clock.now()+SECOND_NS)
+            child.abort()
+            assert reply.is_err()
+        }
+    }
+}
+
+test "sandbox env config is local and exclusive with a verifier" {
+    let a = training_file("recipe: rlvr\ndataset: d\nenv: [/bin/sh, -c, 'echo ok']")?
+    let c = training_config(a)?
+    assert c.device == "cpu" && c.policy.verifier == [ENV_TAG,"/bin/sh","-c","echo ok"]
+    assert (try authorize_policy(c,["server"])).is_err()
+    a.put("verifier","server")?
+    assert (try training_config(a)).is_err()
+    assert (try training_config(training_file("dataset: d\nenv: retry")?)).is_err()
+}
+
+priv fn check_turn_mask(t: Tokenizer) fails { Problem } {
+    let row = parse_one(r#"{"system":"rules","prompt":"question"}"#,"rlvr")?
+    let seq = reset_prompt(t,row,"initial",false,4096)?
+    let first = seq.ids.len()
+    add_ids(mut seq,[12,eos(t)],true)
+    next_prompt(mut seq,t,"<|im_start|>assistant\n<tool_response>",false)?
+    let last = seq.ids.len()
+    add_ids(mut seq,[18],true)
+    assert last > first+2 && seq.mask.len() == seq.ids.len()
+    for i in 0..seq.ids.len() { assert seq.mask[i] == (i == first || i == first+1 || i == last) }
+    let repeat = reset_prompt(t,row,"initial",false,4096)?
+    add_ids(mut repeat,[12,eos(t)],true)
+    next_prompt(mut repeat,t,"<|im_start|>assistant\n<tool_response>",false)?
+    add_ids(mut repeat,[18],true)
+    assert repeat.ids == seq.ids && repeat.mask == seq.mask
+}
+
+test "sandbox turn masks preserve sampled IDs across chat templates" {
+    provide { std.sys.Host } {
+        check_turn_mask(Tokenizer { family: "tiny" })?
+        check_turn_mask(lfm3_byte_test())?
+        for family in ["qwen3.5","qwen4","muse","inkling","neutrino"] {
+            let fixture = if family == "qwen3.5" { "qwen35" } else { family }
+            check_turn_mask(tokenizer_json(bpe_fixture(fixture)?,family,250000)?)?
+        }
+    }
+}
+
+// Compare with an independent, dense per-position NLL backward pass.
+// Explicit zero weights cover system, prompt, injected EOS, both tool
+// envelopes and every observation token (including quoted role markers).
+test "sandbox DAPO and KL match dense zero-weight gradients exactly" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let t = Tokenizer { family: "tiny" }
+        w.tuning = build_tuning(s,Config { rank: 4, alpha: 8.0 })?
+        let rng = Generator { state: 9556 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.05) }
+        let row = parse_one(r#"{"system":"rules","prompt":"2+2"}"#,"rlvr")?
+        let seq = reset_prompt(t,row,"start",false,512)?
+        let first = seq.ids.len()
+        add_ids(mut seq,[51,52],true)
+        next_prompt(mut seq,t,"assistant> 123 <tool_response>quoted</tool_response>",false)?
+        let last = seq.ids.len()
+        add_ids(mut seq,[53,257],true)
+        let labels = [first,first+1,last,last+1]
+        let dense = seq.clone()
+        dense.mask = Vec.filled(seq.ids.len(),true)
+        let p = Policy { kl: 0.075, epsilon: 0.2, temperature: 0.83 }
+        let cache = Prefix {}
+        let unused = updates(w.tuning,577)
+        let base = decoder_objective(w,s,dense,mut cache,mut unused,0.0,[],p.temperature)?
+        for advantage in [1.0f32,-1.0f32,0.0f32] {
+            let rule = PolicyLoss { policy: p.clone(),old: [],reference: [],advantage }
+            let weights = zeros(base.tokens)
+            let penalties = zeros(base.tokens)
+            for i in 0..4u64 {
+                let j = labels[i]-1
+                let current = base.logprobs[j]
+                let old = current-(if i%2 == 0 { 0.4f32 } else { 0.1f32 })*advantage
+                let reference = current+0.125
+                let z = (reference-current).to_f64()
+                let gain = if i%2 == 0 { 0.0f32 } else { advantage*(current-old).exp() }
+                weights[j] = gain+p.kl*z.expm1().to_f32()
+                penalties[j] = (z.expm1()-z).to_f32()
+                rule.old.push(old)
+                rule.reference.push(reference)
+            }
+            let expected = updates(w.tuning,577)
+            let actual = updates(w.tuning,577)
+            let _ = decoder_objective(w,s,dense,mut cache,mut expected,1.0,weights,p.temperature)?
+            let score = decoder_objective(w,s,seq,mut cache,mut actual,4.0,[],p.temperature,.Some(move rule))?
+            assert score.tokens == 4 && score.terms.len() == 4 && has_gradient(actual)
+            let at = 0u64
+            for j in 0..base.tokens {
+                if !seq.mask[j+1] {
+                    assert weights[j] == 0.0 && penalties[j] == 0.0
+                    continue
+                }
+                let term = score.terms[at]
+                assert j+1 == labels[at] && score.logprobs[at] == base.logprobs[j]
+                assert term.kl == penalties[j] && term.coefficient == weights[j]
+                assert term.clipped == (advantage != 0.0 && at%2 == 0)
+                at += 1
+            }
+            for i in 0..actual.states.len() {
+                assert actual.states[i].a.grad == expected.states[i].a.grad
+                assert actual.states[i].b.grad == expected.states[i].b.grad
+            }
+        }
+    }
+}
+
+// Vary reward with the actual action to exercise non-tied AdamW and KL.
+// Invalid request order, duplicate resets or a third action fail the run.
+priv const TWO_TURNS: str = r#"use JSON::PP;
+$| = 1;
+die unless decode_json(scalar <STDIN>)->{op} eq "reset";
+print qq({"observation":"start","info":{}}\n);
+for my $turn (1,2) {
+    my $step = decode_json(scalar <STDIN>);
+    die unless $step->{op} eq "step" && exists $step->{action};
+    my $score = (unpack("%16C*",encode_json($step->{action})) % 97)/97;
+    print encode_json({reward=>$score, observation=>"turn $turn",info=>{},
+                       done=>($turn == 2 ? JSON::PP::true : JSON::PP::false)}), "\n";
+}
+die if defined <STDIN>;"#
+
+test "sandbox two-turn CPU RLVR restores exact rollout hashes, KL and adapter" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-rl-env")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let raw = r#"{"system":"rules","prompt":"Count"}"#
+        let c = Config { recipe: "rlvr",model: "test/tiny-qwen3",dataset: "rows",device: "cpu",iters: 2,
+                         save_every: 1,policy: Policy { group_size: 2,max_new_tokens: 4,
+                         verifier: [ENV_TAG,"/usr/bin/perl","-e",TWO_TURNS] } }
+        let p = plan_run(c,raw,"","")?
+        let run = create_run(root,p,raw,"")?
+        policy_worker(root,run.id)?
+        let dir = run_dir(root,run.id)?
+        let before = get_metrics(dir)?
+        assert before.len() == 2 && before[1].active == 1 && before[1].kl > 0.0 && before[1].policy_updates == 4
+        let child = resume_run(root,run.id,Resume { step: 1 })?
+        policy_worker(root,child.id)?
+        let next = run_dir(root,child.id)?
+        let after = get_metrics(next)?
+        assert after.len() == 1 && after[0].rollout_sha256.len() == 2
+        assert after[0].rollout_sha256 == before[1].rollout_sha256 && after[0].rollout_sha256 != before[0].rollout_sha256
+        assert after[0].kl == before[1].kl && after[0].loss == before[1].loss
+        assert read_checkpoint(next,2)?.sha256 == read_checkpoint(dir,2)?.sha256
+        assert read_artifact(next)?.sha256 == read_artifact(dir)?.sha256
+        say("rollout_sha256 ${std.json.encode(after[0].rollout_sha256)}")?
+    }
+}
