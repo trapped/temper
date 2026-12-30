@@ -51,6 +51,12 @@ priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
         }
         specs.push(PreSpec { name: "${t.name}.weight",dims: [t.output,t.input],limit: gain,muon: true })
     }
+    if s.block_attnres {
+        // A zero query makes the initial depth distribution uniform.
+        for j in 1..2*s.layers+1 {
+            specs.push(PreSpec { name: "residual.$j.weight",dims: [d] })
+        }
+    }
     move specs
 }
 
@@ -297,6 +303,38 @@ priv fn dense_gate_adjoint(gate: [f32], up: [f32], dy: [f32], relu2: bool) -> Ga
     GateGradient { gate: move dg,up: move du }
 }
 
+priv fn pre_depth_reverse(w: Weights, mut model: PreModel, s: Shape, tape: Checkpoints, move dy: Vec<f32>)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let grads = Vec.from_fn(2*s.layers+1,{ _ => zeros(dy.len()) })
+    let y = tape.raw.clone()
+    let j = 2*s.layers
+    while j > 0 {
+        let (g,dq) = depth_pull(w,s,tape.inputs,mut grads,y,dy)?
+        let id = pre_id(model,"residual.$j.weight")?
+        residual(mut model.params[id].opt.grad,dq)
+        j -= 1
+        let i = j/2
+        let p = "layers.$i"
+        y = depth_read(w,s,tape.inputs,j)?
+        let state = LayerState {}
+        let t = DenseTrace { record: true }
+        let _ = depth_project(w,s,j,y,0,false,mut state,mut t,tape.layout)?
+        if j%2 == 0 {
+            let dx = pre_attention(w.backend,mut model,s,i,t.input,t.attention.full,g)?
+            dy = pre_norm(mut model,"$p.input_layernorm.weight",y,dx,d,s.eps,0.0)?
+        } else {
+            let dg = pre_linear(w.backend,mut model,"$p.mlp.down_proj",t.product,g)?
+            let pair = dense_gate_adjoint(t.gate,t.up,dg,s.relu2)
+            let dv = pre_linear(w.backend,mut model,"$p.mlp.gate_proj",t.v,pair.gate)?
+            residual(mut dv,pre_linear(w.backend,mut model,"$p.mlp.up_proj",t.v,pair.up)?)
+            dy = pre_norm(mut model,"$p.post_attention_layernorm.weight",y,dv,d,s.eps,0.0)?
+        }
+    }
+    residual(mut dy,grads[0])
+    move dy
+}
+
 priv fn pre_block_backward(w: Weights, mut model: PreModel, s: Shape, layer: u64,
                            x: [f32], dy: [f32], layout: PackedLayout) -> Vec<f32> needs { Apple } fails { Problem } {
     let t = DenseTrace { record: true }
@@ -393,10 +431,14 @@ priv fn pre_objective(w: Weights, s: Shape, seq: Sequence, mut model: PreModel, 
     if score.labels == 0 || !score.nll.is_finite() { fail bad("Nonfinite or empty pretraining loss") }
     if backward {
         let g = pre_norm(mut model,final_norm(s),tape.raw,dh,d,s.eps,final_bias(w,s))?
-        let layer = s.layers
-        while layer > 0 {
-            layer -= 1
-            g = pre_block_backward(w,mut model,s,layer,tape.inputs[layer],g,tape.layout)?
+        if s.block_attnres {
+            g = pre_depth_reverse(w,mut model,s,tape,move g)?
+        } else {
+            let layer = s.layers
+            while layer > 0 {
+                layer -= 1
+                g = pre_block_backward(w,mut model,s,layer,tape.inputs[layer],g,tape.layout)?
+            }
         }
         // Scatter-add into the same gradient as the output projection
         // when the configuration ties the embedding and head.
@@ -480,6 +522,7 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
         inter: number(c,"intermediate_size",4*d), context: number(c,"max_position_embeddings",4096),
         softcap: decimal(c,"final_logit_softcapping",0.0),logit_scale: decimal(c,"output_multiplier",1.0),
         relu2: get_text(c,"hidden_act") == "relu2",
+        block_attnres: c.bool_or("block_attnres",false) ?? fail bad("Invalid block_attnres"),
         eps: if lfm { decimal(c,"norm_eps",0.00001) } else { eps },
         theta: decimal(full,"rope_theta",1000000.0),rotary: (hd.to_f32()*frac).to_u64(),
         window: number(c,"sliding_window",number(c,"sliding_window_size",if lfm { 256 } else { 0 })),
@@ -488,6 +531,7 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
         kernel: if lfm { number(c,"conv_L_cache",7) } else { number(c,"linear_conv_kernel_dim",4) },
         tied: c.bool_or("tie_word_embeddings",root.bool_or("tie_word_embeddings",lfm) ?? lfm) ?? fail bad("Invalid embedding tying"),
     }
+    if s.block_attnres && family != "tiny" { fail bad("block_attnres requires a plain transformer") }
     if lfm {
         s.post_eps = s.eps
         let sliding = rope.field("sliding_attention") ?? std.json.Cursor.new("{}")
@@ -645,6 +689,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     // Keep the canonical default configuration and checkpoint fingerprint
     // byte-identical to earlier exports.
     let extra = ""
+    if s.block_attnres { extra.push(",\"block_attnres\":true") }
     if s.relu2 { extra.push(",\"hidden_act\":\"relu2\"") }
     if s.softcap != 0.0 { extra.push(",\"final_logit_softcapping\":${std.json.encode(s.softcap)}") }
     if s.logit_scale != 1.0 { extra.push(",\"output_multiplier\":${std.json.encode(s.logit_scale)}") }

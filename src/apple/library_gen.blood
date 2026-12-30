@@ -14920,7 +14920,177 @@ kernel void blood_reduce_pre_rates_dw(
     float sum = simd_sum(value);
     if (lane == 0) result[pos.y * size.x + pos.x] = sum;
 }
+inline uint b_gpu_res_row(device const uint *v_dims, uint v_i) {
+    uint v_n = v_dims[1u];
+    return ((min(((v_i / v_n) * 4u), v_dims[2u]) * v_n) + (v_i % v_n));
+}
+inline float4 b_reduce_pre_res_stats(device const float *v_h, device const float *v_q, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_d = v_dims[0u];
+    uint v_t = (b_gpu_res_row(v_dims, (v_row + v_sample)) * v_d);
+    float v_dot = cooperative_dot(v_h, v_q, v_t, 0u, v_d, v_lane);
+    float v_square = cooperative_dot(v_h, v_h, v_t, v_t, v_d, v_lane);
+    if ((v_lane == 0u)) {
+        float v_inv = (1.0f / sqrt(((v_square / float(v_d)) + as_type<float>(v_dims[4u]))));
+        return float4((v_dot * v_inv), v_inv, 0.0f, 0.0f);
+    }
+    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+kernel void blood_reduce_pre_res_stats(
+    device const float *v_h [[buffer(0)]],
+    device const float *v_q [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float4 value = b_reduce_pre_res_stats(v_h, v_q, v_dims, pos.x, pos.y, lane);
+    float4 sum = simd_sum(value);
+    if (lane == 0) {
+        uint at = pos.y * 4u * size.x + pos.x;
+        result[at + 0u * size.x] = sum[0];
+        result[at + 1u * size.x] = sum[1];
+        result[at + 2u * size.x] = sum[2];
+        result[at + 3u * size.x] = sum[3];
+    }
+}
+inline float b_map_pre_res_weight(device const float *v_stats, device const uint *v_dims, uint v_index) {
+    uint v_i = (v_index % v_dims[1u]);
+    float v_best = v_stats[(v_i * 4u)];
+    while ((v_i < v_dims[3u])) {
+        v_best = max(v_best, v_stats[(v_i * 4u)]);
+        v_i = (v_i + v_dims[1u]);
+    }
+    v_i = (v_index % v_dims[1u]);
+    float v_z = 0.0f;
+    while ((v_i < v_dims[3u])) {
+        v_z = (v_z + exp((v_stats[(v_i * 4u)] - v_best)));
+        v_i = (v_i + v_dims[1u]);
+    }
+    return (exp((v_stats[(v_index * 4u)] - v_best)) / v_z);
+}
+kernel void blood_map_pre_res_weight(
+    device const float *v_stats [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_res_weight(v_stats, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_pre_res_read(device const float *v_h, device const float *v_weight, device const uint *v_dims, uint v_index) {
+    uint v_i = (v_index / v_dims[0u]);
+    float v_sum = 0.0f;
+    while ((v_i < v_dims[3u])) {
+        uint v_row = b_gpu_res_row(v_dims, v_i);
+        v_sum = fma(v_h[((v_row * v_dims[0u]) + (v_index % v_dims[0u]))], v_weight[v_i], v_sum);
+        v_i = (v_i + v_dims[1u]);
+    }
+    return v_sum;
+}
+kernel void blood_map_pre_res_read(
+    device const float *v_h [[buffer(0)]],
+    device const float *v_weight [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_res_read(v_h, v_weight, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_pre_res_write(device const float *v_h, device const float *v_add, device const uint *v_dims, uint v_index) {
+    if ((v_dims[0u] == 0u)) {
+        return v_add[v_index];
+    }
+    return (v_h[v_index] + v_add[v_index]);
+}
+kernel void blood_map_pre_res_write(
+    device const float *v_h [[buffer(0)]],
+    device const float *v_add [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_res_write(v_h, v_add, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_reduce_pre_res_slope(device const float *v_h, device const float *v_dy, device const float *v_y, device const float *v_w, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_i = (v_row + v_sample);
+    uint v_base = (b_gpu_res_row(v_dims, v_i) * v_dims[0u]);
+    uint v_out = ((v_i % v_dims[1u]) * v_dims[0u]);
+    uint v_j = v_lane;
+    float v_sum = 0.0f;
+    while ((v_j < v_dims[0u])) {
+        v_sum = (v_sum + (v_dy[(v_out + v_j)] * (v_h[(v_base + v_j)] - v_y[(v_out + v_j)])));
+        v_j = (v_j + 32u);
+    }
+    return (v_w[v_i] * v_sum);
+}
+kernel void blood_reduce_pre_res_slope(
+    device const float *v_h [[buffer(0)]],
+    device const float *v_dy [[buffer(1)]],
+    device const float *v_y [[buffer(3)]],
+    device const float *v_w [[buffer(4)]],
+    device const uint *v_dims [[buffer(5)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_pre_res_slope(v_h, v_dy, v_y, v_w, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline void b_update_pre_res_dx(thread float &v_grad, device const float *v_h, device const float *v_q, device const float *v_dy, device const float *v_score, device const float *v_w, device const float *v_delta, device const uint *v_dims, uint v_index) {
+    uint v_plane = (v_dims[0u] * v_dims[1u]);
+    uint v_p = (v_index / v_plane);
+    if (((v_p <= v_dims[2u]) && (((v_p % 4u) == 0u) || (v_p == v_dims[2u])))) {
+        uint v_i = ((((v_p + 3u) / 4u) * v_dims[1u]) + ((v_index / v_dims[0u]) % v_dims[1u]));
+        float v_inv = v_score[((v_i * 4u) + 1u)];
+        float v_dk = ((v_q[(v_index % v_dims[0u])] * v_inv) - ((((v_h[v_index] * v_score[(v_i * 4u)]) * v_inv) * v_inv) / float(v_dims[0u])));
+        v_grad = (v_grad + ((v_w[v_i] * v_dy[(v_index % v_plane)]) + (v_delta[v_i] * v_dk)));
+    }
+}
+kernel void blood_update_pre_res_dx(
+    device float *target [[buffer(0)]],
+    device const float *v_h [[buffer(1)]],
+    device const float *v_q [[buffer(2)]],
+    device const float *v_dy [[buffer(3)]],
+    device const float *v_score [[buffer(4)]],
+    device const float *v_w [[buffer(5)]],
+    device const float *v_delta [[buffer(6)]],
+    device const uint *v_dims [[buffer(7)]],
+    uint pos [[thread_position_in_grid]]) {
+    float current = target[pos];
+    b_update_pre_res_dx(current, v_h, v_q, v_dy, v_score, v_w, v_delta, v_dims, pos);
+    target[pos] = current;
+}
+inline float b_reduce_pre_res_dq(device const float *v_h, device const float *v_score, device const float *v_delta, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_i = v_lane;
+    float v_sum = 0.0f;
+    while ((v_i < v_dims[3u])) {
+        uint v_at = (((b_gpu_res_row(v_dims, v_i) * v_dims[0u]) + v_row) + v_sample);
+        v_sum = (v_sum + ((v_delta[v_i] * v_score[((v_i * 4u) + 1u)]) * v_h[v_at]));
+        v_i = (v_i + 32u);
+    }
+    return v_sum;
+}
+kernel void blood_reduce_pre_res_dq(
+    device const float *v_h [[buffer(0)]],
+    device const float *v_score [[buffer(1)]],
+    device const float *v_delta [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_pre_res_dq(v_h, v_score, v_delta, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline void b_update_pre_clear(thread float &v_w, uint v_index) {
+    v_w = 0.0f;
+}
+kernel void blood_update_pre_clear(
+    device float *target [[buffer(0)]],
+    uint pos [[thread_position_in_grid]]) {
+    float current = target[pos];
+    b_update_pre_clear(current, pos);
+    target[pos] = current;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 215
+pub const METAL_KERNEL_COUNT: u64 = 223

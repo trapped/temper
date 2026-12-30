@@ -2830,3 +2830,97 @@ pub fn reduce_pre_rates_dw(da: [f32], a: [f32], bias: [f32], dims: [u32],
     }
     return sum
 }
+
+// Plane zero is the embedding. Each later plane is a partial block
+// sum, and every fourth plane closes a block. At step t we read only
+// completed blocks plus the current prefix, avoiding duplicate keys.
+priv fn gpu_res_row(dims: [u32], i: u32) -> u32 {
+    let n = dims[1]
+    return std.num.min((i/n)*4,dims[2])*n+i%n
+}
+
+pub fn reduce_pre_res_stats(h: [f32], q: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let d = dims[0]
+    let t = gpu_res_row(dims,row+sample)*d
+    let dot = simd_dot(h,q,t,0,d,lane)
+    let square = simd_dot(h,h,t,t,d,lane)
+    if lane == 0 {
+        let inv = 1.0/(square/as_float(d)+float_bits(dims[4])).sqrt()
+        return [dot*inv,inv,0.0,0.0]
+    }
+    return [0.0,0.0,0.0,0.0]
+}
+
+pub fn map_pre_res_weight(stats: [f32], dims: [u32], index: u32) -> f32 {
+    let i = index%dims[1]
+    let best = stats[i*4]
+    while i < dims[3] {
+        best = std.num.max(best,stats[i*4])
+        i += dims[1]
+    }
+    i = index%dims[1]
+    let z = 0.0
+    while i < dims[3] {
+        z += (stats[i*4]-best).exp()
+        i += dims[1]
+    }
+    return (stats[index*4]-best).exp()/z
+}
+
+pub fn map_pre_res_read(h: [f32], weight: [f32], dims: [u32], index: u32) -> f32 {
+    let i = index/dims[0]
+    let sum = 0.0
+    while i < dims[3] {
+        let row = gpu_res_row(dims,i)
+        sum = mul_add(h[row*dims[0]+index%dims[0]],weight[i],sum)
+        i += dims[1]
+    }
+    return sum
+}
+
+pub fn map_pre_res_write(h: [f32], add: [f32], dims: [u32], index: u32) -> f32 {
+    if dims[0] == 0 { return add[index] }
+    return h[index]+add[index]
+}
+
+pub fn reduce_pre_res_slope(h: [f32], dy: [f32], y: [f32], w: [f32], dims: [u32],
+                            row: u32, sample: u32, lane: u32) -> f32 {
+    let i = row+sample
+    let base = gpu_res_row(dims,i)*dims[0]
+    let out = (i%dims[1])*dims[0]
+    let j = lane
+    let sum = 0.0
+    while j < dims[0] {
+        sum += dy[out+j]*(h[base+j]-y[out+j])
+        j += 32
+    }
+    return w[i]*sum
+}
+
+pub fn update_pre_res_dx(mut grad: [f32], h: [f32], q: [f32], dy: [f32], score: [f32],
+                         w: [f32], delta: [f32], dims: [u32], index: u32) {
+    let plane = dims[0]*dims[1]
+    let p = index/plane
+    if p <= dims[2] && (p%4 == 0 || p == dims[2]) {
+        let i = ((p+3)/4)*dims[1]+(index/dims[0])%dims[1]
+        let inv = score[i*4+1]
+        let dk = q[index%dims[0]]*inv-h[index]*score[i*4]*inv*inv/as_float(dims[0])
+        grad[index] += w[i]*dy[index%plane]+delta[i]*dk
+    }
+}
+
+pub fn reduce_pre_res_dq(h: [f32], score: [f32], delta: [f32], dims: [u32],
+                         row: u32, sample: u32, lane: u32) -> f32 {
+    let i = lane
+    let sum = 0.0
+    while i < dims[3] {
+        let at = gpu_res_row(dims,i)*dims[0]+row+sample
+        sum += delta[i]*score[i*4+1]*h[at]
+        i += 32
+    }
+    return sum
+}
+
+pub fn update_pre_clear(mut w: [f32], index: u32) {
+    w[index] = 0.0
+}

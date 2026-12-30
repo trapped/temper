@@ -47,6 +47,14 @@ pub struct PrePipelines {
     reset: Obj,
     rates_dx: Obj,
     rates_dw: Obj,
+    res_stats: Obj,
+    res_weight: Obj,
+    res_read: Obj,
+    res_write: Obj,
+    res_slope: Obj,
+    res_dx: Obj,
+    res_dq: Obj,
+    clear: Obj,
 }
 
 priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
@@ -96,6 +104,14 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         reset: session_kernel(device,lib,cache,"blood_update_pre_reset")?,
         rates_dx: session_kernel(device,lib,cache,"blood_map_pre_rates_dx")?,
         rates_dw: session_kernel(device,lib,cache,"blood_reduce_pre_rates_dw")?,
+        res_stats: session_kernel(device,lib,cache,"blood_reduce_pre_res_stats")?,
+        res_weight: session_kernel(device,lib,cache,"blood_map_pre_res_weight")?,
+        res_read: session_kernel(device,lib,cache,"blood_map_pre_res_read")?,
+        res_write: session_kernel(device,lib,cache,"blood_map_pre_res_write")?,
+        res_slope: session_kernel(device,lib,cache,"blood_reduce_pre_res_slope")?,
+        res_dx: session_kernel(device,lib,cache,"blood_update_pre_res_dx")?,
+        res_dq: session_kernel(device,lib,cache,"blood_reduce_pre_res_dq")?,
+        clear: session_kernel(device,lib,cache,"blood_update_pre_clear")?,
     }
 }
 
@@ -350,6 +366,28 @@ priv struct PreBlock {
     gate: Binding, up: Binding, product: Binding, ffn: Option<PreNorm>,
 }
 
+priv fn pre_mlp(mut b: MetalBatch, s: Shape, model: PreModel, p: str, mid: PreNorm)
+    -> (Binding,Binding,Binding) needs { Apple } fails { Problem } {
+    let names = dense_layout(s)
+    let gate = pre_project(mut b,pre_tensor(model,"$p.${names.gate}")?,mid.y)?
+    let up = pre_project(mut b,pre_tensor(model,"$p.${names.up}")?,mid.y)?
+    let activation = if s.relu2 { b.m.pre.relu2 } else { b.m.swiglu }
+    let product = dispatch_fields(mut b,activation,[gate,up],[],gate.bytes/4,1,1,2,false)?
+    (gate,up,product)
+}
+
+priv fn pre_mlp_back(mut b: MetalBatch, s: Shape, model: PreModel, p: str, t: PreBlock,
+                     df: Binding, add: bool, skip: Option<Binding>) -> Binding needs { Apple } fails { Problem } {
+    let names = dense_layout(s)
+    let dprod = pre_pullback(mut b,pre_tensor(model,"$p.${names.down}")?,t.product,df,add)?
+    let activation = if s.relu2 { b.m.pre.relu2_dx } else { b.m.swiglu_dx }
+    let (dg,du) = paired_grad(mut b,activation,t.gate,t.up,dprod)?
+    let left = pre_pullback(mut b,pre_tensor(model,"$p.${names.gate}")?,t.mid.y,dg,add)?
+    let right = pre_pullback(mut b,pre_tensor(model,"$p.${names.up}")?,t.mid.y,du,add)?
+    let dmid = metal_add(mut b,left,right,1.0)?
+    pre_rms_back(mut b,t.mid,dmid,s.eps,pre_bias(s),add,skip)?
+}
+
 priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
                     x: Binding, dest: Option<Binding>) -> PreBlock needs { Apple } fails { Problem } {
     let p = "layers.$layer"
@@ -366,10 +404,7 @@ priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContex
     let y = metal_add(mut b,x,if post is .Some(t) { t.y } else { proj },1.0)?
     if post is .None { b.retire(proj) }
     let mid = pre_rms(mut b,y,pre_tensor(model,"$p.${names.mid}")?,s.eps,bias)?
-    let gate = pre_project(mut b,pre_tensor(model,"$p.${names.gate}")?,mid.y)?
-    let up = pre_project(mut b,pre_tensor(model,"$p.${names.up}")?,mid.y)?
-    let activation = if s.relu2 { b.m.pre.relu2 } else { b.m.swiglu }
-    let product = dispatch_fields(mut b,activation,[gate,up],[],gate.bytes/4,1,1,2,false)?
+    let (gate,up,product) = pre_mlp(mut b,s,model,p,mid)?
     let ffn: Option<PreNorm> = .None
     if dest is .Some(_) || !names.post_ffn.is_empty() {
         let down = pre_project(mut b,pre_tensor(model,"$p.${names.down}")?,product)?
@@ -389,13 +424,7 @@ priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreConte
     let names = dense_layout(s)
     let bias = pre_bias(s)
     let df = if t.ffn is .Some(norm) { pre_rms_back(mut b,norm,dy,s.post_eps,bias,add)? } else { dy }
-    let dprod = pre_pullback(mut b,pre_tensor(model,"$p.${names.down}")?,t.product,df,add)?
-    let activation = if s.relu2 { b.m.pre.relu2_dx } else { b.m.swiglu_dx }
-    let (dg,du) = paired_grad(mut b,activation,t.gate,t.up,dprod)?
-    let left = pre_pullback(mut b,pre_tensor(model,"$p.${names.gate}")?,t.mid.y,dg,add)?
-    let right = pre_pullback(mut b,pre_tensor(model,"$p.${names.up}")?,t.mid.y,du,add)?
-    let dmid = metal_add(mut b,left,right,1.0)?
-    let branch = pre_rms_back(mut b,t.mid,dmid,s.eps,bias,add,.Some(dy))?
+    let branch = pre_mlp_back(mut b,s,model,p,t,df,add,.Some(dy))?
     let da = if t.post is .Some(norm) { pre_rms_back(mut b,norm,branch,s.post_eps,bias,add)? } else { branch }
     let dx = match t.op {
         .Full(a) => pre_full_back(mut b,s,model,ctx,layer,t.input.y,a,da,add)?
@@ -469,7 +498,8 @@ priv fn pre_keep(m: Metal, s: Shape, n: u64) -> u64 {
     if s.family == "lfm3" { width += 6*s.hidden }
     if s.family == "qwen3.5" { width += 128*(6*s.key_heads+9*s.value_heads)+2*s.heads*s.hd }
     let layer = 4*n*width
-    let base = 4*n*(s.layers+4)*s.hidden+2*layer
+    let planes = if s.block_attnres { 2*(2*s.layers+1) } else { s.layers+4 }
+    let base = 4*n*planes*s.hidden+2*layer
     if base >= budget { return 0 }
     std.num.min(s.layers,(budget-base)/layer)
 }
@@ -481,6 +511,7 @@ priv fn pre_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext
                    keep_limit: u64 = std.u64.MAX)
     -> Binding needs { Apple } fails { Problem } {
     let keep = if backward { std.num.min(keep_limit,pre_keep(b.m,s,ctx.n)) } else { 0u64 }
+    if s.block_attnres { return pre_block_attention(mut b,model,s,ctx,backward,add,keep)? }
     let traces: Vec<PreBlock> = []
     let embed = pre_tensor(model,"embed_tokens")?
     let head = if s.tied { embed } else { pre_tensor(model,"lm_head")? }
@@ -564,4 +595,126 @@ priv fn pre_extent(s: Shape, c: Config) -> u64 {
     let limit = std.num.max(2048u64,n)
     while limit > n && !flash_extent(attn,limit) { limit = std.num.max(n,limit/2) }
     limit
+}
+
+priv struct DepthTrace {
+    y: Binding, score: Binding, w: Binding, query: PreTensor, step: u64,
+}
+
+priv fn pre_depth_dims(s: Shape, n: u64, step: u64) -> [u32;5] {
+    [s.hidden.to_u32(),n.to_u32(),step.to_u32(),(n*(1+(step+3)/4)).to_u32(),s.eps.to_bits()]
+}
+
+priv fn pre_depth(mut b: MetalBatch, model: PreModel, s: Shape, h: Binding, n: u64, step: u64)
+    -> DepthTrace needs { Apple } fails { Problem } {
+    let query = pre_tensor(model,"residual.$step")?
+    let dims = pre_depth_dims(s,n,step)
+    let count = dims[3].to_u64()
+    let score = dispatch_fields(mut b,b.m.pre.res_stats,[h,query.value],dims,1,count,4,2)?
+    let w = dispatch_fields(mut b,b.m.pre.res_weight,[score],dims,count,1,1,2,false)?
+    let y = dispatch_fields(mut b,b.m.pre.res_read,[h,w],dims,n*s.hidden,1,1,3,false)?
+    DepthTrace { y,score,w,query,step }
+}
+
+priv fn pre_depth_back(mut b: MetalBatch, s: Shape, h: Binding, grad: Binding, t: DepthTrace,
+                       dy: Binding, n: u64, add: bool) needs { Apple } fails { Problem } {
+    let dims = pre_depth_dims(s,n,t.step)
+    let delta = dispatch_fields(mut b,b.m.pre.res_slope,[h,dy,t.y,t.w],dims,dims[3].to_u64(),1,1,2)?
+    let dq = dispatch_fields(mut b,b.m.pre.res_dq,[h,t.score,delta],dims,s.hidden,1,1,2,true,
+                             if add { .None } else { .Some(t.query.grad) })?
+    if add { pre_accumulate(mut b,t.query.grad,dq)? }
+    let dh = float_slice(grad,0,(t.step+1)*s.hidden*n)?
+    pre_change(mut b,b.m.pre.res_dx,dh,[h,t.query.value,dy,t.score,t.w,delta],dims)?
+}
+
+priv fn pre_depth_push(mut b: MetalBatch, h: Binding, j: u64, y: Binding) needs { Apple } fails { Problem } {
+    let len = y.bytes/4
+    let x = float_slice(h,j*len,len)?
+    let dest = float_slice(h,(j+1)*len,len)?
+    let _ = dispatch_fields(mut b,b.m.pre.res_write,[x,y],[(j%4).to_u32()],len,1,1,3,false,.Some(dest))?
+}
+
+priv struct PreDepthLayer {
+    prior: Option<DepthTrace>, mid: DepthTrace, block: PreBlock,
+}
+
+// Only the cumulative sums survive for a rematerialized layer. Its two
+// reads address earlier planes, so replay can leave every plane intact.
+priv fn pre_depth_layer(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext, layer: u64,
+                        h: Binding, write: bool) -> PreDepthLayer needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let j = 2*layer
+    let prior: Option<DepthTrace> = if j == 0 { .None } else { .Some(pre_depth(mut b,model,s,h,ctx.n,j)?) }
+    let x = if prior is .Some(r) { r.y } else { float_slice(h,0,ctx.n*s.hidden)? }
+    let input = pre_rms(mut b,x,pre_tensor(model,"$p.input_layernorm")?,s.eps,0.0)?
+    let (proj,op) = pre_full(mut b,s,model,ctx,layer,input.y)?
+    if write { pre_depth_push(mut b,h,j,proj)? }
+    b.retire(proj)
+    let r = pre_depth(mut b,model,s,h,ctx.n,j+1)?
+    let mid = pre_rms(mut b,r.y,pre_tensor(model,"$p.post_attention_layernorm")?,s.eps,0.0)?
+    let (gate,up,product) = pre_mlp(mut b,s,model,p,mid)?
+    if write {
+        let down = pre_project(mut b,pre_tensor(model,"$p.mlp.down_proj")?,product)?
+        pre_depth_push(mut b,h,j+1,down)?
+        b.retire(down)
+    }
+    let block = PreBlock { input,op: move op,post: .None,mid,gate,up,product,ffn: .None }
+    PreDepthLayer { prior: move prior,mid: move r,block: move block }
+}
+
+priv fn pre_block_attention(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext, backward: bool,
+                            add: bool, keep: u64) -> Binding needs { Apple } fails { Problem } {
+    let n = ctx.n
+    let d = s.hidden
+    let plane = n*d
+    if plane > 0xffffffffu64/(2*s.layers+1) { fail bad("Block residuals exceed the Metal index range") }
+    let h = b.reserve((2*s.layers+1)*plane*4)?
+    let embed = pre_tensor(model,"embed_tokens")?
+    let head = if s.tied { embed } else { pre_tensor(model,"lm_head")? }
+    let x = float_slice(h,0,plane)?
+    let _ = dispatch_fields(mut b,b.m.pre.embed,[embed.value,ctx.table],[d.to_u32()],plane,1,1,3,false,.Some(x))?
+    let blocks: Vec<PreDepthLayer> = []
+    for layer in 0..s.layers {
+        b.recycle_layers = layer >= keep
+        let t = pre_depth_layer(mut b,model,s,ctx,layer,h,true)?
+        if layer < keep { blocks.push(move t) }
+        b.end_replay_layer()
+    }
+    b.recycle_layers = true
+    let top = pre_depth(mut b,model,s,h,n,2*s.layers)?
+    let last = pre_rms(mut b,top.y,pre_tensor(model,"norm")?,s.eps,0.0)?
+    let (loss,dh) = pre_head(mut b,ctx,head,last.y,backward,add,s.logit_scale,s.softcap,model.math.z_loss)?
+    if backward {
+        let grad = b.reserve(h.bytes)?
+        pre_change(mut b,b.m.pre.clear,grad,[],[])?
+        let dz = pre_rms_back(mut b,last,dh,s.eps,0.0,add)?
+        pre_depth_back(mut b,s,h,grad,top,dz,n,add)?
+        let i = s.layers
+        while i > 0 {
+            b.end_replay_layer()
+            i -= 1
+            let a = 2*i
+            let t = if i < keep { blocks.pop() ?? fail bad("Missing depth trace") }
+                else { pre_depth_layer(mut b,model,s,ctx,i,h,false)? }
+            let df = float_slice(grad,(a+2)*plane,plane)?
+            let da = float_slice(grad,(a+1)*plane,plane)?
+            let dx = float_slice(grad,a*plane,plane)?
+            // The MLP always extends the current block. The attention
+            // branch only has a direct carry inside the same block.
+            pre_change(mut b,b.m.pre.accum,da,[df],[])?
+            let dm = pre_mlp_back(mut b,s,model,"layers.$i",t.block,df,add,.None)?
+            pre_depth_back(mut b,s,h,grad,t.mid,dm,n,add)?
+            if a%4 != 0 { pre_change(mut b,b.m.pre.accum,dx,[da],[])? }
+            if t.block.op is .Full(attn) {
+                let di = pre_full_back(mut b,s,model,ctx,i,t.block.input.y,attn,da,add)?
+                let dy = pre_rms_back(mut b,t.block.input,di,s.eps,0.0,add)?
+                if t.prior is .Some(r) { pre_depth_back(mut b,s,h,grad,r,dy,n,add)? }
+                else { pre_change(mut b,b.m.pre.accum,dx,[dy],[])? }
+            } else { fail bad("Block residuals require full attention") }
+        }
+        let dims: [u32;3] = [d.to_u32(),n.to_u32(),if add || s.tied { 1 } else { 0 }]
+        pre_change(mut b,b.m.pre.scatter,embed.grad,[float_slice(grad,0,plane)?,ctx.table],dims)?
+    }
+    b.end_replay_layer()
+    loss
 }

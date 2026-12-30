@@ -86,7 +86,21 @@ priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: 
     else { residual(mut y,a) }
     let v = norm(w,"$p.${names.mid}.weight",y,d,s.eps,bias)?
     if t.record { t.mid = y.clone() }
-    let f = if w.backend is .Metal(m) && s.family != "lfm3" {
+    let f = dense_mlp(w,s,p,v,mut t)?
+    if !names.post_ffn.is_empty() { residual(mut y,norm(w,"$p.${names.post_ffn}.weight",f,d,s.post_eps,bias)?) }
+    else { residual(mut y,f) }
+    if t.record {
+        t.input = move input; t.pre_post = move a; t.v = move v
+        t.pre_out = move f
+    }
+    move y
+}
+
+priv fn dense_mlp(w: Weights, s: Shape, p: str, v: [f32], mut t: DenseTrace)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let names = dense_layout(s)
+    let d = s.hidden
+    if w.backend is .Metal(m) && s.family != "lfm3" {
         metal_mlp(m,w,"$p.mlp",v,d,s.inter,mut t,0,s.relu2)?
     } else {
         let projs = siblings(w,["$p.${names.gate}","$p.${names.up}"],v,d,[s.inter,s.inter])?
@@ -98,13 +112,6 @@ priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: 
         if t.record { t.up = move up; t.product = move g }
         move down
     }
-    if !names.post_ffn.is_empty() { residual(mut y,norm(w,"$p.${names.post_ffn}.weight",f,d,s.post_eps,bias)?) }
-    else { residual(mut y,f) }
-    if t.record {
-        t.input = move input; t.pre_post = move a; t.v = move v
-        t.pre_out = move f
-    }
-    move y
 }
 
 priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates,
@@ -148,6 +155,10 @@ priv struct Checkpoints {
 
 priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut tape: Checkpoints)
     -> Vec<f32> needs { Apple } fails { Problem } {
+    if s.block_attnres {
+        let h = History.create(s,false)
+        return depth_decoder(w,s,ids,mut h,mut prefix,mut tape)?
+    }
     let first = w.tuning.first
     if prefix.x.is_empty() {
         let x = dense_embeddings(w,s,ids)?
@@ -180,9 +191,162 @@ priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut t
 priv fn dense_reverse(w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut u: Updates)
     needs { Apple } fails { Problem } {
     let dx = norm_adjoint(w,final_norm(s),tape.raw,dy,s.hidden,s.eps,final_bias(w,s))?
+    if s.block_attnres { return depth_reverse(w,s,tape,move dx,mut u)? }
     let i = s.layers
     while i > w.tuning.first {
         i -= 1
         dx = dense_backward(w,s,i,tape.inputs[i-w.tuning.first],dx,mut u,tape.layout)?
+    }
+}
+
+// Block AttnRes. The embedding is source 0. Each block contains two
+// attention/MLP pairs. A read sees each completed block and the current
+// partial sum exactly once, including at a block boundary.
+priv fn depth_source(i: u64, step: u64) -> u64 { std.num.min(4*i,step) }
+
+priv fn depth_weights(s: Shape, sums: Vec<Vec<f32>>, step: u64, at: u64, q: [f32],
+                      mut weights: Vec<f32>, mut inv: Vec<f32>) {
+    let n = weights.len()
+    for i in 0..n {
+        let v = sums[depth_source(i,step)].view_of()[at..at+s.hidden]
+        inv[i] = 1.0/(dot(v,v)/s.hidden.to_f32()+s.eps).sqrt()
+        weights[i] = dot(q,v)*inv[i]
+    }
+    let _ = softmax(mut weights.slice_mut(0,n))
+}
+
+priv fn depth_read(w: Weights, s: Shape, sums: Vec<Vec<f32>>, step: u64) -> Vec<f32> fails { Problem } {
+    if step == 0 { return sums[0].clone() }
+    let d = s.hidden
+    let q = w.vector("residual.$step.weight",d)?
+    let out = zeros(sums[0].len())
+    let weights = zeros(1+(step+3)/4)
+    let inv = zeros(weights.len())
+    for t in 0..out.len()/d {
+        let at = t*d
+        depth_weights(s,sums,step,at,q,mut weights,mut inv)
+        for i in 0..weights.len() {
+            let v = sums[depth_source(i,step)].view_of()[at..at+d]
+            axpy(mut out.slice_mut(at,at+d),v,weights[i])
+        }
+    }
+    move out
+}
+
+// A raw branch output starts a new block or extends the partial sum.
+// Forward-only decoding can discard superseded partial sums.
+priv fn depth_push(mut sums: Vec<Vec<f32>>, move value: Vec<f32>, record: bool) {
+    let step = sums.len()-1
+    if step%4 != 0 {
+        residual(mut value,sums[step])
+        if !record { sums[step] = [] }
+    }
+    sums.push(move value)
+}
+
+priv fn depth_project(w: Weights, s: Shape, step: u64, x: [f32], pos: u64, keep: bool,
+                      mut state: LayerState, mut trace: DenseTrace, layout: PackedLayout)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let i = step/2
+    let p = "layers.$i"
+    if step%2 == 0 {
+        trace.input = norm(w,"$p.input_layernorm.weight",x,s.hidden,s.eps,0.0)?
+        layer_attention(w,s,i,trace.input,pos,keep,mut state,mut trace.attention,trace.record,layout)?
+    } else {
+        let v = norm(w,"$p.post_attention_layernorm.weight",x,s.hidden,s.eps,0.0)?
+        let f = dense_mlp(w,s,p,v,mut trace)?
+        if trace.record { trace.v = move v }
+        move f
+    }
+}
+
+priv fn depth_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut prefix: Prefix,
+                      mut tape: Checkpoints) -> Vec<f32> needs { Apple } fails { Problem } {
+    let first = if h.keep { 0u64 } else { w.tuning.first }
+    let sums: Vec<Vec<f32>> = []
+    let start: u64 = 0
+    if first > 0 && !prefix.blocks.is_empty() {
+        if prefix.blocks.len() != 2*first+1 || prefix.blocks[0].len() != ids.len*s.hidden {
+            fail bad("Invalid block residual prefix")
+        }
+        sums = prefix.blocks.clone()
+        start = 2*first
+    } else {
+        sums.push(dense_embeddings(w,s,ids)?)
+    }
+    for j in start..2*s.layers {
+        let x = depth_read(w,s,sums,j)?
+        if j == 2*first && first > 0 && prefix.blocks.is_empty() {
+            prefix.blocks = sums.clone()
+            prefix.x = x.clone()
+        }
+        let trace = DenseTrace {}
+        let y = depth_project(w,s,j,x,h.pos,h.keep,mut h.layers[j/2],mut trace,tape.layout)?
+        depth_push(mut sums,move y,tape.record && j >= 2*first)
+        if j%2 != 0 { h.finish_layer(j/2) }
+    }
+    let top = depth_read(w,s,sums,2*s.layers)?
+    let y = norm(w,final_norm(s),top,s.hidden,s.eps,0.0)?
+    if tape.record { tape.raw = move top; tape.inputs = move sums }
+    move y
+}
+
+// Differentiate the value path and the normalized-key path. Each
+// adjoint is consumed after all later reads have contributed to it.
+priv fn depth_pull(w: Weights, s: Shape, sums: Vec<Vec<f32>>, mut grads: Vec<Vec<f32>>,
+                   y: [f32], dy: [f32]) -> (Vec<f32>,Vec<f32>) fails { Problem } {
+    let step = grads.len()-1
+    let d = s.hidden
+    let q = w.vector("residual.$step.weight",d)?
+    let dq = zeros(d)
+    let weights = zeros(1+(step+3)/4)
+    let inv = zeros(weights.len())
+    for t in 0..y.len/d {
+        let at = t*d
+        let g = dy[at..at+d]
+        let common = dot(g,y[at..at+d])
+        depth_weights(s,sums,step,at,q,mut weights,mut inv)
+        for i in 0..weights.len() {
+            let j = depth_source(i,step)
+            let v = sums[j].view_of()[at..at+d]
+            let a = weights[i]*(dot(g,v)-common)*inv[i]
+            axpy(mut dq.slice_mut(0,d),v,a)
+            let dv = grads[j].slice_mut(at,at+d)
+            axpy(mut dv,g,weights[i])
+            axpy(mut dv,q,a)
+            axpy(mut dv,v,-a*dot(q,v)*inv[i]*inv[i]/d.to_f32())
+        }
+    }
+    let grad = grads.pop() ?? fail bad("Missing block residual gradient")
+    if (step-1)%4 != 0 { residual(mut grads[step-1],grad) }
+    (move grad,move dq)
+}
+
+priv fn depth_reverse(w: Weights, s: Shape, tape: Checkpoints, move dy: Vec<f32>, mut u: Updates)
+    needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let grads = Vec.from_fn(2*s.layers+1,{ _ => zeros(dy.len()) })
+    let y = tape.raw.clone()
+    let j = 2*s.layers
+    while j > 2*w.tuning.first {
+        let (g,_) = depth_pull(w,s,tape.inputs,mut grads,y,dy)?
+        j -= 1
+        let i = j/2
+        let p = "layers.$i"
+        y = depth_read(w,s,tape.inputs,j)?
+        let state = LayerState {}
+        let t = DenseTrace { record: true }
+        let _ = depth_project(w,s,j,y,0,false,mut state,mut t,tape.layout)?
+        if j%2 == 0 {
+            let dx = layer_attention_grad(w,s,i,t.input,t.attention,g,mut u)?
+            dy = norm_adjoint(w,"$p.input_layernorm.weight",y,dx,d,s.eps,0.0)?
+        } else {
+            let h = s.inter
+            let dg = project_adjoint(w,"$p.mlp.down_proj",t.product,g,h,d,mut u)?
+            let pair = dense_gate_adjoint(t.gate,t.up,dg,s.relu2)
+            let dv = project_adjoint(w,"$p.mlp.gate_proj",t.v,pair.gate,d,h,mut u)?
+            residual(mut dv,project_adjoint(w,"$p.mlp.up_proj",t.v,pair.up,d,h,mut u)?)
+            dy = norm_adjoint(w,"$p.post_attention_layernorm.weight",y,dv,d,s.eps,0.0)?
+        }
     }
 }

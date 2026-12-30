@@ -415,6 +415,102 @@ priv fn pre_resident_differences(m: Metal, mixed: bool = false, family: str = "t
     pre_probes(s,.Cpu,bins[0],mut model)?
 }
 
+priv fn depth_fixture() -> Shape {
+    let s = pre_fixture("tiny")
+    s.hidden = 32
+    s.inter = 64
+    s.hd = 16
+    s.rotary = 16
+    s.layers = 4
+    s.kinds = ["full_attention","full_attention","full_attention","full_attention"]
+    s.block_attnres = true
+    move s
+}
+
+priv fn depth_fixture_weights(s: Shape) -> PreModel fails { Problem } {
+    let model = pre_init(s,731)?
+    for j in 1..2*s.layers+1 {
+        let i = pre_id(model,"residual.$j.weight")?
+        assert model.params[i].value == zeros(s.hidden)
+        model.params[i].value = model.rng.init(s.hidden,0.05)
+    }
+    move model
+}
+
+test "pretrain block attention residuals visit each block once and reload for cached decode and LoRA" {
+    provide { Apple } {
+        let fixture = depth_fixture()
+        let raw = pre_config(fixture)
+        let s = pre_shape(raw)?
+        assert s.block_attnres && pre_config(s) == raw
+        assert (try pre_shape(std.text.replace(raw,"transformer","lfm3"))).is_err()
+        let flat = pre_weights(pre_init(s,731)?,.Cpu)?
+        defer flat.close()
+        let planes: Vec<Vec<f32>> = []
+        for j in 0..10u64 { planes.push(Vec.filled(s.hidden,j.to_f32())) }
+        // Uniform attention reads [0,4], [0,4,5], [0,4,8].
+        assert depth_read(flat,s,planes,4)?[0] == 2.0
+        assert (depth_read(flat,s,planes,5)?[0]-3.0).abs() < 0.000001
+        assert (depth_read(flat,s,planes,8)?[0]-4.0).abs() < 0.000001
+        let w = pre_weights(depth_fixture_weights(s)?,.Cpu)?
+        defer w.close()
+        let ids: Vec<u64> = [8,2,6,15,51,177,49,81,3]
+        let all = decoder(w,s,ids)?
+        let h = History.create(s,true)
+        let cached = forward_chunk(w,s,ids.view_of()[0..4],mut h)?
+        cached.append_copy(forward_chunk(w,s,ids.view_of()[4..ids.len()],mut h)?)
+        assert max_difference(all,cached) < 0.00001
+        for layers in [2u64,4] {
+            let c = Config { num_layers: layers,rank: 4,alpha: 8.0 }
+            let report = verify_derivatives(mut w,s,c,ids)?
+            assert report.checks.len() == 14*layers && report.passed
+            assert report.max_first_pair_error <= 0.01 && report.max_relative_error <= 0.01
+        }
+    }
+}
+
+test "pretrain block attention residuals pass independent packed finite differences" {
+    provide { Apple } {
+        let s = depth_fixture()
+        let model = depth_fixture_weights(s)?
+        let bins = pack_sequences(pre_examples(),s.context)?
+        let w = pre_weights(model,.Cpu)?
+        defer w.close()
+        let ref = pre_objective(w,s,bins[0],mut model,true)?
+        let cpu = pre_probes(s,.Cpu,bins[0],mut model)?
+        assert ref.labels == 17 && cpu.checked == 2*pre_specs(s)?.len()
+        assert cpu.first <= 0.01 && cpu.fit <= 0.01
+    }
+}
+
+test "pretrain block attention residuals retain the same Metal gradients through rematerialization" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let s = depth_fixture()
+            let model = depth_fixture_weights(s)?
+            let owners: Vec<Obj> = []
+            defer release_buffers(owners)
+            pre_resident(m,mut model,mut owners)?
+            let (all,fast,_) = pre_replay_test(m,s,model,s.layers)?
+            let (part,mid,_) = pre_replay_test(m,s,model,1)?
+            let (none,slow,_) = pre_replay_test(m,s,model,0)?
+            assert all == part && part == none && fast < mid && mid < slow
+            let cpu = depth_fixture_weights(s)?
+            let bins = pack_sequences(pre_examples(),s.context)?
+            for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
+            let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
+            assert fd.first <= 0.01 && fd.fit <= 0.01
+            pre_resident_isolation(m,s,model)?
+            s.tied = true
+            s.layers = 3
+            s.kinds = ["full_attention","sliding_attention","full_attention"]
+            pre_compare_tape(m,s)?
+        }
+    }
+}
+
 test "pretrain resident gradients pass independent FP32 finite differences on every tensor" {
     provide { Apple } {
         if std.os.macos() {
