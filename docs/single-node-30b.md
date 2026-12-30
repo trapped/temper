@@ -2,7 +2,7 @@
 
 **The 8,192-token design uses 39.578 GiB with Int4 routed experts or 78.390 GiB with BF16 routed experts, before reserves.** Both keep the shared expert, attention, embeddings, router, norms and rank-8 factors trainable. Full updates to every expert require a separate backing store.
 
-These are sums of specified tensor buffers. Temper implements the math as [CPU reference units](#cpu-reference-checks) and exposes a planning-only profile. The GPU trainer, streamed optimizer and tiled loss schedule below still need integration. There is no 30B hardware benchmark or CUDA backend implied by this estimate.
+These are sums of specified tensor buffers. Temper implements the math as [CPU reference units](#cpu-reference-checks) and exposes a planning-only profile. The [NVMe store and streamed AdamW8 update](#aligned-nvme-streaming) run on CPU. Integrating them and the tiled loss schedule into the GPU trainer remains future work. There is no 30B hardware benchmark or CUDA backend implied by this estimate.
 
 ## Reproduce the plan
 
@@ -113,12 +113,74 @@ Let `M` count active matrix entries per token, including the output projection, 
 
 The two rates are **illustrative sustained throughputs** for resident ReLoRA, with one full sequence per update. Divide 86,400 times the sustained FLOP/s by FLOPs/token and tokens/update. Neither rate is a device claim. The estimate omits non-matrix work, optimizer sweeps, format conversion, dispatch, imbalance, merges, I/O and evaluation. At 8,192 tokens and 10 TFLOP/s it gives about 266 tokens/s. Even one billion tokens would take about 43 days at that rate.
 
+## Aligned NVMe streaming
+
+[The Blood slab store](../src/train/nvme_stream.blood) supports a CPU training loop, raw layer or expert bytes, pretraining corpora and offline teacher caches. Each shard has a fixed stride from 32 KiB through 512 MiB. Slots start with a 16 KiB header and end with zero padding. A final page records the generation, kind, shard ordinal, stride, slot count, payload bytes and record count. Each read verifies SHA-256 over the metadata, payload and padding before exposing any data. A slot must also match its generation and position. This detects accidental damage. Use trusted inputs because anyone who can rewrite a file can also replace its checksum.
+
+- **I/O.** Reads and writes require 16 KiB alignment for the address, length and file offset. Temper sets [`F_NOCACHE`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html) on the source and staged file and checks the [XNU `FNOCACHE` bit](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h) via `F_GETFL`. A failed request or missing bit stops the operation. This bypasses normal file-data caching on macOS. Filesystem metadata, device buffers and application memory still exist.
+- **Two slots.** While the caller computes on L, the I/O task writes dirty L−1 and then prefetches L+1 into that same allocation. The sweep checks both buffer addresses as they alternate. First read and final write run alone. Overlap depends on compute duration and available workers.
+- **Publication.** `nvme_update` locks the current file, checks its identity and stages a complete sibling generation. An ordered sync and atomic rename publish one shard. A failed read, callback or staged write discards the temporary copy. Existing readers keep their snapshot. Allow space for both generations and coordinate any multi-shard commit separately.
+- **Data.** `nvme_corpus_push` splits arbitrary bytes across slots. `nvme_teacher_push` keeps each row in one slot. Its little-endian layout is a u32 token, u32 k, FP32 tail logsumexp and k pairs of u32 ID and F16 or BF16 logit. One shard uses one logit type. `nvme_cursor` checks the shard ordinal and reuses a single buffer. Read with `nvme_chunk` or `nvme_teacher_next` to EOF to validate totals.
+
+`nvme_optimizer_update` reuses [AdamW8](../src/train/quant_opt.blood) on one 64- or 256-element block at a time, including inactive experts. The caller provides the step and gradient scale. The format also preserves Muon and NorMuon states. `nvme_moe_step` runs a forward sweep, then replays layers in reverse and updates every parameter. Its CPU scratch includes the active decoded layer, adjoints and activation checkpoints in addition to the two I/O buffers.
+
+[Parity tests](../src/train/nvme_stream_tests.blood) trained four residual layers with a shared expert and top-2 routing across six other experts per layer for 20 updates. Mean next-token loss fell from 2.2694612357299775 to 1.375503920018673. The loss, input gradient, routing biases, weights and optimizer matched the resident control bit for bit after every update. The test compared 132,480 FP32 weights and 285,760 optimizer bytes in total.
+
+For the projected 30B layout, one routed expert occupies 47,333,376 tensor bytes. The step and three tensor descriptors add 88 bytes, so one aligned slot needs 47,366,144 bytes. Two allocations including alignment slack take 94,765,054 bytes, 98,302 above the tensor-only ledger. One shard of 6,144 such slots plus its manifest takes 291,017,605,120 bytes. Keeping the old and new copies during publication requires 582,035,210,240 bytes before filesystem overhead.
+
+### M1 internal SSD measurements
+
+These are short sequential runs on a 16 GiB Apple M1 with Blood 0.0.25, 16 KiB pages and `F_NOCACHE` read back on the open descriptors. Each run used a temporary 1 GiB snapshot of 128 × 8 MiB slots plus one manifest page under `/tmp`. Every payload page had a distinct marker. Separate release-test processes read the same generated data and produced the same page signature. The control retained all 128 verified slots before touching them. The streaming process reused two, then rewrote the snapshot. All temporary files were removed.
+
+| Transfer | Median time | Median decimal GB/s | Range, GB/s |
+| --- | ---: | ---: | ---: |
+| Raw read | 344.811 ms | 3.114004 | 3.114–3.124 |
+| Raw write and publish | 340.969 ms | 3.149089 | 2.881–3.243 |
+| Verified read | 855.680 ms | 1.252390 | 1.247–1.255 |
+| Verified read, edit and publish | 1,894.585 ms | 1.131271 | 1.097–1.159 |
+
+Raw rates use 1,073,741,824 slab bytes divided by summed transfer times. Writes include manifest and ordered commit. Hashing is outside those timers and every read is still checked. End-to-end rates include SHA-256, page touches and task scheduling, counting 1,071,644,672 payload bytes per direction. The edit changes one word per slot and publishes a complete generation. Real training adds optimizer work. SSD cache exhaustion, thermals and concurrent I/O can lower sustained rates over hundreds of GB.
+
+| Native process | Initial peak | Peak RSS |
+| --- | ---: | ---: |
+| Two slots, verified scan | 7,421,952 B | 24,543,232 B |
+| Same process through publication | 7,421,952 B | **24,592,384 B** |
+| All slots retained | 7,208,960 B | **1,087,324,160 B** |
+
+The highest streaming peak across three runs was 23.45 MiB versus 1,036.95 MiB in the resident control, a **97.74% reduction**. The two aligned allocations requested 16,809,982 bytes. RSS includes the runtime and excludes the compiler. This measures the storage path only.
+
+Run the bounded measurement serially with room for two snapshots. Normal tests use small files.
+
+```sh
+for side in streaming streaming streaming resident; do
+  TEMPER_NVME_BENCH=1 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_COHORT=0 \
+    BLOOD_TEST_TIMEOUT_MS=120000 blood --db .blood/build --frozen test \
+    --release --engine native --show-output -k "NVMe SSD $side" || exit 1
+done
+```
+
+### When does compute exceed I/O?
+
+Assume one 581,632,524,288-byte sweep per update, equal read and write volume and perfect overlap with computation. With full-parameter replay at sequence length 8,192, use **40,944,467,968 FLOPs/token**. For sustained compute rate `R` in FLOP/s and throughput `B` in bytes/s, the first compute-bound token count is `ceil(581632524288 × R / (B × 40944467968))`. Count `N = sequence length × batch size × accumulation` tokens per update. The two compute rates are scenarios, independent of the SSD. The M1 raw row uses the harmonic mean of the unrounded read and write medians.
+
+| Storage scenario | GB/s | Seconds/sweep | Tokens at 10 TFLOP/s | Tokens at 50 TFLOP/s |
+| --- | ---: | ---: | ---: | ---: |
+| M1 measured raw | 3.131448 | 185.74 | 45,364 | 226,819 |
+| M1 measured with checks and publication | 1.131271 | 514.14 | 125,571 | 627,852 |
+| M4 Max SSD assumption | 6 | 96.94 | 23,676 | 118,379 |
+| PCIe Gen5 RTX 6000 host assumption | 12 | 48.47 | 11,838 | 59,190 |
+
+**Accumulation changes the answer if gradients spill.** The planner charges `581632524288 + (A − 1) × 231928233984` bytes for `A` microbatches at one loop, assuming separate gradient reads and writes. With one 8,192-token sequence per microbatch, compute adds 33.54 s at 10 TFLOP/s or 6.71 s at 50 TFLOP/s. Each extra spill costs 74.06 s at the M1 raw rate, 38.65 s at 6 GB/s or 19.33 s at 12 GB/s. Only the 12 GB/s, 10 TFLOP/s case crosses over by accumulation alone, at **three microbatches (24,576 tokens)**. The others stay I/O-bound at this microbatch size.
+
+These thresholds are projections. The fixed-traffic case assumes routed forward views are resident and all gradients are ready for a single optimizer sweep. The small CPU parity loop reads each complete slot twice and writes it once. Repeating whole-slot updates costs more than spilling just gradients. Metadata, padding, pipeline stalls and write amplification also consume bandwidth or storage endurance.
+
 ## CPU reference checks
 
 Run the native tests from the checkout.
 
 ```sh
 blood --db .blood/build --frozen test -k scale30 --engine native --show-output
+blood --db .blood/build --frozen test -k NVMe --engine native --show-output
 ```
 
 - [Sparse SwiGLU](../src/train/moe_pretrain.blood) uses [selection-only routing bias](https://arxiv.org/html/2412.19437v1). Top-k compares sigmoid affinity plus bias. The mixture uses normalized, uncorrected affinities. Call `moe_balance` once after summing an update's counts. Bias moves by `rate × sign(mean − count)` outside the backward graph. No capacity clipping or auxiliary loss is applied.
