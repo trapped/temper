@@ -39,7 +39,8 @@ pub fn save_checkpoint(dir: str, mut run: Run, l: Tuning, o: Updates, validation
     let file = tuning_state(l,o)
     let cp = Checkpoint {
         guard: guard.clone(), reference_sha256: run.reference_sha256.clone(),
-        step: run.step, microbatch: run.microbatch, partial, optimizer_step: o.step, policy_updates: o.policy_updates, pending: o.pending, loss: run.loss, tokens: run.tokens, elapsed_ms: run.elapsed_ms,
+        step: run.step, microbatch: run.microbatch, partial: partial.clone(), optimizer_step: o.step,
+        policy_updates: o.policy_updates, pending: o.pending, loss: run.loss, tokens: run.tokens, elapsed_ms: run.elapsed_ms,
         eval_loss: validation, reward: run.reward, eval_reward: run.eval_reward, rng: o.rng.state, size: file.len(), sha256: digest(file.view_of()),
     }
     let path = if partial is .Some(_) { "$dir/checkpoints/partial" } else { "$dir/checkpoints/step-${run.step}" }

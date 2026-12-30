@@ -6,7 +6,7 @@ priv struct Example {
     reference: Option<f32> = .None, source: str = "", prompt: str = "",
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub struct Batch {
     loss: f32 = 0.0, count: f32 = 0.0,
     correct: u64 = 0, tokens: u64 = 0, decisions: u64 = 0,
@@ -246,10 +246,9 @@ priv fn training_health(mut g: HealthWindow, recipe: str, m: Metric, b: Batch) -
 }
 
 priv fn record_warning(dir: str, mut run: Run, alert: HealthWarning) needs { std.sys.Fs } fails { Problem } {
-    let found = false
-    for i in 0..run.health.len() {
-        if run.health[i].code == alert.code { run.health[i] = alert.clone(); found = true; break }
-    }
+    let found = for i in 0..run.health.len() {
+        if run.health[i].code == alert.code { run.health[i] = alert.clone(); break true }
+    } else { false }
     if !found { run.health.push(alert.clone()) }
     if alert.stop && run.stop_reason.is_empty() { run.stop_reason = alert.code.clone() }
     event(dir,run,"Health warning ${alert.code} at step ${alert.step} (value ${alert.value}, limit ${alert.limit}, streak ${alert.streak})")?
@@ -333,7 +332,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
         let hashes: Vec<str> = []
         let legacy = p.microbatches == 0
         let tick = std.sys.Clock.now()
-        let batch = interrupted
+        let batch = move interrupted
         interrupted = Batch {}
         let previous_tokens = batch.tokens
         let lr = learning_rate(p,o.step+1)
@@ -362,7 +361,7 @@ priv fn train_steps(root: str, dir: str, mut run: Run, p: Plan, start: u64)
             if exists("$dir/cancel") {
                 run.elapsed_ms = elapsed(start)
                 finish_gradient_sums(w,mut o)?
-                let partial: Option<Batch> = if !legacy && o.pending > 0 { .Some(batch) } else { .None }
+                let partial: Option<Batch> = if !legacy && o.pending > 0 { .Some(move batch) } else { .None }
                 save_checkpoint(dir,mut run,w.tuning,o,-1.0,partial,guard)?
                 return cancelled(dir,mut run)?
             }
