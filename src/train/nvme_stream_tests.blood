@@ -182,3 +182,112 @@ test "NVMe late prefetch corruption leaves the published generation and earlier 
         assert std.sys.Fs.list(tmp.path())?.len() == 1
     }
 }
+
+priv fn nvme_test_corpus(path: str, chunks: u64) -> [u8;32]
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let slab = nvme_buffer(5*NVME_PAGE)?
+    let dst = nvme_begin(path,NVME_CORPUS,5*NVME_PAGE)?
+    let digest = std.crypto.Sha256.new()
+    {
+        errdefer nvme_abort(move dst)
+        let chunk = Vec.filled(49159,0x4bu8)
+        for i in 0..chunks {
+            chunk[0] = (i%256).to_u8()
+            let text = "${i} • café 文 🎻\t\n"
+            nvme_corpus_push(mut dst,mut slab,text)?
+            nvme_corpus_push(mut dst,mut slab,chunk)?
+            digest.update(text)
+            digest.update(chunk)
+        }
+    }
+    nvme_finish(move dst,mut slab)?
+    digest.finish()
+}
+
+test "NVMe sequential corpus round-trips arbitrary chunks and reuses a single cursor slab" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-text")?
+        defer tmp.close_quiet()
+        let path = tmp.join("corpus")?
+        let expected = nvme_test_corpus(path,177)?
+        let src = nvme_open(path,NVME_CORPUS)?
+        defer nvme_close(move src)
+        assert src.index.bytes > 8388608 && src.index.slots > 128
+        let c = nvme_cursor(src,0)?
+        let addr = nvme_address(mut c.slab)
+        let sha = std.crypto.Sha256.new()
+        while nvme_chunk(src,mut c)? {
+            assert nvme_address(mut c.slab) == addr
+            if c.next < src.index.slots { assert c.slab.used == 4*NVME_PAGE }
+            sha.update(nvme_payload(c.slab))
+        }
+        assert sha.finish() == expected && c.bytes == src.index.bytes && c.next == src.index.slots
+        let _ = nvme_test_corpus(path,0)?
+        let empty = nvme_open(path,NVME_CORPUS)?
+        defer nvme_close(move empty)
+        let iter = nvme_cursor(empty,0)?
+        assert !nvme_chunk(empty,mut iter)?
+        assert !(try nvme_chunk(empty,mut c)).is_ok()
+    }
+}
+
+priv fn nvme_topk_record(i: u64) -> TeacherTopK {
+    let k = 1+i%31
+    let ids = Vec.from_fn(k,{ n => (70000+(i+n)%100000).to_u32() })
+    let logits = Vec.from_fn(k,{ n => 10.321f32-0.671*n.to_f32()+0.00029*i.to_f32() })
+    TeacherTopK { token_id: (i+90000).to_u32(),top_k_ids: move ids,top_k_logits: move logits,
+                  tail_logsumexp: if i == 0 { std.f32.from_bits(0xff800000) } else { -0.371*i.to_f32() } }
+}
+
+priv fn nvme_teacher_shard(path: str, shard: u64, kind: u32)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, NvmeMemory } fails { Problem } {
+    let s = nvme_buffer(2*NVME_PAGE)?
+    let dst = nvme_begin(path,kind,2*NVME_PAGE,shard)?
+    {
+        errdefer nvme_abort(move dst)
+        for i in 0..801u64 { nvme_teacher_push(mut dst,mut s,nvme_topk_record(shard*801+i))? }
+    }
+    nvme_finish(move dst,mut s)?
+}
+
+test "NVMe teacher cache round-trips sharded variable top-k with exact F16 or BF16 bits and FP32 tails" {
+    provide { std.sys.Host, std.os.Libc, NvmeMemory } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-nvme-kd")?
+        defer tmp.close_quiet()
+        for kind in [NVME_F16,NVME_BF16] {
+            for i in 0..3u64 { nvme_teacher_shard(tmp.join("cache-$i")?,i,kind)? }
+            let seen = 0u64
+            for i in 0..3u64 {
+                let src = nvme_open(tmp.join("cache-$i")?,kind)?
+                defer nvme_close(move src)
+                assert src.index.records == 801 && src.index.slots > 4
+                assert !(try nvme_cursor(src,i+1)).is_ok()
+                let c = nvme_cursor(src,i)?
+                let addr = nvme_address(mut c.slab)
+                while nvme_teacher_next(src,mut c)? is .Some(row) {
+                    let ref = nvme_topk_record(seen)
+                    assert row.token_id == ref.token_id && row.top_k_ids == ref.top_k_ids
+                    assert row.tail_logsumexp.to_bits() == ref.tail_logsumexp.to_bits()
+                    for j in 0..ref.top_k_logits.len() {
+                        let v = ref.top_k_logits[j]
+                        let expected = if kind == NVME_F16 { v.to_f16().to_f32() }
+                            else { std.f32.from_bits(bfloat_word(v).to_u32()<<16) }
+                        assert row.top_k_logits[j].to_bits() == expected.to_bits()
+                    }
+                    assert nvme_address(mut c.slab) == addr
+                    seen += 1
+                }
+                assert c.records == 801 && c.bytes == src.index.bytes
+            }
+            assert seen == 2403
+        }
+        let row = nvme_topk_record(2)
+        row.top_k_ids[1] = row.top_k_ids[0]
+        assert !(try nvme_teacher_check(row,NVME_BF16)).is_ok()
+        row.top_k_ids[1] = 4
+        row.top_k_logits[0] = 1000000.0
+        assert !(try nvme_teacher_check(row,NVME_F16)).is_ok()
+        row.tail_logsumexp = std.f32.from_bits(0x7f800000)
+        assert !(try nvme_teacher_check(row,NVME_BF16)).is_ok()
+    }
+}

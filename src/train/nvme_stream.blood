@@ -336,3 +336,127 @@ priv fn nvme_update<T>(path: str, kind: u32, reverse: bool, move work: T,
     nvme_commit(move dst)?
     (move work,stats)
 }
+
+// Corpus chunks may cross any number of slots. A teacher record never
+// straddles a slot. The caller chooses shard boundaries and passes the
+// ordinal to nvme_begin and nvme_cursor, so a reordered shard is rejected.
+priv struct NvmeCursor {
+    slab: NvmeSlab, generation: u64, next: u64 = 0, offset: u64 = 0,
+    bytes: u64 = 0, records: u64 = 0,
+}
+
+priv fn nvme_cursor(src: NvmeSource, shard: u64) -> NvmeCursor needs { NvmeMemory } fails { Problem } {
+    if src.index.shard != shard { fail bad("Out-of-order NVMe shard") }
+    NvmeCursor { slab: nvme_buffer(src.index.stride)?,generation: src.index.generation }
+}
+
+priv fn nvme_chunk(src: NvmeSource, mut c: NvmeCursor)
+    -> bool needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    if c.generation != src.index.generation { fail bad("NVMe cursor belongs to a different snapshot") }
+    if c.next == src.index.slots {
+        if c.bytes != src.index.bytes { fail bad("Incomplete NVMe stream") }
+        return false
+    }
+    nvme_read(src,c.next,mut c.slab)?
+    c.bytes += c.slab.used
+    c.next += 1
+    c.offset = 0
+    if c.bytes > src.index.bytes || (c.next == src.index.slots && c.bytes != src.index.bytes) {
+        fail bad("Invalid NVMe stream length")
+    }
+    true
+}
+
+priv fn nvme_corpus_push(mut dst: NvmeSink, mut buf: NvmeSlab, data: [u8])
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    if dst.index.kind != NVME_CORPUS || dst.index.stride != buf.size { fail bad("Invalid corpus destination") }
+    let at = 0u64
+    while at < data.len {
+        let room = buf.size-NVME_PAGE-buf.used
+        let n = std.num.min(room,data.len-at)
+        nvme_add(mut buf,data[at..at+n])?
+        at += n
+        if n == room { nvme_append(mut dst,mut buf)? }
+    }
+}
+
+priv fn nvme_finish(move dst: NvmeSink, mut buf: NvmeSlab)
+    needs { std.sys.Fs, std.os.Libc, NvmeMemory } fails { Problem } {
+    if buf.used > 0 {
+        errdefer nvme_abort(move dst)
+        nvme_append(mut dst,mut buf)?
+    }
+    nvme_commit(move dst)?
+}
+
+priv struct TeacherTopK {
+    token_id: u32, top_k_ids: Vec<u32>, top_k_logits: Vec<f32>, tail_logsumexp: f32,
+}
+
+priv fn nvme_teacher_check(row: TeacherTopK, kind: u32) fails { Problem } {
+    let k = row.top_k_ids.len()
+    if (kind != NVME_F16 && kind != NVME_BF16) || k == 0 || k > 65536 || k != row.top_k_logits.len() ||
+       (!row.tail_logsumexp.is_finite() && row.tail_logsumexp.to_bits() != 0xff800000) {
+        fail bad("Invalid top-k record or tail logsumexp")
+    }
+    let seen: Set<u32> = Set.new()
+    for i in 0..k {
+        let v = row.top_k_logits[i]
+        if !seen.insert(row.top_k_ids[i]) || !v.is_finite() ||
+           !represented(v,if kind == NVME_F16 { 3u64 } else { 2u64 }).is_finite() {
+            fail bad("Duplicate top-k token or unrepresentable teacher logit")
+        }
+    }
+}
+
+// Little-endian token ID, k, FP32 logsumexp of the excluded logits,
+// then k pairs of u32 token ID and a rounded F16 or BF16 logit.
+priv fn nvme_teacher_push(mut dst: NvmeSink, mut buf: NvmeSlab, row: TeacherTopK)
+    needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let kind = dst.index.kind
+    nvme_teacher_check(row,kind)?
+    let k = row.top_k_ids.len()
+    let n = 12+6*k
+    if buf.size != dst.index.stride || n > buf.size-NVME_PAGE { fail bad("Teacher record exceeds the slot size") }
+    if buf.used+n > buf.size-NVME_PAGE { nvme_append(mut dst,mut buf)? }
+    let start = buf.start+NVME_PAGE+buf.used
+    buf.bytes.put_u32_le(start,row.token_id)
+    buf.bytes.put_u32_le(start+4,k.to_u32())
+    buf.bytes.put_u32_le(start+8,row.tail_logsumexp.to_bits())
+    for i in 0..k {
+        let at = start+12+6*i
+        let v = row.top_k_logits[i]
+        buf.bytes.put_u32_le(at,row.top_k_ids[i])
+        buf.bytes.put_u16_le(at+4,if kind == NVME_F16 { v.to_f16().to_bits() } else { bfloat_word(v) })
+    }
+    buf.used += n
+    dst.index.records += 1
+}
+
+priv fn nvme_teacher_next(src: NvmeSource, mut c: NvmeCursor)
+    -> Option<TeacherTopK> needs { std.os.Libc, NvmeMemory } fails { Problem } {
+    let kind = src.index.kind
+    if (kind != NVME_F16 && kind != NVME_BF16) || c.generation != src.index.generation {
+        fail bad("Wrong teacher cache or logit format")
+    }
+    if c.offset == c.slab.used && !nvme_chunk(src,mut c)? {
+        if c.records != src.index.records { fail bad("Truncated teacher cache") }
+        return .None
+    }
+    let at = c.offset
+    let b = nvme_payload(c.slab)
+    if c.records >= src.index.records || at+12 > b.len { fail bad("Unexpected teacher record") }
+    let k = le32(b,at+4).to_u64()
+    let end = at+12+6*k
+    if k == 0 || k > 65536 || end > b.len { fail bad("Invalid teacher top-k extent") }
+    let row = TeacherTopK { token_id: le32(b,at),top_k_ids: [],top_k_logits: [],tail_logsumexp: single(b,at+8) }
+    for i in 0..k {
+        let pos = at+12+6*i
+        row.top_k_ids.push(le32(b,pos))
+        row.top_k_logits.push(if kind == NVME_F16 { half(b,pos+4) } else { bf16(b,pos+4) })
+    }
+    nvme_teacher_check(row,kind)?
+    c.offset = end
+    c.records += 1
+    .Some(move row)
+}
