@@ -478,3 +478,143 @@ test "scale30 four trained ReLoRA cycles exceed fixed rank at equal steps and st
         assert a == 2 && b > a && rb > 2.0 && rb > ra && na == nb && gap <= 0.000001
     }
 }
+
+priv fn scale_loop_layout() -> PackedLayout {
+    PackedLayout { seq_idx: [1,1,1,1,0,0,0],local_pos: [0,1,2,3,0,1,2] }
+}
+
+priv fn scale_loop_loss(s: Shape, model: PreModel, x: [f32], gates: [f32], dy: [f32])
+    -> f64 needs { Apple } fails { Problem } {
+    let w = pre_weights(model,.Cpu)?
+    defer w.close()
+    scale_probe(loop_forward(w,s,x,3,gates,scale_loop_layout())?.output,dy)
+}
+
+priv fn scale_shift(base: [f32], g: [f32], h: f64) -> Vec<f32> {
+    let x = base.to_vec()
+    axpy(mut x.slice_mut(0,base.len),g,h.to_f32())
+    move x
+}
+
+test "scale30 Ouro gates, input and every shared transformer tensor differentiate through three loops" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let model = pre_init(s,721)?
+        let w = pre_weights(model,.Cpu)?
+        defer w.close()
+        let rng = Generator { state: 343 }
+        let x = rng.init(7*s.hidden,0.7)
+        let dy = rng.init(x.len(),0.5)
+        let gates: Vec<f32> = [-0.5,0.2,0.9]
+        let pass = loop_forward(w,s,x,3,gates,scale_loop_layout())?
+        let grad = loop_backward(w,s,mut model,pass,dy)?
+        let report = ScaleFd {}
+        for i in 0..model.params.len() {
+            if !model.params[i].name.starts_with("layers.") { continue }
+            let base = model.params[i].value.clone()
+            for coordinate in [false,true] {
+                let g = model.params[i].opt.grad.clone()
+                if coordinate {
+                    let best = 0u64
+                    for j in 1..g.len() { if g[j].abs() > g[best].abs() { best = j } }
+                    for j in 0..g.len() { if j != best { g[j] = 0.0 } }
+                }
+                let norm = scale_probe(g,g).sqrt()
+                assert norm > 0.0
+                let slopes: Vec<f64> = []
+                for j in 1..3u64 {
+                    let h = 0.002*j.to_f64()
+                    model.params[i].value = scale_shift(base,g,h/norm)
+                    let a = scale_loop_loss(s,model,x,gates,dy)?
+                    model.params[i].value = scale_shift(base,g,-h/norm)
+                    let b = scale_loop_loss(s,model,x,gates,dy)?
+                    slopes.push((a-b)/(2.0*h))
+                }
+                model.params[i].value = base.clone()
+                scale_fd(mut report,model.params[i].name,norm,slopes)?
+            }
+        }
+        assert report.checks == 44
+        say("Ouro weights n=${report.checks} first=${report.first} fit=${report.fit}")?
+        let extra = ScaleFd {}
+        for i in 0..4u64 {
+            let slopes: Vec<f64> = []
+            let g = zeros(3)
+            if i < 3 { g[i] = 1.0 }
+            let norm = scale_probe(grad.input,grad.input).sqrt()
+            let expected = if i < 3 { grad.gates[i].to_f64() } else { norm }
+            assert expected != 0.0
+            for j in 1..3u64 {
+                let h = 0.006*j.to_f64()
+                let step = if i == 3 { h/norm } else { 0.0f64 }
+                let a = scale_loop_loss(s,model,scale_shift(x,grad.input,step),scale_shift(gates,g,h),dy)?
+                let b = scale_loop_loss(s,model,scale_shift(x,grad.input,-step),scale_shift(gates,g,-h),dy)?
+                slopes.push((a-b)/(2.0*h))
+            }
+            scale_fd(mut extra,"loop control $i",expected,slopes)?
+        }
+        say("Ouro gates/input first=${extra.first} fit=${extra.fit}")?
+    }
+}
+
+priv fn scale_tied_key(name: str, depth: u64) -> str {
+    for layer in 0..depth {
+        if name.starts_with("layers.$layer.") {
+            return std.text.replace(name,"layers.$layer.","layers.${layer%2}.")
+        }
+    }
+    name.clone()
+}
+
+test "scale30 three shared passes match an independent six-layer decoder and its summed gradients" {
+    provide { Apple, std.sys.Host } {
+        let s = scale_shape()
+        let model = pre_init(s,491)?
+        let deep = scale_shape()
+        deep.layers = 6
+        deep.kinds = Vec.filled(6,"full_attention")
+        let unrolled = pre_init(deep,928)?
+        for i in 0..unrolled.params.len() {
+            let name = scale_tied_key(unrolled.params[i].name,deep.layers)
+            unrolled.params[i].value = model.params[pre_id(model,name)?].value.clone()
+        }
+        let w = pre_weights(model,.Cpu)?
+        defer w.close()
+        let u = pre_weights(unrolled,.Cpu)?
+        defer u.close()
+        let rng = Generator { state: 792 }
+        let x = rng.init(s.hidden*7,0.65)
+        let dy = rng.init(x.len(),0.25)
+        let layout = scale_loop_layout()
+        let pass = loop_forward(w,s,x,3,[],layout)?
+        let g = loop_backward(w,s,mut model,pass,dy)?
+        assert pass.boundaries.len() == 3 && g.gates.is_empty()
+        let prefix = Prefix { x: x.clone() }
+        let tape = Checkpoints { record: true,layout: layout.clone() }
+        let _ = dense_suffix(u,deep,[0,1,2,3,4,5,6],mut prefix,mut tape)?
+        assert pass.output == tape.raw
+        let dx = dy.clone()
+        let layer = deep.layers
+        while layer > 0 {
+            layer -= 1
+            dx = pre_block_backward(u,mut unrolled,deep,layer,tape.inputs[layer],dx,layout)?
+        }
+        assert dx == g.input
+        let sum = pre_init(s,491)?
+        for p in unrolled.params {
+            let i = pre_id(sum,scale_tied_key(p.name,deep.layers))?
+            residual(mut sum.params[i].opt.grad,p.opt.grad)
+        }
+        let worst = 0.0f32
+        for i in 0..model.params.len() {
+            worst = std.num.max(worst,max_difference(sum.params[i].opt.grad,model.params[i].opt.grad))
+        }
+        say("Ouro unrolled gradient max difference $worst")?
+        assert worst < 0.00001
+        let single = loop_forward(w,s,x,1,[],layout)?
+        assert single.output == tape.inputs[2]
+        assert !(try loop_forward(w,s,x,0)).is_ok()
+        assert !(try loop_forward(w,s,x,3,[1.0])).is_ok()
+        assert !(try loop_backward(w,s,mut model,pass,[0.0])).is_ok()
+    }
+}

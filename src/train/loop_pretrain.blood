@@ -1,0 +1,95 @@
+namespace temper
+
+// Depth recurrence on a single shared stack. Only loop boundaries survive
+// the forward pass. During reverse, replay one stack at a time into local
+// checkpoints and let pre_block_backward recompute each block's trace.
+priv struct LoopPass {
+    output: Vec<f32>, boundaries: Vec<Vec<f32>> = [], gains: Vec<f32> = [], layout: PackedLayout,
+}
+
+priv struct LoopAdjoint { input: Vec<f32>, gates: Vec<f32> }
+
+priv fn loop_stack(w: Weights, s: Shape, x: [f32], layout: PackedLayout, record: bool,
+                   mut inputs: Vec<Vec<f32>>) -> Vec<f32> needs { Apple } fails { Problem } {
+    let h = x.to_vec()
+    for layer in 0..s.layers {
+        let state = LayerState {}
+        let trace = DenseTrace {}
+        let y = dense_block(w,s,layer,h,0,false,mut state,mut trace,layout)?
+        if record { inputs.push(move h) }
+        h = move y
+    }
+    move h
+}
+
+// No gates gives F^loop_count(x) with zero additional parameters. Otherwise
+// interpolate the *stack residual* with one learned logit per iteration.
+priv fn loop_forward(w: Weights, s: Shape, x: [f32], loop_count: u64, gates: [f32] = [],
+                     layout: PackedLayout = PackedLayout {}) -> LoopPass needs { Apple } fails { Problem } {
+    if loop_count == 0 || s.layers == 0 || s.layers != s.kinds.len() || s.hidden == 0 ||
+       x.len == 0 || x.len%s.hidden != 0 || x.len/s.hidden > s.context || (gates.len != 0 && gates.len != loop_count) {
+        fail bad("Invalid recurrent stack, context or gate count")
+    }
+    if layout.seq_idx.len() != layout.local_pos.len() ||
+       (!layout.seq_idx.is_empty() && layout.seq_idx.len() != x.len/s.hidden) {
+        fail bad("Recurrent stack needs one packed position per input")
+    }
+    for i in 0..layout.seq_idx.len() {
+        let start = i == 0 || layout.seq_idx[i] != layout.seq_idx[i-1]
+        let expected = if start { 0u64 } else { layout.local_pos[i-1]+1 }
+        if layout.local_pos[i] != expected { fail bad("Invalid recurrent document position") }
+    }
+    let pass = LoopPass { output: x.to_vec(),layout: layout.clone() }
+    for v in gates {
+        if !v.is_finite() { fail bad("Nonfinite loop gate") }
+        pass.gains.push(sigmoid(v))
+    }
+    let scratch: Vec<Vec<f32>> = []
+    for r in 0..loop_count {
+        let y = loop_stack(w,s,pass.output,layout,false,mut scratch)?
+        if gates.len > 0 {
+            let gain = pass.gains[r]
+            for i in 0..x.len { y[i] = pass.output[i]+gain*(y[i]-pass.output[i]) }
+        }
+        pass.boundaries.push(std.mem.take(mut pass.output))
+        pass.output = move y
+    }
+    move pass
+}
+
+// Each replay addresses the same model parameters. pre_block_backward
+// adds its contribution to the existing adjoints, including contributions
+// from later iterations and previous microbatches.
+priv fn loop_backward(w: Weights, s: Shape, mut model: PreModel, pass: LoopPass, dy: [f32])
+    -> LoopAdjoint needs { Apple } fails { Problem } {
+    let r = pass.boundaries.len()
+    if r == 0 || dy.len != pass.output.len() || (!pass.gains.is_empty() && pass.gains.len() != r) {
+        fail bad("Invalid loop adjoint")
+    }
+    let dx = dy.to_vec()
+    let dg = zeros(pass.gains.len())
+    while r > 0 {
+        r -= 1
+        let inputs: Vec<Vec<f32>> = []
+        let y = loop_stack(w,s,pass.boundaries[r],pass.layout,true,mut inputs)?
+        let skip = zeros(0)
+        if !pass.gains.is_empty() {
+            let gain = pass.gains[r]
+            let dot_residual = 0.0f64
+            skip = zeros(dy.len)
+            for i in 0..dy.len {
+                dot_residual += dx[i].to_f64()*(y[i]-pass.boundaries[r][i]).to_f64()
+                skip[i] = (1.0-gain)*dx[i]
+                dx[i] *= gain
+            }
+            dg[r] = dot_residual.to_f32()*gain*(1.0-gain)
+        }
+        let layer = s.layers
+        while layer > 0 {
+            layer -= 1
+            dx = pre_block_backward(w,mut model,s,layer,inputs[layer],dx,pass.layout)?
+        }
+        if !skip.is_empty() { residual(mut dx,skip) }
+    }
+    LoopAdjoint { input: move dx,gates: move dg }
+}
