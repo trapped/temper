@@ -1,0 +1,118 @@
+namespace temper
+
+test "diloco boundary decoder checks every truncated length, magic, MAC, direction and oversized lengths" {
+    let key = di_key(42)
+    let request = di_packet(key,DI_REQUEST,"{}",b"payload")?
+    let packet = request.view_of()
+    for stop in 0..packet.len {
+        assert (try di_unpack(key,DI_REQUEST,packet[0..stop],7)).is_err()
+    }
+    assert di_unpack(key,DI_REQUEST,packet,7)?.body.view_of() == b"payload"
+    assert (try di_unpack(key,DI_REPLY,packet,7)).is_err()
+    assert (try di_unpack(di_key(43),DI_REQUEST,packet,7)).is_err()
+    for index in [0u64,7,8,12,16,20,52,84,115,116,packet.len-1] {
+        let changed = request.clone()
+        changed.set(index,changed.byte(index)^1)
+        assert (try di_unpack(key,DI_REQUEST,changed.view_of(),7)).is_err()
+    }
+    // A correctly authenticated header still has to pass the size guards.
+    // No declared payload is allocated by this test or by the decoder.
+    for offset in [12u64,16] {
+        let header = std.bytes.Bytes.new()
+        header.push_bytes(packet[0..DIST_HEADER])
+        header.put_u32_le(offset,0xffffffff)
+        let tag = std.crypto.hmac_sha256(key,header.view_range(0,84))
+        for i in 0..32u64 { header.set(84+i,tag[i]) }
+        let .Err(err) = try di_packet_size(key,DI_REQUEST,header.view_of(),7) else { fail bad("Oversized length accepted") }
+        assert err.message.contains("size")
+    }
+}
+
+test "diloco boundary incomplete local messages close cleanly without descriptor growth" {
+    provide { std.sys.Host } {
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server,true)?
+        let port = std.sys.Net.local_port(server)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let links = Vec.new_linear<std.os.Fd>()
+        defer links.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        let channels: Vec<DiSocket> = []
+        let wire = DiBytes {}
+        let before = std.sys.Fs.list("/dev/fd")?.len()
+        for i in 0..32u64 {
+            let client = open_peer(Peer { address: "127.0.0.1:$port" })?
+            {
+                defer std.sys.Net.close_quiet(move client)
+                di_accept(server,mut links,mut channels,mut poll,mut wire,1)
+                assert links.len() == 1 && channels.len() == 1
+                if i%2 == 0 { dist_write(client,b"TMP",std.sys.Clock.now()+1_000_000_000)? }
+                std.sys.Net.shutdown_write(client)?
+                if i%2 == 0 {
+                    dist_wait(mut poll,std.sys.Clock.now()+1_000_000_000)?
+                    assert !di_read_ready(links[0],mut channels[0],mut wire)?
+                }
+                dist_wait(mut poll,std.sys.Clock.now()+1_000_000_000)?
+                let .Err(err) = try di_read_ready(links[0],mut channels[0],mut wire) else { fail bad("Expected EOF") }
+                assert err.message.contains("Closed") && channels[0].phase is .Hello
+                di_close_socket(mut links,mut channels,0,mut poll)?
+            }
+            assert channels.is_empty() && links.is_empty()
+        }
+        let after = std.sys.Fs.list("/dev/fd")?.len()
+        assert before == after && wire.connections == 32 && wire.received == 48 && wire.requests == 0
+        say("DiLoCo partial closes=32 fd_before=$before fd_after=$after dispatched=${wire.requests}")?
+    }
+}
+
+test "diloco boundary invalid node fields and listener arguments are rejected before creating state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-di-validation")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = tmp.join("node.json")?
+        let node = DiNode { job: di_test_job(),state: "$root/state" }
+        let raw = std.json.encode(node)
+        assert di_node_config(raw)?.state == node.state
+        for invalid in ["{}","{\"state\":\"state\"}","{\"job\":${std.json.encode(node.job)}}",
+                        std.text.replace(raw,"\"job\":","\"island\":0,\"island\":1,\"job\":"),
+                        std.text.replace(raw,"\"quorum\":","\"quorum\":1,\"quorum\":")] {
+            assert (try di_node_config(invalid)).is_err()
+        }
+        let island = node.clone()
+        island.island = .Some(0)
+        island.coordinator = "127.0.0.1:18788"
+        island.data = "rows.jsonl"
+        let args = Args {}
+        for invalid in [""," ",".","..","../escape","$root/sub/../escape","~","/","bad\0path"] {
+            let other = node.clone()
+            other.state = invalid.clone()
+            assert (try di_node_config(std.json.encode(other))).is_err()
+            other = island.clone()
+            other.data = invalid.clone()
+            assert (try di_node_config(std.json.encode(other))).is_err()
+        }
+        for address in ["","127.0.0.1:0","127.0.0.1:65536","127.0.0.1:-1","127.0.0.1:4@1","127.0.0.1:5,127.0.0.1:6"] {
+            let invalid = island.clone()
+            invalid.coordinator = address.clone()
+            assert (try di_endpoint(invalid,args,"127.0.0.1")).is_err()
+        }
+        island.island = .Some(3)
+        assert (try di_endpoint(island,args,"127.0.0.1")).is_err()
+        let a = di_test_secret()?
+        let b = di_test_secret()?
+        let c = di_test_secret()?
+        atom(path,raw)?
+        for port in ["-1","65536","99999999999999999999","0"] {
+            let cmd = std.sys.command(".build/temper")
+            let host = if port == "0" { "invalid-address" } else { "127.0.0.1" }
+            cmd.env = .Some(["TEMPER_CLUSTER_TOKEN=$a,$b,$c","TEMPER_WORKER_HOST=$host","TEMPER_HOME=$root"])
+            for arg in ["worker","diloco",path.clone(),"--port",port.clone(),"--json"] { std.sys.arg(mut cmd,arg) }
+            std.sys.timeout(mut cmd,5_000_000_000)
+            let result = std.sys.Process.run_status(cmd)?
+            assert result.status == .Code(1) && !result.timed_out && result.stdout.contains("\"ok\":false")
+            assert !exists(node.state)
+        }
+    }
+}

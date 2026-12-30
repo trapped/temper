@@ -54,6 +54,18 @@ test "diloco transport authenticates membership, gates the reconstructed decoder
         let req = di_message(store,local,2,reply.reply.round)
         let body = di_prove(mut w,p,local.learner)?
         assert body.len() == p.payload+p.proof
+        // Keep the correct candidate fingerprint, magnitudes and norm
+        // while moving the top-k activations to different coordinates.
+        let delta = di_decode(body.view_range(0,p.payload),p.width,p.job.lane.block)?
+        let witness = di_witness(mut w,p,base,0,delta)?
+        let shifted = Vec.from_fn(witness.values.len(),{ i => witness.values[(i+1)%witness.values.len()] })
+        let alternate = toploc_digest(witness.trace,shifted)?
+        let swapped = di_difference(local.learner)?
+        swapped.push_bytes(alternate.view_of())
+        let .Err(mismatch) = try di_dispatch(server,p,mut sync,mut w,0,req,swapped.view_of()) else {
+            fail bad("Accepted a TOPLOC digest with displaced indices")
+        }
+        assert mismatch.message.contains("TOPLOC") && sync.counters[0] == 1 && sync.round.received == 0
         let changed = body.clone()
         // Validly encoded pseudo-gradient with an intact proof for a
         // different candidate. The outer MAC alone cannot detect this.
