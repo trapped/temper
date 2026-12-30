@@ -1,0 +1,182 @@
+namespace temper
+
+// Row-major [output,input] projections. The importance bias is deliberately
+// absent from the parameters and their gradients.
+priv struct SparseExpert { gate: Vec<f32>, up: Vec<f32>, down: Vec<f32> }
+priv struct SparseFfn { router: Vec<f32>, shared: SparseExpert, routed: Vec<SparseExpert> }
+
+priv struct SparsePass {
+    output: Vec<f32>, selected: Vec<u64> = [], weight: Vec<f32> = [],
+    slope: Vec<f32> = [], counts: Vec<u64>, k: u64,
+}
+
+@derive(Copy)
+priv struct ExpertLoad {
+    assignments: u64, dropped_tokens: u64, max_over_mean: f64, min_bias: f32, max_bias: f32,
+}
+
+priv fn check_sparse_expert(f: SparseExpert, d: u64) fails { Problem } {
+    let size = f.gate.len()
+    if size == 0 || size%d != 0 || size != f.up.len() || size != f.down.len() {
+        fail bad("Invalid SwiGLU expert dimensions")
+    }
+}
+
+priv fn sparse_width(w: SparseFfn) -> u64 fails { Problem } {
+    let n = w.routed.len()
+    let d = w.router.len()/std.num.max(n,1u64)
+    if n == 0 || d == 0 || w.router.len() != d*n { fail bad("Invalid sparse router shape") }
+    check_sparse_expert(w.shared,d)?
+    for f in w.routed { check_sparse_expert(f,d)? }
+    d
+}
+
+priv fn sparse_expert_zero(w: SparseExpert) -> SparseExpert {
+    SparseExpert { gate: zeros(w.gate.len()),up: zeros(w.up.len()),down: zeros(w.down.len()) }
+}
+
+priv fn sparse_gradients(w: SparseFfn) -> SparseFfn {
+    let g = SparseFfn { router: zeros(w.router.len()),shared: sparse_expert_zero(w.shared),routed: [] }
+    for f in w.routed { g.routed.push(sparse_expert_zero(f)) }
+    move g
+}
+
+priv fn sparse_expert_forward(w: SparseExpert, x: [f32], mut tape: ExpertTrace) -> Vec<f32> {
+    let h = w.gate.len()/x.len
+    let gate = matmul(x,w.gate,x.len,h)
+    let up = matmul(x,w.up,x.len,h)
+    let mid = activate_expert(false,move gate,up,mut tape)
+    if tape.record { tape.mid = mid.clone() }
+    matmul(mid,w.down,h,x.len)
+}
+
+// Only the discrete top-k decision sees the bias. Softmax(log(sigmoid(z)))
+// normalizes the uncorrected affinities even when every sigmoid underflows.
+// Ties go to the lower index. There is no capacity limit or token eviction.
+priv fn moe_forward(w: SparseFfn, bias: [f32], k: u64, x: [f32]) -> SparsePass fails { Problem } {
+    let d = sparse_width(w)?
+    let n = w.routed.len()
+    if k == 0 || k > n || bias.len != n || x.len == 0 || x.len%d != 0 { fail bad("Invalid sparse batch") }
+    let pass = SparsePass { output: zeros(x.len),counts: Vec.filled(n,0u64),k }
+    let corrected = zeros(n)
+    let log_scores = zeros(k)
+    for row in 0..x.len/d {
+        let at = row*d
+        let input = x[at..at+d]
+        let z = matmul(input,w.router,d,n)
+        for i in 0..n {
+            if !z[i].is_finite() || !(bias[i].abs() < 3.4e38) { fail bad("Nonfinite routing score") }
+            corrected[i] = sigmoid(z[i])+bias[i]
+        }
+        let ids = top_k(corrected,k)
+        for j in 0..k {
+            let v = z[ids[j]]
+            log_scores[j] = std.num.min(v,0.0f32)-(-v.abs()).exp().log1p()
+            pass.slope.push(sigmoid(-v))
+        }
+        let _ = softmax(mut log_scores.slice_mut(0,k))
+        let tape = ExpertTrace {}
+        let y = sparse_expert_forward(w.shared,input,mut tape)
+        for j in 0..k {
+            let id = ids[j]
+            pass.selected.push(id)
+            pass.weight.push(log_scores[j])
+            pass.counts[id] += 1
+            axpy(mut y.slice_mut(0,d),sparse_expert_forward(w.routed[id],input,mut tape),log_scores[j])
+        }
+        for i in 0..d { pass.output[at+i] = y[i] }
+    }
+    move pass
+}
+
+// Replay one selected expert. Accumulate scaled parameter/input adjoints
+// and return the unscaled derivative with respect to its mixing weight.
+priv fn sparse_expert_backward(w: SparseExpert, mut g: SparseExpert, x: [f32], dy: [f32],
+                        gain: f32, mut dx: [f32]) -> f32 {
+    let t = ExpertTrace { record: true }
+    let y = sparse_expert_forward(w,x,mut t)
+    let h = t.mid.len()
+    let dm = zeros(h)
+    for i in 0..x.len {
+        let v = gain*dy[i]
+        axpy(mut g.down.slice_mut(i*h,i*h+h),t.mid,v)
+        axpy(mut dm.slice_mut(0,h),w.down.view_of()[i*h..i*h+h],v)
+    }
+    let df = gated_adjoint(t.gate,t.up,dm,false)
+    for i in 0..h {
+        let b = i*x.len
+        let e = b+x.len
+        axpy(mut g.gate.slice_mut(b,e),x,df.gate[i])
+        axpy(mut g.up.slice_mut(b,e),x,df.up[i])
+        axpy(mut dx,w.gate.view_of()[b..e],df.gate[i])
+        axpy(mut dx,w.up.view_of()[b..e],df.up[i])
+    }
+    dot(dy,y)
+}
+
+priv fn moe_backward(w: SparseFfn, x: [f32], pass: SparsePass, dy: [f32], mut g: SparseFfn)
+    -> Vec<f32> fails { Problem } {
+    let d = sparse_width(w)?
+    let k = pass.k
+    if sparse_width(g)? != d || g.router.len() != w.router.len() || g.shared.gate.len() != w.shared.gate.len() ||
+       x.len == 0 || x.len%d != 0 || dy.len != x.len || pass.output.len() != x.len || k == 0 || k > w.routed.len() ||
+       pass.selected.len() != x.len/d*k || pass.weight.len() != pass.selected.len() || pass.slope.len() != pass.weight.len() {
+        fail bad("Sparse adjoint shape mismatch")
+    }
+    for id in pass.selected {
+        if id >= w.routed.len() || g.routed[id].gate.len() != w.routed[id].gate.len() { fail bad("Invalid routed expert") }
+    }
+    let dx = zeros(x.len)
+    let dw = zeros(k)
+    for row in 0..x.len/d {
+        let at = row*d
+        let input = x[at..at+d]
+        let grad = dy[at..at+d]
+        let _ = sparse_expert_backward(w.shared,mut g.shared,input,grad,1.0,mut dx.slice_mut(at,at+d))
+        let mean = 0.0f32
+        for j in 0..k {
+            let slot = row*k+j
+            let id = pass.selected[slot]
+            dw[j] = sparse_expert_backward(w.routed[id],mut g.routed[id],input,grad,pass.weight[slot],mut dx.slice_mut(at,at+d))
+            mean += pass.weight[slot]*dw[j]
+        }
+        // d log(sigmoid(z))/dz = sigmoid(-z). No derivative of the choice.
+        for j in 0..k {
+            let slot = row*k+j
+            let start = pass.selected[slot]*d
+            let dz = pass.weight[slot]*(dw[j]-mean)*pass.slope[slot]
+            axpy(mut g.router.slice_mut(start,start+d),input,dz)
+            axpy(mut dx.slice_mut(at,at+d),w.router.view_of()[start..start+d],dz)
+        }
+    }
+    move dx
+}
+
+// Call once per optimizer update on counts summed over all microbatches.
+// A rate of zero reads telemetry without changing any bias.
+priv fn moe_balance(mut bias: [f32], counts: [u64], tokens: u64, k: u64, rate: f32)
+    -> ExpertLoad fails { Problem } {
+    let n = counts.len
+    if bias.len != n || tokens == 0 || k == 0 || k > n || !rate.is_finite() || rate < 0.0 {
+        fail bad("Invalid load balancing step")
+    }
+    let total = 0u64
+    let peak = 0u64
+    for i in 0..n {
+        if counts[i] > tokens || counts[i] > std.u64.MAX-total || !(bias[i].abs()+rate < 3.4e38) { fail bad("Invalid expert load or bias") }
+        total += counts[i]
+        peak = std.num.max(peak,counts[i])
+    }
+    if total == 0 || total%k != 0 || total/k > tokens { fail bad("Inconsistent expert assignments") }
+    let mean = total.to_f64()/n.to_f64()
+    let low = 0.0f32
+    let high = 0.0f32
+    for i in 0..n {
+        let count = counts[i].to_f64()
+        if count < mean { bias[i] += rate }
+        if count > mean { bias[i] -= rate }
+        if i == 0 || bias[i] < low { low = bias[i] }
+        if i == 0 || bias[i] > high { high = bias[i] }
+    }
+    ExpertLoad { assignments: total,dropped_tokens: tokens-total/k,max_over_mean: peak.to_f64()/mean,min_bias: low,max_bias: high }
+}

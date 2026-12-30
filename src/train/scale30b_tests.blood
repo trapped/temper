@@ -1,0 +1,278 @@
+namespace temper
+
+// Check both the inner central pair and the least-squares slope through
+// ±h and ±2h. No absolute-error exemption for small nonzero gradients.
+@derive(Copy)
+priv struct ScaleFd { checks: u64 = 0, first: f64 = 0.0, fit: f64 = 0.0 }
+
+priv fn scale_fd(mut report: ScaleFd, label: str, expected: f64, slopes: [f64]) fails { Problem } {
+    let fit = (slopes[0]+4.0*slopes[1])/5.0
+    if expected == 0.0 {
+        if slopes[0] != 0.0 || slopes[1] != 0.0 { fail bad("$label expected exactly zero") }
+    } else {
+        let first = (slopes[0]/expected-1.0).abs()
+        let err = (fit/expected-1.0).abs()
+        if !(first <= 0.01 && err <= 0.01) { fail bad("$label analytic $expected, FD ${slopes[0]}, first $first fitted $err") }
+        report.first = std.num.max(report.first,first)
+        report.fit = std.num.max(report.fit,err)
+    }
+    report.checks += 1
+}
+
+priv fn scale_probe(a: [f32], b: [f32]) -> f64 {
+    let z = 0.0f64
+    for i in 0..a.len { z += a[i].to_f64()*b[i].to_f64() }
+    z
+}
+
+priv fn scale_expert(r: [f32], at: u64, n: u64) -> SparseExpert {
+    SparseExpert { gate: r[at..at+n].to_vec(),up: r[at+n..at+2*n].to_vec(),down: r[at+2*n..at+3*n].to_vec() }
+}
+
+priv fn scale_sparse(r: [f32]) -> SparseFfn {
+    let w = SparseFfn { router: r[0..8].to_vec(),shared: scale_expert(r,8,6),routed: [] }
+    for i in 0..4u64 { w.routed.push(scale_expert(r,26+12*i,4)) }
+    move w
+}
+
+priv fn scale_sparse_loss(r: [f32], dy: [f32]) -> f64 fails { Problem } {
+    let trace = moe_forward(scale_sparse(r),zeros(4),2,r[74..78])?
+    scale_probe(trace.output,dy)
+}
+
+test "scale30 sparse MoE checks every router, shared, routed and input coordinate" {
+    provide { std.sys.Host } {
+        let r: Vec<f32> = [0.45,0.45,1.0,-0.8,-0.8,1.0,-1.0,-1.0]
+        let rng = Generator { state: 931 }
+        for i in 0..66u64 { r.push(0.23+0.12*rng.uniform()+0.16*(i/12).to_f32()) }
+        r.append_copy([1.0,0.3,0.4,1.0])
+        let w = scale_sparse(r)
+        let x = r.view_of()[74..78]
+        let dy: Vec<f32> = [0.71,0.42,0.36,0.53]
+        let trace = moe_forward(w,zeros(4),2,x)?
+        assert trace.selected == [1,0,2,0] && trace.counts == [2,1,1,0]
+        let g = sparse_gradients(w)
+        let dx = moe_backward(w,x,trace,dy,mut g)?
+        let flat = g.router.clone()
+        flat.append_copy(g.shared.gate)
+        flat.append_copy(g.shared.up)
+        flat.append_copy(g.shared.down)
+        for f in g.routed { flat.append_copy(f.gate); flat.append_copy(f.up); flat.append_copy(f.down) }
+        flat.append_copy(dx)
+        let stats = Vec.filled(4,ScaleFd {})
+        for i in 0..r.len() {
+            let group = if i < 8 { 0u64 } else if i < 26 { 1u64 } else if i < 74 { 2u64 } else { 3u64 }
+            let inactive = (i >= 6 && i < 8) || (i >= 62 && i < 74)
+            assert (flat[i] == 0.0) == inactive
+            let slopes: Vec<f64> = []
+            let old = r[i]
+            for j in 1..3u64 {
+                let h = j.to_f32()*0.004
+                r[i] = old+h
+                let plus = scale_sparse_loss(r,dy)?
+                r[i] = old-h
+                let minus = scale_sparse_loss(r,dy)?
+                r[i] = old
+                slopes.push((plus-minus)/(2.0*h.to_f64()))
+            }
+            scale_fd(mut stats[group],"MoE component $i",flat[i].to_f64(),slopes)?
+        }
+        let labels = ["router","shared","routed","input"]
+        for i in 0..4u64 {
+            say("MoE ${labels[i]} n=${stats[i].checks} first=${stats[i].first} fit=${stats[i].fit}")?
+        }
+    }
+}
+
+test "scale30 bias only selects routes, balances complete batches and never drops a token" {
+    let w = scale_sparse(Vec.filled(74,0.5f32))
+    w.router = zeros(8)
+    let x = Vec.filled(12,0.2f32)
+    let bias = zeros(4)
+    let a = moe_forward(w,bias,2,x)?
+    let b = moe_forward(w,[0.25,0.1,0.0,0.0],2,x)?
+    assert a.counts == [6,6,0,0] && a.weight == b.weight && a.output == b.output
+    let report = moe_balance(mut bias.slice_mut(0,4),a.counts,6,2,0.02)?
+    assert report.max_over_mean == 2.0 && report.assignments == 12 && report.dropped_tokens == 0
+    assert report.min_bias == -0.02 && report.max_bias == 0.02
+    let c = moe_forward(w,bias,2,x)?
+    assert c.counts == [0,0,6,6] && c.weight == a.weight
+    let balanced = moe_balance(mut bias.slice_mut(0,4),[6,6,6,6],12,2,0.02)?
+    assert balanced.max_over_mean == 1.0 && bias == [-0.02,-0.02,0.02,0.02]
+    assert !(try moe_balance(mut bias.slice_mut(0,4),[6,6,6,14],12,2,0.02)).is_ok()
+    assert bias == [-0.02,-0.02,0.02,0.02]
+    assert !(try moe_forward(w,bias,0,x)).is_ok() && !(try moe_forward(w,bias,5,x)).is_ok()
+    w.router = Vec.filled(8,-500.0f32)
+    let underflow = moe_forward(w,bias,2,x)?
+    assert underflow.weight == Vec.filled(12,0.5f32)
+}
+
+priv fn scale_state_bytes(s: OptBlocks) -> u64 { s.codes.len()+4*s.scales.len() }
+
+test "scale30 blockwise moments are deterministic with exact bytes, sign, tails and zero blocks" {
+    let rng = Generator { state: 913 }
+    for block in [64u64,256u64] {
+        let n = 2*block+1
+        let a = rng.init(n,0.12)
+        a[0] = -1.0; a[1] = 0.0001; a[n-1] = 0.25
+        for i in block..2*block { a[i] = 0.0 }
+        let v = Vec.from_fn(n,{ i => a[i]*a[i] })
+        let first = opt8_pack(a,block,false)?
+        let second = opt8_pack(v,block,true)?
+        let repeat = opt8_pack(a,block,false)?
+        assert first.codes == repeat.codes && first.scales == repeat.scales
+        assert first.scales == [1.0,0.0,0.25] && second.scales == [1.0,0.0,0.0625]
+        assert scale_state_bytes(first)+scale_state_bytes(second) == 2*n+24
+        assert scale_state_bytes(first) == opt8_bytes(n,block)
+        assert opt8_read(first,0) == -1.0 && opt8_read(first,n-1) == 0.25
+        assert opt8_read(first,1) > 0.0 && opt8_read(second,1) > 0.0
+        for i in 0..n {
+            assert (opt8_read(first,i)-a[i]).abs() <= 0.008
+            assert (opt8_read(second,i)-v[i]).abs() <= 0.008 && opt8_read(second,i) >= 0.0
+        }
+        let full = opt8_pack(zeros(1048576),block,false)?
+        assert 2*scale_state_bytes(full) == (if block == 256 { 2129920u64 } else { 2228224u64 })
+    }
+    assert !(try opt8_pack([1.0],32,false)).is_ok()
+    assert !(try opt8_pack([-1.0],64,true)).is_ok()
+}
+
+priv fn scale_shape() -> Shape {
+    Shape { family: "tiny",hidden: 16,layers: 2,heads: 2,kv: 1,hd: 8,rotary: 8,vocab: 258,
+            inter: 32,context: 96,kinds: ["full_attention","full_attention"],tied: true }
+}
+
+// Two packed cyclic byte streams, one in each direction. Start phase 7 is
+// reserved for evaluation. Both sequences supervise BOS to EOS.
+priv fn scale_batch(phase: u64) -> Sequence fails { Problem } {
+    let docs: Vec<Sequence> = []
+    for stride in [1u64,7u64] {
+        let s = Sequence { ids: [256],mask: [false] }
+        for i in 0..19u64 {
+            s.ids.push(97+(phase+i*stride)%8)
+            s.mask.push(true)
+        }
+        s.ids.push(257)
+        s.mask.push(true)
+        docs.push(move s)
+    }
+    let bins = pack_sequences(docs,96)?
+    bins[0].clone()
+}
+
+priv fn scale_lm_score(s: Shape, mut model: PreModel, batch: Sequence, train: bool)
+    -> PreScore needs { Apple } fails { Problem } {
+    let w = pre_weights(model,.Cpu)?
+    defer w.close()
+    pre_objective(w,s,batch,mut model,train)?
+}
+
+priv fn scale_lm_init(s: Shape, muon: bool) -> PreModel fails { Problem } {
+    let model = pre_init(s,712)?
+    if !muon {
+        for i in 0..model.params.len() {
+            if model.params[i].muon {
+                model.params[i].muon = false
+                model.params[i].opt.v = zeros(model.params[i].value.len())
+            }
+        }
+    }
+    move model
+}
+
+@derive(Copy)
+priv struct ScaleLoss { start: f64, end: f64, bytes: u64 }
+
+// Independent FP32 reference. Reuse the otherwise empty Muon v slot
+// for the per-neuron EMA, with the same global clipping as pretrain_update.
+priv fn scale_nor_update(mut params: Vec<PreParam>, step: u64, lr: f32, divisor: f32)
+    needs { Apple } fails { Problem } {
+    let n = 0.0f64
+    for p in params { n += dot(p.opt.grad,p.opt.grad).to_f64() }
+    let norm = n.sqrt().to_f32()/divisor
+    let scale = (if norm > 1.0 { 1.0f32/norm } else { 1.0f32 })/divisor
+    for i in 0..params.len() {
+        if !params[i].muon {
+            adamw(mut params[i].value,mut params[i].opt,step,lr,scale,0.01)
+            continue
+        }
+        let rows = params[i].dims[0]
+        let cols = params[i].dims[1]
+        let x = zeros(rows*cols)
+        for j in 0..x.len() {
+            let g = params[i].opt.grad[j]*scale
+            let m = 0.95*params[i].opt.m[j]+0.05*g
+            params[i].opt.m[j] = m
+            params[i].opt.grad[j] = 0.0
+            x[j] = 0.95*m+0.05*g
+        }
+        let polar = muon_polar(.Cpu,move x,rows,cols)?
+        normuon_rescale(mut polar,mut params[i].opt.v,cols)
+        let gain = 0.2f32*std.num.max(rows,cols).to_f32().sqrt()
+        for j in 0..polar.len() { params[i].value[j] -= lr*(gain*polar[j]+0.01*params[i].value[j]) }
+    }
+}
+
+priv fn scale_lm_run(block: u64, muon: bool, nor: bool) -> ScaleLoss needs { Apple } fails { Problem } {
+    let s = scale_shape()
+    let model = scale_lm_init(s,muon)?
+    let states = if block > 0 { opt8_init(mut model.params,block,nor)? } else { [] }
+    if block == 0 && nor {
+        for i in 0..model.params.len() {
+            if model.params[i].muon { model.params[i].opt.v = zeros(model.params[i].dims[0]) }
+        }
+    }
+    let bytes = 0u64
+    for p in model.params { bytes += 4*(p.opt.m.len()+p.opt.v.len()) }
+    if block > 0 && bytes != 0 { fail bad("FP32 moments survived packing") }
+    for q in states { bytes += scale_state_bytes(q.m)+scale_state_bytes(q.v)+4*q.rows.len() }
+    let held = scale_batch(7)?
+    let start = scale_lm_score(s,mut model,held,false)?
+    for step in 1..81u64 {
+        let batch = scale_batch((step*3)%7)?
+        let score = scale_lm_score(s,mut model,batch,true)?
+        let lr = 0.009f32*std.num.min(1.0f32,(81-step).to_f32()/20.0)
+        if block == 0 && nor {
+            scale_nor_update(mut model.params,step,lr,score.mass.to_f32())?
+        } else if block == 0 {
+            let _ = pretrain_update(.Cpu,mut model.params,step,lr,score.mass.to_f32(),0.01,1.0)?
+        } else {
+            let _ = opt8_update(mut model.params,mut states,step,lr,score.mass.to_f32(),0.01,1.0)?
+        }
+    }
+    let end = scale_lm_score(s,mut model,held,false)?
+    ScaleLoss { start: start.nll/start.mass,end: end.nll/end.mass,bytes }
+}
+
+test "scale30 packed AdamW and Muon converge against FP32 on held-out autoregressive sequences" {
+    provide { Apple, std.sys.Host } {
+        for hybrid in [false,true] {
+            let fp = scale_lm_run(0,hybrid,false)?
+            for block in [64u64,256u64] {
+                let q = scale_lm_run(block,hybrid,false)?
+                let delta = (q.end-fp.end).abs()
+                say("LM muon=$hybrid block=$block ${fp.start} -> FP32 ${fp.end}, packed ${q.end}, |delta|=$delta bytes=${fp.bytes}/${q.bytes}")?
+                assert q.start == fp.start && q.end < q.start*0.5 && delta <= 0.005
+                assert q.bytes*3 < fp.bytes
+            }
+        }
+    }
+}
+
+test "scale30 NorMuon preserves polar norm, learns per-row statistics and trains with packed momentum" {
+    provide { Apple, std.sys.Host } {
+        let x: Vec<f32> = [0.0,2.0,0.0,0.5]
+        let n = dot(x,x)
+        let rows = zeros(2)
+        normuon_rescale(mut x,mut rows,2)
+        assert rows == [0.1,0.00625] && (x[1]-x[3]).abs() < 0.00001
+        assert (dot(x,x)-n).abs() < 0.00001
+        let fp = scale_lm_run(0,true,true)?
+        for block in [64u64,256u64] {
+            let q = scale_lm_run(block,true,true)?
+            let delta = (q.end-fp.end).abs()
+            say("NorMuon+AdamW block=$block ${fp.start} -> FP32 ${fp.end}, packed ${q.end}, |delta|=$delta bytes=${fp.bytes}/${q.bytes}")?
+            assert q.end < q.start*0.5 && delta <= 0.005 && q.bytes*3 < fp.bytes
+        }
+    }
+}
