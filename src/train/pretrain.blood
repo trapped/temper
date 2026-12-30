@@ -61,14 +61,18 @@ priv fn pre_count(s: Shape) -> u64 fails { Problem } {
     n
 }
 
+priv fn pre_parameter(mut model: PreModel, t: PreSpec, move value: Vec<f32>, move m: Vec<f32>, move v: Vec<f32>) {
+    let opt = Moments { grad: zeros(value.len()),m: move m,v: move v }
+    model.index.insert(t.name.clone(),model.params.len())
+    model.params.push(PreParam { name: t.name.clone(),dims: t.dims.clone(),muon: t.muon,value: move value,opt: move opt })
+}
+
 priv fn pre_init(s: Shape, seed: u64) -> PreModel fails { Problem } {
     let model = PreModel { rng: Generator { state: seed } }
     for t in pre_specs(s)? {
         let n = pre_elements(t.dims)
         let value = if t.limit > 0.0 { model.rng.init(n,t.limit) } else { Vec.filled(n,t.fill) }
-        let opt = Moments { grad: zeros(n),m: zeros(n),v: if t.muon { [] } else { zeros(n) } }
-        model.index.insert(t.name.clone(),model.params.len())
-        model.params.push(PreParam { name: t.name.clone(),dims: t.dims.clone(),muon: t.muon,value: move value,opt: move opt })
+        pre_parameter(mut model,t,move value,zeros(n),if t.muon { [] } else { zeros(n) })
     }
     move model
 }
@@ -780,21 +784,77 @@ priv fn pre_fingerprint(p: Plan, s: Shape, tokenizer_text: str) -> str {
     digest("${digest(std.json.encode(c))}${digest(pre_config(s))}${digest(tokenizer_text)}${p.sha256}${p.eval_sha256}")
 }
 
-priv fn pre_checkpoint_file(model: PreModel, state: PreState) -> std.bytes.Bytes {
-    let bytes: u64 = 0
-    for p in model.params { bytes += 4*(p.value.len()+p.opt.m.len()+p.opt.v.len()) }
-    let f = TensorFile { body: std.bytes.Bytes.with_capacity(bytes+4096) }
-    for p in model.params { f.put(p.name,p.dims,p.value) }
-    for param in model.params {
-        f.put("moment.${param.name}",param.dims,param.opt.m)
-        if !param.muon { f.put("variance.${param.name}",param.dims,param.opt.v) }
+// Stream the checkpoint in tensor order. The optimizer payload can be
+// several times the size of the decoder, so keep only the safetensors
+// header and at most one MiB of encoded floats beside the live model.
+priv struct PreHeader { fields: str = "{", bytes: u64 = 0 }
+
+priv fn pre_entry(mut header: PreHeader, name: str, dims: Vec<u64>, dtype: str = "F32") {
+    let first = header.bytes
+    header.bytes += elem_size(dtype)*pre_elements(dims)
+    let e = Entry { dtype: dtype.clone(),shape: dims.clone(),data_offsets: [first,header.bytes] }
+    if first != 0 { header.fields.push(",") }
+    header.fields.push("${std.json.encode(name)}:${std.json.encode(e)}")
+}
+
+priv fn pre_stream_header(mut header: PreHeader) -> std.bytes.Bytes {
+    header.fields.push("}")
+    while header.fields.len()%8 != 0 { header.fields.push(" ") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(header.fields.len())
+    bytes.push_str(header.fields)
+    header.bytes += bytes.len()
+    move bytes
+}
+
+priv fn pre_write(fd: std.os.Fd, mut sha: std.crypto.Sha256, data: [u8]) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_all(fd,data) ?? fail bad("Cannot write pretraining tensors. Check free disk space.")
+    sha.update(data)
+}
+
+priv fn pre_write_floats(fd: std.os.Fd, mut sha: std.crypto.Sha256, data: [f32]) needs { std.sys.Fs } fails { Problem } {
+    let start: u64 = 0
+    while start < data.len {
+        let end = std.num.min(start+262144,data.len)
+        let block = std.bytes.Bytes.with_capacity(4*(end-start))
+        for value in data[start..end] {
+            if !value.is_finite() { fail bad("Nonfinite pretraining checkpoint value") }
+            block.push_u32_le(value.to_bits())
+        }
+        pre_write(fd,mut sha,block.view_of())?
+        start = end
+    }
+}
+
+priv fn pre_checkpoint_file(path: str, model: PreModel, state: PreState) -> (str,u64) needs { std.sys.Fs } fails { Problem } {
+    let header = PreHeader {}
+    for p in model.params { pre_entry(mut header,p.name,p.dims) }
+    for p in model.params {
+        pre_entry(mut header,"moment.${p.name}",p.dims)
+        if !p.muon { pre_entry(mut header,"variance.${p.name}",p.dims) }
     }
     let raw = std.json.encode(state)
-    let start = f.body.len()
-    f.body.push_str(raw)
-    let entry = Entry { dtype: "U8",shape: [raw.len()],data_offsets: [start,f.body.len()] }
-    f.header.push(",\"temper.state\":${std.json.encode(entry)}")
-    f.finish()
+    pre_entry(mut header,"temper.state",[raw.len()],"U8")
+    let bytes = pre_stream_header(mut header)
+    let sha = std.crypto.Sha256.new()
+    let temp = "$path.pending"
+    atom(temp,"")?
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    {
+        let fd = std.sys.Fs.open(temp,.ReadWriteNoFollow) ?? fail bad("Cannot open pretraining checkpoint")
+        defer std.sys.Fs.close(move fd) ?? ()
+        pre_write(fd,mut sha,bytes.view_of())?
+        for p in model.params { pre_write_floats(fd,mut sha,p.value)? }
+        for p in model.params {
+            pre_write_floats(fd,mut sha,p.opt.m)?
+            if !p.muon { pre_write_floats(fd,mut sha,p.opt.v)? }
+        }
+        pre_write(fd,mut sha,raw)?
+        std.sys.Fs.sync(fd,.Ordered) ?? fail bad("Cannot flush pretraining checkpoint")
+    }
+    if checkpoint_bytes(temp)? != header.bytes { fail bad("Incomplete pretraining checkpoint") }
+    std.sys.Fs.rename(temp,path) ?? fail bad("Cannot publish pretraining checkpoint")
+    (std.enc.hex_str(sha.finish()),header.bytes)
 }
 
 priv fn pre_save(dir: str, mut run: Run, model: PreModel, offset: u64, fingerprint: str, eval_loss: f32,
@@ -802,12 +862,11 @@ priv fn pre_save(dir: str, mut run: Run, model: PreModel, offset: u64, fingerpri
     if run.step == 0 || run.checkpoint == run.step { return }
     let state = PreState { step: run.step,microbatch: run.microbatch,tokens: run.tokens,offset,rng: model.rng.state,
                            loss: run.loss,eval_loss,guard: guard.clone(),fingerprint: fingerprint.clone() }
-    let file = pre_checkpoint_file(model,state)
+    let path = "$dir/checkpoints/step-${run.step}"
+    let (sha256,size) = pre_checkpoint_file("$path.safetensors",model,state)?
     let cp = Checkpoint { step: run.step,optimizer_step: run.step,microbatch: run.microbatch,tokens: run.tokens,
                           rng: state.rng,loss: run.loss,eval_loss,guard: guard.clone(),elapsed_ms: run.elapsed_ms,
-                          sha256: digest(file.view_of()),size: file.len() }
-    let path = "$dir/checkpoints/step-${run.step}"
-    atom("$path.safetensors",file.view_of())?
+                          sha256: move sha256,size }
     atom("$path.json",std.json.encode(cp))?
     append_line("$dir/checkpoints.jsonl",std.json.encode(cp))?
     run.checkpoint = run.step
@@ -835,21 +894,22 @@ priv fn pre_read_state(w: Weights, cp: Checkpoint, fingerprint: str) -> PreState
     move state
 }
 
-priv fn pre_restore(w: Weights, mut model: PreModel, state: PreState) fails { Problem } {
-    for i in 0..model.params.len() {
-        let key = model.params[i].name.clone()
-        let dims = model.params[i].dims.clone()
-        model.params[i].value = pre_read_param(w,key,dims)?
-        model.params[i].opt.m = pre_read_param(w,"moment.$key",dims)?
-        if !model.params[i].muon { model.params[i].opt.v = pre_read_param(w,"variance.$key",dims)? }
-        model.params[i].opt.grad = zeros(pre_elements(dims))
+// Verify the checkpoint before allocating the model. A resumed run loads
+// each parameter once and never constructs a second, random decoder.
+priv fn pre_restore(w: Weights, s: Shape, state: PreState) -> PreModel fails { Problem } {
+    let model = PreModel { rng: Generator { state: state.rng } }
+    for t in pre_specs(s)? {
+        let value = pre_read_param(w,t.name,t.dims)?
+        let m = pre_read_param(w,"moment.${t.name}",t.dims)?
+        let v = if t.muon { [] } else { pre_read_param(w,"variance.${t.name}",t.dims)? }
+        pre_parameter(mut model,t,move value,move m,move v)
     }
-    model.rng.state = state.rng
+    move model
 }
 
-priv fn pre_resume(root: str, dir: str, p: Plan, mut run: Run, mut model: PreModel, mut guard: HealthWindow,
-                   fingerprint: str, raw: [u8]) -> u64 needs { std.sys.Fs } fails { Problem } {
-    if p.resume_from.is_empty() { return 0 }
+priv fn pre_start(root: str, dir: str, p: Plan, mut run: Run, s: Shape, mut guard: HealthWindow,
+                  fingerprint: str, raw: [u8]) -> (PreModel,u64) needs { std.sys.Fs } fails { Problem } {
+    if p.resume_from.is_empty() { return (pre_init(s,p.config.seed)?,0) }
     let source = run_dir(root,p.resume_from)?
     let cp = read_checkpoint(source,p.resume_step)?
     let w = load_verified("$source/checkpoints/step-${cp.step}.safetensors",cp.sha256)?
@@ -858,7 +918,7 @@ priv fn pre_resume(root: str, dir: str, p: Plan, mut run: Run, mut model: PreMod
     if state.step >= p.steps || state.microbatch >= p.microbatches || state.offset >= raw.len ||
        (state.microbatch%p.per_epoch == 0) != (state.offset == 0) ||
        (state.offset > 0 && raw[state.offset-1] != 10) { fail bad("Invalid pretraining data cursor") }
-    pre_restore(w,mut model,state)?
+    let model = pre_restore(w,s,state)?
     guard = state.guard.clone()
     run.step = state.step
     run.microbatch = state.microbatch
@@ -885,7 +945,7 @@ priv fn pre_resume(root: str, dir: str, p: Plan, mut run: Run, mut model: PreMod
         append_line("$dir/checkpoints.jsonl",std.json.encode(best))?
         run.checkpoint = best.step
     }
-    state.offset
+    (move model,state.offset)
 }
 
 // Produce a standalone decoder with only model tensors. Neither inference
@@ -984,9 +1044,8 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
     let fingerprint = pre_fingerprint(p,s,text)
     let t = pre_tokenizer(text,s)?
     let c = p.config
-    let model = pre_init(s,c.seed)?
     let guard = HealthWindow {}
-    let offset = pre_resume(root,dir,p,mut run,mut model,mut guard,fingerprint,raw)?
+    let (model,offset) = pre_start(root,dir,p,mut run,s,mut guard,fingerprint,raw)?
     let held = if validation.len == 0 { raw } else { validation }
     let from: u64 = 0
     if validation.len == 0 && p.eval_records > 0 {
