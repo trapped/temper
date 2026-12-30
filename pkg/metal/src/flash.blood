@@ -116,13 +116,21 @@ priv fn flash_body(mode: u64, mask: str, checked: bool) -> str {
             out.push("    float peak = -3.4e38f, mass = 0.f;\n")
         } else {
             out.push(r#"    const float peak = stats[sample], norm = stats[n * heads + sample];
-    float2 dotg = 0.f;
+    // Take the diagonal of dY @ context^T in the same reduction order as
+    // dY @ V^T below. With one visible key, these must cancel exactly.
+    Frag dots = make_filled_simdgroup_matrix<float,8,8>(0.f);
     #pragma clang loop unroll(full)
     for (uint d = 0; d < D; ++d) {
         uint at = anchor + 8 * d + col;
-        dotg = fma(float2(context[at], context[at+1]), float2(dy[at], dy[at+1]), dotg);
+        uint l = min(base + col, n-1) * qs + head * H + 8*d + row;
+        uint r = min(base + col + 1, n-1) * qs + head * H + 8*d + row;
+        Frag a, b;
+        a.thread_elements()[0] = dy[at]; a.thread_elements()[1] = dy[at+1];
+        b.thread_elements()[0] = context[l]; b.thread_elements()[1] = context[r];
+        simdgroup_multiply_accumulate(dots, a, b, dots);
     }
-    float dotRow = dotg.x + dotg.y;
+    float dotRow = row == col ? dots.thread_elements()[0] :
+                   row == col + 1 ? dots.thread_elements()[1] : 0.f;
     dotRow += simd_shuffle_xor(dotRow, 1);
     dotRow += simd_shuffle_xor(dotRow, 8);
     if (base + row < n && col == 0) result[n * qs + sample] = dotRow;

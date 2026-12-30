@@ -56,6 +56,29 @@ priv fn quant_write_part(fd: std.os.Fd, header: u64, area: Span, rows: u64, firs
     quant_write_at(fd,header,area,first*(area.size/rows),data)?
 }
 
+// A byte-for-byte copy can still carry NaNs into the published model.
+// Check the exponent in storage precision, including FP64 and FP8 tensors
+// that never pass through the matrix decoder. Integer payloads are opaque.
+priv fn quant_check_copy(data: [u8], dtype: str, name: str) fails { Problem } {
+    let mask: u16 = match dtype {
+        "F64" => 0x7ff0
+        "F32" | "<f4" | "BF16" => 0x7f80
+        "F16" | "<f2" => 0x7c00
+        "F8_E4M3" => 0x7f
+        "F8_E5M2" => 0x7c
+        "F8_E8M0" => 0xff
+        _ => return
+    }
+    let width = elem_size(dtype)
+    if data.len%width != 0 { fail bad("Invalid storage for $name") }
+    let end = width
+    while end <= data.len {
+        let word = if width == 1 { data[end-1].to_u16() } else { le16(data,end-2) }
+        if word&mask == mask { fail bad("Nonfinite source tensor $name") }
+        end += width
+    }
+}
+
 priv fn quant_write_shard(w: Weights, q: QuantOptions, shard: QuantShard, stage: str)
     needs { std.sys.Fs } fails { Problem } {
     let path = "$stage/${shard.filename}"
@@ -78,7 +101,11 @@ priv fn quant_write_shard(w: Weights, q: QuantOptions, shard: QuantShard, stage:
                 quant_write_part(fd,header,f.biases,m.rows,first,n,tile.biases.view_of())?
                 first += n
             }
-        } else { quant_write_at(fd,header,f.weight,0,parts(w,f.source))? }
+        } else {
+            let data = parts(w,f.source)
+            quant_check_copy(data,f.dtype,f.name)?
+            quant_write_at(fd,header,f.weight,0,data)?
+        }
     }
     let stat = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat $path")
     if stat.len != header+shard.bytes { fail bad("Incomplete quantized shard ${shard.filename}") }

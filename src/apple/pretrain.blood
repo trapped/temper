@@ -563,6 +563,18 @@ priv struct PreGroup {
 priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: Config,
                    step: u64 = 0, lr: f32 = 0.0, sharing: Option<KvPlan> = .None) needs { Apple } fails { Problem } {
     if group.data.score.labels == 0 { fail bad("Empty resident training group") }
+    // Future rows cannot contribute to a causal loss. Retaining a masked
+    // suffix can switch an otherwise identical prefix from FP32 to half
+    // GEMMs. Preserve the original position count and all internal masks.
+    let end = group.data.weights.len()
+    while end > 0 && group.data.weights[end-1] == 0.0 { end -= 1 }
+    if end == 0 { fail bad("Empty weighted training group") }
+    if end < group.data.weights.len() {
+        group.data.ids.truncate(end)
+        group.data.targets.truncate(end)
+        group.data.weights.truncate(end)
+        group.data.local.truncate(end)
+    }
     let b = begin_metal(m)?
     defer b.close()
     if group.grow {

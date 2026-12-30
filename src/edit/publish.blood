@@ -41,7 +41,19 @@ priv fn edit_publish(stage: str, dest: str, replace: bool) needs { std.sys.Fs,Ap
 // rename loses a race, restore the first directory before returning.
 priv fn edit_commit(stage: str, ctrl: str, replace: bool, replace_ctrl: bool, mut r: EditReport, mut discard_ctrl: bool)
     needs { std.sys.Fs,Apple } fails { Problem } {
-    if r.mode == "lobotomize" && r.gate.is_none() { fail bad("Cannot publish an unchecked forget edit") }
+    if r.mode == "lobotomize" {
+        let gate = r.gate ?? fail bad("Missing forget gate")
+        let canary = r.canary ?? fail bad("Missing retain canary")
+        if r.planned || !r.verified || !gate.target_pass || !gate.retain_pass ||
+           canary.rows == 0 || canary.rows != r.retain_rows {
+            fail bad("Cannot publish an unchecked forget edit")
+        }
+        // Check the measured values at the rename boundary as well. A
+        // present but stale gate must not authorize replacing an output.
+        let _ = edit_gate(gate.before,gate.after,gate.control,canary.max_abs_delta,
+                          r.min_drop ?? fail bad("Missing target threshold"),
+                          r.max_retain_delta ?? fail bad("Missing retain threshold"))?
+    }
     if !r.control_output.is_empty() {
         edit_publish(ctrl,r.control_output,replace_ctrl)?
         // After a swap ctrl is the user's backup until rollback succeeds.

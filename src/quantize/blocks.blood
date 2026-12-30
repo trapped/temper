@@ -40,6 +40,14 @@ priv fn unpack_block(data: [u8], start: u64, kind: u64, scale: f32, mut dest: [f
     }
 }
 
+priv fn quant_step(step: f32, format: u64) -> f32 {
+    let stored = represented(step,format)
+    if stored != 0.0 { return stored }
+    // Keep distinct codes for small, nonconstant groups when dividing
+    // by the code range would round the scale down to zero.
+    if format == 3 { std.f16.from_bits(1).to_f32() } else { std.f32.from_bits(65536) }
+}
+
 // Quantize against the *stored* scale. Saturation and ties-to-even match
 // QAT evaluation. A zero group gets a unit scale and all-zero codes.
 priv fn encode_block(mut out: FusedTile, group: [f32], kind: u64, format: u64) fails { Problem } {
@@ -47,9 +55,8 @@ priv fn encode_block(mut out: FusedTile, group: [f32], kind: u64, format: u64) f
     for v in group { peak = std.num.max(peak,v.abs()) }
     let int4 = kind == BLOCK_INT4
     let range = if int4 { 7.0f32 } else { 448.0f32 }
-    let step = if peak == 0.0 { 1.0f32 } else { represented(peak/range,format) }
-    if step == 0.0 { step = if format == 3 { std.f16.from_bits(1).to_f32() } else { std.f32.from_bits(65536) } }
-    if !step.is_finite() { fail bad("Unrepresentable block scale. Try --dtype bf16.") }
+    let step = if peak == 0.0 { 1.0f32 } else { quant_step(peak/range,format) }
+    if !(step*range).is_finite() { fail bad("Unrepresentable block range") }
     emit_float(mut out.scales,step,format)
     let rng = Generator { state: 0 }
     let lo = 0u8
@@ -69,7 +76,7 @@ priv fn fit_affine(values: [f32], limit: u64, format: u64) -> AffineGrid fails {
     let lo = values[0]
     let hi = values[0]
     for v in values { lo = std.num.min(lo,v); hi = std.num.max(hi,v) }
-    let scale = represented((hi-lo)/limit.to_f32(),format)
+    let scale = if hi == lo { 0.0f32 } else { quant_step((hi-lo)/limit.to_f32(),format) }
     let offset = represented(lo,format)
     if !scale.is_finite() || !offset.is_finite() || !represented(hi,format).is_finite() {
         fail bad("Unrepresentable affine range. Try --dtype bf16.")
@@ -85,6 +92,10 @@ priv fn fit_affine(values: [f32], limit: u64, format: u64) -> AffineGrid fails {
         grid = next
         err = cost
     }
+    // A loader may multiply and add separately. Both operations must
+    // stay finite even when the rounded BF16 scale itself is finite.
+    let span = grid.scale*limit.to_f32()
+    if !span.is_finite() || !(span+grid.offset).is_finite() { fail bad("Affine reconstruction overflows FP32") }
     grid
 }
 

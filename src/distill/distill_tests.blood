@@ -268,3 +268,41 @@ test "distill train selects Metal only for student replay and preserves CPU defa
         }
     }
 }
+
+test "cached Metal losses agree with CPU for a single input, masked prompts and a vocabulary batch tail" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-kd-tail")?
+        defer tmp.close_quiet()
+        let root = tmp.join("root")?
+        let data = tmp.join("rows.jsonl")?
+        let teacher = tmp.join("teacher")?
+        let base = "test/tiny-qwen3"
+        let _ = quantize_model(root,parse_args(["quantize",base.clone(),"-o",teacher.clone()])?)?
+        let text = ""
+        for _ in 0..129u64 { text.push("A") }
+        let rows = r#"{"text":"a"}
+{"prompt":"X?"}
+{"prompt":"masked","completion":"yes"}
+"#
+        rows.push("{\"text\":\"$text\"}\n")
+        atom(data,rows)?
+        for k in [64u64,259] {
+            let cache = tmp.join("cache-$k")?
+            let report = distill_cache(root,parse_args(["distill","cache",data.clone(),"-t",teacher.clone(),
+                                       "-o",cache.clone(),"--top-k","$k","--temperature","1.25"])?)?
+            assert report.cache.tokens == 135 && report.cache.prompt_only == 1
+            for loss in ["forward-kl","reverse-kl","js"] {
+                let args = parse_args(["distill","train",cache.clone(),"-m",base.clone(),"--lora",
+                                       "--iters","1","--batch-size","4","--loss",loss.clone()])?
+                let cpu = distill_train(root,args)?
+                args.put("device","metal")?
+                let gpu = distill_train(root,args)?
+                assert cpu.device == "cpu" && gpu.device == "metal"
+                assert cpu.trained_tokens == 135 && gpu.trained_tokens == 135
+                assert ((cpu.initial_loss ?? -1.0)-(gpu.initial_loss ?? -2.0)).abs() < 0.000002
+                assert ((cpu.final_loss ?? -1.0)-(gpu.final_loss ?? -2.0)).abs() < 0.00001
+            }
+        }
+    }
+}

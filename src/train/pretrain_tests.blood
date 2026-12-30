@@ -1071,3 +1071,99 @@ test "pretrain uses fitted SuperBPE IDs and reloads the same tokenizer from an i
         assert (try pre_tokenizer(missing.json,s)).is_err()
     }
 }
+
+test "resident Block AttnRes and cut loss isolate the first and last labels of partial tiles" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = pre_flash_fixture("tiny")
+        s.context = 130
+        s.block_attnres = true
+        s.layers = 4
+        s.kinds = Vec.filled(s.layers,"full_attention")
+        let model = pre_init(s,777)?
+        model.math.precision = .Float
+        let owners: Vec<Obj> = []
+        defer release_buffers(owners)
+        pre_resident(m,mut model,mut owners)?
+        for n in [1u64,7,17,63,65,129] {
+            let seq = Sequence { ids: Vec.from_fn(n+1,{ i => (3+37*i)%s.vocab }),mask: Vec.filled(n+1,false),
+                                 seq_idx: Vec.filled(n+1,0u64),local_pos: Vec.from_fn(n+1,{ i => i }) }
+            let empty = PreGroup { backward: true }
+            pre_append(mut empty.data,s,seq,[1.0])?
+            clear_stats(.Metal(m))
+            assert (try pre_submit(m,model,s,mut empty,Config {},1,0.001)).is_err()
+            assert load_stats(m)[0] == 0
+            // Exercise the underlying loss and adjoints even though the
+            // public training path refuses an empty update.
+            let b = begin_metal(m)?
+            defer b.close()
+            let ctx = pre_context(mut b,s,mut empty.data)?
+            let stats = pre_encode(mut b,model,s,ctx,true,false)?
+            b.finish()?
+            let totals = read_result(b,stats)?
+            assert totals[0] == 0.0 && totals[1] == 0.0
+            for t in model.resident {
+                for g in pre_read_view(t.grad)? { assert g == 0.0 }
+            }
+            // seq.mask includes the lookbehind. Label 1 is logit row 0.
+            for index in [1u64,n] {
+                seq.mask[index] = true
+                let cpu = pre_init(s,777)?
+                let w = pre_weights(cpu,.Cpu)?
+                defer w.close()
+                let ref = pre_objective(w,s,seq,mut cpu,true)?
+                let group = PreGroup { backward: true }
+                pre_append(mut group.data,s,seq,[1.0])?
+                pre_submit(m,model,s,mut group,Config {})?
+                assert group.total.labels == 1 && (group.total.nll-ref.nll).abs() < 0.0001
+                for i in 0..model.resident.len() {
+                    let actual = pre_read_view(model.resident[i].grad)?
+                    for value in actual { assert value.is_finite() }
+                    let error = max_difference(actual,cpu.params[i].opt.grad)
+                    if !(error < 0.0001) { fail bad("T=$n label $index ${cpu.params[i].name} error $error") }
+                }
+                seq.mask[index] = false
+            }
+        }
+    }
+}
+
+test "masked suffix length cannot change a first-token mixed precision update" {
+    if !std.os.macos() { return }
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = kv_fixture()
+        s.block_attnres = true
+        s.context = 130
+        let expected: Vec<Vec<f32>> = []
+        for n in [1u64,129] {
+            let model = pre_init(s,777)?
+            let owners: Vec<Obj> = []
+            defer release_buffers(owners)
+            pre_resident(m,mut model,mut owners)?
+            let seq = Sequence { ids: Vec.from_fn(n+1,{ i => (3+37*i)%s.vocab }),mask: Vec.filled(n+1,false),
+                                 seq_idx: Vec.filled(n+1,0u64),local_pos: Vec.from_fn(n+1,{ i => i }) }
+            seq.mask[1] = true
+            let empty = PreGroup { backward: true }
+            pre_append(mut empty.data,s,seq,[0.0])?
+            assert (try pre_submit(m,model,s,mut empty,Config {},1,0.001)).is_err()
+            let group = PreGroup { backward: true }
+            pre_append(mut group.data,s,seq,[1.0])?
+            pre_submit(m,model,s,mut group,Config { decay: 0.0 },1,0.001)?
+            assert group.total.labels == 1 && group.total.positions == n
+            for i in 0..model.resident.len() {
+                let t = model.resident[i]
+                let values = pre_read_view(t.value)?
+                if n == 1 { expected.push(move values) } else { assert expected[i] == values }
+                let name = model.params[i].name
+                if name.ends_with("q_proj.weight") || name.ends_with("k_proj.weight") {
+                    for g in pre_read_view(t.grad)? { assert g == 0.0 }
+                    for v in pre_read_view(t.m)? { assert v == 0.0 }
+                }
+            }
+        }
+    }
+}
