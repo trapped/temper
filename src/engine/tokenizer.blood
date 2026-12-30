@@ -147,6 +147,7 @@ priv fn contraction(text: str, at: u64) -> u64 {
 priv fn letter(k: u8) -> bool { k == 1 || k == 2 || k == 3 }
 
 pub fn encode(tok: Tokenizer, text: str) -> Vec<u64> {
+    if tok.family == "bpe" || tok.family == "superbpe" { return encode_bpe_text(tok,text) }
     let out: Vec<u64> = []
     if tok.family == "tiny" {
         for i in 0..text.len() { out.push(text.byte(i).to_u64()) }

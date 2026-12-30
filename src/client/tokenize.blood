@@ -61,3 +61,100 @@ test "tokenizing a policy prompt needs no verifier and masks every previous assi
         assert (try policy_prompt(tokenizer,rows[0],false,seq.ids.len()-1)).is_err()
     }
 }
+
+priv const BPE_HELP: str = r#"temper tokenize train FILE [-o DIR|tokenizer.json] [--json]
+    --mode superbpe|bpe     Learn cross-word merges (default) or word-bounded BPE
+    --vocab-size N          Total entries, including the 256 bytes (default 8192)
+    --transition N          Release word boundaries at N entries (default 80%)
+    --special-tokens JSON   Reserve literal tokens in order, e.g. '["<eos>","<pad>"]'
+
+temper tokenize eval TOKENIZER FILE [--baseline TOKENIZER] [--nll-nats SUM] [--json]
+temper tokenize eval FILE --tokenizer TOKENIZER [options]
+    --nll-nats SUM          Report BPB from total validation NLL for this file
+
+  FILE is UTF-8 text or .jsonl with one text field or JSON string per document.
+  TOKENIZER is a ByteLevel tokenizer.json or the directory containing it.
+  Use temper datasets tokenize for a checkpoint's chat template and label masks."#
+
+@derive(std.Json)
+priv struct BpeTrainingReport {
+    mode: str, tokenizer: str, documents: u64, utf8_bytes: u64,
+    target_vocab_size: u64, vocab_size: u64, transition: u64, stage_one_merges: u64, stage_two_merges: u64,
+    special_tokens: Vec<str>, train_seconds: f64, bytes_per_second: f64,
+}
+
+priv fn tokenizer_corpus(name: str) -> BpeCorpus needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let path = expand_home(name)
+    let ext = lower(std.path.extension(path) ?? "")
+    bpe_corpus(read_text(path)?,ext == "jsonl" || ext == "ndjson")?
+}
+
+priv fn tokenizer_file(name: str) -> str needs { std.sys.Env } {
+    let path = expand_home(name)
+    if path.ends_with(".json") { move path } else { "$path/tokenizer.json" }
+}
+
+priv fn write_tokenizer(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() { make_dir(dir)? }
+    let file = std.sys.Fs.open(path,.CreateNew) ?? fail bad("Cannot create new tokenizer at $path")
+    errdefer std.sys.Fs.remove(path) ?? ()
+    let ok = try std.sys.Fs.write_all(file,text)
+    std.sys.Fs.close(move file) ?? fail bad("Cannot close $path")
+    if !ok.is_ok() { fail bad("Cannot write $path") }
+}
+
+priv fn train_tokenizer_cli(a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    a.accept(3,"mode vocab-size transition special-tokens output")?
+    let input = a.required(2,"a training corpus")?
+    let target = tokenizer_file(a.opt("output","tokenizer.json"))
+    if exists(target) { fail bad("Refusing to overwrite $target. Choose a new output with -o.") }
+    let mode = a.opt("mode","superbpe")
+    let size = a.uint("vocab-size",8192)?
+    let transition = a.uint("transition")?
+    if a.has("transition") && transition == 0 { fail bad("Use a positive --transition") }
+    let specials = std.json.decode<Vec<str>>(a.opt("special-tokens","[]")) ?? fail bad("Expected --special-tokens as a JSON string array")
+    let corpus = tokenizer_corpus(input)?
+    let start = std.sys.Clock.now()
+    let fit = train_bpe(corpus,mode,size,transition,specials)?
+    let seconds = std.num.max(1u64,std.sys.Clock.now()-start).to_f64()/1e9
+    let loaded = load_bpe_tokenizer(fit.json)?
+    if loaded.pieces.len() != fit.vocab_size { fail bad("Tokenizer vocabulary did not reload intact") }
+    write_tokenizer(target,fit.json)?
+    let report = BpeTrainingReport { mode: mode.clone(), tokenizer: target.clone(), documents: corpus.docs.len(),
+        utf8_bytes: corpus.bytes, target_vocab_size: size, vocab_size: fit.vocab_size, transition: fit.transition,
+        stage_one_merges: fit.stage_one, stage_two_merges: fit.stage_two, special_tokens: move specials,
+        train_seconds: seconds, bytes_per_second: corpus.bytes.to_f64()/seconds }
+    if a.has("json") { json_out(report)?; return }
+    say("$mode  ·  ${fit.vocab_size}/$size entries  ·  ${fit.stage_one} word merges  ·  ${fit.stage_two} relaxed merges")?
+    say("${report.documents} documents  ·  ${corpus.bytes} bytes  ·  ${std.text.fmt_f64_fixed(seconds,3)} s  ·  ${clean(target)}")?
+}
+
+priv fn file_bpe_metrics(name: str, corpus: BpeCorpus) -> BpeMetrics needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let t = load_bpe_tokenizer(read_text(tokenizer_file(name))?)?
+    bpe_metrics(t,corpus)
+}
+
+priv fn tokenizer_cli(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if a.has("remote") { fail bad("Run tokenizer training and evaluation locally") }
+    if a.word(1) == "train" { train_tokenizer_cli(a)?; return 0 }
+    if a.word(1) != "eval" { fail bad("Use temper tokenize train or temper tokenize eval") }
+    a.accept(if a.has("tokenizer") { 3u64 } else { 4u64 },"tokenizer baseline nll-nats")?
+    let name = if a.has("tokenizer") { a.opt("tokenizer") } else { a.required(2,"a tokenizer")? }
+    let corpus = tokenizer_corpus(a.required(if a.has("tokenizer") { 2u64 } else { 3u64 },"an evaluation corpus")?)?
+    let m = file_bpe_metrics(name,corpus)?
+    if a.has("baseline") { compare_bpe(mut m,file_bpe_metrics(a.opt("baseline"),corpus)?)? }
+    if a.has("nll-nats") {
+        bpe_validation_loss(mut m,std.num.parse_f64(a.opt("nll-nats")) ?? fail bad("Expected numeric --nll-nats"))?
+    }
+    if a.has("json") { json_out(m)? }
+    else {
+        say("${m.documents} documents  ·  ${m.utf8_bytes} UTF-8 bytes  ·  ${m.tokens} tokens")?
+        say("${std.text.fmt_f64_fixed(m.bytes_per_token,5)} bytes/token  ·  ${std.text.fmt_f64_fixed(m.tokens_per_doc,3)} tokens/document  ·  ${m.roundtrip_errors} round-trip errors")?
+        if m.bpb is .Some(rate) { say("${std.text.fmt_f64_fixed(rate,6)} bits/byte")? }
+        if m.baseline_tokens is .Some(n) {
+            let percent = if m.token_reduction is .Some(p) { "${std.text.fmt_f64_fixed(p,4)}%" } else { "undefined" }
+            say("Baseline  $n tokens  ·  ${m.baseline_roundtrip_errors ?? 0} round-trip errors  ·  $percent token reduction")?
+        }
+    }
+    if m.roundtrip_errors == 0 && (m.baseline_roundtrip_errors ?? 0) == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,523 @@
+namespace temper
+
+// BPB uses the unnormalized total NLL and the bytes of the original text.
+// An empty document set has no rate, so use zero for the empty sum.
+pub fn bpb(total_nll_nats: f64, utf8_bytes: u64) -> f64 {
+    if utf8_bytes == 0 { return 0.0 }
+    total_nll_nats/(utf8_bytes.to_f64()*0.69314718055994530942)
+}
+
+// Hugging Face ByteLevel's GPT-2 expression, implemented as a scanner.
+// Preserve the leading ASCII space on a run and backtrack one whitespace
+// scalar before a non-space. Contractions are case sensitive.
+priv fn bpe_kind(text: str, i: u64) -> u8 {
+    let b = text.byte(i)
+    if b < 128 {
+        if std.text.is_ascii_alpha(b) { return 3 }
+        if std.text.is_ascii_digit(b) { return 4 }
+        if b == 32 || (b >= 9 && b <= 13) { return 5 }
+        return 7
+    }
+    let c = std.text.decode_char_bounded(text,i,text.len()).c
+    if std.text.is_whitespace(c) { return 5 }
+    if std.text.is_alphabetic(c) { return lfm3_alphabetic_kind(c) }
+    if std.text.is_alphanumeric(c) { return 4 }
+    7
+}
+
+priv fn pretoken_end(text: str, start: u64) -> u64 {
+    let b = text.byte(start)
+    if b == 39 {
+        for suffix in ["'s","'t","'re","'ve","'m","'ll","'d"] {
+            if text[start..].starts_with(suffix) { return start+suffix.len() }
+        }
+    }
+    let i = start
+    if b == 32 && i+1 < text.len() && bpe_kind(text,i+1) != 5 { i += 1 }
+    let kind = bpe_kind(text,i)
+    let last = i
+    loop {
+        last = i
+        i += std.text.scalar_len(text.byte(i))
+        if i >= text.len() || bpe_kind(text,i) != kind { break }
+    }
+    if kind == 5 && i < text.len() && last > start { last } else { i }
+}
+
+// Added tokens are isolated before byte encoding. Choose the leftmost,
+// longest match, including when one reserved spelling prefixes another.
+priv fn bpe_section(text: str, at: u64, specials: [str]) -> (u64,u64) {
+    // Do not repeatedly search the entire suffix for an absent marker
+    // when a different marker appears thousands of times.
+    if specials.len > 0 {
+        let leads = [0u64,0u64,0u64,0u64]
+        for name in specials {
+            let b = name.byte(0).to_u64()
+            leads[b>>6] |= 1u64<<(b&63)
+        }
+        for i in at..text.len() {
+            let b = text.byte(i).to_u64()
+            if (leads[b>>6]&(1u64<<(b&63))) == 0 { continue }
+            let longest = 0u64
+            for name in specials {
+                if name.len() > longest && text[i..].starts_with(name) { longest = name.len() }
+            }
+            if longest > 0 { return (i,i+longest) }
+        }
+    }
+    (text.len(),text.len())
+}
+
+priv const NO_NODE: u32 = 0xffffffff
+
+@derive(Copy)
+priv struct EncodingNode { id: u32, prev: u32, next: u32 }
+
+priv fn queue_encoding(tok: Tokenizer, nodes: Vec<EncodingNode>, mut heap: std.BinaryHeap<u64>, i: u32) {
+    if i == NO_NODE { return }
+    let j = nodes[i].next
+    if j == NO_NODE { return }
+    let key = pair_id(nodes[i].id.to_u64(),nodes[j].id.to_u64())
+    if tok.pairs.lookup(key) is .Some(m) {
+        heap.push(std.u64.MAX-pair_id(m.rank,i.to_u64()))
+    }
+}
+
+// Long documents in relaxed mode must never go through a quadratic
+// scan. Prioritize (merge rank, byte offset) and discard stale edges.
+priv fn ranked_bpe(tok: Tokenizer, bytes: [u8], mut out: Vec<u64>) {
+    if bytes.len <= 24 { bpe(tok,bytes,mut out); return }
+    let nodes = Vec.with_capacity<EncodingNode>(bytes.len)
+    let heap = std.BinaryHeap.new<u64>()
+    let prev = NO_NODE
+    for i in 0..bytes.len {
+        let next = if i+1 == bytes.len { NO_NODE } else { (i+1).to_u32() }
+        nodes.push(EncodingNode { id: tok.bytes[bytes[i]].to_u32(), prev, next })
+        queue_encoding(tok,nodes,mut heap,prev)
+        prev = i.to_u32()
+    }
+    while !heap.is_empty() {
+        let ticket = std.u64.MAX-(heap.pop() ?? break)
+        let i = (ticket&0xffffffff).to_u32()
+        let j = nodes[i].next
+        if j == NO_NODE { continue }
+        let edge = pair_id(nodes[i].id.to_u64(),nodes[j].id.to_u64())
+        let .Some(m) = tok.pairs.lookup(edge) else { continue }
+        if m.rank != ticket>>32 { continue }
+        let next = nodes[j].next
+        nodes[j].next = NO_NODE
+        nodes[i].id = m.id.to_u32()
+        nodes[i].next = next
+        if next != NO_NODE { nodes[next].prev = i }
+        queue_encoding(tok,nodes,mut heap,nodes[i].prev)
+        queue_encoding(tok,nodes,mut heap,i)
+    }
+    let pos: u32 = 0
+    while pos != NO_NODE {
+        out.push(nodes[pos].id.to_u64())
+        pos = nodes[pos].next
+    }
+}
+
+priv fn encode_bpe_text(tok: Tokenizer, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bytes: [u8] = text
+    let at = 0u64
+    while at < text.len() {
+        let (end,next) = bpe_section(text,at,tok.special.keys_view())
+        if tok.family == "superbpe" { ranked_bpe(tok,bytes[at..end],mut out) }
+        else {
+            let i = at
+            while i < end {
+                let j = pretoken_end(text[0..end],i)
+                ranked_bpe(tok,bytes[i..j],mut out)
+                i = j
+            }
+        }
+        if next > end && tok.special.lookup(text[end..next]) is .Some(id) { out.push(id) }
+        at = next
+    }
+    move out
+}
+
+// Two independent linked lists share a node. prev/next walk a document
+// (or a weighted pre-token). earlier/later walk occurrences of its outgoing
+// pair. There is no edge between documents, reserved tokens or pre-tokens.
+@derive(Copy)
+priv struct BpeNode {
+    id: u32, weight: u32, prev: u32, next: u32 = NO_NODE,
+    bucket: u32 = NO_NODE, earlier: u32 = NO_NODE, later: u32 = NO_NODE,
+}
+
+@derive(Copy)
+priv struct PairBucket {
+    key: u64, count: u32 = 0, head: u32 = NO_NODE,
+}
+
+priv struct PairIndex {
+    nodes: Vec<BpeNode> = [],
+    slots: Map<u64,u32> = Map.new(),
+    buckets: Vec<PairBucket> = [],
+    heap: std.BinaryHeap<u64> = std.BinaryHeap.new<u64>(),
+}
+
+priv fn index_edge(mut graph: PairIndex, i: u32) {
+    if i == NO_NODE { return }
+    let j = graph.nodes[i].next
+    if j == NO_NODE { return }
+    let key = pair_id(graph.nodes[i].id.to_u64(),graph.nodes[j].id.to_u64())
+    let slot = if graph.slots.lookup(key) is .Some(k) { k } else {
+        let k = graph.buckets.len().to_u32()
+        graph.buckets.push(PairBucket { key })
+        graph.slots.insert(key,k)
+        k
+    }
+    let first = graph.buckets[slot].head
+    graph.nodes[i].bucket = slot
+    graph.nodes[i].earlier = NO_NODE
+    graph.nodes[i].later = first
+    if first != NO_NODE { graph.nodes[first].earlier = i }
+    graph.buckets[slot].head = i
+    graph.buckets[slot].count += graph.nodes[i].weight
+}
+
+priv fn unindex_edge(mut graph: PairIndex, i: u32) {
+    if i == NO_NODE { return }
+    let node = graph.nodes[i]
+    let slot = node.bucket
+    if slot == NO_NODE { return }
+    if node.earlier == NO_NODE { graph.buckets[slot].head = node.later }
+    else { graph.nodes[node.earlier].later = node.later }
+    if node.later != NO_NODE { graph.nodes[node.later].earlier = node.earlier }
+    graph.buckets[slot].count -= node.weight
+    graph.nodes[i].bucket = NO_NODE
+}
+
+priv fn append_symbol(mut graph: PairIndex, id: u32, weight: u32, prev: u32) -> u32 {
+    let i = graph.nodes.len().to_u32()
+    graph.nodes.push(BpeNode { id, weight, prev })
+    if prev != NO_NODE {
+        graph.nodes[prev].next = i
+        index_edge(mut graph,prev)
+    }
+    i
+}
+
+// Only p-i, i-j, j-n can disappear. Both new edges contain the new ID.
+// Walk runs from the left so overlapping pairs in e.g. "aaaaa" agree
+// with left-to-right byte-level BPE even if a bucket was built in reverse.
+priv fn contract_bucket(mut graph: PairIndex, slot: u32, id: u32) {
+    loop {
+        let i = graph.buckets[slot].head
+        if i == NO_NODE { break }
+        loop {
+            let prev = graph.nodes[i].prev
+            if prev == NO_NODE || graph.nodes[prev].bucket != slot { break }
+            i = prev
+        }
+        while i != NO_NODE && graph.nodes[i].bucket == slot {
+            let j = graph.nodes[i].next
+            let prev = graph.nodes[i].prev
+            let next = graph.nodes[j].next
+            unindex_edge(mut graph,prev)
+            unindex_edge(mut graph,i)
+            unindex_edge(mut graph,j)
+            graph.nodes[i].id = id
+            graph.nodes[i].next = next
+            if next != NO_NODE { graph.nodes[next].prev = i }
+            index_edge(mut graph,prev)
+            index_edge(mut graph,i)
+            i = next
+        }
+    }
+}
+
+// One heap entry per live pair. Existing counts can only fall because
+// a merge always introduces a fresh symbol. Their old priorities remain
+// upper bounds until popped. Enqueue only newly created buckets per step.
+priv fn enqueue_pairs(mut graph: PairIndex, first: u64) {
+    for k in first..graph.buckets.len() {
+        let n = graph.buckets[k].count
+        if n > 0 { graph.heap.push(pair_id(n.to_u64(),0xffffffffu64-k)) }
+    }
+}
+
+priv fn best_pair(mut graph: PairIndex) -> Option<u32> {
+    while !graph.heap.is_empty() {
+        let ticket = graph.heap.pop() ?? break
+        let slot = (0xffffffffu64-(ticket&0xffffffff)).to_u32()
+        let n = graph.buckets[slot].count.to_u64()
+        if n == 0 { continue }
+        if n == ticket>>32 { return .Some(slot) }
+        graph.heap.push(pair_id(n,0xffffffffu64-slot.to_u64()))
+    }
+    .None
+}
+
+priv struct BpeVocabulary {
+    symbols: Vec<str> = [], merges: Vec<u64> = [], seen: Set<str> = Set.new(),
+}
+
+priv fn initial_vocab(specials: Vec<str>) -> BpeVocabulary fails { Problem } {
+    let vocab = BpeVocabulary {}
+    for c in byte_alphabet() {
+        let name = std.text.from_scalar(c)
+        let _ = vocab.seen.insert(name.clone())
+        vocab.symbols.push(move name)
+    }
+    for name in specials {
+        if name.is_empty() || !vocab.seen.insert(name.clone()) {
+            fail bad("Special token names must be nonempty, unique and distinct from byte symbols")
+        }
+    }
+    move vocab
+}
+
+priv fn fit_merges(mut graph: PairIndex, mut vocab: BpeVocabulary, limit: u64) {
+    enqueue_pairs(mut graph,0)
+    while vocab.symbols.len() < limit {
+        let .Some(slot) = best_pair(mut graph) else { break }
+        let key = graph.buckets[slot].key
+        let a = vocab.symbols[key>>32]
+        let b = vocab.symbols[key&0xffffffff]
+        let symbol = "$a$b"
+        if !vocab.seen.insert(symbol.clone()) { continue }
+        let id = vocab.symbols.len().to_u32()
+        vocab.symbols.push(move symbol)
+        vocab.merges.push(key)
+        let first = graph.buckets.len()
+        contract_bucket(mut graph,slot,id)
+        enqueue_pairs(mut graph,first)
+    }
+}
+
+priv fn pretoken_index(docs: Vec<str>, specials: Vec<str>) -> PairIndex {
+    // Pre-token boundaries make each repeated word independent. Store it
+    // only once with its multiplicity, including overlapping pair counts.
+    let words: Map<str,u32> = Map.new()
+    for doc in docs {
+        let at = 0u64
+        while at < doc.len() {
+            let (end,next) = bpe_section(doc,at,specials)
+            while at < end {
+                let j = pretoken_end(doc[0..end],at)
+                if j-at > 1 {
+                    let word = doc[at..j]
+                    if words.index_of_str_opt(word) is .Some(i) {
+                        let counts = words.values_view_mut()
+                        counts[i] += 1
+                    } else { words.insert_str_view(word,1) }
+                }
+                at = j
+            }
+            at = next
+        }
+    }
+    let graph = PairIndex {}
+    let keys = words.keys_view()
+    let weights = words.values_view()
+    for k in 0..keys.len {
+        let bytes: [u8] = keys[k]
+        let prev = NO_NODE
+        for b in bytes { prev = append_symbol(mut graph,b.to_u32(),weights[k],prev) }
+    }
+    move graph
+}
+
+priv fn superword_index(docs: Vec<str>, specials: Vec<str>, tok: Tokenizer) -> PairIndex {
+    // Replay the frozen merge ranks without the regex first. Joining the
+    // old word IDs verbatim would get e.g. indentation and contractions
+    // wrong when a stage-one pair straddles a former regex boundary.
+    let graph = PairIndex {}
+    let ids: Vec<u64> = []
+    for doc in docs {
+        let bytes: [u8] = doc
+        let at = 0u64
+        while at < doc.len() {
+            let (end,next) = bpe_section(doc,at,specials)
+            ids.clear()
+            ranked_bpe(tok,bytes[at..end],mut ids)
+            let prev = NO_NODE
+            if ids.len() > 1 {
+                for id in ids { prev = append_symbol(mut graph,id.to_u32(),1,prev) }
+            }
+            at = next
+        }
+    }
+    move graph
+}
+
+priv struct BpeCorpus { docs: Vec<str> = [], bytes: u64 = 0 }
+
+// A text file is one lossless document, including its final newline.
+// In JSONL, count only the decoded strings. Never feed JSON syntax or
+// record delimiters to the learner.
+priv fn bpe_corpus(move raw: str, jsonl: bool) -> BpeCorpus fails { Problem } {
+    if !jsonl { return BpeCorpus { bytes: raw.len(), docs: [move raw] } }
+    let corpus = BpeCorpus {}
+    let n: u64 = 0
+    for line in raw.lines_views() {
+        n += 1
+        if line.trim().is_empty() { continue }
+        let stream = std.json.Cursor.new(line)
+        let .Some(row) = stream.next_doc() ?? fail bad("Invalid JSON at line $n") else { fail bad("Empty document at line $n") }
+        if !stream.at_end() { fail bad("Expected one JSON record at line $n") }
+        let value = if (row.kind() ?? .Null) is .Object { row.field("text") ?? fail bad("Missing text at line $n") }
+            else { row }
+        let doc = value.as_str() ?? fail bad("Expected a text string at line $n")
+        corpus.bytes += doc.len()
+        corpus.docs.push(move doc)
+    }
+    move corpus
+}
+
+@derive(std.Json)
+priv struct BpeSpecial {
+    id: u64, content: str, single_word: bool = false, lstrip: bool = false, rstrip: bool = false,
+    normalized: bool = false, special: bool = true,
+}
+
+priv fn bpe_artifact(vocab: BpeVocabulary, specials: Vec<str>, relaxed: bool) -> str {
+    let extra: Vec<BpeSpecial> = []
+    for i in 0..specials.len() {
+        extra.push(BpeSpecial { id: vocab.symbols.len()+i, content: specials[i].clone() })
+    }
+    let level = "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":${!relaxed}}"
+    let text = "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":${std.json.encode(extra)},"
+    text.push("\"normalizer\":null,\"pre_tokenizer\":$level,\"post_processor\":null,\"decoder\":$level,")
+    text.push(r#""model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"#)
+    let names: Vec<str> = []
+    for i in 0..vocab.symbols.len() {
+        if i > 0 { text.push(",") }
+        let name = std.json.encode(vocab.symbols[i])
+        text.push("$name:$i")
+        names.push(move name)
+    }
+    text.push("},\"merges\":[")
+    for i in 0..vocab.merges.len() {
+        if i > 0 { text.push(",") }
+        let pair = vocab.merges[i]
+        text.push("[${names[pair>>32]},${names[pair&0xffffffff]}]")
+    }
+    text.push("]}}")
+    move text
+}
+
+// Infer the family only for a standalone tokenizer, never for a model
+// checkpoint. Reuse the engine's exact byte alphabet, merge table and
+// added-token handling. Reject transforms that could hide lost bytes.
+pub fn load_bpe_tokenizer(raw: str) -> Tokenizer fails { Problem } {
+    let stream = std.json.Cursor.new(raw)
+    let .Some(root) = stream.next_doc() ?? fail bad("Invalid tokenizer JSON") else { fail bad("Empty tokenizer") }
+    if !stream.at_end() { fail bad("Trailing tokenizer data") }
+    for field in ["normalizer","truncation","padding","post_processor"] {
+        if (root.get_field(field) ?? .None) is .Some(v) && !((v.kind() ?? .Null) is .Null) {
+            if field == "post_processor" && get_text(v,"type") == "ByteLevel" { continue }
+            fail bad("Lossless byte-level evaluation does not support $field")
+        }
+    }
+    let pre = root.field("pre_tokenizer") ?? fail bad("Missing ByteLevel pre-tokenizer")
+    let dec = root.field("decoder") ?? fail bad("Missing ByteLevel decoder")
+    if get_text(pre,"type") != "ByteLevel" || get_text(dec,"type") != "ByteLevel" ||
+       (pre.bool_or("add_prefix_space",true) ?? true) { fail bad("Expected ByteLevel BPE without an inserted prefix space") }
+    let regex = pre.bool_or("use_regex",true) ?? fail bad("Expected a ByteLevel use_regex boolean")
+    let family = if regex { "bpe" } else { "superbpe" }
+    let model = root.field("model") ?? fail bad("Missing BPE model")
+    if (model.get_field("dropout") ?? .None) is .Some(v) && !((v.kind() ?? .Null) is .Null) &&
+       (v.as_f64() ?? 1.0) != 0.0 { fail bad("BPE evaluation requires deterministic merge ranks") }
+    let symbols = model.field("vocab") ?? fail bad("Missing BPE vocabulary")
+    let n = 0u64
+    while (symbols.next_field() ?? fail bad("Invalid BPE vocabulary")) is .Some(_) { n += 1 }
+    let added = root.field("added_tokens") ?? fail bad("Missing added_tokens")
+    while (added.next_elem() ?? fail bad("Invalid added tokens")) is .Some(item) {
+        let special = item.decode<BpeSpecial>() ?? fail bad("Invalid added token")
+        if special.content.is_empty() || special.single_word || special.lstrip || special.rstrip || special.id > n {
+            fail bad("Expected literal added tokens with contiguous IDs")
+        }
+        if special.id == n { n += 1 }
+    }
+    let t = tokenizer_json(raw,family,n)?
+    for piece in t.pieces { if piece.is_empty() { fail bad("Expected dense nonempty BPE vocabulary") } }
+    if !t.whole.is_empty() { fail bad("Expected a rank-based BPE model without ignore_merges") }
+    move t
+}
+
+priv struct BpeFit {
+    json: str, transition: u64, vocab_size: u64, stage_one: u64, stage_two: u64,
+}
+
+priv fn train_bpe(corpus: BpeCorpus, mode: str, size: u64, transition: u64, specials: Vec<str>) -> BpeFit fails { Problem } {
+    if mode != "bpe" && mode != "superbpe" { fail bad("Use --mode bpe or superbpe") }
+    let relaxed = mode == "superbpe"
+    let minimum = 256+specials.len()
+    if size < minimum { fail bad("Choose a vocabulary of at least $minimum including reserved tokens") }
+    if size >= NO_NODE.to_u64() { fail bad("BPE vocabulary IDs must fit in 32 bits") }
+    if transition > 0 && !relaxed { fail bad("--transition applies only to SuperBPE") }
+    let target = if !relaxed { size } else if transition > 0 { transition } else { std.num.max(minimum,size*4/5) }
+    if target < minimum || target > size { fail bad("Choose a transition from $minimum to $size") }
+    if corpus.bytes == 0 { fail bad("No UTF-8 bytes to train on") }
+    // With N nodes there are < N initial edges and at most 2 new ones
+    // per retired node. Keep every incidence index representable as u32.
+    if corpus.bytes > NO_NODE.to_u64()/3 { fail bad("Use a smaller training split for 32-bit pair indices") }
+    let vocab = initial_vocab(specials)?
+    if target > minimum {
+        let graph = pretoken_index(corpus.docs,specials)
+        fit_merges(mut graph,mut vocab,target-specials.len())
+    }
+    let first = vocab.merges.len()
+    if relaxed && vocab.symbols.len()+specials.len() < size {
+        let frozen = tokenizer_json(bpe_artifact(vocab,[],true),"superbpe",vocab.symbols.len())?
+        let graph = superword_index(corpus.docs,specials,frozen)
+        fit_merges(mut graph,mut vocab,size-specials.len())
+    }
+    BpeFit { json: bpe_artifact(vocab,specials,relaxed), transition: minimum+first,
+             vocab_size: vocab.symbols.len()+specials.len(), stage_one: first, stage_two: vocab.merges.len()-first }
+}
+
+@derive(std.Json)
+priv struct BpeMetrics {
+    documents: u64, utf8_bytes: u64, tokens: u64 = 0, bytes_per_token: f64 = 0.0, tokens_per_doc: f64 = 0.0,
+    roundtrip_errors: u64 = 0, token_ids_sha256: str = "",
+    baseline_tokens: Option<u64> = .None, token_reduction: Option<f64> = .None,
+    baseline_roundtrip_errors: Option<u64> = .None, bpb: Option<f64> = .None,
+}
+
+// Hash a length-delimited stream so external loaders can verify EVERY ID
+// without writing the corpus or a potentially enormous array to stdout.
+priv fn bpe_metrics(t: Tokenizer, corpus: BpeCorpus) -> BpeMetrics {
+    let m = BpeMetrics { documents: corpus.docs.len(), utf8_bytes: corpus.bytes }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    for doc in corpus.docs {
+        let ids = encode(t,doc)
+        m.tokens += ids.len()
+        if decode(t,ids) != doc { m.roundtrip_errors += 1 }
+        buf.truncate(0)
+        buf.push_u64_le(ids.len())
+        for id in ids { buf.push_u32_le(id.to_u32()) }
+        h.update(buf.view_of())
+    }
+    m.token_ids_sha256 = std.enc.hex_str(h.finish())
+    if m.tokens > 0 { m.bytes_per_token = m.utf8_bytes.to_f64()/m.tokens.to_f64() }
+    if m.documents > 0 { m.tokens_per_doc = m.tokens.to_f64()/m.documents.to_f64() }
+    move m
+}
+
+// Compression alone cannot determine model loss. Only report BPB when
+// the caller supplies the total validation NLL on these exact documents.
+priv fn bpe_validation_loss(mut m: BpeMetrics, total: f64) fails { Problem } {
+    if !total.is_finite() || total < 0.0 { fail bad("Expected a finite nonnegative --nll-nats total") }
+    if m.utf8_bytes == 0 { fail bad("BPB needs at least one UTF-8 byte") }
+    let bits = bpb(total,m.utf8_bytes)
+    if !bits.is_finite() { fail bad("BPB exceeds the numeric range") }
+    m.bpb = .Some(bits)
+}
+
+priv fn compare_bpe(mut m: BpeMetrics, other: BpeMetrics) fails { Problem } {
+    if m.documents != other.documents || m.utf8_bytes != other.utf8_bytes { fail bad("Tokenizers need the same corpus") }
+    m.baseline_tokens = .Some(other.tokens)
+    m.baseline_roundtrip_errors = .Some(other.roundtrip_errors)
+    if other.tokens > 0 {
+        m.token_reduction = .Some(100.0*(other.tokens.to_f64()-m.tokens.to_f64())/other.tokens.to_f64())
+    }
+}

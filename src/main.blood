@@ -40,6 +40,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   For a remote run, export the adapter first and run fuse beside the base model."#)?
         return
     }
+    if topic == "tokenize" { say(BPE_HELP)?; return }
     if topic == "worker" { say(worker_help())?; return }
     if topic == "train" { say(training_help())?; return }
     say(r#"temper  ·  train and serve language models
@@ -49,6 +50,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   temper models list|get|add|pull|recommend
   temper datasets inspect|validate|preview|tokenize|import|push|list|get|versions
   temper datasets import hf OWNER/NAME --split train
+  temper tokenize train|eval            Train or compare byte-level tokenizers
   temper train --dataset FILE --model NAME --lora --wait
   temper eval MODEL_OR_RUN [--dataset FILE] [--metric loss|exact|retrieval|router|reward] [--baseline base]
   temper evals list|get
@@ -91,6 +93,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         return 0
     }
     if cmd == "sandbox" { return sandbox_cli(a)? }
+    if cmd == "tokenize" { return tokenizer_cli(a)? }
     let e = endpoint(a)?
     match cmd {
         "verify" => verify_cli(a)?
