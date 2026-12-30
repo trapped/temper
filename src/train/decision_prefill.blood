@@ -1,0 +1,405 @@
+namespace temper
+
+// Shared CPU reference arithmetic for the two non-generative backbones.
+// A row-major map can include one extra (bias) column. All destinations
+// are caller-owned, including the control policy's per-tick scratch.
+priv fn nt_zero(n: u64) -> Vec<f64> { Vec.filled(n,0.0f64) }
+
+priv fn nt_init(n: u64, width: u64, seed: u64) -> Vec<f64> {
+    let rng = Generator { state: seed }
+    let scale = (3.0/width.to_f64()).sqrt()
+    let w = nt_zero(n)
+    for i in 0..n { w[i] = (2.0*rng.uniform().to_f64()-1.0)*scale }
+    move w
+}
+
+@inline
+priv fn nt_dot(x: [f64], y: [f64]) -> f64 {
+    let z = 0.0f64
+    for j in 0..x.len { z += x[j]*y[j] }
+    z
+}
+
+priv fn nt_linear(w: [f64], x: [f64], mut y: [f64]) {
+    let stride = w.len/y.len
+    for i in 0..y.len {
+        let start = i*stride
+        y[i] = nt_dot(x,w[start..start+x.len])
+        if stride > x.len { y[i] += w[start+x.len] }
+    }
+}
+
+priv fn nt_linear_back(w: [f64], x: [f64], dy: [f64], mut dw: [f64], mut dx: [f64]) {
+    let stride = w.len/dy.len
+    for i in 0..dy.len {
+        let start = i*stride
+        for j in 0..x.len {
+            dw[start+j] += dy[i]*x[j]
+            dx[j] += dy[i]*w[start+j]
+        }
+        if stride > x.len { dw[start+x.len] += dy[i] }
+    }
+}
+
+// Return log Z and leave probabilities in place. The caller supplies
+// shifted logits for NLLs so even a large common offset is immaterial.
+priv fn nt_softmax(mut z: [f64]) -> f64 {
+    let peak = z[0]
+    for v in z { peak = std.num.max(peak,v) }
+    let total = 0.0f64
+    for j in 0..z.len { z[j] = (z[j]-peak).exp(); total += z[j] }
+    for j in 0..z.len { z[j] /= total }
+    peak+total.ln()
+}
+
+// The logical row sees a prefix followed by its own contiguous block.
+// Control uses a zero prefix and a cyclic block. No dense mask or scores
+// for invisible pairs are ever materialized.
+@derive(Copy)
+priv struct NtSpan { prefix: u64, start: u64, limit: u64 }
+
+@inline
+priv fn nt_slot(span: NtSpan, i: u64) -> u64 {
+    if i < span.prefix { return i }
+    let j = span.start+(i-span.prefix)
+    if j >= span.limit { j-span.limit } else { j }
+}
+
+priv fn nt_attention(span: NtSpan, q: [f64], k: [f64], v: [f64], mut p: [f64], mut y: [f64]) {
+    let d = q.len
+    let scale = 1.0/d.to_f64().sqrt()
+    for i in 0..p.len {
+        let at = nt_slot(span,i)*d
+        p[i] = nt_dot(q,k[at..at+d])*scale
+    }
+    let _ = nt_softmax(mut p)
+    std.slice.fill(mut y,0.0f64)
+    for i in 0..p.len {
+        let at = nt_slot(span,i)*d
+        for j in 0..d { y[j] += p[i]*v[at+j] }
+    }
+}
+
+priv fn nt_attention_back(span: NtSpan, q: [f64], k: [f64], v: [f64], p: [f64], y: [f64],
+                          dy: [f64], mut dq: [f64], mut dk: [f64], mut dv: [f64]) {
+    let d = q.len
+    let scale = 1.0/d.to_f64().sqrt()
+    let baseline = nt_dot(dy,y)
+    for i in 0..p.len {
+        let at = nt_slot(span,i)*d
+        let ds = scale*p[i]*(nt_dot(dy,v[at..at+d])-baseline)
+        for j in 0..d {
+            dq[j] += ds*k[at+j]
+            dk[at+j] += ds*q[j]
+            dv[at+j] += p[i]*dy[j]
+        }
+    }
+}
+
+@derive(Copy)
+priv enum DecisionKind { Choice, Binary, Score }
+
+priv struct DecisionQuestion {
+    kind: DecisionKind, ids: Vec<u64>, options: u64, label: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv struct DecisionShape { vocab: u64, width: u64, layers: u64 = 2, choices: u64, levels: u64 }
+
+priv struct DecisionModel { shape: DecisionShape, weights: Vec<f64> }
+
+priv struct DecisionAnswer {
+    logits: Vec<f64>, probabilities: Vec<f64>, pick: u64, expectation: f64,
+}
+
+priv struct DecisionBatch {
+    answers: Vec<DecisionAnswer> = [], loss: f64 = 0.0, gradient: Vec<f64> = [],
+    rows: u64, visible_pairs: u64, matmul_flops: u64,
+}
+
+priv fn decision_parameters(s: DecisionShape) -> u64 fails { Problem } {
+    if s.vocab == 0 || s.vocab > 1048576 || s.width == 0 || s.width > 4096 ||
+       s.layers == 0 || s.layers > 64 || s.choices < 2 || s.choices > 4096 || s.levels < 2 || s.levels > 4096 {
+        fail bad("Invalid decision backbone or head dimensions")
+    }
+    let n = s.vocab*s.width+4*s.layers*s.width*s.width+(s.choices+2+s.levels)*(s.width+1)
+    if n > 67108864 { fail bad("Decision CPU reference exceeds its parameter limit") }
+    n
+}
+
+priv fn decision_init(s: DecisionShape, seed: u64) -> DecisionModel fails { Problem } {
+    DecisionModel { shape: s,weights: nt_init(decision_parameters(s)?,s.width,seed) }
+}
+
+// offsets delimit the compact score rows. Every branch restarts at
+// position |state|, irrespective of how long earlier questions were.
+priv struct DecisionPack {
+    ids: Vec<u64>, starts: Vec<u64>, offsets: Vec<u64> = [0], prefix: u64,
+    ends: Vec<u64> = [], labels: u64 = 0, outputs: u64 = 0,
+}
+
+priv fn decision_pack(s: DecisionShape, state: [u64], questions: [DecisionQuestion])
+    -> DecisionPack fails { Problem } {
+    if state.len == 0 || state.len > 8192 || questions.len == 0 || questions.len > 4096 {
+        fail bad("Expected a nonempty decision state and one or more questions")
+    }
+    let pack = DecisionPack { ids: state.to_vec(),starts: Vec.filled(state.len,0u64),prefix: state.len }
+    for t in 0..state.len { pack.offsets.push((t+1)*state.len) }
+    for q in questions {
+        let valid = match q.kind {
+            .Binary => q.options == 2
+            .Choice => q.options <= s.choices
+            .Score => q.options <= s.levels
+        }
+        if !valid || q.options < 2 || q.ids.is_empty() || q.ids.len() > 65536-pack.ids.len() {
+            fail bad("Check decision question length, type and option count")
+        }
+        if q.label is .Some(label) {
+            if label >= q.options { fail bad("Decision label outside its question") }
+            pack.labels += 1
+        }
+        let start = pack.ids.len()
+        for id in q.ids {
+            pack.ids.push(id)
+            pack.starts.push(start)
+            let t = pack.ids.len()
+            pack.offsets.push(pack.offsets[t-1]+state.len+(t-start))
+        }
+        pack.ends.push(pack.ids.len()-1)
+        pack.outputs += q.options
+    }
+    for id in pack.ids { if id >= s.vocab { fail bad("Decision token outside vocabulary") } }
+    let n = pack.ids.len()
+    let copies = if pack.labels > 0 { s.layers } else { 1u64 }
+    if (pack.offsets[n]+6*n*s.width)*copies+2*pack.outputs > 67108864 {
+        fail bad("Decision pack exceeds CPU tape limit")
+    }
+    move pack
+}
+
+priv fn decision_embedding(w: [f64], pack: DecisionPack, d: u64) -> Vec<f64> {
+    let x = nt_zero(pack.ids.len()*d)
+    for t in 0..pack.ids.len() {
+        let pos = if t < pack.prefix { t } else { pack.prefix+(t-pack.starts[t]) }
+        for j in 0..d {
+            let angle = pos.to_f64()*10000.0f64.pow(-(2*(j/2)).to_f64()/d.to_f64())
+            x[t*d+j] = w[pack.ids[t]*d+j]+(if j%2 == 0 { angle.sin() } else { angle.cos() })
+        }
+    }
+    move x
+}
+
+priv struct DecisionLayer { input: Vec<f64>, qkv: Vec<f64>, attention: Vec<f64>, probabilities: Vec<f64> }
+
+priv fn decision_span(pack: DecisionPack, t: u64) -> NtSpan {
+    NtSpan { prefix: pack.prefix,start: pack.starts[t],limit: pack.ids.len() }
+}
+
+// Three contiguous [rows,d] planes. Project every row once, then run all
+// branches on the same K/V planes and project the attention residual.
+priv fn decision_layer(w: [f64], pack: DecisionPack, d: u64, move input: Vec<f64>, mut output: Vec<f64>)
+    -> DecisionLayer {
+    let n = input.len()
+    let m = d*d
+    let qkv = nt_zero(3*n)
+    for a in 0..3u64 {
+        for t in 0..pack.ids.len() {
+            let at = t*d
+            nt_linear(w[a*m..a*m+m],input.view_of()[at..at+d],mut qkv.slice_mut(a*n+at,a*n+at+d))
+        }
+    }
+    let p = nt_zero(pack.offsets[pack.ids.len()])
+    let y = nt_zero(n)
+    let planes = qkv.view_of()
+    for t in 0..pack.ids.len() {
+        let at = t*d
+        nt_attention(decision_span(pack,t),planes[at..at+d],planes[n..2*n],planes[2*n..3*n],
+                     mut p.slice_mut(pack.offsets[t],pack.offsets[t+1]),mut y.slice_mut(at,at+d))
+        nt_linear(w[3*m..4*m],y.view_of()[at..at+d],mut output.slice_mut(at,at+d))
+        for j in at..at+d { output[j] = (input[j]+output[j]).tanh() }
+    }
+    DecisionLayer { input: move input,qkv: move qkv,attention: move y,probabilities: move p }
+}
+
+// Sum contributions from every query into the prefix dK/dV planes before
+// differentiating any of the shared projections or the preceding layer.
+priv fn decision_reverse(w: [f64], pack: DecisionPack, d: u64, tape: DecisionLayer, output: [f64],
+                         move dx: Vec<f64>, mut dw: [f64]) -> Vec<f64> {
+    let n = dx.len()
+    let m = d*d
+    let planes = tape.qkv.view_of()
+    let dq = nt_zero(n)
+    let dk = nt_zero(n)
+    let dv = nt_zero(n)
+    let da = nt_zero(d)
+    for t in 0..pack.ids.len() {
+        let at = t*d
+        for j in at..at+d { dx[j] *= 1.0-output[j]*output[j] }
+        let y = tape.attention.view_of()[at..at+d]
+        std.slice.fill(mut da.slice_mut(0,d),0.0f64)
+        nt_linear_back(w[3*m..4*m],y,dx.view_of()[at..at+d],mut dw[3*m..4*m],mut da.slice_mut(0,d))
+        nt_attention_back(decision_span(pack,t),planes[at..at+d],planes[n..2*n],planes[2*n..3*n],
+                          tape.probabilities.view_of()[pack.offsets[t]..pack.offsets[t+1]],y,da,
+                          mut dq.slice_mut(at,at+d),mut dk.slice_mut(0,n),mut dv.slice_mut(0,n))
+    }
+    let grads = [move dq,move dk,move dv]
+    for a in 0..3u64 {
+        for t in 0..pack.ids.len() {
+            let at = t*d
+            nt_linear_back(w[a*m..a*m+m],tape.input.view_of()[at..at+d],grads[a].view_of()[at..at+d],
+                           mut dw[a*m..a*m+m],mut dx.slice_mut(at,at+d))
+        }
+    }
+    move dx
+}
+
+priv fn decision_head(s: DecisionShape, kind: DecisionKind) -> u64 {
+    let rows = match kind { .Choice => 0u64, .Binary => s.choices, .Score => s.choices+2 }
+    s.vocab*s.width+4*s.layers*s.width*s.width+rows*(s.width+1)
+}
+
+priv fn decision_probs(logits: [f64], beta: f64) -> (Vec<f64>,u64,f64) fails { Problem } {
+    let pick = 0u64
+    for j in 0..logits.len {
+        if !logits[j].is_finite() { fail bad("Nonfinite decision logit") }
+        if logits[j] > logits[pick] { pick = j }
+    }
+    let p = nt_zero(logits.len)
+    for j in 0..logits.len {
+        p[j] = beta*(logits[j]-logits[pick])
+        if !p[j].is_finite() { fail bad("Decision logit range overflow") }
+    }
+    let log_z = nt_softmax(mut p.slice_mut(0,logits.len))
+    (move p,pick,log_z)
+}
+
+// Unlabeled questions only request a prediction. A labeled subset trains
+// on its own mean cross-entropy, with no change to the attention graph.
+priv fn decision_prefill(model: DecisionModel, state: [u64], questions: [DecisionQuestion],
+                         temperature: f64 = 1.0) -> DecisionBatch fails { Problem } {
+    let s = model.shape
+    let d = s.width
+    let w = model.weights.view_of()
+    let beta = 1.0/temperature
+    if w.len != decision_parameters(s)? || temperature <= 0.0 || !temperature.is_finite() || !beta.is_finite() {
+        fail bad("Invalid decision weights or temperature")
+    }
+    let pack = decision_pack(s,state,questions)?
+    let n = pack.ids.len()
+    let pairs = pack.offsets[n]
+    let train = pack.labels > 0
+    // Multiply-add accounting for Q/K/V/O, QK, PV and the heads. For
+    // training count both adjoint matrix products for each forward one.
+    let flops = (8*n*d*d+4*pairs*d)*s.layers
+    let batch = DecisionBatch { rows: n,visible_pairs: pairs,matmul_flops: flops }
+    let h = decision_embedding(w,pack,d)
+    let tape: Vec<DecisionLayer> = []
+    for layer in 0..s.layers {
+        let start = s.vocab*d+layer*4*d*d
+        let y = nt_zero(n*d)
+        let layer_tape = decision_layer(w[start..start+4*d*d],pack,d,move h,mut y)
+        if train { tape.push(move layer_tape) }
+        h = move y
+    }
+    let dh: Vec<f64> = []
+    if train {
+        batch.gradient = nt_zero(w.len)
+        dh = nt_zero(n*d)
+        batch.matmul_flops *= 3
+    }
+    for i in 0..questions.len {
+        let q = questions[i]
+        let a = decision_head(s,q.kind)
+        let b = a+q.options*(d+1)
+        let at = pack.ends[i]*d
+        let last = h.view_of()[at..at+d]
+        let logits = nt_zero(q.options)
+        nt_linear(w[a..b],last,mut logits.slice_mut(0,q.options))
+        let (p,pick,log_z) = decision_probs(logits,beta)?
+        let expectation = 0.0f64
+        for j in 0..q.options { expectation += j.to_f64()*p[j] }
+        batch.matmul_flops += 2*d*q.options
+        if q.label is .Some(target) {
+            let count = pack.labels.to_f64()
+            batch.loss += (log_z+beta*(logits[pick]-logits[target]))/count
+            let dz = p.clone()
+            dz[target] -= 1.0
+            for j in 0..q.options { dz[j] *= beta/count }
+            nt_linear_back(w[a..b],last,dz,mut batch.gradient.slice_mut(a,b),mut dh.slice_mut(at,at+d))
+            batch.matmul_flops += 4*d*q.options
+        }
+        batch.answers.push(DecisionAnswer { logits: move logits,probabilities: move p,pick,expectation })
+    }
+    if train {
+        while !tape.is_empty() {
+            let t = tape.pop() ?? fail bad("Missing packed decision layer")
+            let a = s.vocab*d+tape.len()*4*d*d
+            dh = decision_reverse(w[a..a+4*d*d],pack,d,t,h,move dh,mut batch.gradient.slice_mut(a,a+4*d*d))
+            h = move t.input
+        }
+        for t in 0..n {
+            for j in 0..d { batch.gradient[pack.ids[t]*d+j] += dh[t*d+j] }
+        }
+        if !batch.loss.is_finite() { fail bad("Nonfinite decision loss") }
+        for v in batch.gradient { if !v.is_finite() { fail bad("Nonfinite decision gradient") } }
+    }
+    move batch
+}
+
+@derive(Copy)
+priv struct DecisionCalibration { temperature: f64, nll: f64, brier: f64, ece: f64, slope: f64 }
+
+// Multiclass Brier is the sum over options. ECE uses equal-width top
+// confidence bins, weighted by observation count, including p == 1.
+priv fn decision_metrics(rows: [DecisionAnswer], labels: [u64], temperature: f64, bins: u64 = 15)
+    -> DecisionCalibration fails { Problem } {
+    if rows.len == 0 || labels.len != rows.len || bins == 0 || bins > 4096 ||
+       !(temperature > 0.0 && temperature.is_finite() && (1.0/temperature).is_finite()) {
+        fail bad("Invalid calibration rows, temperature or bin count")
+    }
+    let errors = nt_zero(bins)
+    let nll = 0.0f64
+    let brier = 0.0f64
+    let slope = 0.0f64
+    let beta = 1.0/temperature
+    for i in 0..rows.len {
+        let z = rows[i].logits.view_of()
+        let label = labels[i]
+        if z.len < 2 || label >= z.len { fail bad("Invalid calibration target") }
+        let (p,pick,log_z) = decision_probs(z,beta)?
+        nll += log_z+beta*(z[pick]-z[label])
+        let bin = std.num.min(bins-1,(p[pick]*bins.to_f64()).to_u64())
+        errors[bin] += p[pick]-(if pick == label { 1.0f64 } else { 0.0f64 })
+        for j in 0..z.len {
+            let delta = p[j]-(if j == label { 1.0f64 } else { 0.0f64 })
+            brier += delta*delta
+            slope += p[j]*(z[j]-z[label])
+        }
+    }
+    let ece = 0.0f64
+    for v in errors { ece += v.abs() }
+    let n = rows.len.to_f64()
+    if !nll.is_finite() || !slope.is_finite() { fail bad("Calibration overflow") }
+    DecisionCalibration { temperature,nll: nll/n,brier: brier/n,ece: ece/n,slope: slope/n }
+}
+
+// NLL is convex in inverse temperature. Its first derivative is E[z]-z_y.
+// Bisection includes both boundaries and preserves T=1 for flat logits.
+priv fn decision_calibrate(rows: [DecisionAnswer], labels: [u64], bins: u64 = 15)
+    -> DecisionCalibration fails { Problem } {
+    let base = decision_metrics(rows,labels,1.0,bins)?
+    if base.slope == 0.0 { return base }
+    let lo = 0.01f64
+    let hi = 100.0f64
+    let left = decision_metrics(rows,labels,1.0/lo,bins)?
+    if left.slope >= 0.0 { return left }
+    let right = decision_metrics(rows,labels,1.0/hi,bins)?
+    if right.slope <= 0.0 { return right }
+    for _ in 0..56u64 {
+        let beta = (lo+hi)*0.5
+        let m = decision_metrics(rows,labels,1.0/beta,bins)?
+        if m.slope < 0.0 { lo = beta } else { hi = beta }
+    }
+    let fitted = decision_metrics(rows,labels,2.0/(lo+hi),bins)?
+    if fitted.nll > base.nll { base } else { fitted }
+}

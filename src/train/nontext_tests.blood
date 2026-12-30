@@ -1,0 +1,273 @@
+namespace temper
+
+priv fn nt_difference(a: [f64], b: [f64]) -> f64 {
+    assert a.len == b.len
+    let peak = 0.0f64
+    for i in 0..a.len {
+        assert a[i].is_finite() && b[i].is_finite()
+        peak = std.num.max(peak,(a[i]-b[i]).abs())
+    }
+    peak
+}
+
+priv fn nt_report(names: [str], stats: [ScaleFd]) needs { std.sys.Stdio } fails { Problem } {
+    for k in 0..names.len {
+        let r = stats[k]
+        assert r.checks > 0
+        say("FD ${names[k]} n=${r.checks} first=${r.first} fit=${r.fit}")?
+    }
+}
+
+priv fn nt_decisions() -> Vec<DecisionQuestion> {
+    [
+        DecisionQuestion { kind: .Choice,ids: [3,4],options: 3,label: .Some(1) },
+        DecisionQuestion { kind: .Binary,ids: [5],options: 2,label: .Some(0) },
+        DecisionQuestion { kind: .Score,ids: [6,7,8],options: 4,label: .Some(2) },
+    ]
+}
+
+test "nontext decision every embedding, backbone and typed head parameter passes both slopes" {
+    provide { std.sys.Host } {
+        let s = DecisionShape { vocab: 9,width: 3,choices: 3,levels: 4 }
+        let m = decision_init(s,719)?
+        let q = nt_decisions()
+        let x = [0u64,1u64,2u64]
+        let t = 1.37f64
+        let full = decision_prefill(m,x,q,t)?
+        let stats = Vec.filled(5,ScaleFd {})
+        let names = ["embedding","decision-backbone","choice","binary","score"]
+        for i in 0..m.weights.len() {
+            let group = if i < s.vocab*s.width { 0u64 } else if i < decision_head(s,.Choice) { 1u64 }
+                        else if i < decision_head(s,.Binary) { 2u64 } else if i < decision_head(s,.Score) { 3u64 }
+                        else { 4u64 }
+            let old = m.weights[i]
+            let slopes: Vec<f64> = []
+            for h in [0.00002f64,0.00004f64] {
+                m.weights[i] = old+h
+                let hi = decision_prefill(m,x,q,t)?.loss
+                m.weights[i] = old-h
+                let lo = decision_prefill(m,x,q,t)?.loss
+                slopes.push((hi-lo)/(2.0*h))
+            }
+            m.weights[i] = old
+            scale_fd(mut stats[group],names[group],full.gradient[i],slopes)?
+        }
+        nt_report(names,stats)?
+    }
+}
+
+test "nontext decision block isolation crosses neither direction through positions, attention or gradients" {
+    provide { std.sys.Host } {
+        let m = decision_init(DecisionShape { vocab: 12,width: 5,layers: 3,choices: 3,levels: 4 },88)?
+        let x = [0u64,1u64,2u64]
+        let q = nt_decisions()
+        let original = decision_prefill(m,x,q)?
+        let shifted = decision_prefill(m,[1,2,1],q)?
+        let peak = 0.0f64
+        for i in 0..q.len() {
+            assert nt_difference(original.answers[i].probabilities,shifted.answers[i].probabilities) > 0.000001
+            for j in 0..q.len() {
+                if i == j { continue }
+                let targets = q.clone()
+                for r in 0..q.len() { if r != i { targets[r].label = .None } }
+                let a = decision_prefill(m,x,targets)?
+                targets[j].ids = [10,11,9,10,9]
+                let b = decision_prefill(m,x,targets)?
+                assert a.answers[i].logits == b.answers[i].logits && a.loss == b.loss
+                assert a.gradient == b.gradient && a.answers[i].probabilities == b.answers[i].probabilities
+                assert a.answers[j].logits != b.answers[j].logits
+                peak = std.num.max(peak,nt_difference(a.gradient,b.gradient))
+                for k in 9*5..12*5u64 { assert b.gradient[k] == 0.0 }
+            }
+        }
+        say("Isolation ordered_pairs=6 leakage=$peak")?
+    }
+}
+
+test "nontext decision calibration fits held-out NLL and handles ties, endpoints and invalid data" {
+    provide { std.sys.Host } {
+        let rows = Vec.filled(4,DecisionAnswer { logits: [9.0f64.ln(),0.0],probabilities: [],pick: 0,expectation: 0.0 })
+        let labels = [0u64,0u64,0u64,1u64]
+        let raw = decision_metrics(rows,labels,1.0,10)?
+        let fitted = decision_calibrate(rows,labels,10)?
+        assert (fitted.temperature-2.0).abs() < 1e-10 && fitted.nll < raw.nll
+        assert (fitted.brier-0.375).abs() < 1e-12 && fitted.ece < 1e-12
+        assert (raw.ece-0.15).abs() < 1e-12 && (raw.brier-0.42).abs() < 1e-12
+        assert decision_calibrate(rows,[0,0,0,0])?.temperature == 0.01
+        assert decision_calibrate(rows,[1,1,1,1])?.temperature == 100.0
+        rows[0].logits = [4.0,4.0]
+        assert decision_calibrate(rows.view_of()[0..1],[1])?.temperature == 1.0
+        assert !(try decision_calibrate(rows,[0,0,2,0])).is_ok()
+        assert !(try decision_metrics(rows,labels,0.0)).is_ok()
+        assert !(try decision_metrics(rows,labels,1.0,0)).is_ok()
+        rows[0].logits = [1000.0,-1000.0]
+        let sharp = decision_metrics(rows.view_of()[0..1],[1],1.0)?
+        assert sharp.nll == 2000.0 && sharp.ece == 1.0
+        say("Calibration T=${fitted.temperature} nll=${raw.nll}->${fitted.nll} brier=${fitted.brier} ece=${fitted.ece}")?
+    }
+}
+
+test "nontext decision predict-only has no gradient, invalid structure fails before access" {
+    let m = decision_init(DecisionShape { vocab: 9,width: 3,choices: 3,levels: 4 },202)?
+    let q = nt_decisions()
+    let labeled = decision_prefill(m,[1,2],q)?
+    for i in 0..q.len() { q[i].label = .None }
+    let served = decision_prefill(m,[1,2],q)?
+    assert served.gradient.is_empty() && served.loss == 0.0
+    for i in 0..q.len() {
+        let a = served.answers[i]
+        assert a.probabilities == labeled.answers[i].probabilities && a.pick < q[i].options
+        let total = 0.0f64
+        for v in a.probabilities { total += v }
+        assert (total-1.0).abs() < 1e-12
+    }
+    let p = served.answers[2].probabilities
+    assert (served.answers[2].expectation-p[1]-2.0*p[2]-3.0*p[3]).abs() < 1e-12
+    assert !(try decision_prefill(m,[],q)).is_ok()
+    assert !(try decision_prefill(m,[1],[])).is_ok()
+    assert !(try decision_prefill(m,[1],q,0.0)).is_ok()
+    assert !(try decision_prefill(m,[9],q)).is_ok()
+    q[1].options = 3
+    assert !(try decision_prefill(m,[0],q)).is_ok()
+    q[1].options = 2
+    q[0].label = .Some(3)
+    assert !(try decision_prefill(m,[0],q)).is_ok()
+    q[0].label = .Some(2)
+    q[2].ids = []
+    assert !(try decision_prefill(m,[0],q)).is_ok()
+}
+
+// Match the training reduction as well as predictions. Each independent
+// pass uses the same model, absolute prefix and per-question positions.
+priv fn nt_independent(m: DecisionModel, x: [u64], q: [DecisionQuestion])
+    -> DecisionBatch fails { Problem } {
+    let a = DecisionBatch { rows: 0,visible_pairs: 0,matmul_flops: 0 }
+    let count = q.len.to_f64()
+    for i in 0..q.len {
+        let single = decision_prefill(m,x,q[i..i+1])?
+        a.rows += single.rows
+        a.visible_pairs += single.visible_pairs
+        a.matmul_flops += single.matmul_flops
+        a.loss += single.loss/count
+        if i == 0 { a.gradient = nt_zero(single.gradient.len()) }
+        for j in 0..single.gradient.len() { a.gradient[j] += single.gradient[j]/count }
+        a.answers.push(single.answers.pop() ?? fail bad("Expected one decision"))
+    }
+    move a
+}
+
+priv fn nt_benchmark(model: DecisionModel, state: [u64], q: [DecisionQuestion], repeats: u64,
+                     training: bool) needs { std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let a = decision_prefill(model,state,q)?
+    let b = nt_independent(model,state,q)?
+    let pred = 0.0f64
+    for i in 0..q.len {
+        pred = std.num.max(pred,nt_difference(a.answers[i].logits,b.answers[i].logits))
+        pred = std.num.max(pred,nt_difference(a.answers[i].probabilities,b.answers[i].probabilities))
+    }
+    let grad = nt_difference(a.gradient,b.gradient)
+    let loss = (a.loss-b.loss).abs()
+    assert pred <= 1e-5 && grad <= 1e-5 && loss <= 1e-5
+    assert a.gradient.is_empty() != training
+    let s = state.len
+    let d = model.shape.width
+    let prefix = (8*s*d*d+4*s*s*d)*model.shape.layers*(if training { 3u64 } else { 1u64 })
+    assert b.rows-a.rows == s*(q.len-1)
+    assert b.visible_pairs-a.visible_pairs == s*s*(q.len-1)
+    assert b.matmul_flops-a.matmul_flops == prefix*(q.len-1)
+    let packed: Vec<u64> = []
+    let single: Vec<u64> = []
+    // Warm above, alternate order, check each result and time the full call.
+    for i in 0..2*repeats {
+        let joint = (i+i/2)%2 == 0
+        let now = std.sys.Clock.now()
+        let run = if joint { decision_prefill(model,state,q)? } else { nt_independent(model,state,q)? }
+        let ns = std.sys.Clock.now()-now
+        assert run.answers[0].logits == a.answers[0].logits && run.gradient.len() == a.gradient.len()
+        if joint { packed.push(ns) } else { single.push(ns) }
+    }
+    packed.sort_u64()
+    single.sort_u64()
+    let x = packed[repeats/2]
+    let y = single[repeats/2]
+    say("Decisions training=$training Q=${q.len} state=$s rows=${a.rows} prediction=$pred grad=$grad loss=$loss")?
+    say("Work packed=${a.matmul_flops} independent=${b.matmul_flops} prefix=$prefix time_ns=$x vs $y repeats=$repeats speedup=${y.to_f64()/x.to_f64()}")?
+}
+
+test "nontext decision packed matches eight independent runs including every parameter adjoint" {
+    provide { std.sys.Host } {
+        let bench = (std.sys.Env.var("TEMPER_WAVE7_BENCH") ?? "") == "1"
+        let size = if bench { 192u64 } else { 23u64 }
+        let width = if bench { 16u64 } else { 5u64 }
+        let repeats = if bench { 9u64 } else { 1u64 }
+        let model = decision_init(DecisionShape { vocab: 64,width,choices: 3,levels: 4 },126)?
+        let state = Vec.from_fn(size,{ i => (i*13+2)%64 })
+        let questions = nt_decisions()
+        let batch: Vec<DecisionQuestion> = []
+        for i in 0..8u64 {
+            let q = questions[i%3].clone()
+            q.ids = Vec.from_fn(6,{ j => (i*7+j)%64 })
+            batch.push(move q)
+        }
+        nt_benchmark(model,state,batch,repeats,true)?
+        for i in 0..batch.len() { batch[i].label = .None }
+        nt_benchmark(model,state,batch,repeats,false)?
+    }
+}
+
+priv fn nt_field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> yaml.NodeId fails { Problem } {
+    doc.get(node,key) ?? fail bad("Example is missing $key")
+}
+
+priv fn nt_number(doc: yaml.Doc, node: yaml.NodeId, key: str) -> u64 fails { Problem } {
+    doc.as_u64(nt_field(doc,node,key)?) ?? fail bad("Expected integer for $key")
+}
+
+priv fn nt_text(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str fails { Problem } {
+    doc.as_str(nt_field(doc,node,key)?) ?? fail bad("Expected text for $key")
+}
+
+priv fn nt_ids(text: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for byte in std.bytes.of_str(text) { ids.push(byte.to_u64()) }
+    move ids
+}
+
+test "nontext decision example trains all three heads on one shared state" {
+    provide { std.sys.Host } {
+        let doc = yaml.parse(read_text("examples/decision-multi.yaml")?) ?? fail bad("Decision fixture")
+        let root = doc.root_id() ?? fail bad("Decision root")
+        let x = nt_ids(nt_text(doc,root,"state")?)
+        let items = nt_field(doc,root,"questions")?
+        let q: Vec<DecisionQuestion> = []
+        for i in 0..doc.child_count(items) {
+            let item = doc.at(items,i) ?? fail bad("Missing question")
+            let kind = match nt_text(doc,item,"kind")? {
+                "choice" => DecisionKind.Choice
+                "binary" => DecisionKind.Binary
+                "score" => DecisionKind.Score
+                _ => fail bad("Unknown decision type")
+            }
+            let options = nt_field(doc,item,"options")?
+            let n = doc.child_count(options)
+            let ids = nt_ids(nt_text(doc,item,"prompt")?)
+            for j in 0..n {
+                ids.push(256)
+                let value = doc.at(options,j) ?? fail bad("Missing option")
+                ids.append_copy(nt_ids(doc.as_str(value) ?? fail bad("Expected option description")))
+            }
+            ids.push(257)
+            q.push(DecisionQuestion { kind,ids: move ids,options: n,label: .Some(nt_number(doc,item,"label")?) })
+        }
+        let m = decision_init(DecisionShape { vocab: 258,width: 8,choices: 3,levels: 4 },628)?
+        let initial = decision_prefill(m,x,q)?.loss
+        for _ in 0..12u64 {
+            let a = decision_prefill(m,x,q)?
+            for i in 0..m.weights.len() { m.weights[i] -= 0.2*a.gradient[i] }
+        }
+        let final = decision_prefill(m,x,q)?
+        assert final.loss < initial && final.answers.len() == 3
+        for i in 0..3u64 { assert q[i].label == .Some(final.answers[i].pick) }
+        say("Example decisions loss=$initial->${final.loss}")?
+    }
+}
