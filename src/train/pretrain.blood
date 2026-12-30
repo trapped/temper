@@ -8,12 +8,15 @@ priv struct PreSpec {
 
 priv struct PreModel {
     params: Vec<PreParam> = [], index: Map<str,u64> = Map.new(), rng: Generator,
-    resident: Vec<PreTensor> = [],
+    resident: Vec<PreTensor> = [], shallow: Vec<PreTensor> = [],
     math: PreMath = PreMath {},
 }
 
 @derive(Copy)
-priv struct PreMath { z_loss: f32 = 0.0, precision: PrePrecision = .Half }
+priv struct PreMath {
+    stack: bool = false,
+    z_loss: f32 = 0.0, precision: PrePrecision = .Half,
+}
 
 priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
     let d = s.hidden
@@ -479,7 +482,8 @@ priv fn pre_math(c: std.json.Cursor) -> PreMath fails { Problem } {
         "float32" => .Float
         _ => .Half
     }
-    PreMath { z_loss,precision }
+    let stack = c.bool_or("depth_stacking",false) ?? fail bad("Invalid depth_stacking")
+    PreMath { stack,z_loss,precision }
 }
 
 priv fn pre_math_source(dir: str) -> PreMath needs { std.sys.Fs } fails { Problem } {
@@ -492,7 +496,7 @@ priv fn pre_math_source(dir: str) -> PreMath needs { std.sys.Fs } fails { Proble
 priv fn pre_shape(raw: str) -> Shape fails { Problem } {
     let root = std.json.Cursor.new(raw)
     let c = root.field("text_config") ?? root
-    let _ = pre_math(c)?
+    let math = pre_math(c)?
     let family = match get_text(c,"model_type") {
         "qwen3_5" | "qwen3_5_text" => "qwen3.5"
         "lfm3" => "lfm3"
@@ -561,6 +565,12 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
         }
     }
     if s.kinds.len() != layers { fail bad("Expected one layer type per pretraining block") }
+    if math.stack {
+        if family != "tiny" || layers%2 != 0 { fail bad("Depth stacking requires an even-depth plain transformer") }
+        for i in 0..layers/2 {
+            if s.kinds[i] != s.kinds[i+layers/2] { fail bad("Depth stacking requires matching layer layouts") }
+        }
+    }
     for kind in s.kinds {
         if kind == "full_attention" || (lfm && kind == "conv") || (kind == "sliding_attention" && s.window > 0) { continue }
         if kind != "linear_attention" || family != "qwen3.5" { fail bad("Invalid pretraining layer '$kind'") }
@@ -693,6 +703,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     if s.relu2 { extra.push(",\"hidden_act\":\"relu2\"") }
     if s.softcap != 0.0 { extra.push(",\"final_logit_softcapping\":${std.json.encode(s.softcap)}") }
     if s.logit_scale != 1.0 { extra.push(",\"output_multiplier\":${std.json.encode(s.logit_scale)}") }
+    if math.stack { extra.push(",\"depth_stacking\":true") }
     if math.z_loss > 0.0 { extra.push(",\"z_loss\":${std.json.encode(math.z_loss)}") }
     if math.precision is .BFloat { extra.push(",\"torch_dtype\":\"bfloat16\"") }
     if math.precision is .Float { extra.push(",\"torch_dtype\":\"float32\"") }
@@ -864,7 +875,8 @@ priv fn pre_device_step(m: Metal, s: Shape, t: Tokenizer, p: Plan, model: PreMod
                         mut offset: u64, mut micro: u64, step: u64, lr: f32)
     -> (PreScore,f32) needs { Apple } fails { Problem } {
     let c = p.config
-    let group = PreGroup { backward: step != 0 }
+    let end_stack = pre_stack_end(model.math,c)
+    let group = PreGroup { backward: step != 0, grow: end_stack > 0 && step == end_stack+1 }
     let end = std.num.min(micro+c.accumulation,p.microbatches)
     let left = if c.val_batches == 0 { p.eval_records } else { std.num.min(p.eval_records,c.val_batches*c.batch_size) }
     let limit = pre_extent(s,c)
@@ -1149,9 +1161,11 @@ priv fn pre_publish(dir: str, mut run: Run, p: Plan) needs { std.sys.Fs } fails 
     defer w.close()
     let s = pre_source(p.model,p.base_path)?
     let tokens = pre_tokenizer_text(p.base_path,s)?
-    let state = pre_read_state(w,cp,pre_fingerprint(p,s,tokens,pre_math_source(p.base_path)?))?
+    let math = pre_math_source(p.base_path)?
+    let state = pre_read_state(w,cp,pre_fingerprint(p,s,tokens,math))?
+    if step <= pre_stack_end(math,p.config) { s = pre_shallow(s) }
     if run.best_step > 0 && state.eval_loss != run.best_loss { fail bad("Invalid best pretraining checkpoint") }
-    let f = TensorFile { body: std.bytes.Bytes.with_capacity(4*p.trainable) }
+    let f = TensorFile { body: std.bytes.Bytes.with_capacity(4*pre_count(s)?) }
     for spec in pre_specs(s)? {
         let data = pre_read_param(w,spec.name,spec.dims)?
         f.put(spec.name,spec.dims,data)
@@ -1212,12 +1226,12 @@ priv fn pre_peak(device: Backend) -> f32 needs { std.sys.Process } {
     (cores*hz*128*2).to_f32()/1e12
 }
 
-priv fn pre_metric(run: Run, p: Plan, result: PreScore, dt: u64, norm: f32, lr: f32, peak: f32) -> Metric {
+priv fn pre_metric(run: Run, p: Plan, result: PreScore, dt: u64, norm: f32, lr: f32, peak: f32, count: u64) -> Metric {
     let seconds = dt.to_f64()*1e-9
     let step = run.step+1
     // Standard 6N transformer estimate per processed input position.
     // Exclude recomputation, optimizer math and checkpoint I/O from FLOPs.
-    let flops = 6*p.trainable*result.positions
+    let flops = 6*count*result.positions
     let rate = if peak > 0.0 { flops.to_f64()/(seconds*peak.to_f64()*1e12) } else { 0.0f64 }
     Metric {
         step,optimizer_step: step,microbatch: run.microbatch,epoch: run.microbatch.to_f32()/p.per_epoch.to_f32(),
@@ -1225,6 +1239,52 @@ priv fn pre_metric(run: Run, p: Plan, result: PreScore, dt: u64, norm: f32, lr: 
         loss: (result.nll/result.mass).to_f32(),lr,grad_norm: norm,accuracy: result.correct.to_f32()/result.labels.to_f32(),
         step_ms: dt.to_f32()/1e6,mfu: rate.to_f32(),peak_tflops: peak,model_flops: flops,
     }
+}
+
+// Allocate the final model once. Mark destinations in the second half
+// so the shallow prefix neither updates them nor includes them in clipping.
+// A resume at the last shallow step still needs the one-time copy.
+priv fn pre_stack_prepare(mut model: PreModel, s: Shape) fails { Problem } {
+    let half = s.layers/2
+    for i in 0..model.params.len() {
+        let name = model.params[i].name
+        if name.starts_with("layers.") || name.starts_with("residual.") {
+            let block = std.text.split_once(name,".") ?? fail bad("Invalid layer tensor")
+            let field = std.text.split_once(block.after,".") ?? fail bad("Missing layer ordinal")
+            let j = std.num.parse_u64(field.before) ?? fail bad("Invalid layer ordinal")
+            let depth = block.before == "residual"
+            if (depth && j > 2*half) || (!depth && j >= half) {
+                let from = j-(if depth { 2*half } else { half })
+                let src = pre_id(model,"${block.before}.$from.${field.after}")?
+                if model.params[i].dims != model.params[src].dims { fail bad("Inconsistent layer shapes") }
+                model.params[i].stack_from = .Some(src)
+                continue
+            }
+        }
+        if !model.resident.is_empty() { model.shallow.push(model.resident[i]) }
+    }
+}
+
+priv fn pre_stack_cpu(mut model: PreModel) {
+    for i in 0..model.params.len() {
+        if model.params[i].stack_from is .Some(k) {
+            model.params[i].value = model.params[k].value.clone()
+            model.params[i].opt.m = model.params[k].opt.m.clone()
+            model.params[i].opt.v = model.params[k].opt.v.clone()
+            model.params[i].stack_from = .None
+        }
+    }
+}
+
+priv fn pre_stack_end(math: PreMath, c: Config) -> u64 {
+    if math.stack { c.schedule_steps*2/5 } else { 0 }
+}
+
+priv fn pre_shallow(s: Shape) -> Shape {
+    let stage = s.clone()
+    stage.layers = s.layers/2
+    stage.kinds = s.kinds.slice(0,stage.layers)
+    move stage
 }
 
 priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8], validation: [u8])
@@ -1250,6 +1310,14 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
     let owners: Vec<Obj> = []
     defer release_buffers(owners)
     if device is .Metal(m) && pre_extent(s,c) > 0 { pre_resident(m,mut model,mut owners)? }
+    let cut = pre_stack_end(math,c)
+    let full = s.clone()
+    let count = p.trainable
+    if cut > 0 && run.step <= cut {
+        pre_stack_prepare(mut model,s)?
+        s = pre_shallow(s)
+        count = pre_count(s)?
+    }
     let peak = pre_peak(device)
     event(dir,run,"Full decoder · ${p.trainable} parameters · Muon and AdamW")?
     phase(dir,mut run,"Training")?
@@ -1260,6 +1328,11 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
         }
         let tick = std.sys.Clock.now()
         clear_stats(device)
+        if cut > 0 && run.step == cut {
+            s = full.clone()
+            count = p.trainable
+            if model.resident.is_empty() { pre_stack_cpu(mut model) }
+        }
         let lr = learning_rate(p,run.step+1)
         let (result,norm) = if device is .Metal(m) && !model.resident.is_empty() {
             pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr)?
@@ -1269,7 +1342,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
             (score,value)
         }
         let dt = std.num.max(1u64,std.sys.Clock.now()-tick)
-        let metric = pre_metric(run,p,result,dt,norm,lr,peak)
+        let metric = pre_metric(run,p,result,dt,norm,lr,peak,count)
         step_stats(device,mut metric)
         if !metric.loss.is_finite() || !norm.is_finite() { fail bad("Nonfinite pretraining metric") }
         run.step = metric.step

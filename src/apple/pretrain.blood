@@ -556,7 +556,7 @@ priv fn pre_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext
 
 priv struct PreGroup {
     data: PreTokens = PreTokens {}, total: PreScore = PreScore {},
-    backward: bool, norm: f32 = 0.0,
+    backward: bool, norm: f32 = 0.0, grow: bool = false,
 }
 
 priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: Config,
@@ -564,12 +564,18 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
     if group.data.score.labels == 0 { fail bad("Empty resident training group") }
     let b = begin_metal(m)?
     defer b.close()
+    if group.grow {
+        pre_stack_metal(mut b,model)?
+        group.grow = false
+    }
     let ctx = pre_context(mut b,s,mut group.data)?
     let loss = pre_encode(mut b,model,s,ctx,group.backward,group.total.labels > 0)?
     let norm: Option<Binding> = .None
     if step != 0 {
         let mass = (group.total.mass+group.data.score.mass).to_f32()
-        norm = .Some(pre_encode_update(mut b,model.resident,step,lr,mass,c.decay,c.clip)?)
+        let active = if step <= pre_stack_end(model.math,c) { model.shallow.view_of() }
+            else { model.resident.view_of() }
+        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip)?)
     }
     b.finish()?
     let result = read_result(b,loss)?
@@ -717,4 +723,22 @@ priv fn pre_block_attention(mut b: MetalBatch, model: PreModel, s: Shape, ctx: P
     }
     b.end_replay_layer()
     loss
+}
+
+// Fold the transition into the first full forward. At this point
+// gradients are scratch. Copy only FP32 masters and optimizer slots.
+priv fn pre_stack_metal(mut b: MetalBatch, model: PreModel) needs { Apple } fails { Problem } {
+    for i in 0..model.params.len() {
+        if model.params[i].stack_from is .Some(k) {
+            let from = model.resident[k]
+            let to = model.resident[i]
+            pre_stack_copy(mut b,from.value,to.value)?
+            pre_stack_copy(mut b,from.m,to.m)?
+            if from.v is .Some(v) && to.v is .Some(dst) { pre_stack_copy(mut b,v,dst)? }
+        }
+    }
+}
+
+priv fn pre_stack_copy(mut b: MetalBatch, from: Binding, to: Binding) needs { Apple } fails { Problem } {
+    let _ = dispatch_fields(mut b,b.m.scaled_copy,[from],[1.0f32.to_bits()],from.bytes/4,1,1,2,false,.Some(to))?
 }

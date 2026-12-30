@@ -511,6 +511,69 @@ test "pretrain block attention residuals retain the same Metal gradients through
     }
 }
 
+test "pretrain depth stacking copies independent master weights and both moment types" {
+    let s = depth_fixture()
+    let math = PreMath { stack: true }
+    let raw = pre_config(s,math)
+    assert pre_math(std.json.Cursor.new(raw))?.stack
+    assert (try pre_shape(pre_config(pre_fixture("tiny"),math))).is_err()
+    let model = pre_init(s,731)?
+    pre_stack_prepare(mut model,s)?
+    let seen: u64 = 0
+    for i in 0..model.params.len() {
+        if model.params[i].stack_from is .Some(k) {
+            assert k < i && model.params[k].stack_from is .None
+            model.params[k].opt.m[0] = 2.0
+            if !model.params[k].muon { model.params[k].opt.v[0] = 3.0 }
+            seen += 1
+        }
+    }
+    assert seen == pre_specs(s)?.len()-pre_specs(pre_shallow(s))?.len()
+    pre_stack_cpu(mut model)
+    let top = pre_id(model,"layers.3.self_attn.k_proj.weight")?
+    let src = pre_id(model,"layers.1.self_attn.k_proj.weight")?
+    assert model.params[top].value == model.params[src].value && model.params[top].opt.m[0] == 2.0
+    model.params[top].value[0] += 1.0
+    assert model.params[top].value != model.params[src].value
+    assert model.params[pre_id(model,"residual.8.weight")?].opt.v[0] == 3.0
+}
+
+test "pretrain depth stacking resumes before and after the Metal transition with exact active FLOPs" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        if std.os.macos() {
+            let tmp = std.r#test.TempDir.with_prefix("temper-stack")?
+            defer tmp.close() ?? ()
+            let root = tmp.path()
+            let source = "$root/model"
+            make_dir(source)?
+            let s = depth_fixture()
+            atom("$source/config.json",pre_config(s,PreMath { stack: true }))?
+            let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",5)
+            let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",
+                             batch_size: 1,iters: 5,max_length: 32,save_every: 1,schedule: "wsd",warmup_steps: 1,
+                             min_lr: 0.0001,learning_rate: 0.001,seed: 43 }
+            let p = plan_run(c,corpus,"",source)?
+            let first = create_run(root,p,corpus,"")?
+            train_worker(root,first.id)?
+            let dir = run_dir(root,first.id)?
+            let metrics = get_metrics(dir)?
+            assert metrics.len() == 5
+            for metric in metrics {
+                let active = if metric.step <= 2 { pre_count(pre_shallow(s))? } else { pre_count(s)? }
+                assert metric.metal_submissions == 1 && metric.model_flops == 6*active*metrics[0].tokens
+            }
+            for step in [2u64,3] {
+                let clone = resume_run(root,first.id,Resume { step })?
+                train_worker(root,clone.id)?
+                let resumed = run_dir(root,clone.id)?
+                assert read_checkpoint(dir,5)?.sha256 == read_checkpoint(resumed,5)?.sha256
+                assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
+            }
+            assert !pre_math_source("$dir/artifact")?.stack
+        }
+    }
+}
+
 test "pretrain resident gradients pass independent FP32 finite differences on every tensor" {
     provide { Apple } {
         if std.os.macos() {
