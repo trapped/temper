@@ -1,0 +1,158 @@
+namespace temper
+
+// Use the same binary as check-kernels and the loopback tests. Empty command
+// environments keep local projects, remote defaults and worker secrets out.
+priv fn boundary_output(root: str, args: Vec<str>, success: bool, json: bool = true)
+    -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(".build/temper")
+    cmd.env = .Some(["TEMPER_HOME=$root","HOME=$root","PATH=/usr/bin:/bin"])
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    if json { std.sys.arg(mut cmd,"--json") }
+    std.sys.timeout(mut cmd,10_000_000_000)
+    let out = std.sys.Process.run_status(cmd) ?? fail bad("Cannot run CLI fixture")
+    let expected = if success { 0u8 } else { 1u8 }
+    if out.timed_out || out.status != .Code(expected) { fail bad("Unexpected status for ${std.text.join(args," ")}") }
+    if !json {
+        if out.stderr.trim().is_empty() || !out.stdout.is_empty() { fail bad("Quiet command lost its diagnostic") }
+        return move out.stderr
+    }
+    let input = std.json.Cursor.new(out.stdout)
+    let .Some(doc) = input.next_doc() ?? fail bad("Invalid CLI JSON") else { fail bad("Missing CLI JSON") }
+    if !input.at_end() || (doc.bool_or("ok",!success) ?? !success) != success {
+        fail bad("Expected one JSON result for ${std.text.join(args," ")}")
+    }
+    if !success {
+        let error = doc.field("error") ?? fail bad("Missing error")
+        if get_text(error,"message").is_empty() { fail bad("Missing error message") }
+    }
+    move out.stdout
+}
+
+test "CLI boundary all public commands return structured help and preserve quiet diagnostics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-cli")?
+        defer tmp.close() ?? ()
+        for cmd in std.text.split_whitespace(CLI_COMMANDS) {
+            let help = boundary_output(tmp.path(),[cmd.clone(),"--help"],true)?
+            assert help.contains("temper $cmd")
+            let _ = boundary_output(tmp.path(),[cmd.clone(),"--quiet","--unknown=wrong"],false)?
+            let _ = boundary_output(tmp.path(),[cmd.clone(),"--quiet","--home="],false,false)?
+            assert (try parse_args([cmd.clone(),"--json","--json"])).is_err()
+            assert (try parse_args([cmd.clone(),"--home","one","--home=two"])).is_err()
+            assert (try parse_args([cmd.clone(),"--quiet","-q"])).is_err()
+            for verb in std.text.split_whitespace(command_actions(cmd)) {
+                let text = cli_guide(parse_args(["help",cmd.clone(),verb.clone()])?)?
+                assert text.contains("temper $cmd")
+            }
+        }
+        let version = boundary_output(tmp.path(),["-V"],true)?
+        assert version.contains("temper $VERSION")
+        let _ = boundary_output(tmp.path(),[],true)?
+        let _ = boundary_output(tmp.path(),["help","train","extra"],false)?
+        let _ = boundary_output(tmp.path(),["version","extra"],false)?
+        let _ = boundary_output(tmp.path(),["runs","lsit","--help"],false)?
+        let _ = boundary_output(tmp.path(),["runs","list","--help","--ignored=1"],false)?
+        let _ = boundary_output(tmp.path(),["bad","-q","--","--json"],false,false)?
+        assert !output_requested(["bad","--","--progress-jsonl"],"--progress-jsonl")
+        assert output_requested(["--json","--","data"],"--json")
+    }
+}
+
+test "CLI boundary validate deferred numbers before plans, detached jobs and empty results" {
+    for s in ["-1","99999999999999999999","NaN","Inf"] {
+        for cmd in ["ps","logs","stop","serve","deploy","server","worker","ui"] {
+            assert (try check_cli_inputs(parse_args([cmd.clone(),"--port",s.clone()])?)).is_err()
+        }
+        assert (try check_cli_inputs(parse_args(["train","--plan","--timeout",s.clone()])?)).is_err()
+        for key in ["width","height"] {
+            assert (try check_cli_inputs(parse_args(["runs","view","trial","--json","--$key=$s"])?)).is_err()
+        }
+        for key in ["top-k","max-tokens","seed","max-length","verifier-timeout"] {
+            assert (try check_cli_inputs(parse_args(["eval","plan","--$key=$s"])?)).is_err()
+        }
+    }
+    for s in ["NaN","Inf","-Inf","1e400","1e45"] {
+        for key in ["pass-threshold","min-confidence","temperature","top-p"] {
+            assert (try check_cli_inputs(parse_args(["eval","--plan","--$key=$s"])?)).is_err()
+        }
+    }
+    check_cli_inputs(parse_args(["worker","--port=0"])?)?
+    check_cli_inputs(parse_args(["ps","--port=65535"])?)?
+    check_cli_inputs(parse_args(["eval","plan","--max-length=8192","--top-k=1024","--top-p=1"])?)?
+    for item in ["--top-p=0","--top-p=1.1","--top-k=0","--top-k=1025","--temperature=-1","--max-tokens=4097","--max-length=1","--verifier-timeout=601"] {
+        assert (try check_cli_inputs(parse_args(["eval","plan",item.clone()])?)).is_err()
+    }
+    for item in ["--port=0","--port=65536"] {
+        assert (try check_cli_inputs(parse_args(["ps",item.clone()])?)).is_err()
+    }
+}
+
+test "CLI boundary stop strings, aliases and unambiguous prompt sources" {
+    for cmd in ["infer","chat"] {
+        let a = parse_args([cmd.clone(),"--no_thinking","--stop","END 🐙"])?
+        assert !sampling(a)?.thinking && sampling(a)?.stops == ["END 🐙"]
+        assert parse_args([cmd.clone(),"--stop=END"])?.opt("stop") == "END"
+        assert (try parse_args([cmd.clone(),"--stop"])).is_err()
+        assert (try parse_args([cmd.clone(),"--no-thinking","--thinking","on"])).is_err()
+    }
+    assert parse_args(["ui","--stop"])?.has("stop")
+    assert (try parse_args(["ui","--stop=END"])).is_err()
+    for cmd in ["chat","serve","deploy"] {
+        assert (try check_cli_inputs(parse_args([cmd.clone(),"one","-m","two"])?)).is_err()
+    }
+    for arg in ["question","--prompt=question","--system=question"] {
+        assert (try check_cli_inputs(parse_args(["infer","model","--token-ids=1",arg.clone()])?)).is_err()
+    }
+    assert (try check_cli_inputs(parse_args(["infer","model","--raw","--system=ignored"])?)).is_err()
+    check_cli_inputs(parse_args(["infer","model","--token-ids=1","--raw"])?)?
+    check_cli_inputs(parse_args(["infer","-m","model","--","--json"])?)?
+}
+
+test "CLI boundary dataset tools use the training record schema and preserve unusual paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-cli-data")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let path = "$root/quotes '\" π 🐙.jsonl"
+        atom(path,r#"{"text":"a document"}"#)?
+        let _ = boundary_output(root,["datasets","push","fixture",path.clone()],true)?
+        let dest = "$root/copy '\" 🍏.jsonl"
+        let _ = boundary_output(root,["datasets","download","fixture","-o",dest.clone()],true)?
+        assert read_text(dest)? == read_text(path)?
+        for recipe in ["bogus","simpo","distill"] {
+            let _ = boundary_output(root,["datasets","validate",path.clone(),"--recipe",recipe.clone()],false)?
+            let _ = boundary_output(root,["datasets","import",path.clone(),"-n","bad","--recipe",recipe.clone()],false)?
+        }
+        assert !exists("$root/datasets/bad")
+        let _ = boundary_output(root,["datasets","validate","examples/support.jsonl","--recipe=cpt"],false)?
+        let _ = boundary_output(root,["datasets","inspect",path.clone(),"--limit=-1"],false)?
+        let _ = boundary_output(root,["datasets","get","fixture","--force"],false)?
+        let _ = boundary_output(root,["datasets","versions","fixture","-o","ignored"],false)?
+        let _ = boundary_output(root,["datasets","import",path.clone(),"unexpected","-n","bad"],false)?
+        let _ = boundary_output(root,["datasets","push","bad",path.clone(),"-n","ignored"],false)?
+        let _ = boundary_output(root,["models","recommend","ignored"],false)?
+        let extra = boundary_output(root,["models","add","qwen3.5","ignored","--model-dir","missing"],false)?
+        assert extra.contains("Unexpected argument ignored")
+        let unsupported = boundary_output(root,["artifacts","get","missing","--force"],false)?
+        assert unsupported.contains("Unknown option --force")
+        let tiny = "test/tiny-qwen3"
+        let cases: Vec<(str,str)> = [("simpo","preferences"),("distill","rlvr"),("embedding","retrieval")]
+        for pair in cases {
+            let (recipe,file) = pair
+            let src = "examples/$file.jsonl"
+            let _ = boundary_output(root,["datasets","validate",src.clone(),"--recipe",recipe.clone()],true)?
+            let _ = boundary_output(root,["datasets","import",src.clone(),"-n",recipe.clone(),"--recipe",recipe.clone()],true)?
+            assert dataset_info(root,recipe)?.recipe == record_recipe(recipe)
+            let response = boundary_output(root,["datasets","tokenize",recipe.clone(),"--recipe",recipe.clone(),"-m",tiny.clone()],true)?
+            let data = std.json.Cursor.new(response).field("data")?
+            if recipe == "embedding" {
+                let v = data.decode<Vec<TokenizedPair>>()?
+                assert v.len() == 1 && v[0].query.len() > 0 && v[0].positive.len() > 0 && v[0].negatives.len() > 0
+            } else {
+                let v = data.decode<Vec<Tokenized>>()?
+                assert v.len() == 1 && v[0].mask.len() == v[0].ids.len()
+                assert (v[0].supervised > 0) == (recipe == "simpo")
+            }
+        }
+    }
+}

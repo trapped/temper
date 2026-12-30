@@ -41,7 +41,7 @@ pub fn models_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys
     let cmd = a.word(1,"list")
     if cmd == "pull" { pull_model(e,a)?; return }
     if cmd == "add" {
-        a.accept(4,"model-dir")?
+        a.accept(if a.has("model-dir") { 3u64 } else { 4u64 },"model-dir")?
         if !e.remote.is_empty() { fail bad("Register a checkpoint on the training host") }
         let m = lookup(a.required(2,"a model name")?)?
         let path = if a.has("model-dir") { a.opt("model-dir") } else { a.required(3,"a directory")? }
@@ -49,10 +49,10 @@ pub fn models_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys
         if a.has("json") { json_out(m)? } else { say("Registered ${m.repo} at ${clean(path)}")? }
         return
     }
+    a.accept(if cmd == "get" { 3u64 } else { 2u64 },"local offline")?
     if cmd == "get" && e.remote.is_empty() {
         let key = a.required(2,"a model name or checkpoint path")?
         if checkpoint_path(key)? is .Some(dir) {
-            a.accept(3,"local offline")?
             let m = local_model(dir)?
             let item = Installed { model: m.clone(), available: weights_ready(m,dir), path: dir.clone() }
             if a.has("json") { json_out(item)? } else { say("${m.repo}   ${m.params}   ${clean(dir)}")? }
@@ -61,14 +61,12 @@ pub fn models_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys
     }
     let items = if e.remote.is_empty() { installed(e.root,true)? } else { api<Vec<Installed>>(e,"models")? }
     if cmd == "list" {
-        a.accept(2,"local offline")?
         if a.has("json") { json_out(items)?; return }
         for item in items {
             let state = if item.available { "✓" } else { "·" }
             say("$state  ${item.model.repo}   ${item.model.params}")?
         }
     } else if cmd == "get" || cmd == "recommend" {
-        a.accept(3,"local offline")?
         let id = if cmd == "recommend" { "qwen/qwen3.5-0.8b" } else { lookup(a.required(2,"a model name")?)?.id.clone() }
         for item in items {
             if item.model.id == id {
@@ -91,12 +89,35 @@ pub fn print_dataset(d: Dataset) needs { std.sys.Stdio } fails { Problem } {
     say("${clean(d.name)}@${d.version}   ${digits(d.records)} records   ${digits(d.bytes)} bytes   ${d.recipe}")?
 }
 
+// Store the record schema used by the trainer. SimPO and online distillation
+// consume DPO pairs and unlabeled policy prompts respectively.
+priv fn dataset_recipe(a: Args) -> str fails { Problem } {
+    let recipe = a.opt("recipe","sft")
+    if recipe == "decision-model" { return "decision" }
+    if !std.text.split_whitespace(RECIPE_NAMES).contains(recipe) { fail bad("Unknown dataset recipe $recipe. Choose from $RECIPE_NAMES") }
+    record_recipe(recipe)
+}
+
+priv fn dataset_rows(raw: str, recipe: str, router: Routing) -> Vec<Record> fails { Problem } {
+    let rows = parse_dataset(raw,recipe,router)?
+    if recipe == "cpt" {
+        for row in rows { if row.text.is_empty() { fail bad("CPT requires a text field in every row") } }
+    }
+    move rows
+}
+
 pub fn dataset_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } fails { Problem } {
     if !e.remote.is_empty() { fail bad("Keep datasets local and pass --remote on the training command") }
     let cmd = a.word(1,"list")
     let root = e.root
-    if cmd == "import" && (a.word(2) == "hf" || a.word(2) == "huggingface") { import_rows(root,a)?; return }
-    let recipe = a.opt("recipe","sft")
+    let recipe = dataset_recipe(a)?
+    if cmd == "import" && (a.word(2) == "hf" || a.word(2) == "huggingface") {
+        if a.has("subset") && a.has("file") { fail bad("Choose --subset or --file") }
+        let args = a.clone()
+        if a.has("recipe") { args.values.insert("recipe",recipe.clone()) }
+        import_rows(root,args)?
+        return
+    }
     match cmd {
         "list" => {
             a.accept(2,"search")?
@@ -105,7 +126,7 @@ pub fn dataset_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sy
             else { for item in items { print_dataset(item)? } }
         }
         "get" | "versions" | "download" => {
-            a.accept(3,"output force")?
+            a.accept(3,command_keys("datasets",cmd))?
             let name = a.required(2,"a dataset")?
             let item = dataset_info(root,name)?
             if cmd == "get" {
@@ -123,21 +144,23 @@ pub fn dataset_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Env, std.sy
             }
         }
         "import" | "push" => {
-            a.accept(4,"name recipe $ROUTER_KEYS")?
             let push = cmd == "push"
-            let path = a.required(if push || a.word(2) == "file" { 3u64 } else { 2u64 },"a JSONL file")?
+            let index = if push || a.word(2) == "file" { 3u64 } else { 2u64 }
+            a.accept(index+1,if push { command_keys("datasets","push") } else { DATA_IMPORT_KEYS })?
+            let path = a.required(index,"a JSONL file")?
             let name = if push { a.word(2) } else { a.opt("name",dataset_label(path)) }
             let raw = dataset_input(root,path)?
+            if recipe == "cpt" { let _ = dataset_rows(raw,recipe,Routing {})? }
             let d = store_dataset(root,name,raw,recipe,routing_options(a)?)?
             if a.has("json") { json_out(d)? } else { print_dataset(d)? }
         }
         "tokenize" => tokenize_cli(root,a)?
         "validate" | "inspect" | "preview" | "view" => {
-            a.accept(3,"limit recipe model $ROUTER_KEYS")?
+            a.accept(3,command_keys("datasets",cmd))?
             if a.has("model") { let check = a.clone(); localize_model(mut check)?; let _ = lookup(check.opt("model"))? }
             let key = a.required(2,"a JSONL file or dataset")?
             let raw = dataset_input(root,key)?
-            let rows = parse_dataset(raw,recipe,routing_options(a)?)?
+            let rows = dataset_rows(raw,recipe,routing_options(a)?)?
             if cmd == "preview" || cmd == "view" {
                 let n = std.num.min(rows.len(),a.uint("limit",3)?)
                 let preview = rows.slice(0,n)

@@ -9,14 +9,13 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     if args.len() == 3 && args[0] == "__worker" { dispatch_training_job(args[1],args[2])?; return 0 }
     let a = parse_args(args)?
     let cmd = a.word(0)
-    if a.has("version") || (cmd == "version" && !a.has("help")) { say("temper $VERSION")?; return 0 }
-    if cmd.is_empty() { a.accept(0,"")? }
-    if cmd.is_empty() || cmd == "help" || a.has("help") {
-        let topic = if cmd == "help" && !a.has("help") { 1u64 } else { 0u64 }
-        help(a.word(topic),a.word(topic+1))?
+    if cmd.is_empty() || cmd == "help" || cmd == "version" || a.has("help") || a.has("version") {
+        let text = cli_guide(a)?
+        if a.has("json") { json_out(text)? } else { say(text)? }
         return 0
     }
     check_action(a)?
+    check_cli_inputs(a)?
     if cmd == "completions" { completions_cli(a)?; return 0 }
     if cmd == "sandbox" { return sandbox_cli(a)? }
     if cmd == "tokenize" { return tokenizer_cli(a)? }
@@ -77,9 +76,9 @@ pub fn main() -> u8 {
         match outcome {
             .Ok(status) => status
             .Err(Problem { message }) => {
-                if args.contains("--json") {
+                if output_requested(args,"--json") {
                     std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(bad(message.clone()))}}\n") ?? ()
-                } else if args.contains("--progress-jsonl") {
+                } else if output_requested(args,"--progress-jsonl") {
                     json_event("error",bad(message.clone())) ?? ()
                 } else { std.sys.Stdio.eprintln("temper  ${clean(message)}") }
                 1
