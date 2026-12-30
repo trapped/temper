@@ -129,3 +129,260 @@ priv fn frontier_loss(rule: Frontier, p: Policy, now: [f32], old: [f32], referen
     if !out.loss.to_f32().is_finite() || !out.kl.to_f32().is_finite() { fail bad("Nonfinite policy loss") }
     move out
 }
+
+// Reuse the local verifier vector. The marker and mode are never passed
+// to the verifier, inferred from a dataset, or enabled by a remote job.
+priv const FRONTIER_TAG: str = "@temper/frontier-v1"
+
+priv fn frontier_enabled(p: Policy) -> bool {
+    !p.verifier.is_empty() && p.verifier[0] == FRONTIER_TAG
+}
+
+priv fn frontier_rule(plan: Plan) -> Frontier fails { Problem } {
+    let c = plan.config
+    let args = c.policy.verifier
+    if !reinforcement(c.recipe) || !frontier_enabled(c.policy) || plan.serial || args != plan.verifier_argv ||
+       args.len() < 2 || args[1].trim().is_empty() { fail bad("Expected a local frontier policy and mode") }
+    let parts = std.text.split(args[1],"+")
+    let name = parts[0]
+    let objective: FrontierObjective = match name {
+        "dapo" => .Dapo, "sapo" => .Sapo, "gspo" => .Gspo, "cispo" => .Cispo,
+        "ipo" | "ipo-ratio" | "ipo-both" => .Ipo,
+        _ => fail bad("Unknown frontier objective"),
+    }
+    let rule = Frontier { objective }
+    if name == "ipo-ratio" { rule.trust = .Ratio }
+    if name == "ipo-both" { rule.trust = .Both }
+    for i in 1..parts.len() {
+        if parts[i] == "dynamic" && !rule.dynamic { rule.dynamic = true }
+        else if parts[i] == "ttrl" && !rule.ttrl { rule.ttrl = true }
+        else { fail bad("Unknown or repeated frontier mode") }
+    }
+    if rule.ttrl {
+        if args.len() != 2 || c.policy.group_size < 3 { fail bad("TTRL requires at least three responses and no external command") }
+    } else {
+        if args.len() <= 2 || args[2] == FRONTIER_TAG || args[2] == ENV_TAG || args[2] == "server" {
+            fail bad("Pass the local verifier command after the frontier mode")
+        }
+        validate_command(args.slice(2,args.len()))?
+    }
+    frontier_check(rule)?
+    rule
+}
+
+// Accept exact visible answers and final boxed values. A malformed box,
+// truncated output or invalid byte decode is never a candidate label.
+priv fn ttrl_key(text: str) -> str {
+    let answer = final_answer(text)
+    if answer.is_empty() || answer.contains("\\boxed{") || answer.contains("�") { return "" }
+    for i in 0..answer.len() {
+        let c = answer.byte(i)
+        if (c < 32 && c != '\n' && c != '\t' && c != '\r') || c == 127 { return "" }
+    }
+    move answer
+}
+
+priv struct TtrlVotes {
+    label: str = "", votes: u64 = 0, rewards: Vec<f32>,
+}
+
+// Repeated plurality, with a lexicographic tie break independent of draw
+// order. Require a second valid answer so abstentions cannot manufacture
+// variance in an otherwise unanimous group.
+priv fn ttrl_votes(answers: [str]) -> TtrlVotes fails { Problem } {
+    if answers.len < 3 || answers.len > 64 { fail bad("Expected 3 to 64 TTRL completions") }
+    let keys: Vec<str> = []
+    let counts: Map<str,u64> = Map.new()
+    let result = TtrlVotes { rewards: zeros(answers.len) }
+    for answer in answers {
+        let key = ttrl_key(answer)
+        if !key.is_empty() {
+            let count = (counts.get(key) ?? 0u64)+1
+            counts.insert(key.clone(),count)
+            if count > result.votes || (count == result.votes && key < result.label) {
+                result.label = key.clone()
+                result.votes = count
+            }
+        }
+        keys.push(move key)
+    }
+    if counts.len() < 2 || result.votes < 2 { return TtrlVotes { rewards: zeros(answers.len) } }
+    for i in 0..keys.len() { if keys[i] == result.label { result.rewards[i] = 1.0 } }
+    move result
+}
+
+priv fn frontier_rewards(t: Tokenizer, plan: Plan, ex: Example, answers: Vec<Vec<u64>>, mut b: Batch)
+    -> Vec<f32> needs { std.sys.Process } fails { Problem } {
+    let rule = frontier_rule(plan)?
+    let c = plan.config
+    let p = c.policy
+    if answers.len() != p.group_size { fail bad("Incomplete frontier rollout") }
+    let argv = plan.verifier_argv.slice(2,plan.verifier_argv.len())
+    let outputs: Vec<str> = []
+    let scores: Vec<f32> = []
+    for ids in answers {
+        if ids.is_empty() { fail bad("Empty frontier response") }
+        let (raw,_) = verifier_request(t,ex,ids,c.thinking)
+        if rule.ttrl {
+            let row = std.json.Cursor.new(raw)
+            outputs.push(if get_text(row,"finish_reason") == "stop" { get_text(row,"completion") } else { "" })
+        } else { scores.push(external_reward(argv,p.timeout,raw)?) }
+    }
+    if rule.ttrl {
+        let votes = ttrl_votes(outputs)?
+        scores = move votes.rewards
+    }
+    let tied = true
+    for v in scores {
+        if v != scores[0] { tied = false }
+        if v > 0.0 { b.correct += 1 }
+    }
+    // A group of raw failures is uninformative even when only some
+    // responses hit the length limit. Never turn abstention into a vote.
+    if !rule.ttrl && !(rule.dynamic && tied) {
+        for i in 0..answers.len() {
+            let ids = answers[i]
+            scores[i] = shaped_reward(scores[i],ids.len(),stop_token(t,ids[ids.len()-1]))
+        }
+    }
+    move scores
+}
+
+// Replacement indices only range over the training split. Visit unused
+// prompts first, then start another seeded cycle. A single-prompt dataset
+// can still try a fresh independent block of draws for that prompt.
+priv fn frontier_schedule(records: u64, requested: [u64], extra: u64, seed: u64) -> Vec<u64> fails { Problem } {
+    if records == 0 || requested.len == 0 || extra > 64 { fail bad("Invalid rollout budget") }
+    let schedule = requested.to_vec()
+    let used: Set<u64> = Set.new()
+    for i in requested {
+        if i >= records { fail bad("Rollout index outside the training split") }
+        let _ = used.insert(i)
+    }
+    let rng = Generator { state: seed ^ 0x1128a90c8c671d47 }
+    for _ in 0..extra {
+        if used.len() == records {
+            used.clear()
+            if records > 1 { let _ = used.insert(schedule[schedule.len()-1]) }
+        }
+        let next = rng.next()%records
+        // At most used.len() occupied positions can be consecutive.
+        for _ in 0..used.len() {
+            if !used.contains(next) { break }
+            next = (next+1)%records
+        }
+        schedule.push(next)
+        let _ = used.insert(next)
+    }
+    move schedule
+}
+
+priv struct FrontierRound {
+    version: u64, wanted: u64, accepted: u64 = 0, attempts: u64 = 0, stale: u64 = 0,
+    rows: Vec<Rollout> = [], hashes: Vec<str> = [], stats: Batch = Batch {},
+}
+
+// Both local and asynchronous producers submit a complete prompt group.
+// Use its OLDEST dispatched version. Dropping a whole stale group prevents
+// even its mean reward from leaking into advantages for other responses.
+priv fn frontier_offer(mut round: FrontierRound, rule: Frontier, p: Policy, sampled_step: u64,
+                       move group: Vec<Rollout>, usage: Batch) -> bool fails { Problem } {
+    frontier_check(rule)?
+    if round.accepted >= round.wanted || round.attempts >= round.wanted+rule.backfill ||
+       sampled_step > round.version || group.len() != p.group_size || p.group_size < 2 {
+        fail bad("Invalid or exhausted frontier rollout group")
+    }
+    round.attempts += 1
+    if round.version-sampled_step > rule.max_off_policy_steps {
+        round.stale += 1
+        return false
+    }
+    for r in group {
+        if !r.reward.is_finite() || !(r.weight > 0.0 && r.weight.is_finite()) || r.weight != group[0].weight {
+            fail bad("Invalid frontier group rewards or weights")
+        }
+        let n = 0u64
+        for j in 1..r.seq.mask.len() { if r.seq.mask[j] { n += 1 } }
+        if n == 0 || r.seq.mask.len() != r.seq.ids.len() ||
+           ((sampled_step != round.version || !r.old.is_empty()) && r.old.len() != n) {
+            fail bad("A lagged rollout needs its original token log probabilities")
+        }
+        for v in r.old { if !v.is_finite() || v > 0.0 { fail bad("Invalid sampler log probability") } }
+    }
+    let (mean,sigma) = normalize_rewards(mut group,0)
+    round.stats.decisions += usage.decisions
+    round.stats.tokens += usage.tokens
+    round.stats.correct += usage.correct
+    for r in group { round.hashes.push(r.ids_sha256.clone()) }
+    if rule.dynamic && sigma == 0.0 {
+        round.stats.skipped_tied += 1
+        return false
+    }
+    let weight = group[0].weight*p.group_size.to_f32()
+    round.stats.reward += weight*mean
+    round.stats.reward_std += weight*sigma
+    round.rows.append_move(move group)
+    round.accepted += 1
+    true
+}
+
+priv fn frontier_gradient(mut w: Weights, s: Shape, p: Policy, mut u: Updates,
+                          mut r: Rollout, mut b: Batch, mut remaining: u64, same: bool, rule: Frontier)
+    needs { Apple } fails { Problem } {
+    let fresh = r.prefix.x.is_empty()
+    let score = decoder_objective(w,s,r.seq,mut r.prefix,mut u,0.0,[],p.temperature)?
+    if r.old.is_empty() { r.old = score.logprobs.clone() }
+    if p.kl > 0.0 && r.reference.is_empty() {
+        r.reference = if same { score.logprobs.clone() } else { reference_logprobs(mut w,s,p,mut u,mut r)? }
+    }
+    let v = frontier_loss(rule,p,score.logprobs,r.old,r.reference,r.advantage,score.logprobs)?
+    let active = for g in v.coefficients { if g != 0.0 { break true } } else { false }
+    if active {
+        let _ = decoder_objective(w,s,r.seq,mut r.prefix,mut u,r.weight,v.coefficients,p.temperature)?
+    }
+    b.loss += r.weight*v.loss.to_f32()
+    b.count += r.weight*v.count.to_f32()
+    b.kl += r.weight*v.kl.to_f32()
+    b.clip_fraction += r.weight*v.clipped.to_f32()
+    if fresh {
+        let cost = nbytes(r.prefix)
+        if cost <= remaining { remaining -= cost } else { r.prefix = Prefix {} }
+    }
+}
+
+// Commit neither the rollout RNG nor a partial batch on retry exhaustion.
+// Versions count published outer rounds, not inner replays of a fixed batch.
+priv fn frontier_apply(mut w: Weights, s: Shape, c: Config, mut u: Updates, lr: f32, rule: Frontier,
+                       mut round: FrontierRound) -> f32 needs { Apple } fails { Problem } {
+    if round.version != u.step || round.accepted != round.wanted || round.wanted == 0 {
+        fail bad("Frontier sampling exhausted after ${round.attempts} groups (${round.stats.skipped_tied} tied, ${round.stale} stale)")
+    }
+    optimize_rollouts(mut w,s,c,mut u,lr,mut round.rows,mut round.stats,.Some(rule))?
+}
+
+priv fn frontier_step(mut w: Weights, s: Shape, t: Tokenizer, plan: Plan, data: Vec<Example>, indices: [u64],
+                      dir: str, mut u: Updates, lr: f32, mut b: Batch, mut hashes: Vec<str>)
+    -> f32 needs { Apple, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let rule = frontier_rule(plan)?
+    let c = plan.config
+    let extra = if rule.dynamic { rule.backfill } else { 0u64 }
+    let rng = Generator { state: u.rng.state }
+    let schedule = frontier_schedule(plan.records,indices,extra,rng.state)?
+    let remaining = c.cache_mib*1048576
+    let round = FrontierRound { version: u.step,wanted: indices.len }
+    for i in schedule {
+        if round.accepted == round.wanted { break }
+        let prior = remaining
+        let stats = Batch {}
+        let group: Vec<Rollout> = []
+        // The ordinary sampler advances this staged stream. Matching
+        // groups keep exactly the same draws as the untagged policy.
+        rollout_group(w,s,t,plan,data[i],dir,mut rng,mut group,mut stats,mut remaining)?
+        if !frontier_offer(mut round,rule,c.policy,u.step,move group,stats)? { remaining = prior }
+    }
+    let norm = frontier_apply(mut w,s,c,mut u,lr,rule,mut round)?
+    u.rng.state = rng.state
+    b = move round.stats
+    hashes.append_move(move round.hashes)
+    norm
+}

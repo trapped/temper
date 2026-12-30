@@ -479,3 +479,278 @@ test "posttrain CISPO keeps clipped gradients and IPO masks both probability dir
         assert z.count == 2.0 && z.clipped == 1.0 && z.kl == 0.0 && z.coefficients == [0.0,a.to_f32()]
     }
 }
+
+test "posttrain TTRL chooses a repeated visible answer, breaks ties deterministically and refuses degenerate votes" {
+    let v = ttrl_votes(["B","work \\boxed{A}","A","B","C"])?
+    let reversed = ttrl_votes(["C","B","A","work \\boxed{A}","B"])?
+    assert v.label == "A" && reversed.label == v.label && v.votes == 2
+    assert v.rewards == [0.0,1.0,1.0,0.0,0.0] && reversed.rewards == [0.0,0.0,1.0,1.0,0.0]
+    let nested = ttrl_votes(["  3  ","\\boxed{3}","3","4"])?
+    assert nested.label == "3" && nested.votes == 3 && nested.rewards == [1.0,1.0,1.0,0.0]
+    assert ttrl_votes(["","",""])?.label.is_empty()
+    assert ttrl_votes(["A","B","C"])?.label.is_empty()
+    assert ttrl_votes(["X","X","X"])?.label.is_empty()
+    assert ttrl_votes(["X","X","\\boxed{broken","�",""])?.label.is_empty()
+    assert !(try ttrl_votes(["A","B"])).is_ok()
+}
+
+test "posttrain TTRL uses completed tokens only and frontier verifier settings stay local" {
+    provide { std.sys.Host } {
+        let c = Config { recipe: "rlvr",model: "test/tiny-qwen3",dataset: "test",device: "cpu",
+                         policy: Policy { group_size: 4,verifier: [FRONTIER_TAG,"sapo+dynamic+ttrl"] } }
+        let raw = r#"{"prompt":"Which letter?"}"#
+        let p = plan_run(c,raw,"","")?
+        let rule = frontier_rule(p)?
+        assert rule.dynamic && rule.ttrl && rule.objective is .Sapo
+        let t = Tokenizer { family: "tiny" }
+        let truncated = 0u64
+        let ex = examples(t,p,raw,"",mut truncated)?
+        let b = Batch {}
+        let scores = frontier_rewards(t,p,ex[0],[[65,257],[66,257],[66,257],[65]],mut b)?
+        assert scores == [0.0,1.0,1.0,0.0] && b.correct == 2
+        let none = frontier_rewards(t,p,ex[0],[[65,257],[65,257],[65,257],[66]],mut b)?
+        assert none == zeros(4)
+        p.serial = true
+        assert !(try frontier_rule(p)).is_ok()
+        p.serial = false
+        p.verifier_argv = ["server"]
+        assert !(try frontier_rule(p)).is_ok()
+        for arg in ["","sapo+ttrl+dynamic+dynamic","ipo+unknown","sapo","invalid"] {
+            p.config.policy.verifier = [FRONTIER_TAG,arg.clone()]
+            p.verifier_argv = p.config.policy.verifier.clone()
+            assert !(try frontier_rule(p)).is_ok()
+        }
+        p.config.policy.verifier = [FRONTIER_TAG,"ipo+ttrl","ignored"]
+        p.verifier_argv = p.config.policy.verifier.clone()
+        assert !(try frontier_rule(p)).is_ok()
+    }
+}
+
+priv fn post_group(a: f32, b: f32) -> Vec<Rollout> fails { Problem } {
+    let t = Tokenizer { family: "tiny" }
+    let yes = prepare(t,pair_record("Pick A","A"),48,false)?
+    let no = prepare(t,pair_record("Pick A","BBB"),48,false)?
+    [Rollout { seq: move yes,reward: a,weight: 1.0 },Rollout { seq: move no,reward: b,weight: 1.0 }]
+}
+
+test "posttrain DAPO exhausts a strict tie budget before backward and never samples validation data" {
+    let plan = frontier_schedule(5,[4,2],8,798)?
+    assert plan == frontier_schedule(5,[4,2],8,798)? && plan.len() == 10
+    assert plan != frontier_schedule(5,[4,2],8,15)?
+    let used: Set<u64> = Set.new()
+    for i in 0..plan.len() {
+        assert plan[i] < 5
+        if i < 5 { assert used.insert(plan[i]) }
+    }
+    assert !(try frontier_schedule(5,[5],1,2)).is_ok()
+    assert !(try frontier_schedule(5,[4],65,2)).is_ok()
+    let r = Frontier { objective: .Dapo,dynamic: true,backfill: 2 }
+    let p = Policy { group_size: 2 }
+    let round = FrontierRound { wanted: 1,version: 0 }
+    for value in [0.0f32,1.0f32,-2.5f32] {
+        assert !frontier_offer(mut round,r,p,0,post_group(value,value)?,Batch {})?
+    }
+    assert round.attempts == 3 && round.stats.skipped_tied == 3 && round.rows.is_empty()
+    assert !(try frontier_offer(mut round,r,p,0,post_group(1.0,0.0)?,Batch {})).is_ok()
+}
+
+test "posttrain DAPO recreates a backfilled update exactly and rolls back an exhausted all-tie round" {
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-dapo")?
+        defer tmp.close_quiet()
+        let raw = "{\"prompt\":\"flat\"}\n{\"prompt\":\"signal\"}"
+        let c = Config { recipe: "rlvr",model: "test/tiny-qwen3",dataset: "test",device: "cpu",
+                         max_length: 64,seed: 4021,policy: Policy { group_size: 4,max_new_tokens: 4,
+                         rollout_batch_size: 4,updates: 2,verifier: [FRONTIER_TAG,"dapo+dynamic",
+                         "/usr/bin/awk","/flat/ {print 0; next} {sub(/.*token_ids.../, \"\"); print ($0+0)%2}"] } }
+        let p = plan_run(c,raw,"","")?
+        let s = tiny_shape()
+        let t = Tokenizer { family: "tiny" }
+        let unused = Weights.empty()
+        defer unused.close()
+        let truncated = 0u64
+        let data = examples(t,p,raw,"",mut truncated)?
+        let snapshots: Vec<str> = []
+        for _ in 0..2u64 {
+            let w = tiny_weights()?
+            defer w.close()
+            w.tuning = build_tuning(s,c)?
+            let u = updates(w.tuning,c.seed)
+            let hashes: Vec<str> = []
+            let b = Batch {}
+            let norm = policy_step(mut w,s,unused,s,t,p,data,[0],tmp.path(),mut u,0.001,mut b,mut hashes)?
+            assert norm > 0.0 && b.active == 1 && b.skipped_tied > 0 && b.reward_std > 0.0
+            assert b.decisions == 4*(1+b.skipped_tied) && hashes.len() == b.decisions
+            assert hashes[0] != hashes[4] && u.step == 1 && u.policy_updates == 2
+            let snapshot = digest(tuning_state(w.tuning,u).view_of())
+            snapshots.push("$snapshot/${u.rng.state}/${std.json.encode(hashes)}")
+            say("DAPO attempts=${1+b.skipped_tied} tied=${b.skipped_tied} active=${b.active} updates=${u.policy_updates} hash=${digest(std.json.encode(hashes))}")?
+            // One-token TTRL cannot yield two distinct completed answers.
+            let zero = c.clone()
+            zero.policy.verifier = [FRONTIER_TAG,"sapo+dynamic+ttrl"]
+            zero.policy.max_new_tokens = 1
+            let exhausted = plan_run(zero,raw,"","")?
+            let prior = u.rng.state
+            let none = Batch {}
+            let failed: Vec<str> = []
+            let result = try policy_step(mut w,s,unused,s,t,exhausted,data,[0],tmp.path(),mut u,0.001,mut none,mut failed)
+            let .Err(e) = result else { fail bad("Unlearnable dynamic round was accepted") }
+            assert e.message.contains("after 9 groups") && u.step == 1 && u.policy_updates == 2 && u.rng.state == prior
+            assert failed.is_empty() && none.tokens == 0 && !has_gradient(u)
+            assert digest(tuning_state(w.tuning,u).view_of()) == snapshot
+        }
+        assert snapshots[0] == snapshots[1]
+    }
+}
+
+test "posttrain IPO rejects future and stale prompt groups before mixing advantages or starting replay" {
+    provide { Apple, std.sys.Host } {
+        let rule = Frontier { objective: .Ipo,dynamic: true,max_off_policy_steps: 8 }
+        let p = Policy { group_size: 2,updates: 2,kl: 0.125 }
+        let s = tiny_shape()
+        let c = Config { recipe: "rlvr",rank: 4,alpha: 8.0,policy: p.clone() }
+        let invalid = FrontierRound { version: 10,wanted: 1 }
+        assert !(try frontier_offer(mut invalid,rule,p,11,post_group(0.0,1.0)?,Batch {})).is_ok()
+        assert !(try frontier_offer(mut invalid,rule,p,9,post_group(0.0,1.0)?,Batch {})).is_ok()
+        assert invalid.accepted == 0 && invalid.rows.is_empty()
+        let zero = Frontier { objective: .Ipo,max_off_policy_steps: 0 }
+        assert !frontier_offer(mut invalid,zero,p,9,post_group(0.0,1.0)?,Batch {})?
+        let states: Vec<str> = []
+        for stale in [false,true] {
+            let w = tiny_weights()?
+            defer w.close()
+            w.tuning = build_tuning(s,c)?
+            let u = updates(w.tuning,c.seed)
+            u.step = 10
+            let round = FrontierRound { version: u.step,wanted: 1 }
+            let group = post_group(1.0,0.0)?
+            for i in 0..group.len() {
+                let prefix = Prefix {}
+                let score = decoder_objective(w,s,group[i].seq,mut prefix,mut u,0.0)?
+                for q in score.logprobs { group[i].old.push(q-0.125) }
+            }
+            let old = group[0].old.clone()
+            if stale {
+                let expired = group.clone()
+                expired[0].reward = -100.0
+                assert !frontier_offer(mut round,rule,p,1,move expired,Batch { tokens: 200 })?
+                assert round.stale == 1 && round.rows.is_empty() && round.stats.tokens == 0
+                assert !(try frontier_apply(mut w,s,c,mut u,0.001,rule,mut round)).is_ok()
+                assert u.step == 10 && u.policy_updates == 0 && !has_gradient(u)
+            }
+            assert frontier_offer(mut round,rule,p,2,move group,Batch { tokens: 6 })?
+            assert round.rows[0].advantage == 0.5 && round.rows[1].advantage == -0.5
+            let norm = frontier_apply(mut w,s,c,mut u,0.001,rule,mut round)?
+            assert norm > 0.0 && u.policy_updates == 2 && u.step == 11 && round.rows[0].old == old
+            assert round.stats.count == 6.0 && round.stats.kl_before_update == 0.0 && round.stats.kl > 0.0
+            states.push(digest(tuning_state(w.tuning,u).view_of()))
+        }
+        assert states[0] == states[1]
+        say("IPO lag 8 accepted, 9 rejected, with/without stale group optimizer state ${states[0]}")?
+    }
+}
+
+// Cross the log-probability interface and probe actual low-rank A/B
+// coordinates in both decoder blocks. Choose the largest |gradient| per
+// block and factor before perturbing, using fixed behavior and anchor.
+priv fn post_factor_probe(w: Weights, u: Updates, layer: u64, a: bool) -> (u64,u64,f32) {
+    let pick = 0u64
+    let at = 0u64
+    let g = 0.0f32
+    for i in 0..u.states.len() {
+        if !w.tuning.targets[i].name.starts_with("layers.$layer.") { continue }
+        let grads = if a { u.states[i].a.grad.view_of() } else { u.states[i].b.grad.view_of() }
+        for j in 0..grads.len {
+            if grads[j].abs() > g.abs() { pick = i; at = j; g = grads[j] }
+        }
+    }
+    (pick,at,g)
+}
+
+priv fn post_decoder_loss(w: Weights, s: Shape, mut u: Updates, r: Rollout, p: Policy,
+                          rule: Frontier, anchor: [f32]) -> f64 needs { Apple } fails { Problem } {
+    let prefix = Prefix {}
+    let value = decoder_objective(w,s,r.seq,mut prefix,mut u,0.0,[],p.temperature)?
+    r.weight.to_f64()*frontier_loss(rule,p,value.logprobs,r.old,r.reference,r.advantage,anchor)?.loss
+}
+
+test "posttrain policy adjoints reach both decoder layers and both LoRA factors at the correct scale" {
+    provide { Apple, std.sys.Host } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        w.tuning = build_tuning(s,Config { rank: 4,alpha: 8.0,num_layers: 2 })?
+        let rng = Generator { state: 9172 }
+        for i in 0..w.tuning.params.len() { w.tuning.params[i].b = rng.init(w.tuning.params[i].b.len(),0.06) }
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Pick A","AB"),48,false)?
+        let p = Policy { kl: 0.05,temperature: 0.85 }
+        let rules = post_rules()
+        let names = ["SAPO","GSPO","CISPO","IPO"]
+        for k in 0..4u64 {
+            let rule = rules[k]
+            let u = updates(w.tuning,87)
+            let prefix = Prefix {}
+            let anchor = decoder_objective(w,s,seq,mut prefix,mut u,0.0,[],p.temperature)?.logprobs
+            assert anchor.len() == 3
+            let r = Rollout { seq: seq.clone(),reward: 1.0,weight: 1.75,advantage: 0.75,
+                              old: [anchor[0]-0.125,anchor[1]+0.5,anchor[2]-0.375],reference: anchor.clone() }
+            let stats = ScaleFd {}
+            let b = Batch {}
+            let budget = 0u64
+            frontier_gradient(mut w,s,p,mut u,mut r,mut b,mut budget,false,rule)?
+            assert b.count == (if k < 2 { 1.75f32 } else { 5.25f32 })
+            for layer in 0..2u64 {
+                for a in [true,false] {
+                    let (i,j,g) = post_factor_probe(w,u,layer,a)
+                    assert g != 0.0
+                    let v = if a { w.tuning.params[i].a[j] } else { w.tuning.params[i].b[j] }
+                    let slopes: Vec<f64> = []
+                    for h in [0.00390625f32,0.0078125f32] {
+                        if a { w.tuning.params[i].a[j] = v+h } else { w.tuning.params[i].b[j] = v+h }
+                        let hi = post_decoder_loss(w,s,mut u,r,p,rule,anchor)?
+                        if a { w.tuning.params[i].a[j] = v-h } else { w.tuning.params[i].b[j] = v-h }
+                        let lo = post_decoder_loss(w,s,mut u,r,p,rule,anchor)?
+                        if a { w.tuning.params[i].a[j] = v } else { w.tuning.params[i].b[j] = v }
+                        slopes.push((hi-lo)/(2.0*h.to_f64()))
+                    }
+                    scale_fd(mut stats,"${names[k]} LoRA $layer/$i/$j A=$a",g.to_f64(),slopes)?
+                }
+            }
+            post_fd("${names[k]}-LoRA",stats)?
+        }
+    }
+}
+
+test "posttrain opt-in plain DAPO preserves untagged rollout, batch metrics and every AdamW byte" {
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-dapo-default")?
+        defer tmp.close_quiet()
+        let raw = r#"{"prompt":"signal"}"#
+        let s = tiny_shape()
+        let unused = Weights.empty()
+        defer unused.close()
+        let t = Tokenizer { family: "tiny" }
+        let snapshots: Vec<str> = []
+        for tag in [false,true] {
+            let command: Vec<str> = ["/usr/bin/awk","{sub(/.*token_ids.../, \"\"); print ($0+0)%2}"]
+            let argv: Vec<str> = if tag { [FRONTIER_TAG,"dapo"] } else { [] }
+            argv.append_move(move command)
+            let c = Config { recipe: "grpo",dataset: "test",model: "test/tiny-qwen3",device: "cpu",seed: 4021,
+                             policy: Policy { group_size: 4,max_new_tokens: 4,rollout_batch_size: 4,updates: 2,verifier: move argv } }
+            let p = plan_run(c,raw,"","")?
+            let clipped = 0u64
+            let data = examples(t,p,raw,"",mut clipped)?
+            let w = tiny_weights()?
+            defer w.close()
+            w.tuning = build_tuning(s,c)?
+            let u = updates(w.tuning,c.seed)
+            let b = Batch {}
+            let ids: Vec<str> = []
+            let norm = policy_step(mut w,s,unused,s,t,p,data,[0],tmp.path(),mut u,0.001,mut b,mut ids)?
+            assert norm > 0.0 && b.active == 1 && u.policy_updates == 2 && u.step == 1
+            let hash = digest(tuning_state(w.tuning,u).view_of())
+            snapshots.push("$hash/${u.rng.state}/${std.json.encode(ids)}/${std.json.encode(b)}")
+        }
+        assert snapshots[0] == snapshots[1]
+    }
+}

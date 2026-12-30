@@ -164,7 +164,8 @@ priv fn has_gradient(u: Updates) -> bool {
 }
 
 priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, lr: f32,
-                          mut rollouts: Vec<Rollout>, mut batch: Batch) -> f32 needs { Apple } fails { Problem } {
+                          mut rollouts: Vec<Rollout>, mut batch: Batch, frontier: Option<Frontier> = .None)
+    -> f32 needs { Apple } fails { Problem } {
     let remaining = c.cache_mib*1048576
     for r in rollouts { remaining = sub(remaining,nbytes(r.prefix)) }
     let norm: f32 = 0.0
@@ -205,7 +206,11 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
         begin_gradient_sums(w,s,mut u)?
         let b = Batch {}
         for i in indices {
-            policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
+            if frontier is .Some(rule) && !(rule.objective is .Dapo) {
+                frontier_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0,rule)?
+            } else {
+                policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
+            }
         }
         finish_gradient_sums(w,mut u)?
         if has_gradient(u) { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
