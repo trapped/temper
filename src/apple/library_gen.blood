@@ -13326,16 +13326,21 @@ kernel void blood_map_pre_unit(
     float value = b_map_pre_unit(v_x, v_square, v_dims, pos);
     result[pos] = value;
 }
-inline float b_map_pre_polynomial(device const float *v_a, device const float *v_aa, device const uint *v_dims, uint v_index) {
-    return ((as_type<float>(v_dims[0u]) * v_a[v_index]) + (as_type<float>(v_dims[1u]) * v_aa[v_index]));
+inline float b_map_pre_polynomial(device const float *v_a, device const float *v_aa, device const float *v_square, device const uint *v_dims, uint v_index) {
+    if ((v_square[0u] == 0.0f)) {
+        return 0.0f;
+    }
+    float v_b2 = sqrt(sqrt(v_square[0u]));
+    return (((as_type<float>(v_dims[0u]) * v_a[v_index]) + ((as_type<float>(v_dims[1u]) * v_aa[v_index]) / v_b2)) / v_b2);
 }
 kernel void blood_map_pre_polynomial(
     device const float *v_a [[buffer(0)]],
     device const float *v_aa [[buffer(1)]],
-    device const uint *v_dims [[buffer(2)]],
-    device float *result [[buffer(3)]],
+    device const float *v_square [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
     uint pos [[thread_position_in_grid]]) {
-    float value = b_map_pre_polynomial(v_a, v_aa, v_dims, pos);
+    float value = b_map_pre_polynomial(v_a, v_aa, v_square, v_dims, pos);
     result[pos] = value;
 }
 inline void b_update_pre_muon(thread float &v_w, device const float *v_polar, device const uint *v_dims, uint v_index) {
@@ -14256,7 +14261,199 @@ kernel void blood_matmul_outer_train_bf16_dense(
         }
     }
 }
+inline float b_gpu_pre_blend(device const uint *v_dims, device const float *v_skip, uint v_index, float v_value) {
+    if ((v_dims[2u] == 0u)) {
+        return v_value;
+    }
+    return ((as_type<float>(v_dims[2u]) * v_skip[v_index]) + (as_type<float>(v_dims[3u]) * v_value));
+}
+inline float b_matmul_epilogue_train_linear(device const uint *v_dims, device const float *v_skip, uint v_index, float v_value) {
+    return b_gpu_pre_blend(v_dims, v_skip, v_index, v_value);
+}
+kernel void blood_matmul_epilogue_train_linear(
+    device const float *lhs [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const float *v_skip [[buffer(4)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint t = 8 * tile.y + row, base = 32 * tile.x + col;
+    const uint t0 = 32*tile.y, r0 = 32*tile.x;
+    if (t0+32 > samples || r0+32 > rows || depth%8) {
+        for (uint u=t0; u<min(samples,t0+32); ++u) {
+            uint c = r0+lane;
+            if (c >= rows) continue;
+            uint index = u*rows+c;
+            float v = 0.f;
+            for (uint k=0; k<depth; ++k) v = fma(lhs[u*depth+k],w[c*depth+k],v);
+            float y = b_matmul_epilogue_train_linear(v_dims, v_skip, index, v);
+            result[index] = y;
+        }
+        return;
+    }
+    Frag sums[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) sums[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    }
+    for (uint k=0; k<depth; k+=8) {
+        Frag a[4], b[4];
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            simdgroup_load(a[i], lhs+(t0+i*8)*depth+k, depth, ulong2(0), false);
+            simdgroup_load(b[i], w+(r0+i*8)*depth+k, depth, ulong2(0), true);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j=0; j<4; ++j) simdgroup_multiply_accumulate(sums[i][j],a[i],b[j],sums[i][j]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f=0; f<2; ++f) {
+                uint index = (t0+8*i+row)*rows+base+8*j+f;
+                float y = b_matmul_epilogue_train_linear(v_dims, v_skip, index, sums[i][j].thread_elements()[f]);
+                result[index] = y;
+            }
+        }
+    }
+}
+inline float b_matmul_transposed_epilogue_train_linear(device const uint *v_dims, device const float *v_skip, uint v_index, float v_value) {
+    return b_gpu_pre_blend(v_dims, v_skip, v_index, v_value);
+}
+kernel void blood_matmul_transposed_epilogue_train_linear(
+    device const float *lhs [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const float *v_skip [[buffer(4)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint t = 8 * tile.y + row, base = 32 * tile.x + col;
+    const uint t0 = 32*tile.y, r0 = 32*tile.x;
+    if (t0+32 > samples || r0+32 > rows || depth%8) {
+        for (uint u=t0; u<min(samples,t0+32); ++u) {
+            uint c = r0+lane;
+            if (c >= rows) continue;
+            uint index = u*rows+c;
+            float v = 0.f;
+            for (uint k=0; k<depth; ++k) v = fma(lhs[u*depth+k],w[k*rows+c],v);
+            float y = b_matmul_transposed_epilogue_train_linear(v_dims, v_skip, index, v);
+            result[index] = y;
+        }
+        return;
+    }
+    Frag sums[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) sums[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    }
+    for (uint k=0; k<depth; k+=8) {
+        Frag a[4], b[4];
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            simdgroup_load(a[i], lhs+(t0+i*8)*depth+k, depth, ulong2(0), false);
+            simdgroup_load(b[i], w+k*rows+r0+i*8, rows, ulong2(0), false);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j=0; j<4; ++j) simdgroup_multiply_accumulate(sums[i][j],a[i],b[j],sums[i][j]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f=0; f<2; ++f) {
+                uint index = (t0+8*i+row)*rows+base+8*j+f;
+                float y = b_matmul_transposed_epilogue_train_linear(v_dims, v_skip, index, sums[i][j].thread_elements()[f]);
+                result[index] = y;
+            }
+        }
+    }
+}
+inline float b_matmul_outer_epilogue_train_linear(device const uint *v_dims, device const float *v_skip, uint v_index, float v_value) {
+    return b_gpu_pre_blend(v_dims, v_skip, v_index, v_value);
+}
+kernel void blood_matmul_outer_epilogue_train_linear(
+    device const float *lhs [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const float *v_skip [[buffer(4)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    using Frag = simdgroup_matrix<float,8,8>;
+    const uint rows = extent[0], samples = extent[1], depth = extent[2];
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 1) << 1) | ((lane >> 1) & 4);
+    const uint t = 8 * tile.y + row, base = 32 * tile.x + col;
+    const uint t0 = 32*tile.y, r0 = 32*tile.x;
+    if (t0+32 > samples || r0+32 > rows || depth%8) {
+        for (uint u=t0; u<min(samples,t0+32); ++u) {
+            uint c = r0+lane;
+            if (c >= rows) continue;
+            uint index = u*rows+c;
+            float v = 0.f;
+            for (uint k=0; k<depth; ++k) v = fma(lhs[k*samples+u],w[k*rows+c],v);
+            float y = b_matmul_outer_epilogue_train_linear(v_dims, v_skip, index, v);
+            result[index] = y;
+        }
+        return;
+    }
+    Frag sums[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) sums[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    }
+    for (uint k=0; k<depth; k+=8) {
+        Frag a[4], b[4];
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            simdgroup_load(a[i], lhs+k*samples+t0+i*8, samples, ulong2(0), true);
+            simdgroup_load(b[i], w+k*rows+r0+i*8, rows, ulong2(0), false);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j=0; j<4; ++j) simdgroup_multiply_accumulate(sums[i][j],a[i],b[j],sums[i][j]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f=0; f<2; ++f) {
+                uint index = (t0+8*i+row)*rows+base+8*j+f;
+                float y = b_matmul_outer_epilogue_train_linear(v_dims, v_skip, index, sums[i][j].thread_elements()[f]);
+                result[index] = y;
+            }
+        }
+    }
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 194
+pub const METAL_KERNEL_COUNT: u64 = 197

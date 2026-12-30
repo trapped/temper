@@ -387,20 +387,29 @@ priv fn pre_read_view(view: Binding) -> Vec<f32> needs { Apple } fails { Problem
     move v
 }
 
-// Use the independent, unpacked FP32 math for the perturbed objectives.
+// Use the independent CPU FP32 math for the perturbed objectives.
 // The analytical derivative is read from the full resident Metal tape.
-priv fn pre_resident_differences(m: Metal) -> PreErrors needs { Apple } fails { Problem } {
+priv fn pre_resident_differences(m: Metal, mixed: bool = false) -> PreErrors needs { Apple } fails { Problem } {
     let s = pre_flash_fixture("tiny")
+    let rows = pre_examples()
+    if mixed {
+        s.hidden = 64
+        s.inter = 128
+        s.heads = 1
+        s.layers = 1
+        s.kinds = ["full_attention"]
+        for row in pre_examples() { rows.push(row.clone()) }
+    }
     let model = pre_init(s,731)?
     let resident = pre_init(s,731)?
     let owners: Vec<Obj> = []
     defer release_buffers(owners)
     pre_resident(m,mut resident,mut owners)?
-    let bins = pack_sequences(pre_examples(),s.context)?
+    let bins = pack_sequences(rows,s.context)?
     let group = PreGroup { backward: true }
-    pre_append(mut group.data,s,bins[0],[1.0,1.0])?
+    pre_append(mut group.data,s,bins[0],Vec.filled(rows.len(),1.0f32))?
     pre_submit(m,resident,s,mut group,Config {})?
-    assert group.total.labels == 17
+    assert group.total.labels == 17*rows.len()/2
     for i in 0..model.params.len() { model.params[i].opt.grad = pre_read_view(resident.resident[i].grad)? }
     pre_probes(s,.Cpu,bins[0],mut model)?
 }
@@ -413,6 +422,8 @@ test "pretrain resident gradients pass independent FP32 finite differences on ev
             let fd = pre_resident_differences(m)?
             assert fd.checked == 2*pre_specs(pre_flash_fixture("tiny"))?.len()
             assert fd.first <= 0.01 && fd.fit <= 0.01
+            let mixed = pre_resident_differences(m,true)?
+            assert mixed.checked == 28 && mixed.first <= 0.01 && mixed.fit <= 0.01
         }
     }
 }
@@ -556,6 +567,30 @@ test "pretrain native Half and BFloat training contractions support outer produc
                     if !(square < tol && edge < tol) { fail bad("Training contraction errors $square $edge") }
                 }
             }
+        }
+    }
+}
+
+test "pretrain FP32 resident polar iteration stays orthogonal on native tall and wide products" {
+    provide { Apple } {
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let r = Generator { state: 321 }
+            let x = r.init(512*128,0.2)
+            let b = begin_metal(m)?
+            defer b.close()
+            let a = b.upload(x)?
+            let z = b.upload(transpose(x,128))?
+            let u = b.upload(zeros(128*512))?
+            let tall = pre_polar(mut b,a,512,128)?
+            let wide = pre_polar(mut b,z,128,512)?
+            let zero = pre_polar(mut b,u,128,512)?
+            b.finish()?
+            let y = read_result(b,tall)?
+            assert polar_error(y,512,128) < 0.0001
+            assert max_difference(y,transpose(read_result(b,wide)?,512)) < 0.00001
+            assert read_result(b,zero)? == zeros(128*512)
         }
     }
 }

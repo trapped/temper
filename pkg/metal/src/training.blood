@@ -63,3 +63,74 @@ test "training MMA rounds FP32 panels, transposes native outer products and reta
     assert bf.contains("simdgroup_matrix<bfloat,8,8> w3") && bf.contains("left+(st+0)*36+j, 36, ulong2(0), false")
     assert (try compile("fn matmul_train_f16_bad(w:[f32],dims:[u32],k:u32,row:u32)->f32 {w[k]}")).is_err()
 }
+
+// High-rank FP32 training updates need a larger tile than the low-rank
+// epilogue. Load directly into registers and apply the Blood epilogue to
+// each accumulator before storing. The edge path accepts arbitrary K.
+priv fn training_epilogue(call: str, transposed: bool, outer: bool, checked: bool) -> str {
+    let a = if outer { "lhs+k*samples+t0+i*8, samples, ulong2(0), true" }
+        else { "lhs+(t0+i*8)*depth+k, depth, ulong2(0), false" }
+    let b = if transposed { "w+k*rows+r0+i*8, rows, ulong2(0), false" }
+        else { "w+(r0+i*8)*depth+k, depth, ulong2(0), true" }
+    let x = if outer { "k*samples+u" } else { "u*depth+k" }
+    let w = if transposed { "k*rows+c" } else { "c*depth+k" }
+    let out = r#"    const uint t0 = 32*tile.y, r0 = 32*tile.x;
+    if (t0+32 > samples || r0+32 > rows || depth%8) {
+        for (uint u=t0; u<min(samples,t0+32); ++u) {
+            uint c = r0+lane;
+            if (c >= rows) continue;
+            uint index = u*rows+c;
+            float v = 0.f;
+"#
+    out.push("            for (uint k=0; k<depth; ++k) v = fma(lhs[$x],w[$w],v);\n")
+    if checked { out.push("            bool fault = false;\n") }
+    let scalar = std.text.replace(call,"acc[j].thread_elements()[f]","v")
+    out.push("            float y = $scalar;\n")
+    if checked { out.push("            if (fault) y = as_type<float>(0x7fc00000u);\n") }
+    out.push(r#"            result[index] = y;
+        }
+        return;
+    }
+    Frag sums[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) sums[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    }
+    for (uint k=0; k<depth; k+=8) {
+        Frag a[4], b[4];
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+"#)
+    out.push("            simdgroup_load(a[i], $a);\n            simdgroup_load(b[i], $b);\n")
+    out.push(r#"        }
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<4; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j=0; j<4; ++j) simdgroup_multiply_accumulate(sums[i][j],a[i],b[j],sums[i][j]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<4; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint f=0; f<2; ++f) {
+                uint index = (t0+8*i+row)*rows+base+8*j+f;
+"#)
+    if checked { out.push("                bool fault = false;\n") }
+    let apply = std.text.replace(call,"acc[j]","sums[i][j]")
+    out.push("                float y = $apply;\n")
+    if checked { out.push("                if (fault) y = as_type<float>(0x7fc00000u);\n") }
+    out.push("                result[index] = y;\n            }\n        }\n    }\n}\n")
+    move out
+}
+
+test "dense training epilogues preserve direct and transposed layouts on full and partial tiles" {
+    let f = "fn matmul_outer_epilogue_train_update(dims:[u32],index:u32,value:f32)->f32 { value }"
+    let lib = compile(f)?
+    assert lib.kernels[0].tile_samples == 32 && lib.kernels[0].lanes == 32
+    let msl = lib.msl()
+    assert msl.contains("k*samples+t0+i*8") && msl.contains("k*rows+r0+i*8")
+    assert msl.contains("fma(lhs[k*samples+u],w[k*rows+c],v)") && msl.contains("if (fault) y")
+}

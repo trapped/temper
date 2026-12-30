@@ -26,6 +26,9 @@ pub struct PrePipelines {
     bf16_dx: Obj,
     f16_dw: Obj,
     bf16_dw: Obj,
+    f32_forward: Obj,
+    f32_dx: Obj,
+    f32_dw: Obj,
 }
 
 priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs { Apple } fails { Problem } {
@@ -54,6 +57,9 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         bf16_dx: session_kernel(device,lib,cache,"blood_matmul_transposed_train_bf16_dense")?,
         f16_dw: session_kernel(device,lib,cache,"blood_matmul_outer_train_f16_dense")?,
         bf16_dw: session_kernel(device,lib,cache,"blood_matmul_outer_train_bf16_dense")?,
+        f32_forward: session_kernel(device,lib,cache,"blood_matmul_epilogue_train_linear")?,
+        f32_dx: session_kernel(device,lib,cache,"blood_matmul_transposed_epilogue_train_linear")?,
+        f32_dw: session_kernel(device,lib,cache,"blood_matmul_outer_epilogue_train_linear")?,
     }
 }
 
@@ -126,13 +132,22 @@ priv fn pre_mma_kernel(p: PrePipelines, pipe: Obj) -> bool {
 // the step. The output adjoint is the left operand in both reverse GEMMs.
 // Four consecutive coefficients must fit along the decoded axis.
 priv fn pre_gemm(mut b: MetalBatch, left: Binding, right: Binding, depth: u64, op: PreProduct,
-                 dest: Option<Binding> = .None, precision: PrePrecision = .Half)
+                 dest: Option<Binding> = .None, precision: PrePrecision = .Half,
+                 skip: Option<Binding> = .None, alpha: f32 = 0.0, beta: f32 = 1.0)
     -> Binding needs { Apple } fails { Problem } {
     if depth == 0 || right.bytes%(4*depth) != 0 { fail bad("Invalid training matrix") }
     let rows = right.bytes/(4*depth)
     let n = left.bytes/(4*depth)
     let span = if op is .Forward { depth } else { rows }
     let p = b.m.pre
+    if skip is .Some(base) {
+        if base.bytes != 4*rows*n || alpha == 0.0 { fail bad("Invalid training epilogue") }
+    }
+    if skip is .Some(_) || (precision is .Float && n%32 == 0 && rows%32 == 0 && depth%8 == 0) {
+        let pipe = match op { .Forward => p.f32_forward, .Input => p.f32_dx, .Weight => p.f32_dw }
+        let coeffs: [u32;4] = [depth.to_u32(),rows.to_u32(),alpha.to_bits(),beta.to_bits()]
+        return b.encode(pipe,left,right,coeffs,skip ?? left,right,true,dest)?
+    }
     let pipe = if precision is .Float || span%4 != 0 || depth < 32 || n < 32 || rows < 32 {
         match op { .Forward => b.m.dense_tile, .Input => b.m.transpose_tile, .Weight => b.m.outer }
     } else if precision is .BFloat {

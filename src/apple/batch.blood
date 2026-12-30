@@ -329,6 +329,12 @@ pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Bi
     if tile {
         let extent: [u32;3] = [rows.to_u32(),n.to_u32(),d.to_u32()]
         Apple.bind_bytes(enc,extent,12,29)
+        let train = batch.m.pre
+        if pipeline == train.f32_forward || pipeline == train.f32_dx || pipeline == train.f32_dw {
+            Apple.dispatch(enc,Grid { x: (rows+31)/32, y: (n+31)/32, z: 1 },Grid { x: 32, y: 1, z: 1 })
+            batch.dispatches += 1
+            return output
+        }
         if pipeline == batch.m.lora || pipeline == batch.m.lora_dx {
             Apple.dispatch(enc,Grid { x: (rows+31)/32, y: (n+7)/8, z: 1 },Grid { x: 32, y: 1, z: 1 })
             batch.dispatches += 1

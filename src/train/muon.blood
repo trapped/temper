@@ -175,6 +175,12 @@ priv fn pre_unit(mut b: MetalBatch, x: Binding, square: Binding, spectral: bool)
     y
 }
 
+priv fn pre_gram(mut b: MetalBatch, x: Binding, rows: u64, cols: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    if rows > cols { pre_gemm(mut b,x,x,rows,.Weight,.None,.Float)? }
+    else { pre_gemm(mut b,x,x,cols,.Forward,.None,.Float)? }
+}
+
 // The spectral bound and polar iteration share the smaller Gram layout.
 // Every intermediate is scratch. The only persistent Muon slot is the
 // unorthogonalized FP32 momentum used to form the next Nesterov direction.
@@ -183,23 +189,27 @@ priv fn pre_polar(mut b: MetalBatch, src: Binding, rows: u64, cols: u64)
     let r = std.num.min(rows,cols)
     let size = pre_magnitude(mut b,src)?
     let unit = pre_unit(mut b,src,size,false)?
-    let g = muon_gram(mut b,unit,rows,cols)?
-    let gg = b.dense(g,g,r)?
+    let g = pre_gram(mut b,unit,rows,cols)?
+    let gg = pre_gemm(mut b,g,g,r,.Forward,.None,.Float)?
     let bound = pre_magnitude(mut b,gg)?
+    // Rescale the existing two products by bound^2 and bound^4 for
+    // the first polynomial. Later iterations fuse both linear blends.
+    let (_,b0,c0) = polar_coefficients(0)
+    let coeffs: [u32;2] = [b0.to_bits(),c0.to_bits()]
+    let p = dispatch_fields(mut b,b.m.pre.polynomial,[g,gg,bound],coeffs,r*r,1,1,4,false)?
     b.retire(g)
     b.retire(gg)
     let x = pre_unit(mut b,unit,bound,true)?
     for i in 0..5u64 {
         let (alpha,beta,gamma) = polar_coefficients(i)
-        let a = muon_gram(mut b,x,rows,cols)?
-        let aa = b.dense(a,a,r)?
-        let p = dispatch_fields(mut b,b.m.pre.polynomial,[a,aa],[beta.to_bits(),gamma.to_bits()],r*r,1,1,3,false)?
-        b.retire(a)
-        b.retire(aa)
-        let y = if rows > cols { b.dense(x,p,r)? } else { b.dense(p,x,r,true)? }
+        if i > 0 {
+            let a = pre_gram(mut b,x,rows,cols)?
+            p = pre_gemm(mut b,a,a,r,.Forward,.None,.Float,.Some(a),beta,gamma)?
+            b.retire(a)
+        }
+        let next = if rows > cols { pre_gemm(mut b,x,p,r,.Forward,.None,.Float,.Some(x),alpha)? }
+            else { pre_gemm(mut b,p,x,r,.Input,.None,.Float,.Some(x),alpha)? }
         b.retire(p)
-        let next = metal_add(mut b,y,x,alpha)?
-        b.retire(y)
         b.retire(x)
         x = next
     }

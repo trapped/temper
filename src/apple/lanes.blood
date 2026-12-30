@@ -2482,8 +2482,10 @@ pub fn map_pre_unit(x: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
     return x[index]/norm
 }
 
-pub fn map_pre_polynomial(a: [f32], aa: [f32], dims: [u32], index: u32) -> f32 {
-    return float_bits(dims[0])*a[index]+float_bits(dims[1])*aa[index]
+pub fn map_pre_polynomial(a: [f32], aa: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
+    if square[0] == 0.0 { return 0.0 }
+    let b2 = square[0].sqrt().sqrt()
+    return (float_bits(dims[0])*a[index]+float_bits(dims[1])*aa[index]/b2)/b2
 }
 
 pub fn update_pre_muon(mut w: [f32], polar: [f32], dims: [u32], index: u32) {
@@ -2520,4 +2522,23 @@ pub fn matmul_outer_train_f16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> 
 pub fn matmul_outer_train_bf16_dense(w: [f32], dims: [u32], k: u32, row: u32) -> [f32;4] {
     let i = k*dims[1]+row
     return [w[i],w[i+1],w[i+2],w[i+3]]
+}
+
+// The two coefficients implement both P = beta*A + gamma*A*A and the
+// polar update X' = alpha*X + P*X without writing intermediate products.
+priv fn gpu_pre_blend(dims: [u32], skip: [f32], index: u32, value: f32) -> f32 {
+    if dims[2] == 0 { return value }
+    return float_bits(dims[2])*skip[index]+float_bits(dims[3])*value
+}
+
+pub fn matmul_epilogue_train_linear(dims: [u32], skip: [f32], index: u32, value: f32) -> f32 {
+    return gpu_pre_blend(dims,skip,index,value)
+}
+
+pub fn matmul_transposed_epilogue_train_linear(dims: [u32], skip: [f32], index: u32, value: f32) -> f32 {
+    return gpu_pre_blend(dims,skip,index,value)
+}
+
+pub fn matmul_outer_epilogue_train_linear(dims: [u32], skip: [f32], index: u32, value: f32) -> f32 {
+    return gpu_pre_blend(dims,skip,index,value)
 }

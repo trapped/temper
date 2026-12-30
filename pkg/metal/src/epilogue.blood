@@ -59,6 +59,13 @@ priv fn emit_epilogue(mut p: Parser, sig: Signature) -> str fails { Error } {
     }
 "#)
     }
+    if name.starts_with("matmul_epilogue_train_") || name.starts_with("matmul_transposed_epilogue_train_") ||
+       name.starts_with("matmul_outer_epilogue_train_") {
+        kernel.tile_samples = 32
+        out.push(training_epilogue(call,!name.starts_with("matmul_epilogue_"),name.starts_with("matmul_outer_"),p.checked))
+        p.kernels.push(move kernel)
+        return move out
+    }
     out.push(r#"    Frag acc[4];
     #pragma clang loop unroll(full)
     for (uint j = 0; j < 4; ++j) acc[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
