@@ -200,7 +200,54 @@ test "edit forget gate checks target versus base and control and worst canary be
         assert gate.target_pass && gate.retain_pass && gate.target_drop > gate.control_drop
         assert gate.target_drop >= 0.01 && c.max_abs_delta <= 0.05
         assert exists("$out/model.safetensors") && read_text("${report.previous_output}/sentinel")? == "original"
+        // A report alone is insufficient if either axis is missing,
+        // stale or failed. No rename may happen on any of these paths.
+        let stage = tmp.join("staged")?
+        let dest = tmp.join("published")?
+        make_dir(stage)?
+        for i in 0..6u64 {
+            let stale = report.clone()
+            stale.output = dest.clone()
+            if i == 0 { stale.verified = false }
+            if i == 1 { stale.gate = .None }
+            if i == 2 { stale.canary = .None }
+            if i == 3 { stale.min_drop = .Some(100.0) }
+            if i == 4 { stale.max_retain_delta = .Some(0.0) }
+            if i == 5 {
+                let failed = gate
+                failed.retain_pass = false
+                stale.gate = .Some(failed)
+            }
+            let discard = false
+            assert (try edit_commit(stage,"",false,false,mut stale,mut discard)).is_err()
+            assert exists(stage) && !exists(dest)
+        }
         let invalid = parse_args(["edit","lobotomize","test/tiny-qwen3","--forget","$root/prompt","--retain","$root/retain","--plan"])?
         assert (try edit_model(root,invalid)).is_err()
+    }
+}
+
+test "edit refuses identical evidence, empty rows and impossible ranks before replacing a checkpoint" {
+    provide { Apple,std.sys.Host,objc.BlockSys,objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-contrast")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        edit_fixture(root)?
+        atom("$root/empty","\n")?
+        let out = tmp.join("prior")?
+        make_dir(out)?
+        atom("$out/sentinel","original")?
+        for name in ["forget","empty"] {
+            let a = parse_args(["edit","lobotomize","test/tiny-qwen3","--forget","$root/forget",
+                "--retain","$root/$name","-o",out.clone(),"--force"])?
+            let .Err(problem) = try edit_model(root,a) else { fail bad("Degenerate edit succeeded") }
+            assert problem.message.contains(if name == "empty" { "Empty --retain" } else { "no finite mean difference" })
+        }
+        for pair in [["--rank","2"],["--alpha","0"],["--alpha","2.1"],["--layers","2"]] {
+            let a = parse_args(["edit","abliterate","test/tiny-qwen3","--positive","$root/forget",
+                "--negative","$root/retain",pair[0].clone(),pair[1].clone(),"-o",out.clone(),"--force"])?
+            assert (try edit_model(root,a)).is_err()
+        }
+        assert read_text("$out/sentinel")? == "original" && !exists("$out/config.json")
     }
 }
