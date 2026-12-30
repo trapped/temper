@@ -1,0 +1,367 @@
+namespace temper
+
+// The public vocabulary also drives typo hints and shell completions.
+// Internal worker entry points must never appear here.
+priv const CLI_COMMANDS: str = "train distill runs projects worker quantize fuse artifacts eval evals models infer chat embed route serve deploy ps logs stop ui server datasets tokenize metal doctor sandbox verify completions help version"
+
+priv fn command_actions(cmd: str) -> str {
+    match cmd {
+        "distill" => "cache train"
+        "runs" => "plan create list counts get watch wait view cancel resume metrics checkpoints logs events"
+        "projects" => "list create link current move"
+        "artifacts" => "list get download export"
+        "eval" => "plan run"
+        "evals" => "list get"
+        "models" => "list get add pull recommend"
+        "datasets" => "inspect validate preview view tokenize import push list get versions download"
+        "tokenize" => "train eval"
+        "metal" => "info compile check run"
+        "sandbox" => "shell code test"
+        "completions" => "zsh bash fish"
+        "help" => CLI_COMMANDS
+        _ => ""
+    }
+}
+
+priv const TRAIN_EXAMPLE: str = "temper train -m test/tiny-qwen3 -d examples/support.jsonl --plan"
+priv const EVAL_EXAMPLE: str = "temper eval -m test/tiny-qwen3 -d examples/support.jsonl --plan"
+
+priv fn example_hint(a: Args, key: str = "") -> str {
+    let cmd = a.word(0)
+    let action = a.word(1)
+    let example = match cmd {
+        "train" => if a.opt("recipe") == "distill" || key == "teacher" {
+            "temper train --recipe distill -m test/tiny-qwen3 -t test/tiny-qwen3 -d examples/rlvr.jsonl --plan"
+        } else if key == "file" || key == "name" { "temper train -f examples/quickstart.yaml -n trial --plan" }
+        else { TRAIN_EXAMPLE }
+        "eval" => EVAL_EXAMPLE
+        "infer" => "temper infer test/tiny-qwen3 \"Hello\" --max-tokens 16"
+        "chat" => "temper chat test/tiny-qwen3 --ephemeral"
+        "serve" | "deploy" => "temper $cmd test/tiny-qwen3 --port 8000"
+        "embed" => "temper embed test/tiny-qwen3 \"Hello\""
+        "route" => "temper route RUN \"Hello\""
+        "runs" => match action {
+            "plan" | "create" => TRAIN_EXAMPLE
+            "" | "list" | "counts" => "temper runs list --limit 10"
+            _ => "temper runs $action support-sft"
+        }
+        "models" => if action == "add" { "temper models add qwen3.5 ./checkpoint" } else { "temper models $action qwen3.5" }
+        "datasets" => match action {
+            "push" => "temper datasets push support examples/support.jsonl"
+            "get" | "versions" | "download" => "temper datasets $action support"
+            "tokenize" => "temper datasets tokenize examples/support.jsonl -m test/tiny-qwen3"
+            _ => "temper datasets $action examples/support.jsonl"
+        }
+        "tokenize" => if action == "eval" { "temper tokenize eval tokenizer.json corpus.txt" }
+            else { "temper tokenize train corpus.txt -o tokenizer.json" }
+        "artifacts" => "temper artifacts $action support-sft"
+        "fuse" => "temper fuse support-sft -o ./fused --plan"
+        "doctor" => if a.has("metal-profile") { "temper doctor --metal-profile -m Muse-Glimmer-1.5-30B" }
+            else { "temper doctor --gradients -m test/tiny-qwen3" }
+        "projects" => if action == "move" { "temper projects move support-sft support" } else { "temper projects $action support" }
+        "metal" => if action.is_empty() { "temper metal info" } else { "temper metal check examples/metal/kernels.blood" }
+        "completions" => "temper completions zsh"
+        "sandbox" => "temper sandbox shell 'echo hello'"
+        "" => return "See temper --help."
+        _ => return "See temper $cmd --help."
+    }
+    "Try $example"
+}
+
+priv const OVERVIEW: str = r#"temper  ·  train and serve language models
+
+Quickstart
+  temper train -f examples/quickstart.yaml --plan
+  temper train -f examples/quickstart.yaml
+  temper infer support-sft "Hello"
+
+Train & Distill
+  train       Train from a dataset or YAML recipe
+  distill     Transfer a teacher's predictions to a student
+  runs        Plan, watch, resume or inspect training runs
+  projects    Organize runs and link the current directory
+  worker      Serve a distributed training shard
+
+Quantize & Fuse
+  quantize    Reduce checkpoint precision
+  fuse        Merge an adapter into a standalone checkpoint
+  artifacts   List, inspect or export trained adapters
+
+Evaluate & Inspect
+  eval        Measure quality against a dataset or baseline
+  evals       List saved evaluations and inspect results
+  models      Find, download or register checkpoints
+  ui          Open the local run dashboard
+
+Serve & Chat
+  infer       Generate a response from a model or run
+  chat        Start or resume a conversation
+  embed       Encode a query or document
+  route       Select a model for a prompt
+  serve       Start a local model API
+  deploy      Start a detached model server
+  ps          List running model servers
+  logs        Read model server logs
+  stop        Stop a model server
+  server      Start the local training API
+
+Data & Tokenizers
+  datasets    Inspect, validate, import or export datasets
+  tokenize    Train or compare byte-level tokenizers
+
+Hardware & Diagnostics
+  metal       Inspect, compile, check or run Metal kernels
+  doctor      Check devices, gradients and Metal performance
+  sandbox     Run a local check in an isolated workspace
+  verify      Score exact or numeric answers from stdin
+  completions Generate a shell script for zsh, bash or fish
+  version     Show the installed version (-V, --version)
+  help        Show this guide or help for a command (-h, --help)
+
+Use temper COMMAND --help for examples and options.
+Use -q, --quiet for results only, --plain for logs or --json for scripts.
+Set TEMPER_HOME or pass --home DIR to change the local .temper directory."#
+
+priv fn help_text(topic: str) -> str fails { Problem } {
+    match topic {
+        "" => OVERVIEW
+        "help" => "temper help [COMMAND]\n\n  Show the command list or the same guide as temper COMMAND --help."
+        "version" => "temper version\n\n  Print the installed version. Also accepts -V or --version."
+        "train" => training_help()
+        "distill" => r#"temper distill cache DATA.jsonl --teacher TEACHER -o CACHE_DIR
+    [--top-k 64] [--temperature 1.0] [--max-length N] [--plan] [--json]
+temper distill train CACHE_DIR --model STUDENT
+    [--loss forward-kl|reverse-kl|js] [--iters N] [--batch-size N]
+    [--learning-rate LR] [--lora | --dense] [--rank N] [--adapter-path DIR]
+    [--plan] [--json]
+temper distill DATA.jsonl --model STUDENT --teacher TEACHER [training options]
+
+  Cache once to train without loading the teacher. The last form runs on-policy
+  distillation with a shared tokenizer. Use -m for the student and -t for the teacher."#
+        "quantize" => r#"temper quantize MODEL -o DIR [--bits 4|8] [--group-size 32|64|128]
+    [--format mlx|fp8|int4] [--dtype f16|bf16] [--plan] [--verify] [--force] [--json]
+
+  Write a lower-precision checkpoint. Preview the conversion before writing
+  with temper quantize MODEL -o ./quantized --bits 4 --plan."#
+        "fuse" => FUSE_HELP
+        "eval" => r#"temper eval MODEL_OR_RUN [--dataset FILE] [--metric METRIC] [--baseline base]
+temper eval plan -m MODEL -d FILE
+
+  Score loss, exact, retrieval, router or reward. A run can use its held-out data.
+  Use --limit N for a sample, --verbose for rows and -o FILE for a report.
+  temper eval test/tiny-qwen3 -d examples/support.jsonl --plan"#
+        "evals" => r#"temper evals list [--limit N]
+temper evals get ID
+
+  Browse saved evaluations or inspect individual scores and answers."#
+        "runs" => r#"temper runs plan|create DATA.jsonl [training options]
+temper runs list [--project NAME | --all-projects] [--status STATUS] [--limit N]
+temper runs counts [--search TEXT]
+temper runs get RUN [--yaml]
+temper runs watch|wait RUN [--timeout SECONDS] [--plain | --progress-jsonl]
+temper runs view RUN [--metrics] [--svg FILE [--redact]]
+temper runs metrics|checkpoints|events|logs RUN
+temper runs resume RUN [--step N] [--iters N] [-n NAME]
+temper runs cancel RUN
+
+  RUN is a name or ID. Use temper runs get support-sft --yaml to reuse a recipe."#
+        "projects" => r#"temper projects list|current
+temper projects create NAME [--link]
+temper projects link NAME
+temper projects move RUN NAME
+
+  Link writes the project choice to temper.toml in this directory."#
+        "artifacts" => r#"temper artifacts list
+temper artifacts get RUN
+temper artifacts download|export RUN [-o PATH] [--format dir|mlx|peft-dir|archive]
+
+  Export a completed adapter. Use --force to replace existing files."#
+        "models" => r#"temper models list|recommend
+temper models get NAME_OR_DIR
+temper models pull NAME [-o DIR] [--quantization FORMAT] [--plan | --offline]
+temper models add NAME DIR
+
+  Preview the download size with temper models pull qwen3.5 --plan.
+  Use --max-download-gb N to cap a download."#
+        "datasets" => r#"temper datasets inspect|validate|preview|view FILE_OR_NAME [--recipe NAME] [--limit N]
+temper datasets tokenize FILE_OR_NAME -m MODEL [--max-length N]
+temper datasets import [file] FILE [-n NAME]
+temper datasets import hf OWNER/NAME [--split train] [--subset NAME] [--limit N]
+temper datasets push NAME FILE
+temper datasets list [--search TEXT]
+temper datasets get|versions NAME
+temper datasets download NAME[@VERSION] [-o FILE] [--force]
+
+  Check a local file with temper datasets validate examples/support.jsonl."#
+        "tokenize" => BPE_HELP
+        "infer" => r#"temper infer MODEL_OR_RUN [PROMPT] [--stream] [--max-tokens N]
+temper infer -m MODEL --prompt TEXT [--system TEXT] [--adapter DIR]
+
+  Read a missing prompt from stdin. Use --raw to bypass the chat template.
+  Set --temperature N, --top-p N, --top-k N or --seed N to control sampling.
+  temper infer test/tiny-qwen3 "Hello" --max-tokens 16"#
+        "chat" => r#"temper chat MODEL_OR_RUN [--system TEXT] [--ephemeral]
+temper chat --list [--search TEXT]
+temper chat --resume [ID]
+
+  Use --prompt TEXT for one turn. In the chat, /clear starts over and /exit leaves.
+  Use --ephemeral to keep the conversation off disk."#
+        "embed" => r#"temper embed MODEL_OR_RUN "Text" [--input-type query|document] [--dimensions N]
+
+  Encode text as a vector. Choose --pool mean|last|cls to override pooling."#
+        "route" => r#"temper route RUN "Prompt" [--min-confidence 0.6]
+
+  Choose a model using a trained router. Use --json for the decision details."#
+        "serve" | "deploy" => r#"temper serve MODEL_OR_RUN [--port 8000] [--detach]
+temper deploy MODEL_OR_RUN [--port 8000] [--detach]
+
+  Serve runs in the foreground by default. Deploy starts a detached server.
+  Use --adapter DIR to load a separate adapter.
+  Inspect servers with temper ps and stop one with temper stop --port 8000."#
+        "ps" => "temper ps [MODEL] [--port PORT]\n\n  List active local model servers and their endpoints."
+        "logs" => "temper logs MODEL\ntemper logs --port PORT | --all\n\n  Read the logs of a local model server."
+        "stop" => "temper stop MODEL\ntemper stop --port PORT | --all\n\n  Shut down one or all local model servers."
+        "server" => r#"temper server [--port 18787] [--verifier PROGRAM --verifier-args JSON]
+
+  Serve the training API on loopback. Submit jobs with temper train --remote URL."#
+        "ui" => r#"temper ui [RUN] [--port 18786] [--no-open]
+temper ui --stop
+
+  Start the local dashboard. Use --no-open to print its URL without a browser."#
+        "metal" => METAL_HELP
+        "sandbox" => SANDBOX_HELP
+        "worker" => worker_help()
+        "doctor" => r#"temper doctor [--device auto|cpu|metal|mlx|ane]
+temper doctor --gradients -m MODEL [--num-layers 2] [--rank N]
+temper doctor --metal-profile -m MODEL [--projection gate] [--lengths 512,1024,1536]
+
+  Check device arithmetic, compare gradients or time a Metal projection.
+  Use --json to save the results."#
+        "verify" => "temper verify\n\n  Read a verifier request from stdin and write the exact or numeric reward as JSON."
+        "completions" => r#"temper completions zsh|bash|fish
+
+  Load completions in your current shell
+    zsh    source <(temper completions zsh)    # after compinit
+    bash   source <(temper completions bash)
+    fish   temper completions fish | source"#
+        _ => fail unknown_command(topic)
+    }
+}
+
+pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
+    say(help_text(topic)?)?
+}
+
+test "every public command has a specific guide and appears in the overview" {
+    for name in std.text.split_whitespace(CLI_COMMANDS) {
+        let detail = help_text(name)?
+        assert detail.contains("temper $name") && detail != OVERVIEW
+        assert OVERVIEW.contains(name)
+    }
+    for heading in ["Quickstart","Train & Distill","Quantize & Fuse","Evaluate & Inspect","Serve & Chat","Data & Tokenizers","Hardware & Diagnostics"] {
+        assert OVERVIEW.contains("\n$heading\n")
+    }
+    assert (try help_text("trane")).is_err()
+}
+
+priv const METAL_HELP: str = r#"temper metal info [--json]
+temper metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle|embedded] [-o FILE]
+temper metal check FILE.blood [HELPER.blood ...] [--metallib FILE.metallib] [--json]
+temper metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input FILE.json|JSON
+               [--metallib FILE.metallib] [--json]
+
+  compile emits Metal source by default. Offline builds require Apple's
+  Metal toolchain and -o FILE.metallib. Keep the .json manifest beside it.
+  check and run build on the current GPU unless given a matching library.
+  Only use trusted local sources and compiled libraries. The bundle and
+  embedded formats are for host-validated training kernels. Use make aot
+  to build a standalone executable with Metal IR. Inspect it with info."#
+
+priv const FUSE_HELP: str = r#"temper fuse RUN -o DIR
+temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
+
+  Merge LoRA into a standalone local checkpoint. Choose a new output directory.
+
+  --plan                    Show sizes, quantization and warnings without writing
+  --dtype auto              Promote supported dense projections to FP16 when the
+                            total growth is at most 2 GiB. Keep source precision
+                            across all projections above that limit. Default.
+  --dtype source            Keep the original format. For MLX affine Q4 and Q8,
+                            refit codes, scales and biases at the same group size.
+  --dtype f16|bf16|f32      Force a supported precision, overriding the size limit
+  --verify-against DIR      Compare all text tensor names, shapes, dtypes and
+                            bytes against a reference checkpoint before publishing
+  --json                    Print the plan or completed fusion manifest as JSON
+
+  Quantization can lose small updates. Check generation against the live adapter.
+  For a remote run, export the adapter first and run fuse beside the base model."#
+
+priv fn training_help() -> str {
+    r#"temper train DATA.jsonl --model MODEL [options]
+temper train -f RECIPE.yaml [options]
+
+Golden Path
+  -m, --model NAME|PATH          Catalog ID or local checkpoint
+      --recipe NAME              sft (default), cpt, pretrain, decision, dpo,
+                                 simpo, embedding, router, grpo, rlvr or distill
+  -t, --teacher MODEL|DIR        Frozen teacher for distill, same tokenizer
+      --epochs N | --iters N     Passes over the data or optimizer updates
+  -n, --name NAME                Name the run
+      --eval-dataset FILE        Held-out data, or --eval-split FRACTION
+      --plan | --preflight       Preview settings or also verify token masks
+      --device DEVICE            auto (default), metal, mlx, ane or cpu
+
+  temper train examples/support.jsonl --model test/tiny-qwen3 --plan
+  Remove --plan to train. Use --plan --yaml to save a resolved recipe.
+
+Advanced / Compatibility Overrides
+  Inputs and output
+    -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid folder or saved data
+    -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
+    --model-dir PATH  --project NAME  --home DIR
+    --local | --remote URL  --compute local|remote
+    --peers IP:PORT[@WEIGHT],...      Distribute training across temper workers
+    --wait | --detach  --timeout SECONDS  --no-tui
+    --plain | --json | --progress-jsonl  --no-color  -q, --quiet
+
+  Adapters and checkpoints
+    --lora  --rank N  --lora-alpha N | --lora-scale N  --lora-dropout P
+    --num-layers N  --target-modules all|q,k,v,o,gate,up,down
+    --grad-checkpoint (default)  --dense (dense decoder deltas)
+    --adapter-from RUN|DIR  --adapter-path DIR|none
+    --resume RUN [--step N]    Restore weights, AdamW and random state
+    LoRA scale equals alpha / rank. Layers count from the top of the decoder.
+
+  Optimizer and scheduling
+    --batch-size N  --accumulation N (also --grad-accumulation-steps)
+    --max-steps N  --learning-rate LR  --schedule constant|cosine|linear|wsd
+    --warmup-steps N  --warmup-init LR  --min-lr LR  --schedule-steps N
+    --max-grad-norm N  --weight-decay N  --seed N  --beta N  --cache-mib N
+    --eval-every N  --val-batches N  --save-every N  --report-every N
+    --steps-per-eval and --steps-per-report are MLX-LM aliases.
+    Iterations, intervals and learning rate schedules count optimizer updates.
+
+  Sequences
+    --max-length N  --mask-prompt | --no-mask-prompt  --thinking on|off
+    --reasoning-effort LEVEL  --current-date YYYY-MM-DD|none
+
+  GRPO, RLVR and distillation
+    --group-size N  --rollout-batch-size N  --max-new-tokens N  --temperature N
+
+  GRPO and RLVR only
+    --env retry|ARGV             Local sandbox, CPU or Metal policy. See temper sandbox --help.
+    --verifier PROGRAM  --verifier-args JSON  --verifier-timeout SECONDS
+    --clip-epsilon N  --grpo-beta N  --policy-steps N  --kl-ref initial|base
+
+  Embeddings and routing
+    --pool mean|last|cls  --temp N  --matryoshka-dims N,N  --query-prefix TEXT
+    --doc-prefix TEXT  --rubric NAME  --max-quality-drop N  --candidates ID,ID
+    --fallback MODEL  --pricing JSON  --score-range LOW,HIGH"#
+}
+
+test "Golden Path help lists every canonical training option" {
+    let words = std.text.split_whitespace(training_help())
+    for name in std.text.split_whitespace("$TRAIN_KEYS $WATCH_KEYS") {
+        assert words.contains("--$name")
+    }
+}

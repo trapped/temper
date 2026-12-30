@@ -78,13 +78,15 @@ pub fn run_line(r: Run) -> str {
     "${r.id}  ${r.config.name}  ${r.status}  ${r.step}/${r.steps}$loss  ${r.device}"
 }
 
-pub fn result_line(r: Run) needs { std.sys.Stdio } fails { Problem } {
+pub fn result_line(r: Run, quiet: bool = false) needs { std.sys.Stdio } fails { Problem } {
     say(run_line(r))?
     if !r.artifact.is_empty() {
         say("Adapter  ${r.artifact}  ·  ${mode(r.config)}  ·  ${digits(r.tokens)} tokens in ${duration(r.elapsed_ms)}")?
-        say("temper runs view ${r.id}")?
-        say("temper artifacts download ${r.id} --output ./${r.config.name}")?
-    } else if !finished(r) { say("temper runs watch ${r.id}")? }
+        if !quiet {
+            say("temper runs view ${r.id}")?
+            say("temper artifacts download ${r.id} --output ./${r.config.name}")?
+        }
+    } else if !quiet && !finished(r) { say("temper runs watch ${r.id}")? }
     if !r.error.is_empty() { say(clean(r.error))? }
 }
 
@@ -92,7 +94,7 @@ pub fn wait_plain(e: Endpoint, id: str, a: Args) -> Run needs { std.sys.Stdio, s
     let limit = a.uint("timeout")?
     let start = std.sys.Clock.now()
     let progress = a.has("progress-jsonl")
-    let quiet = a.has("json")
+    let quiet = !a.show_status()
     let events: u64 = 0
     let metrics: u64 = 0
     let first = true
@@ -132,7 +134,7 @@ pub fn report(r: Run, a: Args) -> u8 needs { std.sys.Stdio } fails { Problem } {
     if a.has("json") && error { say("{\"ok\":false,\"error\":${std.json.encode(bad(r.error.clone()))},\"data\":${std.json.encode(r)}}")? }
     else if a.has("json") { json_out(r)? }
     else if a.has("progress-jsonl") { json_event(if error { "error" } else { "result" },r)? }
-    else { result_line(r)? }
+    else { result_line(r,a.has("quiet"))? }
     if error { 1 } else { 0 }
 }
 

@@ -82,6 +82,7 @@ priv fn profile_projection(m: Metal, w: Weights, a: Matrix, tokens: u64, backwar
 
 priv fn profile_cli(a: Args) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Apple } fails { Problem } {
     a.accept(1,"metal-profile model model-dir layer projection lengths repeats device baseline")?
+    if !a.has("model") { fail bad("Pass --model NAME or PATH. Try temper doctor --metal-profile -m Muse-Glimmer-1.5-30B --projection gate") }
     if a.opt("device","metal") != "metal" { fail bad("Use --device metal with --metal-profile") }
     let opts = a.clone()
     localize_model(mut opts)?

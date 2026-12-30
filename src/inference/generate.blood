@@ -183,14 +183,14 @@ priv fn prompt_text(a: Args) -> str needs { std.sys.Stdio } fails { Problem } {
         if prompt.ends_with("\n") { prompt = prompt[0..prompt.len()-1].clone() }
         if prompt.ends_with("\r") { prompt = prompt[0..prompt.len()-1].clone() }
     }
-    if prompt.is_empty() { fail bad("Pass a prompt as an argument or on stdin") }
+    if prompt.is_empty() { fail bad("Pass a prompt as an argument or on stdin. ${example_hint(a)}") }
     move prompt
 }
 
 pub fn embed_cli(e: Endpoint, a: Args) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Apple, objc.BlockRuntime,
 } fails { Problem } {
-    a.accept(3,"model model-dir adapter device prompt local compute offline dimensions input-type pool")?
+    a.accept(3,"$PROMPT_KEYS dimensions input-type pool")?
     if !e.remote.is_empty() { fail bad("Use the serving host's /v1/embeddings endpoint") }
     let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }
     let prompt = prompt_text(a)?
@@ -209,7 +209,7 @@ pub fn embed_cli(e: Endpoint, a: Args) needs {
 pub fn inference_cli(e: Endpoint, a: Args) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Apple, objc.BlockRuntime,
 } fails { Problem } {
-    a.accept(3,"model model-dir adapter device max-tokens temperature top-p top-k seed thinking reasoning-effort current-date raw token-ids top-logits prompt system local compute stream stop offline")?
+    a.accept(3,"$GENERATE_KEYS raw token-ids top-logits")?
     if a.has("stream") && (a.has("json") || a.has("top-logits")) { fail bad("Streaming requires text output without --top-logits") }
     if !e.remote.is_empty() { fail bad("Use temper serve on the model host for HTTP inference") }
     let spec = if a.has("model") { a.opt("model") } else { a.required(1,"a model or run")? }

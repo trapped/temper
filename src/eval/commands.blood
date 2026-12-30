@@ -57,10 +57,10 @@ pub fn evals_cli(e: Endpoint, a: Args) needs { std.sys.Fs, std.sys.Stdio } fails
 
 priv fn eval_inputs(e: Endpoint, spec: str, mut dataset: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem } {
     if !dataset.is_empty() { return dataset_input(e.root,dataset)? }
-    let r = resolve_run(e.root,spec) ?? fail bad("Pass --dataset FILE for an evaluation")
+    let r = resolve_run(e.root,spec) ?? fail bad("Pass --dataset FILE for an evaluation. Try $EVAL_EXAMPLE")
     let dir = run_dir(e.root,r.id)?
     let p = read_plan(dir)?
-    if p.eval_records == 0 { fail bad("No held-out examples in ${r.id}. Pass --dataset FILE.") }
+    if p.eval_records == 0 { fail bad("No held-out examples in ${r.id}. Try temper eval ${r.id} -d examples/support.jsonl") }
     dataset = "${r.id}/validation"
     let raw = read_text("$dir/eval.jsonl")?
     if digest(raw) != p.eval_sha256 { fail bad("Validation snapshot checksum mismatch") }
@@ -81,12 +81,12 @@ pub fn eval_cli(e: Endpoint, a: Args) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, Apple, objc.BlockRuntime,
 } fails { Problem } {
     if !e.remote.is_empty() { fail bad("Run eval on the model host or export the adapter locally") }
-    a.accept(2,"model dataset model-dir device name metric recipe dimensions min-confidence baseline limit samples plan local wait max-length adapter adapter-path max-tokens temperature top-p top-k seed thinking reasoning-effort current-date mask-prompt no-mask-prompt verifier verifier-args verifier-timeout pass-threshold max-drop output verbose")?
+    a.accept(2,EVAL_KEYS)?
     let command = a.word(1)
     let named = command == "plan" || command == "run"
     if a.has("model") && !named && !command.is_empty() { fail bad("Pass a single evaluation model") }
     let spec = a.opt("model",if named { "" } else { command })
-    if spec.is_empty() { fail bad("Expected temper eval MODEL_OR_RUN --dataset FILE") }
+    if spec.is_empty() { fail bad("Pass a model or run with --model or as an argument. Try $EVAL_EXAMPLE") }
     if a.has("adapter") && a.has("adapter-path") { fail bad("Specify the evaluation adapter once") }
     if a.has("mask-prompt") && a.has("no-mask-prompt") { fail bad("Conflicting prompt mask options") }
     let dataset = expand_home(a.opt("dataset"))

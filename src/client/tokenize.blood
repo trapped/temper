@@ -7,7 +7,7 @@ priv struct Tokenized {
 }
 
 priv fn tokenize_cli(root: str, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Problem } {
-    a.accept(3,"model model-dir limit recipe max-length thinking reasoning-effort current-date mask-prompt no-mask-prompt $ROUTER_KEYS")?
+    a.accept(3,DATA_TOKEN_KEYS)?
     let options = a.clone()
     localize_model(mut options)?
     let key = a.required(2,"a dataset")?

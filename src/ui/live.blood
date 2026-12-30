@@ -1,7 +1,7 @@
 namespace temper
 
 pub fn interactive(a: Args) -> bool needs { std.sys.Stdio, std.sys.Env } {
-    !a.has("plain") && !a.has("json") && !a.has("no-tui") && !a.has("progress-jsonl") &&
+    a.show_status() && !a.has("plain") && !a.has("no-tui") &&
     !a.has("width") && !a.has("height") && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(0) &&
     (std.sys.Env.var("TERM") ?? "") != "dumb"
 }

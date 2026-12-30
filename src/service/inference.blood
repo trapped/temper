@@ -68,7 +68,7 @@ priv fn inference_request(mut socket: http.Socket, session: Session, s: Served, 
 
 // One loaded session serves one request at a time. This bounds KV memory,
 // including for concurrent clients waiting in the loopback accept queue.
-priv fn serve_loaded(session: Session, info: Served, dir: str)
+priv fn serve_loaded(session: Session, info: Served, dir: str, quiet: bool)
     needs { Apple, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs } fails { Problem } {
     let listener = http.listen(info.port.to_u16()) ?? fail bad("Cannot listen on ${info.url}")
     defer std.sys.Net.close(move listener) ?? ()
@@ -81,7 +81,7 @@ priv fn serve_loaded(session: Session, info: Served, dir: str)
     defer { std.sys.Fs.remove(stop) ?? () }
     atom("$dir/state.json",std.json.encode(info))?
     defer { std.sys.Fs.remove("$dir/state.json") ?? () }
-    std.sys.Stdio.eprintln("temper   ${clean(info.model)}   ${info.device}   ${info.url}/v1")
+    if !quiet { std.sys.Stdio.eprintln("temper   ${clean(info.model)}   ${info.device}   ${info.url}/v1") }
     // The local state keeps the original spec for temper logs and stop.
     let served = info.clone()
     if !(try lookup(info.model)).is_ok() && !safe_name(info.model) { served.model = session.model.id.clone() }
@@ -98,7 +98,7 @@ priv fn serve_loaded(session: Session, info: Served, dir: str)
         let result = try inference_request(mut socket,session,served,stop,signals,mut streaming)
         let ms = (std.sys.Clock.now()-start)/1000000
         match result {
-            .Ok { .. } => std.sys.Stdio.eprintln("  request completed  ${ms} ms")
+            .Ok { .. } => if !quiet { std.sys.Stdio.eprintln("  request completed  ${ms} ms") }
             .Err { error: Problem { message } } => {
                 std.sys.Stdio.eprintln("  request interrupted  ${ms} ms")
                 let err = "{\"error\":{\"message\":${std.json.encode(shared_message(message))},\"type\":\"invalid_request_error\"}}"
@@ -130,5 +130,5 @@ priv fn model_worker(e: Endpoint, a: Args, spec: str, port: u64, dir: str)
         port, pid: std.sys.Process.pid(), created: wall_ms()/1000, url: "http://127.0.0.1:$port",
         context: std.num.min(session.shape.context,8192u64), dimensions: session.shape.hidden,
     }
-    serve_loaded(session,info,dir)?
+    serve_loaded(session,info,dir,a.has("quiet"))?
 }

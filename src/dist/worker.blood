@@ -187,7 +187,7 @@ priv fn worker_cli(e: Endpoint, args: Args)
     let signals = std.sys.Signals.open([.Int,.Term]) ?? fail bad("Cannot watch worker signals")
     defer signals.close() ?? ()
     let info = WorkerInfo { address: address.with_port(bound).text(), model: m.id.clone(), device: name.clone() }
-    if a.has("json") { json_out(info)? } else { say("temper worker   ${info.address}   ${m.id}   $name")? }
+    if a.has("json") { json_out(info)? } else if !a.has("quiet") { say("temper worker   ${info.address}   ${m.id}   $name")? }
     let events: Vec<std.sys.PollEvent> = []
     while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
         events.clear()

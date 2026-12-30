@@ -1,0 +1,244 @@
+namespace temper
+
+// Emit static scripts. Completing a word never starts Temper, reads a model,
+// or evaluates text typed at the prompt. All three shells use the same cases.
+priv struct ShellRules {
+    fish: bool, cases: str = "", switches: Vec<str> = [],
+}
+
+priv fn completion_rule(mut rules: ShellRules, pattern: str, actions: str, keys: str) {
+    let names = std.text.split_whitespace("$GLOBAL_KEYS $keys")
+    if names.contains("thinking") { names.push("no-thinking") }
+    let opts: Vec<str> = []
+    for key in names {
+        opts.push("--$key")
+        // Quantize owns --verify in the companion CLI.
+        if (flag(key) || key == "verify") && !rules.switches.contains("--$key") {
+            rules.switches.push("--$key")
+        }
+    }
+    for short in ["-h","-V","-q","-o","-m","-t","-d","-n","-f"] {
+        let key = short_key(short)
+        if names.contains(key) { opts.push(short.clone()) }
+        if flag(key) && !rules.switches.contains(short) { rules.switches.push(short.clone()) }
+    }
+    let options = std.text.join(opts," ")
+    if rules.fish {
+        rules.cases.push("        case '$pattern'\n            set verbs '$actions'\n            set opts '$options'\n")
+    } else {
+        rules.cases.push("        $pattern) verbs='$actions'; opts='$options' ;;\n")
+    }
+}
+
+priv fn shell_rules(fish: bool) -> ShellRules {
+    let rules = ShellRules { fish }
+    completion_rule(mut rules,":",CLI_COMMANDS,"")
+    for cmd in std.text.split_whitespace(CLI_COMMANDS) {
+        let actions = command_actions(cmd)
+        if !actions.is_empty() {
+            completion_rule(mut rules,"$cmd:",actions,command_keys(cmd,""))
+            if cmd != "help" {
+                for verb in std.text.split_whitespace(actions) {
+                    let children = if cmd == "datasets" && verb == "import" { "file hf huggingface" } else { "" }
+                    completion_rule(mut rules,"$cmd:$verb",children,command_keys(cmd,verb))
+                }
+            }
+        }
+        // A positional model, dataset or executable can occupy the verb slot.
+        completion_rule(mut rules,"$cmd:*","",command_keys(cmd,""))
+    }
+    move rules
+}
+
+// Bash and zsh differ in their cursor conventions and completion APIs.
+priv const BASH_START: str = r#"_temper() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local -a before
+    before=("${COMP_WORDS[@]:1:COMP_CWORD-1}")
+    COMPREPLY=()"#
+
+priv const ZSH_START: str = r#"#compdef temper
+_temper() {
+    emulate -L zsh
+    local cur="$PREFIX"
+    local -a before
+    before=("${(@)words[2,CURRENT-1]}")"#
+
+priv const SH_CONTEXT: str = r#"
+    local cmd='' sub='' more='' key='' word opts='' verbs='' choices=''
+    for word in "${before[@]}"; do
+        if [[ -n $key ]]; then key=''; continue; fi
+        case "$word" in
+            --) return 0 ;;
+            --*=*|@switches@) continue ;;
+            -?*) key=$word; continue ;;
+        esac
+        if [[ -z $cmd ]]; then cmd=$word
+        elif [[ -z $sub ]]; then sub=$word
+        else more=yes
+        fi
+    done
+    case "$cmd:$sub" in
+@rules@    esac
+    if [[ -n $key ]]; then
+        case "$cmd:$key" in
+@values@        esac
+    elif [[ $cur == -* ]]; then choices=$opts
+    elif [[ -z $more ]]; then choices=$verbs
+    fi"#
+
+priv const BASH_END: str = r#"
+    if [[ -n $choices ]]; then
+        while IFS= read -r word; do COMPREPLY+=("$word"); done < <(compgen -W "$choices" -- "$cur")
+    fi
+}
+complete -o default -F _temper temper"#
+
+priv const ZSH_END: str = r#"
+    if [[ -n $choices ]]; then
+        compadd -- ${=choices}
+    else
+        _files
+    fi
+}
+if [[ $funcstack[1] == _temper ]]; then
+    _temper "$@"
+else
+    compdef _temper temper
+fi"#
+
+priv const FISH_SCRIPT: str = r#"function __temper_candidates
+    set -l prior (commandline -opc)
+    set -l cur (commandline -ct)
+    set -l cmd ''
+    set -l sub ''
+    set -l more ''
+    set -l key ''
+    for word in $prior[2..-1]
+        if test -n "$key"
+            set key ''
+            continue
+        end
+        if test "$word" = '--'
+            __fish_complete_path
+            return
+        end
+        if contains -- "$word" @switches@; or string match -q -- '--*=*' "$word"
+            continue
+        end
+        if string match -q -- '-*' "$word"; and test "$word" != '-'
+            set key "$word"
+            continue
+        end
+        if test -z "$cmd"
+            set cmd "$word"
+        else if test -z "$sub"
+            set sub "$word"
+        else
+            set more yes
+        end
+    end
+    set -l verbs ''
+    set -l opts ''
+    set -l choices ''
+    switch "$cmd:$sub"
+@rules@    end
+    if test -n "$key"
+        switch "$cmd:$key"
+@values@        end
+    else if string match -q -- '-*' "$cur"
+        set choices "$opts"
+    else if test -z "$more"
+        set choices "$verbs"
+    end
+    if test -n "$choices"
+        string split ' ' -- "$choices"
+    else
+        __fish_complete_path
+    end
+end
+complete -c temper -f -a '(__temper_candidates)'"#
+
+priv fn completion_values(fish: bool) -> str {
+    let cases: Vec<(str,str)> = [
+        ("*:--device","auto cpu metal mlx ane"),
+        ("*:--recipe","sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"),
+        ("*:--schedule","constant cosine linear wsd"),
+        ("*:--thinking","on off"),
+        ("*:--compute","local remote"),
+        ("quantize:--bits","4 8"),
+        ("quantize:--group-size","32 64 128"),
+        ("quantize:--format","mlx fp8 int4"),
+        ("quantize:--dtype","f16 bf16"),
+        ("distill:--loss","forward-kl reverse-kl js"),
+        ("artifacts:--format","dir mlx peft-dir archive"),
+        ("fuse:--dtype","auto source f16 bf16 f32"),
+        ("eval:--metric","loss exact retrieval router reward"),
+        ("tokenize:--mode","superbpe bpe"),
+        ("metal:--emit","msl metallib bundle embedded"),
+    ]
+    let out = ""
+    for item in cases {
+        let (key,choices) = item
+        if fish { out.push("            case '$key'\n                set choices '$choices'\n") }
+        else { out.push("            $key) choices='$choices' ;;\n") }
+    }
+    move out
+}
+
+priv fn completion_script(shell: str) -> str fails { Problem } {
+    let fish = shell == "fish"
+    let template = match shell {
+        "bash" => "$BASH_START$SH_CONTEXT$BASH_END"
+        "zsh" => "$ZSH_START$SH_CONTEXT$ZSH_END"
+        "fish" => FISH_SCRIPT
+        _ => {
+            let hint = suggestion(shell,std.text.split_whitespace(command_actions("completions")))
+            fail bad("Expected zsh, bash or fish.$hint Try temper completions zsh")
+        }
+    }
+    let rules = shell_rules(fish)
+    let switches = std.text.join(rules.switches,if fish { " " } else { "|" })
+    let script = std.text.replace(template,"@switches@",switches)
+    script = std.text.replace(script,"@rules@",rules.cases)
+    std.text.replace(script,"@values@",completion_values(fish))
+}
+
+priv fn completions_cli(a: Args) needs { std.sys.Stdio } fails { Problem } {
+    a.accept(2,"")?
+    let script = completion_script(a.required(1,"a shell (zsh, bash or fish)")?)?
+    if a.has("json") { json_out(script)? } else { say(script)? }
+}
+
+test "shell completions cover the command tree, all training keys and the global switches" {
+    for shell in ["bash","zsh","fish"] {
+        let script = completion_script(shell)?
+        assert !script.contains("@switches@") && !script.contains("@rules@") && !script.contains("@values@")
+        let words = std.text.split_whitespace(std.text.replace(script,"'"," "))
+        for cmd in std.text.split_whitespace(CLI_COMMANDS) {
+            assert words.contains(cmd)
+            for verb in std.text.split_whitespace(command_actions(cmd)) {
+                assert words.contains(verb)
+                if cmd != "help" { assert script.contains("$cmd:$verb") }
+            }
+        }
+        for key in std.text.split_whitespace("$TRAIN_KEYS $GLOBAL_KEYS $WATCH_KEYS file output resume step preflight plan yaml verify bits loss") {
+            assert words.contains("--$key")
+        }
+        for alias in ["-t","-m","-n","-d","-q","-o","-f","-h","-V"] { assert words.contains(alias) }
+        assert !script.contains("__worker") && !script.contains("--startup")
+    }
+    assert (try completion_script("invalid")).is_err()
+}
+
+test "completion options follow the selected action" {
+    let cache = std.text.split_whitespace(command_keys("distill","cache"))
+    let student = std.text.split_whitespace(command_keys("distill","train"))
+    assert cache.contains("teacher") && cache.contains("top-k") && !cache.contains("loss")
+    assert student.contains("loss") && student.contains("adapter-path") && !student.contains("teacher")
+    assert command_keys("tokenize","train").contains("vocab-size")
+    assert !command_keys("tokenize","eval").contains("vocab-size")
+    assert command_keys("runs","plan").contains("learning-rate")
+    assert !command_keys("runs","get").contains("learning-rate")
+    assert command_keys("deploy","") == command_keys("serve","")
+}

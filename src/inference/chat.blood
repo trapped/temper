@@ -55,7 +55,7 @@ priv fn conversation(e: Endpoint, a: Args) -> Chat needs { std.sys.Fs, std.sys.R
         if a.has("system") || a.has("adapter") { fail bad("Resume uses the original system prompt and adapter") }
         return c
     }
-    if spec.is_empty() { fail bad("Pass a model or training run, or use temper chat --resume") }
+    if spec.is_empty() { fail bad("Pass a model or use temper chat --resume. ${example_hint(a)}") }
     let c = Chat { id: new_id("chat")?, model: spec, adapter: a.opt("adapter"), model_dir: a.opt("model-dir") }
     if a.has("system") { c.messages.push(Turn { role: "system", content: a.opt("system") }) }
     move c
@@ -85,7 +85,7 @@ pub fn chat_cli(e: Endpoint, a: Args) needs {
         for item in items { say("${item.id}  ${item.date}  ${clean(item.model)}  ${clean(item.title)}")? }
         return
     }
-    a.accept(2,"model model-dir adapter device max-tokens temperature top-p top-k seed thinking reasoning-effort current-date prompt system local compute stop offline resume ephemeral stream")?
+    a.accept(2,"$GENERATE_KEYS resume ephemeral")?
     let chat = conversation(e,a)?
     let opts = a.clone()
     if !chat.adapter.is_empty() && !opts.has("adapter") { opts.put("adapter",chat.adapter)? }
@@ -96,7 +96,7 @@ pub fn chat_cli(e: Endpoint, a: Args) needs {
     defer session.close()
     let c = sampling(a,session.tok.family)?
     let tty = std.sys.Stdio.is_tty(0) && !a.has("prompt")
-    if tty && !a.has("json") {
+    if tty && a.show_status() {
         say("  temper   ${clean(chat.model)}   ·   ${device_name(session.weights.backend)}   ·   ${if a.has("ephemeral") { "ephemeral" } else { chat.id.clone() }}")?
         say("  /clear  new conversation     /exit  leave")?
         for m in chat.messages { if m.role != "system" { say("  ${m.role}  ›  ${clean(m.content)}")? } }
@@ -111,7 +111,7 @@ pub fn chat_cli(e: Endpoint, a: Args) needs {
             chat.id = new_id("chat")?
             chat.title = ""
             chat.updated = 0
-            say("  New conversation  ${chat.id}")?
+            if a.show_status() { say("  New conversation  ${chat.id}")? }
             continue
         }
         if prompt.trim().is_empty() {

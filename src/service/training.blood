@@ -142,7 +142,7 @@ priv fn collect_workers() needs { std.sys.ProcSys } {
     }
 }
 
-pub fn listen_server(port: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Poll, std.sys.ProcSys, std.sys.Clock, http.App } fails { Problem } {
+pub fn listen_server(port: u64, quiet: bool = false) needs { std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Poll, std.sys.ProcSys, std.sys.Clock, http.App } fails { Problem } {
     if port < 1 || port > 65535 { fail bad("Use a port between 1 and 65535") }
     let listener = http.listen(port.to_u16()) ?? fail bad("Cannot listen on 127.0.0.1:$port")
     defer std.sys.Net.close(move listener) ?? ()
@@ -151,7 +151,7 @@ pub fn listen_server(port: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Sign
     let options = http.ServeOptions {
         max_conns: 16, tick_ms: .Some(500), config: http.Config { max_body: 67108864, write_ms: 180000 },
     }
-    std.sys.Stdio.eprintln("temper   http://127.0.0.1:$port   Ctrl-C to stop")
+    if !quiet { std.sys.Stdio.eprintln("temper   http://127.0.0.1:$port   Ctrl-C to stop") }
     http.serve_on_signals(listener,signals,options,{ _ => collect_workers(); .Continue }) ?? fail bad("HTTP server stopped after a transport or route error")
 }
 
@@ -163,5 +163,5 @@ pub fn training_server(e: Endpoint, a: Args) needs {
     if !argv.is_empty() { validate_command(argv)? }
     if !e.remote.is_empty() { fail bad("A training server always runs on this host") }
     make_dir(e.root)?
-    provide { TrainingServer(e.root.clone(),move argv) } { listen_server(a.uint("port",18787)?)? }
+    provide { TrainingServer(e.root.clone(),move argv) } { listen_server(a.uint("port",18787)?,a.has("quiet"))? }
 }

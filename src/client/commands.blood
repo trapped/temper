@@ -2,76 +2,6 @@ namespace temper
 
 pub const WATCH_KEYS: str = "wait detach progress-jsonl timeout no-tui"
 
-priv fn training_help() -> str {
-    r#"temper train DATA.jsonl --model MODEL [options]
-temper train -f RECIPE.yaml [options]
-
-Golden Path
-  -m, --model NAME|PATH          Catalog ID or local checkpoint
-      --recipe NAME              sft (default), cpt, decision, dpo, simpo,
-                                 embedding, router, grpo, rlvr or distill
-      --teacher MODEL|DIR        Frozen teacher for distill, same tokenizer
-      --epochs N | --iters N     Passes over the data or optimizer updates
-      --name NAME                Name the run
-      --eval-dataset FILE        Held-out data, or --eval-split FRACTION
-      --plan | --preflight       Preview settings or also verify token masks
-      --device DEVICE            auto (default), metal, mlx, ane or cpu
-
-  temper train examples/support.jsonl --model test/tiny-qwen3 --plan
-  Remove --plan to train. Use --plan --yaml to save a resolved recipe.
-
-Advanced / Compatibility Overrides
-  Inputs and output
-    -d, --dataset FILE|DIR|NAME[@V]    JSONL, train/valid folder or saved data
-    -f, --file TRAIN.yaml              Temper or MLX-LM config, also --config
-    --model-dir PATH  --project NAME  --home DIR
-    --local | --remote URL  --compute local|remote
-    --peers IP:PORT[@WEIGHT],...      Distribute training across temper workers
-    --wait | --detach  --timeout SECONDS  --no-tui
-    --plain | --json | --progress-jsonl  --no-color
-
-  Adapters and checkpoints
-    --lora  --rank N  --lora-alpha N | --lora-scale N  --lora-dropout P
-    --num-layers N  --target-modules all|q,k,v,o,gate,up,down
-    --grad-checkpoint (default)  --dense (dense decoder deltas)
-    --adapter-from RUN|DIR  --adapter-path DIR|none
-    --resume RUN [--step N]    Restore weights, AdamW and random state
-    LoRA scale equals alpha / rank. Layers count from the top of the decoder.
-
-  Optimizer and scheduling
-    --batch-size N  --accumulation N (also --grad-accumulation-steps)
-    --max-steps N  --learning-rate LR  --schedule constant|cosine|linear|wsd
-    --warmup-steps N  --warmup-init LR  --min-lr LR  --schedule-steps N
-    --max-grad-norm N  --weight-decay N  --seed N  --beta N  --cache-mib N
-    --eval-every N  --val-batches N  --save-every N  --report-every N
-    --steps-per-eval and --steps-per-report are MLX-LM aliases.
-    Iterations, intervals and learning rate schedules count optimizer updates.
-
-  Sequences
-    --max-length N  --mask-prompt | --no-mask-prompt  --thinking on|off
-    --reasoning-effort LEVEL  --current-date YYYY-MM-DD|none
-
-  GRPO, RLVR and distillation
-    --group-size N  --rollout-batch-size N  --max-new-tokens N  --temperature N
-
-  GRPO and RLVR only
-    --env retry|ARGV             Local sandbox, CPU or Metal policy. See temper sandbox --help.
-    --verifier PROGRAM  --verifier-args JSON  --verifier-timeout SECONDS
-    --clip-epsilon N  --grpo-beta N  --policy-steps N  --kl-ref initial|base
-
-  Embeddings and routing
-    --pool mean|last|cls  --temp N  --matryoshka-dims N,N  --query-prefix TEXT
-    --doc-prefix TEXT  --rubric NAME  --max-quality-drop N  --candidates ID,ID
-    --fallback MODEL  --pricing JSON  --score-range LOW,HIGH"#
-}
-
-test "Golden Path help lists every canonical training option" {
-    let words = std.text.split_whitespace(training_help())
-    for name in std.text.split_whitespace("$TRAIN_KEYS $WATCH_KEYS") {
-        assert words.contains("--$name")
-    }
-}
-
 // Keep presentation metadata out of the training config, run snapshots
 // and YAML. Both plan formats describe the same resolved submission.
 priv fn report_training_plan(p: Plan, info: TrainingDefaults, json: bool) needs { std.sys.Stdio } fails { Problem } {
@@ -135,7 +65,9 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
     }
     let a = with_training_file(args)?
     if a.has("peers") && !e.remote.is_empty() { fail bad("--peers requires a local coordinator") }
-    a.accept(2,"$TRAIN_KEYS file local compute plan preflight yaml $WATCH_KEYS")?
+    a.accept(2,TRAIN_CLI_KEYS)?
+    if a.opt("dataset",a.word(1)).is_empty() { fail bad("Pass --dataset FILE or NAME. Try $TRAIN_EXAMPLE") }
+    if a.opt("recipe") == "distill" && !a.has("teacher") { fail bad("Distillation requires --teacher MODEL_OR_DIR. ${example_hint(a)}") }
     if a.has("preflight") && !a.has("plan") { a.put("plan","true")? }
     if a.has("yaml") && (!a.has("plan") || a.has("json")) { fail bad("Use --yaml with --plan, without --json") }
     if a.has("plan") && a.has("progress-jsonl") { fail bad("Progress requires a training job") }
@@ -221,7 +153,7 @@ pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
             return follow(e,run_get(e,key)?,a)?
         }
         "resume" => {
-            a.accept(3,"step name epochs iters max-steps device $WATCH_KEYS")?
+            a.accept(3,RESUME_KEYS)?
             let run = run_resume(e,key,resume_opts(a)?)?
             return follow(e,run,a)?
         }
@@ -237,7 +169,7 @@ pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
             if a.has("yaml") && a.has("json") { fail bad("Choose --json or --yaml") }
             let run = run_get(e,key)?
             if a.has("yaml") { say(replay_yaml(e,run)?.trim_end())? }
-            else if a.has("json") { json_out(run)? } else { result_line(run)? }
+            else if a.has("json") { json_out(run)? } else { result_line(run,a.has("quiet"))? }
         }
         "view" => { a.accept(3,"width height metrics svg redact")?; view_run(e,key,a)? }
         "checkpoints" | "metrics" | "logs" | "events" => {
@@ -255,7 +187,7 @@ pub fn runs_cli(e: Endpoint, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
                     "checkpoints" => for cp in s.checkpoints { say("step ${cp.step}   loss ${fixed(cp.loss,4)}   ${cp.sha256}")? }
                     "metrics" => for m in s.metrics { say(std.json.encode(m))? }
                     "events" | "logs" => for ev in s.events { say("${duration(ev.elapsed_ms)}   ${clean(ev.message)}")? }
-                    _ => result_line(s.run)?
+                    _ => result_line(s.run,a.has("quiet"))?
                 }
             }
         }

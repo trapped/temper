@@ -78,6 +78,7 @@ test:
 	$(B) test --engine native
 
 smoke: $(TEMPER)
+	@sh tests/cli.sh "$(TEMPER)"
 	@set -eu; export TEMPER_HOME="$$(mktemp -d "$$PWD/.build/smoke.XXXXXX")"; \
 	  trap 'rm -rf "$$TEMPER_HOME"' EXIT; \
 	  $(TEMPER) --version | grep -Eq '^temper [0-9]'; \

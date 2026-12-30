@@ -7,10 +7,88 @@ pub struct Args {
 pub fn Args.has(a: Args, key: str) -> bool { a.values.contains(key) }
 pub fn Args.opt(a: Args, key: str, fallback: str = "") -> str { (a.values.get(key) ?? fallback).clone() }
 pub fn Args.word(a: Args, i: u64, fallback: str = "") -> str { (a.pos.get(i) ?? fallback).clone() }
+pub fn Args.show_status(a: Args) -> bool { !a.has("quiet") && !a.has("json") && !a.has("progress-jsonl") }
+
+priv const GLOBAL_KEYS: str = "help version quiet json plain no-color home remote"
+
+// Keep one row of the edit matrix. A non-ASCII typo counts as one character.
+priv fn levenshtein(left: str, right: str) -> u64 {
+    let columns: Vec<u64> = []
+    for ch in right.chars() { columns.push(ch.to_u64()) }
+    let row = Vec.filled(columns.len()+1,0u64)
+    for j in 0..row.len() { row[j] = j }
+    for ch in left.chars() {
+        let diagonal = row[0]
+        row[0] += 1
+        for j in 0..columns.len() {
+            let above = row[j+1]
+            let replace = diagonal + if columns[j] == ch.to_u64() { 0u64 } else { 1u64 }
+            row[j+1] = std.num.min(replace,1+std.num.min(above,row[j]))
+            diagonal = above
+        }
+    }
+    row[columns.len()]
+}
+
+// A transposition costs two Levenshtein edits. Prefer "list" over "wait"
+// for "lsit" without guessing between equally plausible alternatives.
+priv fn swapped_letters(key: str, name: str) -> bool {
+    if key.len() != name.len() { return false }
+    for i in 0..key.len() {
+        if key.byte(i) == name.byte(i) { continue }
+        return i+1 < key.len() && key.byte(i) == name.byte(i+1) && key.byte(i+1) == name.byte(i) &&
+            key.ends_with(name[i+2..])
+    }
+    false
+}
+
+priv fn suggestion(input: str, choices: [str], prefix: str = "") -> str {
+    // Bound work on arbitrary argv and avoid guessing on distant or tied matches.
+    if input.len() < 2 || input.len() > 64 { return "" }
+    let key = lower(input)
+    let limit = if key.len() <= 3 { 1u64 } else if key.len() <= 8 { 2u64 } else { 3u64 }
+    let best = 2*limit+1
+    let winner = ""
+    for name in choices {
+        if input == name { return "" }
+        if name.len()+limit < key.len() || name.len() > key.len()+limit { continue }
+        let score = if swapped_letters(key,name) { 3u64 } else { 2*levenshtein(key,name) }
+        if score < best { best = score; winner = name.clone() }
+        else if score == best && winner != name { winner = "" }
+    }
+    if winner.is_empty() { "" } else { " Did you mean $prefix$winner?" }
+}
+
+priv fn unknown_command(cmd: str) -> Problem {
+    let hint = suggestion(cmd,std.text.split_whitespace(CLI_COMMANDS))
+    bad("Unknown command $cmd.$hint See temper --help.")
+}
+
+priv fn unknown_option(cmd: str, key: str, valid: [str]) -> Problem {
+    let hint = suggestion(key,valid,"--")
+    let topic = if cmd.is_empty() { "" } else { " $cmd" }
+    bad("Unknown option --$key.$hint See temper$topic --help.")
+}
+
+// Only these groups require a fixed verb. Other commands can take arbitrary
+// model names, dataset paths or (for sandbox) an executable in this position.
+priv fn check_action(a: Args) fails { Problem } {
+    let cmd = a.word(0)
+    match cmd {
+        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" => {
+            let sub = a.word(1)
+            let choices = std.text.split_whitespace(command_actions(cmd))
+            if !sub.is_empty() && !choices.contains(sub) {
+                fail bad("Unknown $cmd command $sub.${suggestion(sub,choices)} See temper $cmd --help.")
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn Args.required(a: Args, i: u64, label: str) -> str fails { Problem } {
     let v = a.word(i)
-    if v.is_empty() { fail bad("Expected $label. See temper --help.") }
+    if v.is_empty() { fail bad("Expected $label. ${example_hint(a)}") }
     move v
 }
 
@@ -27,11 +105,11 @@ pub fn Args.real(a: Args, key: str, fallback: f32) -> f32 fails { Problem } {
 }
 
 pub fn Args.accept(a: Args, count: u64, keys: str) fails { Problem } {
-    if a.pos.len() > count { fail bad("Unexpected argument ${a.pos[count]}") }
-    let valid = std.text.split_whitespace("$keys json plain no-color help home remote")
+    let valid = std.text.split_whitespace("$keys $GLOBAL_KEYS")
     for key in a.names {
-        if !valid.contains(key) { fail bad("Unknown option --$key. See temper ${a.word(0)} --help.") }
+        if !valid.contains(key) { fail unknown_option(a.word(0),key,valid) }
     }
+    if a.pos.len() > count { fail bad("Unexpected argument ${a.pos[count]}") }
 }
 
 priv fn option_name(raw: str) -> str {
@@ -72,10 +150,26 @@ priv fn option_name(raw: str) -> str {
 
 priv fn flag(key: str) -> bool {
     match key {
+        "quiet" => true
         "version" | "help" | "preflight" | "gradients" | "metal-profile" | "wait" | "detach" | "plain" | "json" | "plan" | "no-color" | "no-tui" |
         "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "stop" | "raw" |
         "metrics" | "redact" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
         _ => false
+    }
+}
+
+priv fn short_key(word: str) -> str {
+    match word {
+        "-h" => "help"
+        "-V" => "version"
+        "-q" => "quiet"
+        "-f" => "file"
+        "-o" => "output"
+        "-m" => "model"
+        "-d" => "dataset"
+        "-t" => "teacher"
+        "-n" => "name"
+        _ => ""
     }
 }
 
@@ -96,29 +190,22 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
         i += 1
         if !positional && word == "--" { positional = true; continue }
         if positional || !word.starts_with("-") || word == "-" { a.pos.push(word.clone()); continue }
-        let raw = match word {
-            "-h" => "help"
-            "-V" => "version"
-            "-f" => "file"
-            "-o" => "output"
-            "-m" => "model"
-            "-d" => "dataset"
-            _ => {
-                if !word.starts_with("--") { fail bad("Unknown option $word") }
-                word[2..].clone()
-            }
-        }
+        let raw = if word.starts_with("--") { word[2..].clone() } else { short_key(word) }
+        if raw.is_empty() { fail bad("Unknown option $word. See temper --help.") }
         if raw == "no-thinking" { a.put("thinking","off")?; continue }
         if raw.contains("=") {
             let pair = std.text.split_once(raw,"=") ?? fail bad("Invalid option")
-            if flag(pair.before) { fail bad("Flag --${pair.before} takes no value") }
+            if flag(option_name(pair.before)) { fail bad("Flag --${pair.before} takes no value") }
+            if pair.after.is_empty() { fail missing_value(a,option_name(pair.before)) }
             a.put(pair.before,pair.after)?
         } else if a.word(0) == "chat" && raw == "resume" && (i == argv.len() || argv[i].starts_with("-")) {
             a.put("resume","latest")?
         } else if flag(option_name(raw)) {
             a.put(raw,"true")?
         } else {
-            if i >= argv.len() || argv[i].starts_with("--") { fail bad("Missing value after $word") }
+            if i >= argv.len() || argv[i].starts_with("--") || !short_key(argv[i]).is_empty() {
+                fail missing_value(a,option_name(raw))
+            }
             a.put(raw,argv[i])?
             i += 1
         }
@@ -131,6 +218,94 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
 
 pub const ROUTER_KEYS: str = "rubric candidates fallback max-quality-drop score-range pricing"
 pub const TRAIN_KEYS: str = "model teacher dataset name project recipe device epochs iters accumulation val-batches report-every adapter-path warmup-init min-lr schedule-steps batch-size max-steps max-length learning-rate warmup-steps schedule rank lora-alpha lora-scale lora-dropout num-layers target-modules grad-checkpoint beta seed weight-decay max-grad-norm eval-split eval-every save-every cache-mib thinking reasoning-effort current-date mask-prompt no-mask-prompt lora dense model-dir eval-dataset adapter-from env verifier verifier-args verifier-timeout group-size rollout-batch-size max-new-tokens temperature clip-epsilon grpo-beta kl-ref policy-steps pool query-prefix doc-prefix matryoshka-dims peers $ROUTER_KEYS"
+
+// Reuse the handler allowlists for the larger option sets. Options for resuming
+// an existing run, for example, differ from those for creating a new one.
+priv const TRAIN_CLI_KEYS: str = "$TRAIN_KEYS file local compute plan preflight yaml $WATCH_KEYS"
+priv const RESUME_KEYS: str = "step name epochs iters max-steps device $WATCH_KEYS"
+priv const EVAL_KEYS: str = "model dataset model-dir device name metric recipe dimensions min-confidence baseline limit samples plan local wait max-length adapter adapter-path max-tokens temperature top-p top-k seed thinking reasoning-effort current-date mask-prompt no-mask-prompt verifier verifier-args verifier-timeout pass-threshold max-drop output verbose"
+priv const PROMPT_KEYS: str = "model model-dir adapter device prompt local compute offline"
+priv const GENERATE_KEYS: str = "$PROMPT_KEYS max-tokens temperature top-p top-k seed thinking reasoning-effort current-date system stream stop"
+priv const DATA_TOKEN_KEYS: str = "model model-dir limit recipe max-length thinking reasoning-effort current-date mask-prompt no-mask-prompt $ROUTER_KEYS"
+
+priv fn command_keys(cmd: str, action: str) -> str {
+    match cmd {
+        "train" => "$TRAIN_CLI_KEYS resume step"
+        "distill" => match action {
+            "cache" => "teacher output top-k temperature max-length plan"
+            "train" => "model loss iters batch-size learning-rate lora dense rank adapter-path plan"
+            _ => TRAIN_CLI_KEYS
+        }
+        "quantize" => "output bits group-size format dtype plan verify force"
+        "fuse" => "model model-dir adapter adapter-path output save-path dtype plan verify-against"
+        "runs" => match action {
+            "create" => "$TRAIN_CLI_KEYS resume step"
+            "plan" => TRAIN_CLI_KEYS
+            "resume" => RESUME_KEYS
+            "wait" | "watch" => WATCH_KEYS
+            "get" => "yaml"
+            "view" => "width height metrics svg redact"
+            "counts" => "search"
+            "" | "list" => "project all-projects search status limit offset"
+            _ => ""
+        }
+        "projects" => match action {
+            "create" => "link"
+            "current" => "project"
+            _ => ""
+        }
+        "artifacts" => if action == "export" || action == "download" { "output format force" } else { "" }
+        "eval" => EVAL_KEYS
+        "evals" => if action == "get" { "" } else { "limit" }
+        "models" => match action {
+            "pull" => "local device quantization output plan max-download-gb offline"
+            "add" => "model-dir"
+            _ => "local offline"
+        }
+        "datasets" => match action {
+            "inspect" | "validate" | "preview" | "view" => "limit recipe model $ROUTER_KEYS"
+            "tokenize" => DATA_TOKEN_KEYS
+            "import" => "name recipe split subset file limit offset $ROUTER_KEYS"
+            "push" => "name recipe $ROUTER_KEYS"
+            "download" => "output force"
+            "" | "list" => "search"
+            _ => ""
+        }
+        "tokenize" => match action {
+            "train" => "mode vocab-size transition special-tokens output"
+            "eval" => "tokenizer baseline nll-nats"
+            _ => ""
+        }
+        "infer" => "$GENERATE_KEYS raw token-ids top-logits"
+        "chat" => "$GENERATE_KEYS resume ephemeral list search limit"
+        "route" => "$PROMPT_KEYS system min-confidence"
+        "embed" => "$PROMPT_KEYS dimensions input-type pool"
+        "serve" | "deploy" => "port model model-dir adapter device compute local detach offline current-date reasoning-effort"
+        "ps" | "logs" | "stop" => "all port local"
+        "ui" => "port no-open stop local"
+        "server" => "port verifier verifier-args"
+        "worker" => "port model model-dir device verifier verifier-args verifier-timeout"
+        "doctor" => "device gradients model model-dir rank num-layers target-modules token-ids metal-profile layer projection lengths repeats baseline"
+        "metal" => match action {
+            "compile" => "output emit"
+            "check" => "metallib"
+            "run" => "input kernel size metallib"
+            _ => ""
+        }
+        "sandbox" => "timeout"
+        _ => ""
+    }
+}
+
+priv fn missing_value(a: Args, key: str) -> Problem {
+    // A misspelled switch at end of argv never reaches Args.accept.
+    let cmd = a.word(0)
+    let keys = command_keys(cmd,a.word(1))
+    let valid = std.text.split_whitespace("$keys $GLOBAL_KEYS")
+    if !cmd.is_empty() && !std.text.split_whitespace(CLI_COMMANDS).contains(cmd) { return unknown_command(cmd) }
+    if !valid.contains(key) { return unknown_option(cmd,key,valid) }
+    bad("Missing value after --$key. ${example_hint(a,key)}")
+}
 
 pub fn on_off(value: str) -> bool fails { Problem } {
     match lower(value) {
@@ -254,4 +429,51 @@ test "parse training file and flags without accepting ignored parameters" {
     let other = training_config(opts)?
     assert other.rank == 3 && other.device == "mlx" && other.dataset == "my.jsonl"
     assert !(try parse_args(["train","--local","--remote","http://localhost:8000"])).is_ok()
+}
+
+test "CLI edit distance counts characters and suggests only close unique alternatives" {
+    assert levenshtein("","train") == 5 && levenshtein("train","") == 5
+    assert levenshtein("kitten","sitting") == 3 && levenshtein("test","test") == 0
+    assert levenshtein("tráin","train") == 1 && levenshtein("trian","train") == 2
+    assert unknown_command("trian").message.contains("Did you mean train?")
+    assert unknown_command("quantiz").message.contains("Did you mean quantize?")
+    assert unknown_command("distil").message.contains("Did you mean distill?")
+    assert !unknown_command("completely-unrelated").message.contains("Did you mean")
+    assert suggestion("cat",["bat","hat"]).is_empty()
+    assert suggestion(std.text.repeat("x",10000),["train"]).is_empty()
+}
+
+test "CLI suggestions use the options and verbs of the selected command" {
+    let a = parse_args(["train","--lernig-rate","0.01"])?
+    let .Err(problem) = try a.accept(2,TRAIN_CLI_KEYS) else { assert false; return }
+    assert problem.message.contains("Did you mean --learning-rate?")
+    let .Err(other) = try a.accept(2,"port") else { assert false; return }
+    assert !other.message.contains("learning-rate")
+    let .Err(missing) = try parse_args(["train","--wiat"]) else { assert false; return }
+    assert missing.message.contains("Did you mean --wait?")
+    let .Err(sub) = try check_action(parse_args(["runs","lsit"])?) else { assert false; return }
+    assert sub.message.contains("Did you mean list?")
+    check_action(parse_args(["eval","custom-model"])?)?
+    check_action(parse_args(["sandbox","--","my-command","-q"])?)?
+}
+
+test "CLI aliases stay out of recipes and preserve positional and output modes" {
+    let a = parse_args(["-q","train","-n","trial","-t","teacher","-m","student","-d","docs","--json"])?
+    a.accept(1,TRAIN_KEYS)?
+    assert a.has("quiet") && a.has("json") && !a.show_status()
+    assert a.opt("name") == "trial" && a.opt("teacher") == "teacher"
+    assert a.opt("model") == "student" && a.opt("dataset") == "docs"
+    assert (try parse_args(["train","-t","first","--teacher","second"])).is_err()
+    assert (try parse_args(["train","-n","first","--name","second"])).is_err()
+    assert (try parse_args(["train","-q","--quiet"])).is_err()
+    assert (try parse_args(["train","--quiet=false"])).is_err()
+    assert (try parse_args(["train","-m","-q"])).is_err()
+    assert (try training_file("quiet: true")).is_err()
+    assert parse_args(["train","--plain"])?.show_status()
+    let events = parse_args(["train","--quiet","--progress-jsonl"])?
+    assert events.has("progress-jsonl") && !events.show_status()
+    let tail = parse_args(["infer","model","--","-q"])?
+    assert !tail.has("quiet") && tail.word(2) == "-q"
+    let keys = std.text.split_whitespace(TRAIN_KEYS)
+    assert keys.len() == 70 && !keys.contains("quiet")
 }

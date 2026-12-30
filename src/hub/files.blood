@@ -143,7 +143,7 @@ priv fn pull_model(e: Endpoint, a: Args) needs {
         if info.remaining.to_f64() > (cap.to_f64()*1000000000.0).round() {
             fail bad("Need ${digits(info.remaining)} bytes, above --max-download-gb $cap")
         }
-        hub_get(data,stage,!a.has("json"))?
+        hub_get(data,stage,a.show_status())?
         if !weights_ready(m,stage) { fail bad("Incomplete model snapshot") }
         let shape = read_shape(m,stage)?
         let _ = tokenizer(stage,shape)?

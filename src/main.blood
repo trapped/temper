@@ -2,84 +2,6 @@ namespace temper
 
 pub const VERSION: str = "0.1.0"
 
-pub fn help(topic: str) needs { std.sys.Stdio } fails { Problem } {
-    if topic == "sandbox" { say(SANDBOX_HELP)?; return }
-    if topic == "metal" {
-        say(r#"temper metal info [--json]
-temper metal compile FILE.blood [HELPER.blood ...] [--emit msl|metallib|bundle|embedded] [-o FILE]
-temper metal check FILE.blood [HELPER.blood ...] [--metallib FILE.metallib] [--json]
-temper metal run FILE.blood [HELPER.blood ...] --kernel NAME --size N|WxH --input FILE.json|JSON
-               [--metallib FILE.metallib] [--json]
-
-  compile emits Metal source by default. Offline builds require Apple's
-  Metal toolchain and -o FILE.metallib. Keep the .json manifest beside it.
-  check and run build on the current GPU unless given a matching library.
-  Only use trusted local sources and compiled libraries. The bundle and
-  embedded formats are for host-validated training kernels. Use make aot
-  to build a standalone executable with Metal IR. Inspect it with info."#)?
-        return
-    }
-    if topic == "fuse" {
-        say(r#"temper fuse RUN -o DIR
-temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
-
-  Merge LoRA into a standalone local checkpoint. Choose a new output directory.
-
-  --plan                    Show sizes, quantization and warnings without writing
-  --dtype auto              Promote supported dense projections to FP16 when the
-                            total growth is at most 2 GiB. Keep source precision
-                            across all projections above that limit. Default.
-  --dtype source            Keep the original format. For MLX affine Q4 and Q8,
-                            refit codes, scales and biases at the same group size.
-  --dtype f16|bf16|f32      Force a supported precision, overriding the size limit
-  --verify-against DIR      Compare all text tensor names, shapes, dtypes and
-                            bytes against a reference checkpoint before publishing
-  --json                    Print the plan or completed fusion manifest as JSON
-
-  Quantization can lose small updates. Check generation against the live adapter.
-  For a remote run, export the adapter first and run fuse beside the base model."#)?
-        return
-    }
-    if topic == "tokenize" { say(BPE_HELP)?; return }
-    if topic == "worker" { say(worker_help())?; return }
-    if topic == "train" { say(training_help())?; return }
-    say(r#"temper  ·  train and serve language models
-
-  temper metal info
-  temper metal compile|check|run FILE.blood
-  temper models list|get|add|pull|recommend
-  temper datasets inspect|validate|preview|tokenize|import|push|list|get|versions
-  temper datasets import hf OWNER/NAME --split train
-  temper tokenize train|eval            Train or compare byte-level tokenizers
-  temper train --dataset FILE --model NAME --lora --wait
-  temper eval MODEL_OR_RUN [--dataset FILE] [--metric loss|exact|retrieval|router|reward] [--baseline base]
-  temper evals list|get
-  temper projects list|create|link|current|move
-  temper runs plan|create|list|counts|get|watch|wait|view|cancel|resume|metrics|checkpoints|logs
-  temper runs get RUN --yaml             Print a reusable training recipe
-  temper runs view RUN [--metrics] [--svg FILE [--redact]]
-  temper artifacts list|get|download|export
-  temper fuse RUN -o DIR [--verify-against CHECKPOINT] | temper fuse --model PATH --adapter-path DIR --save-path DIR
-  temper fuse RUN --plan [--dtype auto|source|f16|bf16|f32]
-  temper route RUN "Prompt" [--min-confidence 0.6]
-  temper embed MODEL_OR_RUN "Text" [--input-type query|document] [--dimensions N]
-  temper infer MODEL_OR_RUN "Prompt" [--max-tokens 32] [--stream]
-  temper chat MODEL_OR_RUN [--resume ID] [--ephemeral]
-  temper ui [RUN] [--no-open | --stop] [--port 18786]
-  temper deploy MODEL_OR_RUN [--port 8000]      Start a local model server
-  temper serve MODEL_OR_RUN [--port 8000] [--detach]
-  temper ps | logs MODEL | stop MODEL
-  temper worker [--model NAME|PATH]      Serve a distributed training shard
-  temper server [--port 18787] [--verifier PROGRAM --verifier-args JSON]
-  temper sandbox shell "COMMAND"       Run a local check in a private Seatbelt workspace
-  temper verify                        Score exact or numeric answers on stdin
-  temper doctor [--device NAME] [--gradients --model PATH --num-layers 2]
-  temper doctor --metal-profile --model PATH [--projection gate --lengths 512,1024,1536]
-
-  Work locally by default. Set TEMPER_HOME to change the .temper directory.
-  Use --json for scripts, --plain for logs and temper train --help for options."#)?
-}
-
 pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
     terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
@@ -87,11 +9,14 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     if args.len() == 3 && args[0] == "__worker" { dispatch_training_job(args[1],args[2])?; return 0 }
     let a = parse_args(args)?
     let cmd = a.word(0)
-    if a.has("version") || cmd == "version" { say("temper $VERSION")?; return 0 }
+    if a.has("version") || (cmd == "version" && !a.has("help")) { say("temper $VERSION")?; return 0 }
+    if cmd.is_empty() { a.accept(0,"")? }
     if cmd.is_empty() || cmd == "help" || a.has("help") {
-        help(if cmd == "help" { a.word(1) } else { cmd })?
+        help(if cmd == "help" && !a.has("help") { a.word(1) } else { cmd })?
         return 0
     }
+    check_action(a)?
+    if cmd == "completions" { completions_cli(a)?; return 0 }
     if cmd == "sandbox" { return sandbox_cli(a)? }
     if cmd == "tokenize" { return tokenizer_cli(a)? }
     let e = endpoint(a)?
@@ -117,7 +42,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "models" => models_cli(e,a)?
         "datasets" => dataset_cli(e,a)?
         "artifacts" => artifact_cli(e,a)?
-        _ => fail bad("Unknown command $cmd. See temper --help.")
+        _ => fail unknown_command(cmd)
     }
     0
 }

@@ -122,7 +122,7 @@ priv fn evaluate_session(session: Session, rows: Vec<EvalRow>, plan: Evaluation,
             let count = if loss { item.tokens.to_f64() } else { 1.0f64 }
             total += item.score.to_f64()*count*row.record.weight.to_f64()
             denom += count*row.record.weight.to_f64()
-            if !a.has("json") && a.has("verbose") {
+            if a.show_status() && a.has("verbose") {
                 say("  ${row.index}/${rows.len()}   ${clean(row.id)}   ${plan.metric} ${fixed(item.score,5)}   ${item.tokens} tokens   ${item.elapsed_ms} ms")?
             }
             out.items.push(move item)
