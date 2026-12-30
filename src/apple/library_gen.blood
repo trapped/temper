@@ -7214,7 +7214,7 @@ inline uint b_attention_start(uint v_visible, uint v_window) {
     return 0u;
 }
 inline bool b_flash_128_causal(device const uint *v_dims, uint v_query, uint v_key) {
-    return (((v_key <= v_query) && (v_key >= b_attention_start((v_query + 1u), v_dims[3u]))) && ((v_dims[7u] == 0u) || ((v_query - v_key) <= v_dims[(8u + v_query)])));
+    return ((((v_key <= v_query) && ((v_dims[7u] != 2u) || (v_key < v_query))) && (v_key >= b_attention_start((v_query + 1u), v_dims[3u]))) && (((v_dims[7u] == 0u) || ((v_query - v_key) <= v_dims[(8u + v_query)])) || ((v_key + 2u) < v_dims[7u])));
 }
 kernel void blood_flash_128_causal(
     device const float *q [[buffer(0)]],
@@ -8760,9 +8760,14 @@ inline b_float16 b_pack_route_picks(device const float *v_logits, device const f
     for (uint v_e = 0u, end_e = v_count; v_e < end_e; ++v_e) {
         float v_v = v_logits[((v_index * v_count) + v_e)];
         float v_score = v_v;
-        if ((v_dims[2u] == 1u)) {
-            v_v = (1.0f / (1.0f + exp((-v_v))));
-            v_score = (v_v + v_bias[v_e]);
+        if ((v_dims[2u] != 0u)) {
+            float v_affinity = (1.0f / (1.0f + exp((-v_v))));
+            v_score = (v_affinity + v_bias[v_e]);
+            if ((v_dims[2u] == 1u)) {
+                v_v = v_affinity;
+            } else {
+                v_v = (min(0.0f, v_v) - log((1.0f + exp((-fabs(v_v))))));
+            }
         }
         uint v_j = v_e;
         if ((v_j > 8u)) {
@@ -8787,8 +8792,16 @@ inline b_float16 b_pack_route_picks(device const float *v_logits, device const f
         v_sum = 1.0e-20f;
     }
     float v_peak = v_value[0u];
-    for (uint v_i = 0u, end_i = 8u; v_i < end_i; ++v_i) {
-        if ((v_dims[2u] == 0u)) {
+    if ((v_dims[2u] == 2u)) {
+        for (uint v_i = 0u, end_i = v_dims[3u]; v_i < end_i; ++v_i) {
+            v_peak = max(v_peak, v_value[v_i]);
+        }
+        for (uint v_i = v_dims[3u], end_i = 8u; v_i < end_i; ++v_i) {
+            { uint pos = v_i; v_ids[pos] = v_count; }
+        }
+    }
+    for (uint v_i = 0u, end_i = v_dims[3u]; v_i < end_i; ++v_i) {
+        if ((v_dims[2u] != 1u)) {
             { uint pos = v_i; v_value[pos] = exp((v_value[v_i] - v_peak)); }
         }
         v_sum = (v_sum + v_value[v_i]);
@@ -8797,7 +8810,7 @@ inline b_float16 b_pack_route_picks(device const float *v_logits, device const f
     if ((v_dims[2u] == 1u)) {
         v_gain = (v_gain * 8.0f);
     }
-    for (uint v_i = 1u, end_i = 8u; v_i < end_i; ++v_i) {
+    for (uint v_i = 1u, end_i = v_dims[3u]; v_i < end_i; ++v_i) {
         uint v_e = v_ids[v_i];
         float v_v = v_value[v_i];
         uint v_j = v_i;
@@ -8944,9 +8957,9 @@ kernel void blood_pack_route_rows(
     result[at + 2u] = value[2];
     result[at + 3u] = value[3];
 }
-inline float b_map_route_order(device const uint *v_picks, device const uint *v_routes, device const uint *v_bounds, uint v_index) {
-    uint v_t = (v_index / 8u);
-    uint v_e = v_picks[((v_t * 16u) + (v_index % 8u))];
+inline float b_map_route_order(device const uint *v_picks, device const uint *v_routes, device const uint *v_bounds, device const uint *v_dims, uint v_index) {
+    uint v_t = (v_index / v_dims[3u]);
+    uint v_e = v_picks[((v_t * 16u) + (v_index % v_dims[3u]))];
     uint v_lo = v_bounds[v_e];
     uint v_hi = v_bounds[(v_e + 1u)];
     while ((v_lo < v_hi)) {
@@ -8963,9 +8976,10 @@ kernel void blood_map_route_order(
     device const uint *v_picks [[buffer(0)]],
     device const uint *v_routes [[buffer(1)]],
     device const uint *v_bounds [[buffer(2)]],
-    device float *result [[buffer(3)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
     uint pos [[thread_position_in_grid]]) {
-    float value = b_map_route_order(v_picks, v_routes, v_bounds, pos);
+    float value = b_map_route_order(v_picks, v_routes, v_bounds, v_dims, pos);
     result[pos] = value;
 }
 inline float b_map_route_gather(device const float *v_x, device const uint *v_routes, device const uint *v_dims, uint v_index) {
@@ -12454,7 +12468,7 @@ inline float b_map_route_dx(device const float *v_scores, device const uint *v_r
     for (uint v_i = 0u, end_i = v_dims[1u]; v_i < end_i; ++v_i) {
         uint v_j = v_order[(v_start + v_i)];
         float v_mix = as_type<float>(v_routes[((4u * v_j) + 3u)]);
-        if ((v_dims[2u] == 0u)) {
+        if ((v_dims[2u] != 1u)) {
             v_avg = fma(v_scores[v_j], v_mix, v_avg);
         } else {
             v_avg = fma(v_scores[v_j], (v_mix / 8.0f), v_avg);
@@ -12466,6 +12480,9 @@ inline float b_map_route_dx(device const float *v_scores, device const uint *v_r
     }
     if ((v_dims[2u] == 0u)) {
         return ((v_selected - v_avg) * v_weight);
+    }
+    if ((v_dims[2u] == 2u)) {
+        return (((v_selected - v_avg) * v_weight) / (1.0f + exp(v_logits[v_index])));
     }
     return (((v_selected - v_avg) * v_weight) * (1.0f - (1.0f / (1.0f + exp((-v_logits[v_index]))))));
 }
@@ -12583,6 +12600,72 @@ kernel void blood_dqk_delta_128_gva(
         state = r.x*fma(v, float4(-qkv[qi+keys]), state);
         if (!lane) result[at+j+plane] += dk;
     }
+}
+inline uint b_delta_128_prefix_gva(device const uint *v_dims, uint v_head) {
+    return (v_head / (v_dims[1u] / v_dims[0u]));
+}
+kernel void blood_delta_128_prefix_gva(
+    device const float *qkv [[buffer(0)]],
+    device const float *rates [[buffer(1)]],
+    device const uint *dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint H = 128;
+    const uint j = tile.x, h = tile.y;
+    const uint key = b_delta_128_prefix_gva(dims,h);
+    const uint keys = dims[0]*H, values = dims[1]*H, tokens = dims[2];
+    const uint width = keys*2+values, plane = tokens*values;
+    const float scale = 1.f/sqrt(float(H));
+    float4 state = 0.f;
+    float4 prefix = 0.f;
+    for (uint t = 0; t < tokens; ++t) {
+        if (t == dims[3]) prefix = state;
+        else if (t > dims[3] && dims[t+4] == dims[3]) state = prefix;
+        uint qi = t*width+key*H+4*lane, at = t*values+h*H+j;
+        float4 q = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi))*scale;
+        float4 k = float4(*reinterpret_cast<device const packed_float4 *>(qkv+qi+keys));
+        float2 r = float2(*reinterpret_cast<device const packed_float2 *>(rates+2*(t*dims[1]+h)));
+        state *= r.x;
+        float err = qkv[t*width+2*keys+h*H+j]-simd_sum(dot(k,state));
+        state = fma(k*r.y, float4(err), state);
+        float y = simd_sum(dot(q,state));
+        if (!lane) {
+            result[at] = y;
+            result[at+plane] = err;
+        }
+    }
+}
+inline float b_map_prefix_conv(device const float *v_x, device const float *v_taps, device const uint *v_layout, device const uint *v_dims, uint v_index) {
+    uint v_d = v_dims[0u];
+    uint v_j = (v_index % v_d);
+    uint v_t = (v_index / v_d);
+    uint v_pos = v_layout[(v_t + 4u)];
+    float v_sum = 0.0f;
+    for (uint v_lag = 0u, end_lag = 4u; v_lag < end_lag; ++v_lag) {
+        if ((v_lag > v_pos)) {
+            break;
+        }
+        uint v_src = (v_t - v_lag);
+        if (((v_pos - v_lag) < v_layout[3u])) {
+            v_src = (v_pos - v_lag);
+        }
+        uint v_tap = (((v_j * 4u) + 3u) - v_lag);
+        if ((v_dims[1u] == 1u)) {
+            v_tap = (((3u - v_lag) * v_d) + v_j);
+        }
+        v_sum = fma(v_taps[v_tap], v_x[((v_src * v_d) + v_j)], v_sum);
+    }
+    return v_sum;
+}
+kernel void blood_map_prefix_conv(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_taps [[buffer(1)]],
+    device const uint *v_layout [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_prefix_conv(v_x, v_taps, v_layout, v_dims, pos);
+    result[pos] = value;
 }
 inline float b_gpu_logistic(float v_x) {
     return (1.0f / (1.0f + exp((-v_x))));
@@ -15090,7 +15173,355 @@ kernel void blood_update_pre_clear(
     b_update_pre_clear(current, pos);
     target[pos] = current;
 }
+inline float b_matmul_grouped_moe_train(device const float *v_w, device const uint *v_dims, device const uint *v_groups, uint v_group, uint v_k, uint v_row) {
+    return v_w[(((v_group * v_dims[2u]) + (v_row * v_dims[0u])) + v_k)];
+}
+kernel void blood_matmul_grouped_moe_train(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint group = tile.y, r0 = 32 * tile.x;
+    const uint rows = extent[0], depth = extent[2];
+    const uint first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    threadgroup float left[1024], dst[1024];
+    threadgroup float4 packed_tile[256];
+    threadgroup float *right = reinterpret_cast<threadgroup float *>(packed_tile);
+    for (uint t0 = first; t0 < samples; t0 += 32) {
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 1024; i += 128) {
+            uint a = i / 32, b = i % 32, t = t0 + a;
+            left[i] = t < samples && start+b < depth ? lhs[t*depth+start+b] : 0.0f;
+            uint k = start + b, row = r0 + a;
+            float v = k < depth && row < rows ? b_matmul_grouped_moe_train(v_w, v_dims, v_groups, group, k, row) : float(0.0f);
+            right[i] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<float,8,8> x, w;
+            simdgroup_load(w, right+sg*256+j, 32, ulong2(0), true);
+            simdgroup_load(x, left+0+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, x, w, c0);
+            simdgroup_load(x, left+256+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c1, x, w, c1);
+            simdgroup_load(x, left+512+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c2, x, w, c2);
+            simdgroup_load(x, left+768+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c3, x, w, c3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(c0, dst+0+8*sg, 32, ulong2(0), false);
+    simdgroup_store(c1, dst+256+8*sg, 32, ulong2(0), false);
+    simdgroup_store(c2, dst+512+8*sg, 32, ulong2(0), false);
+    simdgroup_store(c3, dst+768+8*sg, 32, ulong2(0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 1024; i += 128) {
+        uint t = t0 + i/32, row = r0 + i%32;
+        if (t < samples && row < rows) result[t*rows+row] = dst[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+inline float b_matmul_transposed_grouped_moe_train(device const float *v_w, device const uint *v_dims, device const uint *v_groups, uint v_group, uint v_k, uint v_row) {
+    return v_w[(((v_group * v_dims[2u]) + (v_k * v_dims[1u])) + v_row)];
+}
+kernel void blood_matmul_transposed_grouped_moe_train(
+    device const float *lhs [[buffer(0)]],
+    device const float *v_w [[buffer(1)]],
+    device const uint *v_dims [[buffer(3)]],
+    device const uint *v_groups [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    constant uint *extent [[buffer(29)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint group = tile.y, r0 = 32 * tile.x;
+    const uint rows = extent[0], depth = extent[2];
+    const uint first = v_groups[group], samples = v_groups[group+1];
+    if (samples > extent[1] || first >= samples) return;
+    threadgroup float left[1024], dst[1024];
+    threadgroup float4 packed_tile[256];
+    threadgroup float *right = reinterpret_cast<threadgroup float *>(packed_tile);
+    for (uint t0 = first; t0 < samples; t0 += 32) {
+    simdgroup_matrix<float,8,8> c0 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c1 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c2 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_matrix<float,8,8> c3 = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    for (uint start = 0; start < depth; start += 32) {
+        for (uint i = tid; i < 1024; i += 128) {
+            uint a = i / 32, b = i % 32, t = t0 + a;
+            left[i] = t < samples && start+b < depth ? lhs[t*depth+start+b] : 0.0f;
+            uint k = start + a, row = r0 + b;
+            float v = k < depth && row < rows ? b_matmul_transposed_grouped_moe_train(v_w, v_dims, v_groups, group, k, row) : float(0.0f);
+            right[i] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_matrix<float,8,8> x, w;
+            simdgroup_load(w, right+j*32+sg*8, 32, ulong2(0), false);
+            simdgroup_load(x, left+0+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c0, x, w, c0);
+            simdgroup_load(x, left+256+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c1, x, w, c1);
+            simdgroup_load(x, left+512+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c2, x, w, c2);
+            simdgroup_load(x, left+768+j, 32, ulong2(0), false);
+            simdgroup_multiply_accumulate(c3, x, w, c3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(c0, dst+0+8*sg, 32, ulong2(0), false);
+    simdgroup_store(c1, dst+256+8*sg, 32, ulong2(0), false);
+    simdgroup_store(c2, dst+512+8*sg, 32, ulong2(0), false);
+    simdgroup_store(c3, dst+768+8*sg, 32, ulong2(0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 1024; i += 128) {
+        uint t = t0 + i/32, row = r0 + i%32;
+        if (t < samples && row < rows) result[t*rows+row] = dst[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+inline float b_map_moe_outer(device const float *v_dy, device const float *v_x, device const uint *v_bounds, device const uint *v_dims, uint v_index) {
+    float v_sum = 0.0f;
+    for (uint v_i = v_bounds[v_dims[2u]], end_i = v_bounds[(v_dims[2u] + 1u)]; v_i < end_i; ++v_i) {
+        v_sum = fma(v_dy[((v_i * v_dims[0u]) + (v_index / v_dims[1u]))], v_x[((v_i * v_dims[1u]) + (v_index % v_dims[1u]))], v_sum);
+    }
+    return v_sum;
+}
+kernel void blood_map_moe_outer(
+    device const float *v_dy [[buffer(0)]],
+    device const float *v_x [[buffer(1)]],
+    device const uint *v_bounds [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_moe_outer(v_dy, v_x, v_bounds, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_opt8_read(device const uchar *v_codes, device const float *v_scales, device const uint *v_dims, uint v_index) {
+    float v_a = v_scales[(v_index / v_dims[0u])];
+    uint v_code = uint(v_codes[v_index]);
+    if ((v_dims[1u] == 1u)) {
+        float v_v = (float(v_code) / 255.0f);
+        return (v_a * ((v_v * v_v) * (v_v * v_v)));
+    }
+    float v_signed = float(v_code);
+    if ((v_code > 127u)) {
+        v_signed = (v_signed - 256.0f);
+    }
+    float v_m = (v_signed / 127.0f);
+    return (v_a * (v_m * fabs(v_m)));
+}
+kernel void blood_map_opt8_read(
+    device const uchar *v_codes [[buffer(0)]],
+    device const float *v_scales [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_opt8_read(v_codes, v_scales, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_opt8_scale(device const float *v_values, device const uint *v_dims, uint v_index) {
+    uint v_first = (v_index * v_dims[0u]);
+    uint v_end = min((v_first + v_dims[0u]), v_dims[1u]);
+    float v_peak = 0.0f;
+    for (uint v_i = v_first, end_i = v_end; v_i < end_i; ++v_i) {
+        v_peak = max(v_peak, fabs(v_values[v_i]));
+    }
+    return v_peak;
+}
+kernel void blood_map_opt8_scale(
+    device const float *v_values [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_opt8_scale(v_values, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_opt8_codes(device const float *v_values, device const float *v_scales, device const uint *v_dims, uint v_index) {
+    float v_a = v_scales[((4u * v_index) / v_dims[0u])];
+    if ((v_a == 0.0f)) {
+        return 0.0f;
+    }
+    uint v_word = 0u;
+    for (uint v_i = 0u, end_i = 4u; v_i < end_i; ++v_i) {
+        float v_x = v_values[((4u * v_index) + v_i)];
+        float v_u = sqrt((fabs(v_x) / v_a));
+        float v_raw = (127.0f * v_u);
+        if ((v_dims[1u] == 1u)) {
+            v_raw = (255.0f * sqrt(v_u));
+        }
+        uint v_code = blood_metal_to_uint(v_raw);
+        float v_part = (v_raw - float(v_code));
+        if (((v_part > 0.5f) || ((v_part == 0.5f) && ((v_code & 1u) != 0u)))) {
+            v_code = (v_code + 1u);
+        }
+        if ((((v_dims[1u] == 1u) && (v_x > 0.0f)) && (v_code == 0u))) {
+            v_code = 1u;
+        }
+        if ((((v_dims[1u] == 0u) && (v_x < 0.0f)) && (v_code != 0u))) {
+            v_code = (256u - v_code);
+        }
+        v_word = (v_word | (v_code << (8u * v_i)));
+    }
+    return as_type<float>(v_word);
+}
+kernel void blood_map_opt8_codes(
+    device const float *v_values [[buffer(0)]],
+    device const float *v_scales [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_opt8_codes(v_values, v_scales, v_dims, pos);
+    result[pos] = value;
+}
+inline uint b_gpu_kd_bin(device const uint *v_ids, device const uint *v_table, device const uint *v_dims, uint v_index) {
+    uint v_row = (v_index / v_dims[0u]);
+    uint v_token = (v_index % v_dims[0u]);
+    uint v_mask = (v_dims[5u] - 1u);
+    uint v_at = ((v_token ^ (v_token >> 7u)) & v_mask);
+    uint v_delta = 1u;
+    while ((v_delta <= v_dims[5u])) {
+        uint v_v = v_table[((v_row * v_dims[5u]) + v_at)];
+        if ((v_v == 0u)) {
+            return v_dims[1u];
+        }
+        if ((v_ids[(((v_row * v_dims[1u]) + v_v) - 1u)] == v_token)) {
+            return (v_v - 1u);
+        }
+        v_at = ((v_at + v_delta) & v_mask);
+        v_delta = (v_delta + 1u);
+    }
+    return v_dims[1u];
+}
+inline float b_map_kd_omitted(device const float *v_x, device const uint *v_ids, device const uint *v_table, device const uint *v_dims, uint v_index) {
+    if ((b_gpu_kd_bin(v_ids, v_table, v_dims, v_index) < v_dims[1u])) {
+        return (-3.4e38f);
+    }
+    return (b_gpu_cap(v_x[v_index], v_dims) / as_type<float>(v_dims[4u]));
+}
+kernel void blood_map_kd_omitted(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_ids [[buffer(1)]],
+    device const uint *v_table [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_kd_omitted(v_x, v_ids, v_table, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_map_kd_bins(device const float *v_x, device const uint *v_ids, device const float *v_tail, device const uint *v_dims, uint v_index) {
+    uint v_row = (v_index / v_dims[6u]);
+    uint v_j = (v_index % v_dims[6u]);
+    if ((v_j == v_dims[1u])) {
+        return (v_tail[(4u * v_row)] + b_gpu_pre_log_tail(v_tail[((4u * v_row) + 3u)]));
+    }
+    uint v_id = v_ids[((v_row * v_dims[1u]) + v_j)];
+    return (b_gpu_cap(v_x[((v_row * v_dims[0u]) + v_id)], v_dims) / as_type<float>(v_dims[4u]));
+}
+kernel void blood_map_kd_bins(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_ids [[buffer(1)]],
+    device const float *v_tail [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
+    device float *result [[buffer(4)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_kd_bins(v_x, v_ids, v_tail, v_dims, pos);
+    result[pos] = value;
+}
+inline float b_gpu_kd_mid(float v_a, float v_b) {
+    return (max(v_a, v_b) + (log((1.0f + exp((-fabs((v_a - v_b)))))) - 0.6931471805599453f));
+}
+inline float4 b_reduce_kd_terms(device const float *v_bins, device const float *v_teacher, device const float *v_stats, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    float v_peak = v_stats[(4u * v_sample)];
+    float v_mass = b_gpu_pre_log_tail(v_stats[((4u * v_sample) + 3u)]);
+    float v_forward = 0.0f;
+    float v_reverse = 0.0f;
+    float v_pm = 0.0f;
+    float v_qm = 0.0f;
+    uint v_j = (v_row + v_lane);
+    while ((v_j < v_dims[6u])) {
+        uint v_pos = ((v_sample * v_dims[6u]) + v_j);
+        float v_p = v_teacher[v_pos];
+        float v_q = ((v_bins[v_pos] - v_peak) - v_mass);
+        float v_mid = b_gpu_kd_mid(v_p, v_q);
+        v_forward = (v_forward + (exp(v_p) * (v_p - v_q)));
+        v_reverse = (v_reverse + (exp(v_q) * (v_q - v_p)));
+        v_pm = (v_pm + (exp(v_p) * (v_p - v_mid)));
+        v_qm = (v_qm + (exp(v_q) * (v_q - v_mid)));
+        v_j = (v_j + 32u);
+    }
+    float v_loss = (((as_type<float>(v_dims[7u]) * v_forward) + (as_type<float>(v_dims[8u]) * v_reverse)) + ((as_type<float>(v_dims[9u]) * 0.5f) * (v_pm + v_qm)));
+    return float4(v_loss, v_reverse, v_qm, v_forward);
+}
+kernel void blood_reduce_kd_terms(
+    device const float *v_bins [[buffer(0)]],
+    device const float *v_teacher [[buffer(1)]],
+    device const float *v_stats [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float4 value = b_reduce_kd_terms(v_bins, v_teacher, v_stats, v_dims, pos.x, pos.y, lane);
+    float4 sum = simd_sum(value);
+    if (lane == 0) {
+        uint at = pos.y * 4u * size.x + pos.x;
+        result[at + 0u * size.x] = sum[0];
+        result[at + 1u * size.x] = sum[1];
+        result[at + 2u * size.x] = sum[2];
+        result[at + 3u * size.x] = sum[3];
+    }
+}
+inline void b_update_kd_gradient(thread float &v_x, device const uint *v_ids, device const uint *v_table, device const float *v_bins, device const float *v_teacher, device const float *v_stats, device const float *v_terms, device const float *v_tail, device const uint *v_dims, uint v_index) {
+    uint v_row = (v_index / v_dims[0u]);
+    uint v_j = b_gpu_kd_bin(v_ids, v_table, v_dims, v_index);
+    uint v_pos = ((v_row * v_dims[6u]) + v_j);
+    float v_p = v_teacher[v_pos];
+    float v_q = ((v_bins[v_pos] - v_stats[(4u * v_row)]) - b_gpu_pre_log_tail(v_stats[((4u * v_row) + 3u)]));
+    float v_prob = exp(v_q);
+    float v_g = (as_type<float>(v_dims[7u]) * (v_prob - exp(v_p)));
+    v_g = (v_g + ((as_type<float>(v_dims[8u]) * v_prob) * ((v_q - v_p) - v_terms[((4u * v_row) + 1u)])));
+    v_g = (v_g + (((as_type<float>(v_dims[9u]) * 0.5f) * v_prob) * ((v_q - b_gpu_kd_mid(v_p, v_q)) - v_terms[((4u * v_row) + 2u)])));
+    float v_logit = b_gpu_cap(v_x, v_dims);
+    float v_temp = as_type<float>(v_dims[4u]);
+    if ((v_j == v_dims[1u])) {
+        v_g = (v_g * (exp(((v_logit / v_temp) - v_tail[(4u * v_row)])) / (1.0f + v_tail[((4u * v_row) + 3u)])));
+    }
+    float v_cap = as_type<float>(v_dims[3u]);
+    if ((v_cap > 0.0f)) {
+        float v_a = (v_logit / v_cap);
+        v_g = (v_g * (1.0f - (v_a * v_a)));
+    }
+    v_x = ((v_g * as_type<float>(v_dims[2u])) / v_temp);
+}
+kernel void blood_update_kd_gradient(
+    device float *target [[buffer(0)]],
+    device const uint *v_ids [[buffer(1)]],
+    device const uint *v_table [[buffer(2)]],
+    device const float *v_bins [[buffer(3)]],
+    device const float *v_teacher [[buffer(4)]],
+    device const float *v_stats [[buffer(5)]],
+    device const float *v_terms [[buffer(6)]],
+    device const float *v_tail [[buffer(7)]],
+    device const uint *v_dims [[buffer(8)]],
+    uint pos [[thread_position_in_grid]]) {
+    float current = target[pos];
+    b_update_kd_gradient(current, v_ids, v_table, v_bins, v_teacher, v_stats, v_terms, v_tail, v_dims, pos);
+    target[pos] = current;
+}
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 223
+pub const METAL_KERNEL_COUNT: u64 = 235

@@ -15,24 +15,26 @@ priv fn saved_routes(s: Shape, n: u64, buffer: Obj, offset: u64) -> RouteTable n
 }
 
 priv fn device_routes(mut b: MetalBatch, s: Shape, logits: Binding, bias: Option<Binding>,
-                      saved: Option<RouteTable> = .None) -> RouteTable needs { Apple } fails { Problem } {
+                      saved: Option<RouteTable> = .None, train: bool = false) -> RouteTable needs { Apple } fails { Problem } {
     let e = s.experts
-    if e < 8 || e > 256 || s.top != 8 || logits.bytes == 0 || logits.bytes%(4*e) != 0 ||
-       logits.bytes/4 > 0xffffffffu64 { fail bad("Invalid Metal top-eight router dimensions") }
+    if s.top < 1 || s.top > 8 || (!train && s.top != 8) || (train && bias is .None) ||
+       e < s.top || e > 256 || logits.bytes == 0 || logits.bytes%(4*e) != 0 ||
+       logits.bytes/4 > 0xffffffffu64 { fail bad("Invalid Metal top-k router dimensions") }
     if bias is .Some(v) && v.bytes != 4*e { fail bad("Invalid router bias") }
     let n = logits.bytes/(4*e)
     let blocks = (n+31)/32
-    let dims: [u32;3] = [e.to_u32(),n.to_u32(),if bias is .Some(_) { 1 } else { 0 }]
+    let mode: u32 = if train { 2 } else if bias is .Some(_) { 1 } else { 0 }
+    let dims: [u32;4] = [e.to_u32(),n.to_u32(),mode,s.top.to_u32()]
     let picks = dispatch_fields(mut b,b.m.route_picks,[logits,bias ?? logits],dims,n,1,16,3,false)?
     let counts = dispatch_fields(mut b,b.m.route_counts,[picks],dims,e,blocks,1,2)?
     let prefix = dispatch_fields(mut b,b.m.route_prefix,[counts],dims,e*blocks,1,1,2,false)?
     b.retire(counts)
     let bounds = dispatch_fields(mut b,b.m.route_bounds,[prefix],dims,e+1,1,1,2,false,
                                  if saved is .Some(r) { .Some(r.bounds) } else { .None })?
-    let table = dispatch_fields(mut b,b.m.route_rows,[picks,prefix,bounds],dims,n*8,1,4,4,false,
+    let table = dispatch_fields(mut b,b.m.route_rows,[picks,prefix,bounds],dims,n*s.top,1,4,4,false,
                                 if saved is .Some(r) { .Some(r.table) } else { .None })?
     b.retire(prefix)
-    let order = dispatch_fields(mut b,b.m.route_order,[picks,table,bounds],[],n*8,1,1,3,false,
+    let order = dispatch_fields(mut b,b.m.route_order,[picks,table,bounds],dims,n*s.top,1,1,4,false,
                                 if saved is .Some(r) { .Some(r.order) } else { .None })?
     b.retire(picks)
     RouteTable { starts: [],tokens: n,top: s.top,table,order,bounds }

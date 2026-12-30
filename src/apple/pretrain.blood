@@ -312,7 +312,7 @@ priv fn pre_attention_dims(s: Shape, n: u64, window: u64) -> [u32;7] {
     [s.heads.to_u32(),s.kv.to_u32(),s.hd.to_u32(),window.to_u32(),scale.to_bits(),n.to_u32(),n.to_u32()]
 }
 
-priv fn pre_context(mut b: MetalBatch, s: Shape, mut data: PreTokens)
+priv fn pre_context(mut b: MetalBatch, s: Shape, mut data: PreTokens, strict: bool = false)
     -> PreContext needs { Apple } fails { Problem } {
     // Short tails can use the same FlashAttention kernels. Dummy rows
     // are independent one-position documents with zero upstream loss.
@@ -345,9 +345,9 @@ priv fn pre_context(mut b: MetalBatch, s: Shape, mut data: PreTokens)
     let attention = s.clone()
     attention.hd = (s.hd+127)/128*128
     attention.qscale = s.qscale*(attention.hd.to_f32()/s.hd.to_f32()).sqrt()
-    let full = packed_flash_dims(mut b,attention,pre_attention_dims(attention,n,span),data.local)?
+    let full = packed_flash_dims(mut b,attention,pre_attention_dims(attention,n,span),data.local,strict)?
     let sliding = if s.window == 0 || s.window >= span { full }
-        else { packed_flash_dims(mut b,attention,pre_attention_dims(attention,n,s.window),data.local)? }
+        else { packed_flash_dims(mut b,attention,pre_attention_dims(attention,n,s.window),data.local,strict)? }
     let local = float_slice(full ?? fail bad("Missing document positions"),8,n)?
     PreContext { n,table,local,angles,short_angles,full,sliding,attention: move attention,span }
 }
@@ -389,7 +389,7 @@ priv fn pre_mlp_back(mut b: MetalBatch, s: Shape, model: PreModel, p: str, t: Pr
 }
 
 priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
-                    x: Binding, dest: Option<Binding>) -> PreBlock needs { Apple } fails { Problem } {
+                    x: Binding, dest: Option<Binding>, shared: Option<PreKV> = .None) -> PreBlock needs { Apple } fails { Problem } {
     let p = "layers.$layer"
     let names = dense_layout(s)
     let bias = pre_bias(s)
@@ -397,7 +397,7 @@ priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContex
     let (proj,op) = match s.kinds[layer] {
         "conv" => pre_conv(mut b,model,ctx,layer,input.y)?
         "linear_attention" => pre_recurrent(mut b,s,model,ctx,layer,input.y)?
-        _ => pre_full(mut b,s,model,ctx,layer,input.y)?
+        _ => pre_full(mut b,s,model,ctx,layer,input.y,shared)?
     }
     let post: Option<PreNorm> = if names.post.is_empty() { .None }
         else { .Some(pre_rms(mut b,proj,pre_tensor(model,"$p.${names.post}")?,s.post_eps,bias)?) }
@@ -419,7 +419,8 @@ priv fn pre_forward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContex
 }
 
 priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreContext, layer: u64,
-                     t: PreBlock, dy: Binding, dest: Binding, add: bool) needs { Apple } fails { Problem } {
+                     t: PreBlock, dy: Binding, dest: Binding, add: bool, bank_grad: Option<PreKV> = .None)
+    needs { Apple } fails { Problem } {
     let p = "layers.$layer"
     let names = dense_layout(s)
     let bias = pre_bias(s)
@@ -427,7 +428,7 @@ priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreConte
     let branch = pre_mlp_back(mut b,s,model,p,t,df,add,.Some(dy))?
     let da = if t.post is .Some(norm) { pre_rms_back(mut b,norm,branch,s.post_eps,bias,add)? } else { branch }
     let dx = match t.op {
-        .Full(a) => pre_full_back(mut b,s,model,ctx,layer,t.input.y,a,da,add)?
+        .Full(a) => pre_full_back(mut b,s,model,ctx,layer,t.input.y,a,da,add,bank_grad)?
         .Conv(c) => pre_conv_back(mut b,model,ctx,layer,t.input.y,c,da,add)?
         .Delta(r) => pre_recurrent_back(mut b,s,model,ctx,layer,t.input.y,r,da,add)?
     }
@@ -560,7 +561,7 @@ priv struct PreGroup {
 }
 
 priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: Config,
-                   step: u64 = 0, lr: f32 = 0.0) needs { Apple } fails { Problem } {
+                   step: u64 = 0, lr: f32 = 0.0, sharing: Option<KvPlan> = .None) needs { Apple } fails { Problem } {
     if group.data.score.labels == 0 { fail bad("Empty resident training group") }
     let b = begin_metal(m)?
     defer b.close()
@@ -568,8 +569,10 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
         pre_stack_metal(mut b,model)?
         group.grow = false
     }
-    let ctx = pre_context(mut b,s,mut group.data)?
-    let loss = pre_encode(mut b,model,s,ctx,group.backward,group.total.labels > 0)?
+    let strict = if sharing is .Some(plan) { plan.warmup > 0 } else { false }
+    let ctx = pre_context(mut b,s,mut group.data,strict)?
+    let loss = if sharing is .Some(plan) { kv_encode(mut b,model,s,ctx,plan,group.backward,group.total.labels > 0)? }
+        else { pre_encode(mut b,model,s,ctx,group.backward,group.total.labels > 0)? }
     let norm: Option<Binding> = .None
     if step != 0 {
         let mass = (group.total.mass+group.data.score.mass).to_f32()

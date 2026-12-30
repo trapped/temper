@@ -38,19 +38,19 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 **Reference and projection.** The [30B-A3B planner](single-node-30b.md) models 30,485,198,848 total and 3,306,108,928 active parameters. Its CLI path is plan-only. Small tests cover top-k plus shared experts, bias balancing, 8-bit AdamW and Muon states, Int4 and E4M3 QAT, ReLoRA resets and Ouro-style shared-depth recurrence. Two-slab `F_NOCACHE` streaming has CPU parity and measured SSD receipts.
 
-**Next** — integrate the sparse GPU backward pass and optimizer sweep. Measure real scratch, routed-token imbalance, gradient spill, SSD write volume and restart behavior. A projected memory fit cannot establish throughput or a completed 30B training run.
+**Measured.** The [Metal sparse training sweep](metal-ablation-results.md#sparse-moe-streaming) updated six top-2 plus shared-expert layers through two aligned slots. A killed writer and retry reproduced the entire checkpoint byte for byte. Next, measure larger layers and reduce the write cost of cleared gradient slots.
 
 ## 5. Post-training
 
-**CLI and reference.** [Training](training.md) covers decoder adapters, preference losses and verifier-driven rollouts. [Distillation](posttrain-multipliers.md) supports a live teacher or offline CPU training from an NVMe top-k and tail cache. The Blood API also supports hidden targets. [Checkpoint conversion](usage.md#quantize-a-checkpoint) covers MLX Q4/Q8, FP8 and block Int4. Policy objectives include DAPO dynamic sampling, SAPO, GSPO, CISPO, IPO probability masks, IcePop ratio masks and label-free TTRL.
+**CLI and reference.** [Training](training.md) covers decoder adapters, preference losses and verifier-driven rollouts. [Distillation](posttrain-multipliers.md) supports a live teacher or offline CPU or Metal training from an NVMe top-k and tail cache. The Blood API also supports hidden targets. [Checkpoint conversion](usage.md#quantize-a-checkpoint) covers MLX Q4/Q8, FP8 and block Int4. Policy objectives include DAPO dynamic sampling, SAPO, GSPO, CISPO, IPO probability masks, IcePop ratio masks and label-free TTRL.
 
-**Next** — validate the effect of tail aggregation against a dense teacher. Include teacher generation cost, verifier accuracy and rejected group counts in policy comparisons. Test asynchronous lag against real transport.
+**Measured.** [Cached top-64 training](metal-ablation-results.md#cached-distillation) ran 22.14× faster per warmed step on Metal than CPU. The dense teacher comparison separates numerical error from the information lost inside the tail. Next, include teacher generation cost, verifier accuracy and rejected group counts in policy comparisons. Test asynchronous lag against real transport.
 
 ## 6. Prefill-only decisions
 
 **Reference.** [Shared-state decisions](decision-models.md) pack choice, binary and ordered score questions into one pass. Tests cover two-way isolation, full gradient parity, scalar temperature fitting, Brier score and ECE. Eight questions shared the prefix work exactly eight ways. The measured whole-training-call ratio was 6.63× on M1.
 
-**Next** — connect a pretrained backbone, run held-out calibration per question type and measure latency for uneven branches. Keep the existing single-question CLI behavior compatible.
+**Measured.** [Frozen Qwen3.5-0.8B on M4 Max](metal-ablation-results.md#pretrained-decisions) scored three uneven branches in one GPU submission, 2.23× faster than separate calls. Temperature scaling improved Brier score and ECE for department and recommendation but worsened both for ordered stars. The single-question decision recipe remains unchanged.
 
 ## 7. Continuous control
 
@@ -68,9 +68,9 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 ## 9. KV cache compression and cross-layer / last-layer KV
 
-**Planned.** Compare adjacent-layer KV sharing in [CLA](https://arxiv.org/abs/2405.12981), a shared global cache in [YOCO](https://arxiv.org/abs/2405.05254) and last-layer keys and values in [LCKV](https://arxiv.org/abs/2405.10637). Test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969).
+**Measured.** The [matched-compute FineWeb-Edu runs](metal-ablation-results.md#cross-layer-kv) scored 2.110793 BPB without sharing, 2.095861 and 2.089437 with adjacent-layer [CLA](https://arxiv.org/abs/2405.12981), 2.085646 with midpoint [YOCO](https://arxiv.org/abs/2405.05254), and 2.198363 and 2.218159 with last-layer [LCKV](https://arxiv.org/abs/2405.10637).
 
-**Next** — ablate CLA, YOCO and LCKV separately on FineWeb-Edu at matched compute. Score BPB on identical held-out bytes. At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
+**Next** — test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969). At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 

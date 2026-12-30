@@ -25,6 +25,8 @@ temper infer test/tiny-qwen3 --adapter ./student "Hello" --device cpu --max-toke
 
 Choose `forward-kl`, `reverse-kl` or `js`. Each update averages the gradients over the actual target tokens in its batch. The last batch can be shorter. The default is one pass with batch size 1. `--iters` counts optimizer updates and repeats the cache in order as needed. `--learning-rate` defaults to 0.0001 for LoRA and 0.00001 for dense updates. Use `--json` for structured reports.
 
+**Device.** The offline student defaults to CPU. Use `temper distill train ./cache --model STUDENT --device metal` on Apple silicon or `--device auto` for platform selection. Cache creation still runs on CPU. On supported vocabulary heads, Metal computes both the selected scores and the omitted log-partition in bounded batches. Replay sends a gradient to every omitted logit. The tail preserves total probability but loses the teacher's relative preferences within it. See [CPU and Metal measurements](metal-ablation-results.md#cached-distillation).
+
 **Outputs.** Supply a new directory with `--adapter-path` or use the generated path under `TEMPER_HOME/distill`. LoRA writes standard MLX and PEFT weights plus a manifest. `--dense` trains full matrices for the selected decoder projections and merges them into a standalone checkpoint. The plan reports the layer and parameter counts for both modes. `metrics.jsonl` records each update. `distill.json` compares the first training batch before and after the run. Use a held-out evaluation to assess generalization.
 
 ### Online distillation
@@ -43,7 +45,7 @@ temper distill prompts.jsonl --model test/tiny-qwen3 --teacher ./teacher \
 
 1. Prepare an ordered shard of ordinary `Sequence` values with matching token IDs and label masks. Teacher and student must agree on tokenizer semantics. Each row describes the distribution predicting the **next** unmasked token. Masked prompts still condition the hidden state.
 2. Call `kd_export` with a frozen teacher. Save the returned `KdShard` descriptor with the corresponding sequences, then release the teacher, its backend and mapped weights. Use one unique path per shard. With `hidden: true`, preserve the paired `.hidden` file too.
-3. For each epoch, load one shard descriptor and its sequences at a time. `kd_step` checks the generation, ordinal, vocabulary, complete token and mask fingerprint, record count and labels. It updates the CPU decoder adapters once per shard using a token mean. A zero learning rate evaluates without updating. A late checksum failure discards partial gradients before AdamW.
+3. For each epoch, load one shard descriptor and its sequences at a time. `kd_step` checks the generation, ordinal, vocabulary, complete token and mask fingerprint, record count and labels. It updates the decoder adapters once per shard using a token mean. A zero learning rate evaluates without updating. A late checksum failure discards partial gradients before AdamW.
 
 ```blood
 // Export phase

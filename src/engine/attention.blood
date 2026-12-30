@@ -27,7 +27,7 @@ priv fn attend(s: Shape, q: [f32], k: [f32], v: [f32], window: u64) -> Vec<f32> 
 }
 
 priv fn attend_cached(s: Shape, q: [f32], k: [f32], v: [f32], window: u64,
-                      index: [f32], groups: [f32], local: [u64] = []) -> Vec<f32> {
+                      index: [f32], groups: [f32], local: [u64] = [], shared: u64 = 0) -> Vec<f32> {
     let h = s.hd
     let n = q.len/(h*s.heads)
     let out = zeros(q.len)
@@ -44,13 +44,13 @@ priv fn attend_cached(s: Shape, q: [f32], k: [f32], v: [f32], window: u64,
             let at = (t*s.heads+a)*h
             let key = a/(s.heads/s.kv)
             for i in 0..count {
-                let row = if sparse { ids[i] } else { start+i }
+                let row = if sparse { ids[i] } else if i < shared { i } else { start+i }
                 let b = (row*s.kv+key)*h
                 scores[i] = dot(q[at..at+h],k[b..b+h])*scale
             }
             let _ = softmax(mut scores.slice_mut(0,count))
             for i in 0..count {
-                let row = if sparse { ids[i] } else { start+i }
+                let row = if sparse { ids[i] } else if i < shared { i } else { start+i }
                 let b = (row*s.kv+key)*h
                 axpy(mut out.slice_mut(at,at+h), v[b..b+h], scores[i])
             }
@@ -65,7 +65,7 @@ pub fn attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: boo
 }
 
 priv struct AttentionTrace {
-    local_pos: Vec<u64> = [],
+    shared_prefix: u64 = 0, local_pos: Vec<u64> = [],
     record: bool = false,
     raw_q: Vec<f32> = [], raw_k: Vec<f32> = [],
     q: Vec<f32> = [], k: Vec<f32> = [], v: Vec<f32> = [],
@@ -136,8 +136,8 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     else { mem.keys.append_copy(k); mem.values.append_copy(v) }
     let out = if w.backend is .Metal(device) && gpu_attention_shape(s,n,pos+n,!index.is_empty()) &&
        (local.len == 0 || flash_extent(s,n)) {
-        metal_attention(device,s,q,mem.keys,mem.values,window,local)?
-    } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys,local) }
+        metal_attention(device,s,q,mem.keys,mem.values,window,local,trace.shared_prefix)?
+    } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys,local,trace.shared_prefix) }
     if trace.record { trace.context = out.clone() }
     if lfm { lfm3_gate(mut out,gate,h) }
     else if !tiny { for i in 0..out.len() { out[i] *= sigmoid(gate[i]) } }
@@ -180,7 +180,7 @@ pub fn delta_net(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: LayerState
 }
 
 priv struct DeltaTrace {
-    local_pos: Vec<u64> = [],
+    shared_prefix: u64 = 0, local_pos: Vec<u64> = [],
     record: bool = false,
     a: Vec<f32> = [], b: Vec<f32> = [], z: Vec<f32> = [],
     conv: Vec<f32> = [], mixed: Vec<f32> = [],
@@ -209,6 +209,7 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     let offset = w.vector("$p.dt_bias",vh)?
     let log_a = w.vector("$p.A_log",vh)?
     let weights = w.vector("$p.norm.weight",vd)?
+    let shared = trace.shared_prefix
     let prior = mem.input_conv.len()/m
     let local = trace.local_pos.view_of()
     if local.len != 0 && (local.len != n || prior != 0 || !mem.recurrent.is_empty()) {
@@ -218,13 +219,17 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     let mixed = zeros(n*m)
     if trace.record { trace.conv = zeros(n*m); trace.unscaled = zeros(n*vv) }
     for t in 0..n {
-        let taps = std.num.min(token_position(local,t,prior)+1,s.kernel)
+        let position = token_position(local,t,prior)
+        let taps = std.num.min(position+1,s.kernel)
         for j in 0..m {
             let sum: f32 = 0.0
             for lag in 0..taps {
                 let tap = s.kernel-1-lag
                 let wi = if transposed { tap*m+j } else { j*s.kernel+tap }
-                sum += kernel[wi]*frame[(prior+t-lag)*m+j]
+                // Branch taps before its first token refer back to the
+                // shared state, bypassing every intervening question.
+                let src = if shared > 0 && position-lag < shared { position-lag } else { prior+t-lag }
+                sum += kernel[wi]*frame[src*m+j]
             }
             if trace.record { trace.conv[t*m+j] = sum }
             mixed[t*m+j] = silu(sum)
@@ -239,8 +244,13 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     let sigmoid_gate = s.family == "qwen4"
     for h in 0..vh {
         let key = h/(vh/kh)
+        let prefix: Vec<f32> = []
         for t in 0..n {
-            if local.len != 0 && local[t] == 0 {
+            if shared > 0 && t == shared {
+                prefix = mem.recurrent.slice(h*kd*vd,(h+1)*kd*vd)
+            } else if shared > 0 && t > shared && local[t] == shared {
+                for j in 0..kd*vd { mem.recurrent[h*kd*vd+j] = prefix[j] }
+            } else if local.len != 0 && local[t] == 0 {
                 for j in h*kd*vd..(h+1)*kd*vd { mem.recurrent[j] = 0.0 }
             }
             let qi = t*m+key*kd

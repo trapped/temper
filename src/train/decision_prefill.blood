@@ -387,7 +387,7 @@ priv fn decision_prefill(model: DecisionModel, state: [u64], questions: [Decisio
     move batch
 }
 
-@derive(Copy)
+@derive(std.Json,Copy)
 priv struct DecisionCalibration { temperature: f64, nll: f64, brier: f64, ece: f64, slope: f64 }
 
 // Multiclass Brier is the sum over options. ECE uses equal-width top
@@ -443,4 +443,97 @@ priv fn decision_calibrate(rows: [DecisionAnswer], labels: [u64], bins: u64 = 15
     }
     let fitted = decision_metrics(rows,labels,2.0/(lo+hi),bins)?
     if fitted.nll > base.nll { base } else { fitted }
+}
+
+// A frozen causal model can reuse a few rows of its vocabulary head as
+// an ordered classification head. All option tokens must be distinct.
+// Only the requested rows are read, even for a tied, quantized embedding.
+priv struct DecisionReadout {
+    tokens: Vec<u64>, temperature: f64 = 1.0,
+}
+
+priv fn decision_head_name(w: Weights, s: Shape) -> str {
+    if w.has("unembed.weight") { "unembed.weight" }
+    else if s.tied { "embed_tokens.weight" } else { "lm_head.weight" }
+}
+
+priv fn decision_run_end(ids: [u64], i: u64) -> u64 {
+    let end = i+1
+    while end < ids.len && ids[end] == ids[end-1]+1 { end += 1 }
+    end
+}
+
+priv fn decision_readout(w: Weights, s: Shape, x: [f32], head: DecisionReadout)
+    -> DecisionAnswer needs { Apple } fails { Problem } {
+    let name = decision_head_name(w,s)
+    let ids = head.tokens.view_of()
+    let logits: Vec<f64> = []
+    let i = 0u64
+    while i < ids.len {
+        let end = decision_run_end(ids,i)
+        let block = project_rows(w,name,x,s.hidden,end-i,ids[i])?
+        finish_logits(s,mut block.slice_mut(0,end-i))
+        for value in block { logits.push(value.to_f64()) }
+        i = end
+    }
+    decision_answer(move logits,head.temperature)?
+}
+
+priv fn decision_answer(move logits: Vec<f64>, temperature: f64) -> DecisionAnswer fails { Problem } {
+    let (p,pick,_) = decision_probs(logits,1.0/temperature)?
+    let expectation = 0.0f64
+    for j in 0..p.len() { expectation += j.to_f64()*p[j] }
+    DecisionAnswer { logits: move logits,probabilities: move p,pick,expectation }
+}
+
+// Frozen inference only. The pretrained state stays causal, unlike
+// the trainable bidirectional CPU reference. Every projection sees one
+// contiguous, unpadded batch. Only the attention edges and short/recurrent
+// history change at branch boundaries. No question consumes a sibling.
+priv fn decision_pretrained(w: Weights, s: Shape, state: [u64], questions: [DecisionQuestion],
+                            heads: [DecisionReadout]) -> Vec<DecisionAnswer> needs { Apple } fails { Problem } {
+    if (s.family != "qwen3.5" && s.family != "tiny") || s.block_attnres || s.kinds.len() != s.layers ||
+       heads.len != questions.len || state.len >= s.context || w.tuning.training {
+        fail bad("Expected a frozen causal decision backbone and one readout per question")
+    }
+    for kind in s.kinds {
+        if kind != "linear_attention" && kind != "full_attention" { fail bad("Unsupported decision layer") }
+    }
+    for i in 0..questions.len {
+        let h = heads[i]
+        let q = questions[i]
+        if q.ids.len() > s.context-state.len || q.label is .Some(_) || h.tokens.len() != q.options ||
+           !(h.temperature > 0.0 && h.temperature.is_finite() && (1.0/h.temperature).is_finite()) {
+            fail bad("Check decision context, labels, options or temperature")
+        }
+        let seen: Set<u64> = Set.new()
+        for id in h.tokens {
+            if id >= s.vocab || !seen.insert(id) { fail bad("Invalid or duplicate decision token") }
+        }
+    }
+    let spec = DecisionShape { vocab: s.vocab,width: s.hidden,layers: s.layers,choices: 4096,levels: 4096 }
+    let pack = decision_pack(spec,state,questions)?
+    let layout = PackedLayout {}
+    for i in 0..pack.ids.len() {
+        let first = pack.starts[i]
+        layout.local_pos.push(if first == 0 { i } else { pack.prefix+i-first })
+    }
+    let x = dense_embeddings(w,s,pack.ids)?
+    if w.backend is .Metal(m) && decision_resident(w,s,pack.ids.len()) {
+        return decision_metal(m,w,s,pack,layout.local_pos,heads,x)?
+    }
+    for layer in 0..s.layers {
+        let trace = DenseTrace {}
+        trace.attention.full.shared_prefix = pack.prefix
+        trace.attention.delta.shared_prefix = pack.prefix
+        let mem = LayerState {}
+        x = dense_block(w,s,layer,x,0,false,mut mem,mut trace,layout)?
+    }
+    let answers: Vec<DecisionAnswer> = []
+    for i in 0..heads.len {
+        let at = pack.ends[i]*s.hidden
+        let last = norm(w,final_norm(s),x.view_of()[at..at+s.hidden],s.hidden,s.eps,final_bias(w,s))?
+        answers.push(decision_readout(w,s,last,heads[i])?)
+    }
+    move answers
 }

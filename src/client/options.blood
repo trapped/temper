@@ -234,7 +234,7 @@ priv fn command_keys(cmd: str, action: str) -> str {
         "train" => "$TRAIN_CLI_KEYS resume step"
         "distill" => match action {
             "cache" => "teacher output top-k temperature max-length plan"
-            "train" => "model loss iters batch-size learning-rate lora dense rank adapter-path plan"
+            "train" => "model device loss iters batch-size learning-rate lora dense rank adapter-path plan"
             _ => TRAIN_CLI_KEYS
         }
         "quantize" => "output bits group-size format dtype plan verify force"
