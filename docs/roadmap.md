@@ -56,7 +56,7 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 **Reference.** [Numeric state control](control-models.md) covers a sensor MLP, fixed KV and short-convolution history, factored policy and value heads, PPO, DAgger and PFSP. The student drives a deterministic synthetic plant. Held-out tracking and label quality improved in that fixture.
 
-**Next** — evaluate unseen dynamics and delayed sensors. Measure tail tick latency, resets and observation-to-action delay before integrating a larger pretrained backbone or simulator.
+**Stress results.** A frozen policy ran against three plants with 0, 1, 2 and 4 ticks of sensor delay. The 49,152 measured M1 ticks allocated nothing on the hot path. Nominal tracking MSE increased from 0.1125 to 0.8498 at four ticks. Next, evaluate delay-aware training and a larger simulator.
 
 ## 8. Distributed training and verification
 

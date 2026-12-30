@@ -500,3 +500,101 @@ priv fn pfsp_sample(pool: [PfspOpponent], active: u64, mut rng: Generator, explo
     }
     pick
 }
+
+// Sensor transport is independent of the model's attention window.
+// At tick t use observation max(0,t-delay). Read before overwriting the
+// oldest slot, so a delay of D needs D snapshots and zero delay needs none.
+priv struct ControlLoop {
+    policy: ControlRing, delay: u64, pending: Vec<f64>, tick: u64 = 0, observed: u64 = 0,
+}
+
+priv fn control_loop(model: ControlPolicy, delay: u64) -> ControlLoop fails { Problem } {
+    let policy = control_ring(model)?
+    if delay > 33554432/model.shape.sensors { fail bad("Control observation queue too large") }
+    ControlLoop { policy,delay,pending: nt_zero(delay*model.shape.sensors) }
+}
+
+priv fn control_episode_reset(mut live: ControlLoop) {
+    control_reset(mut live.policy)
+    live.tick = 0
+    live.observed = 0
+    for i in 0..live.pending.len() { live.pending[i] = 0.0 }
+}
+
+priv fn control_observe(model: ControlPolicy, mut live: ControlLoop, state: [f64]) fails { Problem } {
+    let n = model.shape.sensors
+    if n == 0 || state.len != n || live.pending.len() != n*live.delay || live.tick == std.u64.MAX {
+        fail bad("Invalid control observation queue")
+    }
+    // Reject malformed *current* readings now, before they can poison
+    // future actions. Do not advance the queue on a stale-policy error.
+    let source = live.tick-std.num.min(live.tick,live.delay)
+    if live.delay == 0 || live.tick == 0 { control_tick(model,mut live.policy,state)? }
+    else {
+        control_state(state)?
+        let at = (source%live.delay)*n
+        control_tick(model,mut live.policy,live.pending.view_of()[at..at+n])?
+    }
+    if live.delay > 0 {
+        let start = (live.tick%live.delay)*n
+        for i in 0..n { live.pending[start+i] = state[i] }
+    }
+    live.observed = source
+    live.tick += 1
+}
+
+priv struct TickSamples { nanos: Vec<u64>, used: u64 = 0, allocations: u64 = 0 }
+
+@derive(Copy)
+priv struct TickLatency { ticks: u64, p50_ns: u64, p95_ns: u64, p99_ns: u64, allocations: u64 }
+
+priv fn control_samples(count: u64) -> TickSamples fails { Problem } {
+    if count == 0 || count > 16777216 { fail bad("Invalid control latency sample count") }
+    TickSamples { nanos: Vec.filled(count,0u64) }
+}
+
+// Time the complete observation-to-greedy-action call. Sorting and
+// reporting happen only after the rollout, never on a measured tick.
+priv fn control_timed(model: ControlPolicy, mut live: ControlLoop, state: [f64], mut samples: TickSamples)
+    needs { std.sys.Clock } fails { Problem } {
+    if samples.used >= samples.nanos.len() { fail bad("Control latency buffer full") }
+    let before = std.perf.heap_allocs()
+    let start = std.sys.Clock.now()
+    control_observe(model,mut live,state)?
+    samples.nanos[samples.used] = std.sys.Clock.now()-start
+    samples.used += 1
+    samples.allocations += std.perf.heap_allocs()-before
+}
+
+priv fn control_latency(move samples: TickSamples) -> TickLatency fails { Problem } {
+    let n = samples.used
+    if n == 0 || n > samples.nanos.len() { fail bad("No control latency samples") }
+    samples.nanos.truncate(n)
+    samples.nanos.sort_u64()
+    // Nearest rank, using one-based ranks rounded up.
+    TickLatency { ticks: n, p50_ns: samples.nanos[(50*n+99)/100-1], p95_ns: samples.nanos[(95*n+99)/100-1],
+                  p99_ns: samples.nanos[(99*n+99)/100-1], allocations: samples.allocations }
+}
+
+// Unit-time, first-order dynamics for independent signed actuators.
+// Defaults reproduce the teacher's training plant. Disturbance is the
+// half-range of uniform external torque and inertia scales acceleration.
+@derive(Copy)
+priv struct ControlPlant { inertia: f64 = 1.0, damping: f64 = 0.15, disturbance: f64 = 0.45 }
+
+priv fn control_advance(plant: ControlPlant, mut x: [f64], action: [u64], mut rng: Generator) fails { Problem } {
+    if x.len == 0 || x.len != action.len || !(plant.inertia > 0.0 && plant.inertia.is_finite()) ||
+       !(plant.damping >= 0.0 && plant.damping <= plant.inertia) ||
+       !(plant.disturbance >= 0.0 && plant.disturbance.is_finite()) { fail bad("Invalid control plant") }
+    control_state(x)?
+    for id in action { if id > 1 { fail bad("Expected binary actuators") } }
+    let decay = 1.0-plant.damping/plant.inertia
+    let torque = 0.35/plant.inertia
+    let noise = 2.0*plant.disturbance/plant.inertia
+    if !torque.is_finite() || !noise.is_finite() { fail bad("Control plant exceeds numeric range") }
+    for i in 0..x.len {
+        let force = if action[i] == 1 { torque } else { -torque }
+        x[i] = decay*x[i]-force+noise*(rng.uniform().to_f64()-0.5)
+    }
+    control_state(x)?
+}

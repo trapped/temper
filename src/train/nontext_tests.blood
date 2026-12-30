@@ -447,11 +447,8 @@ priv fn nt_control_episode(model: ControlPolicy, mut data: Dagger, seed: u64, ti
     control_reset(mut data.student)
     for t in 0..ticks {
         dagger_tick(model,mut data,x,nt_expert)?
-        for j in 0..3u64 {
-            let force = if data.student.action[j] == 1 { 0.35f64 } else { -0.35f64 }
-            x[j] = 0.85*x[j]-force+0.9*(rng.uniform().to_f64()-0.5)
-            cost += x[j]*x[j]
-        }
+        control_advance(ControlPlant {},mut x.slice_mut(0,3),data.student.action,mut rng)?
+        for value in x { cost += value*value }
     }
     cost/(3*ticks).to_f64()
 }
@@ -489,6 +486,7 @@ test "nontext control DAgger example improves held-out NLL and closed-loop track
         say("DAgger labels=${train.examples.len()} steps=${m.revision} held=${held.examples.len()} nll=${before.loss}->${after.loss} correct=${before.correct}->${after.correct} fresh=${online.correct} mse=$start->$final")?
         assert after.loss < before.loss*0.5 && after.correct > before.correct
         assert final < start*0.5 && online.correct > before.correct && m.revision == rounds*epochs
+        nt_control_stress(m,control_init(s,612)?)?
     }
 }
 
@@ -539,5 +537,150 @@ test "nontext control PFSP emphasizes losses without starving unbeaten, new or t
         assert !(try pfsp_weights(pool,4,0.0)).is_ok()
         pool[0].id = 1
         assert !(try pfsp_weights(pool,4)).is_ok()
+    }
+}
+
+test "nontext control delayed snapshots match a chronological oracle and isolate resets at every delay" {
+    provide { std.sys.Host } {
+        let s = ControlShape { sensors: 3,hidden: 6,width: 5,factors: [2,3],window: 7,kernel: 3 }
+        let m = control_init(s,15)?
+        let ticks = 0u64
+        let peak = 0.0f64
+        for delay in [0u64,1u64,2u64,4u64] {
+            let live = control_loop(m,delay)?
+            let capacity = live.pending.cap()
+            assert live.pending.len() == s.sensors*delay
+            for episode in 0..4u64 {
+                // Both long wraparound histories and episodes shorter
+                // than the delay must start exactly like a new policy.
+                let length = [32u64,1u64,3u64,44u64][episode]
+                control_episode_reset(mut live)
+                assert live.tick == 0 && live.policy.used == 0
+                let stream = Vec.from_fn(length*s.sensors,{ i => (i.to_f64()*0.49+episode.to_f64()).cos() })
+                let observed: Vec<f64> = []
+                for i in 0..length {
+                    let t = if i < delay { 0u64 } else { i-delay }
+                    let snapshot = stream.view_of()[i*3..i*3+3]
+                    let allocated = std.perf.heap_allocs()
+                    control_observe(m,mut live,snapshot)?
+                    assert std.perf.heap_allocs() == allocated
+                    assert live.pending.cap() == capacity && live.observed == t && live.tick == i+1
+                    for j in 0..3u64 { observed.push(stream[t*3+j]) }
+                    let n = std.num.min(s.window,i+1)
+                    let end = observed.len()
+                    let fresh = control_replay(m,observed.view_of()[end-n*3..end])?
+                    assert live.policy.action == fresh.c.action && live.policy.used == n
+                    peak = std.num.max(peak,nt_difference(live.policy.logits,fresh.c.logits))
+                    peak = std.num.max(peak,nt_difference(live.policy.probabilities,fresh.c.probabilities))
+                    peak = std.num.max(peak,(live.policy.value-fresh.c.value).abs())
+                    ticks += 1
+                }
+            }
+            let last = live.pending.clone()
+            let prior = live.tick
+            assert (try control_observe(m,mut live,[0.0,std.f64.NAN,0.0])).is_err()
+            assert live.pending == last && live.tick == prior
+            m.revision += 1
+            assert (try control_observe(m,mut live,[1.0,2.0,3.0])).is_err()
+            assert live.pending == last && live.tick == prior
+            control_episode_reset(mut live)
+            control_observe(m,mut live,[3.0,2.0,1.0])?
+            assert live.policy.logits == control_replay(m,[3.0,2.0,1.0])?.c.logits
+        }
+        assert ticks == 320 && peak <= 1e-5
+        say("Delay replay · $ticks ticks · maximum logit, policy and value error $peak")?
+    }
+}
+
+test "nontext control tick quantiles use only recorded samples and refuse buffer overflow" {
+    provide { std.sys.Host } {
+        let samples = control_samples(128)?
+        for i in 0..100u64 { samples.nanos[i] = 100-i }
+        samples.used = 100
+        let q = control_latency(move samples)?
+        assert q.ticks == 100 && q.p50_ns == 50 && q.p95_ns == 95 && q.p99_ns == 99
+        let m = control_init(ControlShape { sensors: 1,hidden: 2,width: 2,factors: [2],window: 3 },5)?
+        let live = control_loop(m,1)?
+        let small = control_samples(1)?
+        control_timed(m,mut live,[1.0],mut small)?
+        assert (try control_timed(m,mut live,[0.0],mut small)).is_err()
+        assert live.tick == 1 && live.pending == [1.0]
+        let one = control_latency(move small)?
+        assert one.p50_ns == one.p95_ns && one.p95_ns == one.p99_ns && one.allocations == 0
+        assert (try control_latency(control_samples(1)?)).is_err()
+        assert (try control_samples(0)).is_err()
+    }
+}
+
+test "nontext control plant matches nominal dynamics and rejects invalid observations and actuation" {
+    let rng = Generator { state: 913 }
+    let reference = Generator { state: 913 }
+    let x: Vec<f64> = [0.2,-0.5,0.9]
+    let expected = x.clone()
+    let action: Vec<u64> = [1,0,1]
+    for j in 0..3u64 {
+        let force = if action[j] == 1 { 0.35f64 } else { -0.35f64 }
+        expected[j] = 0.85*x[j]-force+0.9*(reference.uniform().to_f64()-0.5)
+    }
+    control_advance(ControlPlant {},mut x.slice_mut(0,3),action,mut rng)?
+    assert x == expected && rng.state == reference.state
+    for invalid in [ControlPlant { inertia: 0.0 },ControlPlant { damping: -1.0 },ControlPlant { disturbance: std.f64.NAN }] {
+        assert (try control_advance(invalid,mut x.slice_mut(0,3),action,mut rng)).is_err()
+    }
+    assert (try control_advance(ControlPlant {},mut x.slice_mut(0,3),[1,2,1],mut rng)).is_err()
+    assert x == expected && rng.state == reference.state
+}
+
+@derive(Copy)
+priv struct ControlStress { latency: TickLatency, mse: f64, correct: u64 }
+
+priv fn nt_stress_run(m: ControlPolicy, plant: ControlPlant, delay: u64) -> ControlStress
+    needs { std.sys.Clock } fails { Problem } {
+    let live = control_loop(m,delay)?
+    let samples = control_samples(4096)?
+    let cost = 0.0f64
+    let correct = 0u64
+    let x = nt_zero(3)
+    let before = std.perf.heap_allocs()
+    for episode in 0..16u64 {
+        let rng = Generator { state: 60000+episode }
+        control_episode_reset(mut live)
+        for j in 0..3u64 { x[j] = 2.0*rng.uniform().to_f64()-1.0 }
+        for tick in 0..256u64 {
+            control_timed(m,mut live,x,mut samples)?
+            assert live.observed == tick-std.num.min(delay,tick)
+            let match_all = true
+            for j in 0..3u64 { if (x[j] > 0.0) != (live.policy.action[j] == 1) { match_all = false } }
+            if match_all { correct += 1 }
+            control_advance(plant,mut x.slice_mut(0,3),live.policy.action,mut rng)?
+            for value in x { cost += value*value }
+        }
+    }
+    let allocations = std.perf.heap_allocs()-before
+    let latency = control_latency(move samples)?
+    assert allocations == 0 && latency.allocations == 0 && latency.ticks == 4096
+    assert latency.p50_ns <= latency.p95_ns && latency.p95_ns <= latency.p99_ns
+    assert cost > 0.0 && cost.is_finite()
+    ControlStress { latency,mse: cost/(4096.0*3.0),correct }
+}
+
+// Weights are frozen after nominal-only DAgger. The shifted plants and
+// their seeds are never used as labels or optimizer inputs.
+priv fn nt_control_stress(m: ControlPolicy, initial: ControlPolicy) needs { std.sys.Clock,std.sys.Stdio } fails { Problem } {
+    let plants = [ControlPlant {}, ControlPlant { inertia: 0.8,damping: 0.24,disturbance: 0.60 },
+                  ControlPlant { inertia: 1.6,damping: 0.07,disturbance: 0.72 }]
+    for i in 0..3u64 {
+        let nominal = nt_stress_run(initial,plants[i],0)?
+        let current = 0.0f64
+        for delay in [0u64,1u64,2u64,4u64] {
+            let result = nt_stress_run(m,plants[i],delay)?
+            let q = result.latency
+            if delay == 0 {
+                assert result.mse < nominal.mse && result.correct > nominal.correct
+                current = result.mse
+            }
+            if delay == 4 { assert result.mse > current }
+            say("Plant $i delay=$delay MSE=${result.mse} joint=${result.correct}/${q.ticks} tick_ns=${q.p50_ns}/${q.p95_ns}/${q.p99_ns} allocs=${q.allocations}")?
+        }
     }
 }

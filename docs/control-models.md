@@ -38,4 +38,25 @@ Two affine layers with tanh map the snapshot to one vector. Attention stores onl
 | Fresh student trajectories on held-out seeds | 78/96 joint actions agreed with the teacher. Mean squared residual fell from 2.030304 to 0.095904. |
 | PFSP, 4,096 seeded draws | 2,655 difficult, 691 tied, 62 unbeaten, 688 unseen, zero self. Replaying the seed reproduced the sample order. |
 
-These measurements cover synthetic feedback control. They do not measure real-time deadlines, real-world safety, an Inkling checkpoint or game performance.
+## Delayed sensors and unseen dynamics
+
+`control_loop(model, delay)` allocates `delay × sensors` FP64 readings up front. `control_observe` uses snapshot `max(0, t − delay)`, repeating the initial reading during startup. The policy never sees future observations. Call `control_episode_reset` between episodes and after updating the policy. Across 320 ticks, including episodes shorter than the delay, logits, probabilities and values matched an independent chronological replay exactly.
+
+The same frozen DAgger policy drove three signed actuators. Each tick updates the velocity residual by adding `(disturbance − damping × residual − action) / inertia`. Actions have magnitude 0.35. Disturbance is uniform on the symmetric interval with the listed half-range. Training used only the nominal plant. All evaluation seeds were held out.
+
+| Plant | Inertia | Damping | Disturbance | MSE at 0 ticks | 1 tick | 2 ticks | 4 ticks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nominal | 1.0 | 0.15 | 0.45 | 0.1125 | 0.2481 | 0.4401 | 0.8498 |
+| Lighter | 0.8 | 0.24 | 0.60 | 0.2534 | 0.4520 | 0.6615 | 0.9838 |
+| Heavier | 1.6 | 0.07 | 0.72 | 0.1005 | 0.2073 | 0.3393 | 0.6580 |
+
+`control_timed` measures queue handling through greedy action selection. The timer excludes simulation and percentile sorting. Each cell covers 16 episodes of 256 ticks. The M1 release run recorded **zero hot-path heap allocations** across all 49,152 trained-policy ticks. The nominal plant had these nearest-rank latencies.
+
+| Sensor delay | p50 | p95 | p99 |
+| ---: | ---: | ---: | ---: |
+| 0 | 1,084 ns | 1,208 ns | 1,250 ns |
+| 1 | 1,083 ns | 1,125 ns | 1,208 ns |
+| 2 | 1,083 ns | 1,166 ns | 1,208 ns |
+| 4 | 1,083 ns | 1,167 ns | 1,250 ns |
+
+To reproduce, run `BLOOD_NO_VERDICT_CACHE=1 blood --db .blood/build --frozen test --release -k "nontext control" --engine native --show-output`. These measurements cover a synthetic controller with width 10 and a five-tick window. Scheduling and timer overhead affect latency. A short compute time does not recover the tracking accuracy lost to delayed observations.
