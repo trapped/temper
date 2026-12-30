@@ -1,0 +1,108 @@
+namespace temper
+
+priv fn assert_colab_size(hw: Accelerator, params: u64, width: u64, micro: u64, bytes: u64)
+    needs { std.sys.Stdio } fails { Problem } {
+    let p = colab_plan(hw,hw.bytes)?
+    assert p.parameters == params && p.estimated_bytes == bytes
+    assert p.hidden == width && p.layers*64 == width && p.microbatch == micro
+    assert p.sequence*p.microbatch*p.accumulation == 16384
+    assert p.estimated_bytes <= p.budget_bytes && p.budget_bytes <= hw.bytes*4/5
+    assert p.allow_30b == (hw.runtime == "G4")
+    say("${hw.runtime} ${hw.nominal_gib} GiB ${std.json.encode(p)}")?
+}
+
+test "cuda G4, A100 and L4 size for usable bytes, native precision and exact optimizer tokens" {
+    provide { std.sys.Host } {
+        let g = cuda_hardware("NVIDIA RTX PRO 6000 Blackwell Server Edition",120,96*COLAB_GIB)?
+        let a = cuda_hardware("NVIDIA A100-SXM4-80GB",80,80*COLAB_GIB)?
+        let b = cuda_hardware("NVIDIA A100-SXM4-40GB",80,40*COLAB_GIB)?
+        let l = cuda_hardware("NVIDIA L4",89,24*COLAB_GIB)?
+        assert g.runtime == "G4" && g.fp4 && g.fp8 && g.bf16_tflops == 500
+        assert a.nominal_gib == 80 && b.nominal_gib == 40 && !a.fp8 && !b.fp4 && a.bf16_tflops == 312
+        assert l.runtime == "L4" && l.fp8 && !l.fp4 && l.bf16_tflops == 121
+        assert_colab_size(g,1694701568,2048,16,81475026944)?
+        assert_colab_size(a,1694701568,2048,8,61073932288)?
+        assert_colab_size(b,720486912,1536,8,29639716864)?
+        assert_colab_size(l,420166400,1280,8,19210799104)?
+        let busy = colab_plan(g,23*COLAB_GIB)?
+        assert !busy.allow_30b && busy.hidden < 2048
+        let actual = colab_plan(l,96*COLAB_GIB,8192,2048)?
+        assert actual.budget_bytes == l.bytes*4/5 && actual.microbatch == 4
+        assert (try colab_plan(b,0)).is_err()
+        assert (try colab_plan(g,g.bytes,1000001)).is_err()
+        assert (try colab_plan(b,b.bytes,8192,0)).is_err()
+        assert (try colab_plan(l,l.bytes,1000000,8192)).is_err()
+    }
+}
+
+test "cuda rejects T4, unsupported SM matches, partitions and old NVRTC" {
+    let .Err(e) = try cuda_hardware("Tesla T4",75,16*COLAB_GIB) else { fail bad("T4 accepted") }
+    assert e.message.contains("BF16")
+    assert (try cuda_hardware("NVIDIA RTX 4090",89,24*COLAB_GIB)).is_err()
+    assert (try cuda_hardware("NVIDIA A100 MIG",80,10*COLAB_GIB)).is_err()
+    assert (try cuda_hardware("NVIDIA L4",80,24*COLAB_GIB)).is_err()
+    assert (try cuda_hardware("NVIDIA L4",89,0)).is_err()
+    assert (try cuda_arch(120,12,7)).is_err()
+    assert (try cuda_arch(75,13,0)).is_err()
+    assert cuda_arch(120,12,8)? == "--gpu-architecture=compute_120"
+    assert cuda_arch(89,12,0)? == "--gpu-architecture=compute_89"
+    assert cuda_arch(80,13,0)? == "--gpu-architecture=compute_80"
+}
+
+test "cuda translation unit has a stable launch ABI and bounded memory algorithms" {
+    let names = cuda_entries()
+    assert names.len() == 13 && !CUDA_SOURCE.contains("#include")
+    for i in 0..names.len() {
+        assert CUDA_SOURCE.contains("extern \"C\" __global__ void ${names[i]}(")
+        for j in 0..i { assert names[i] != names[j] }
+    }
+    assert CUDA_SOURCE.contains("using Index = unsigned long long;")
+    assert CUDA_SOURCE.contains("temper_swiglu(const float *gate, const float *up, float *y, Index n)")
+    assert CUDA_SOURCE.contains("float normal=top+logf") && CUDA_SOURCE.contains("start[t]")
+    assert CUDA_SOURCE.contains("float keys[16*256]") && CUDA_SOURCE.contains("warp_sum")
+    assert CUDA_SOURCE.contains("step<3") && CUDA_SOURCE.contains("e4m3fn(z)")
+    assert cuda_string([97,98,0,99])? == "ab"
+    assert (try cuda_string([97,98])).is_err()
+    assert (try cuda_string([255,0])).is_err()
+    assert (try cuda_ok(1,"cuInit")).is_err()
+    assert std.mem.size_of<u64>() == 8 && std.mem.size_of<i32>() == 4
+}
+
+priv extern service ProbeLength {
+    @indirect fn length(fp: u64, text: std.ffi.CStr) -> u64
+}
+
+test "cuda loader resolves a real libc call, rejects missing libraries and missing symbols" {
+    provide { std.Unsafe } {
+        provide { AcceleratorLink, ProbeLength } {
+            let name = if std.os.macos() { c"/usr/lib/libSystem.B.dylib" } else { c"libc.so.6" }
+            let absent = c"/temper-no-such-runtime/libmissing.so"
+            if (try device_library([absent])) is .Ok(found) {
+                close_library(move found)
+                fail bad("Missing library was loaded")
+            }
+            let lib = device_library([absent,name])?
+            defer close_library(move lib)
+            assert (try library_symbol(lib,c"temper_missing_symbol")).is_err()
+            let len = library_symbol(lib,c"strlen")?
+            assert len != 0 && ProbeLength.length(len,c"NVRTC") == 5
+        }
+    }
+}
+
+test "cuda explicit device gives guidance on macOS and auto keeps Metal" {
+    assert resolve_device("cpu")? == "cpu"
+    assert (try resolve_device("no-device")).is_err()
+    if std.os.macos() {
+        assert resolve_device("auto")? == "metal" && resolve_device("mps")? == "metal"
+        let .Err(e) = try resolve_device("cuda") else { fail bad("Accepted CUDA on macOS") }
+        assert e.message.contains("G4") && e.message.contains("A100") && e.message.contains("L4")
+        provide { std.Unsafe } {
+            provide { AcceleratorLink, CudaCall } {
+                assert (try cuda_probe()).is_err() && (try compile_cuda_target(120)).is_err()
+            }
+        }
+    } else if std.os.linux() {
+        assert resolve_device("cuda")? == "cuda" && resolve_device("auto")? == "cpu"
+    }
+}

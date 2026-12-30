@@ -10,13 +10,22 @@ pub fn device_name(b: Backend) -> str {
 pub fn resolve_device(name: str) -> str fails { Problem } {
     if name == "cpu" { return "cpu" }
     if name == "auto" { return if std.os.macos() { "metal" } else { "cpu" } }
-    if name != "ane" && name != "mlx" && name != "metal" && name != "mps" { fail bad("Expected --device auto, cpu, metal, mlx or ane") }
+    if name == "cuda" || name == "tpu" {
+        if !std.os.linux() { fail bad(accelerator_hint(name)) }
+        return name.clone()
+    }
+    if name != "ane" && name != "mlx" && name != "metal" && name != "mps" { fail bad("Expected --device auto, cpu, metal, mlx, ane, cuda or tpu") }
     if !std.os.macos() { fail bad("$name requires Apple hardware on macOS") }
     if name == "mps" { "metal" } else { name.clone() }
 }
 
 pub fn open_backend(name: str, scratch: str) -> Backend needs { Apple, objc.BlockRuntime, std.sys.Fs } fails { Problem } {
     let requested = resolve_device(name)?
+    // Linux planning and native probes are available before trainer dispatch.
+    // Never let an explicit accelerator request fall through to CPU.
+    if requested == "cuda" || requested == "tpu" {
+        fail bad("Native $requested training is not wired yet. ${accelerator_hint(requested)}")
+    }
     if std.os.macos() {
         if requested == "metal" { return .Metal(open_metal()?) }
         if requested == "mlx" { return .Mlx(open_mlx()?) }

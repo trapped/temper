@@ -1,0 +1,85 @@
+namespace temper
+
+// Capacity comes from the driver, in bytes. Marketing capacity is a ceiling,
+// never a substitute for the memory available to this process.
+priv const COLAB_GIB: u64 = 1073741824
+
+@derive(std.Json)
+priv struct Accelerator {
+    runtime: str, sm: u64 = 0, nominal_gib: u64, bytes: u64,
+    bf16_tflops: u64, fp8: bool = false, fp4: bool = false,
+}
+
+priv fn accelerator_hint(name: str) -> str {
+    if name == "cuda" {
+        "--device cuda needs Linux CUDA. Use the Colab G4, A100 or L4 notebook in docs/colab.md, or --device auto on macOS."
+    } else {
+        "--device tpu needs Linux and libtpu. Use the Colab v6e-1 or v5e-1 TPU notebook in docs/colab.md, or --device auto on macOS."
+    }
+}
+
+// Compute capability alone cannot identify the card or its memory partition.
+// Dense BF16 planning rates, including a conservative 500 TF/s G4 estimate.
+// These numbers never enter a benchmark or a measured training receipt.
+priv fn cuda_hardware(name: str, sm: u64, total: u64) -> Accelerator fails { Problem } {
+    let n = lower(name)
+    if n.contains("mig") || total < 8*COLAB_GIB { fail bad("Expected an unpartitioned GPU with usable VRAM") }
+    if sm == 120 && n.contains("rtx pro 6000") && n.contains("blackwell") {
+        return Accelerator { runtime: "G4", sm, nominal_gib: 96, bytes: total, bf16_tflops: 500, fp8: true, fp4: true }
+    }
+    if sm == 80 && n.contains("a100") {
+        let cap = if total > 60*COLAB_GIB { 80u64 } else { 40u64 }
+        return Accelerator { runtime: "A100", sm, nominal_gib: cap, bytes: total, bf16_tflops: 312 }
+    }
+    if sm == 89 && (n == "l4" || n.ends_with(" l4")) {
+        return Accelerator { runtime: "L4", sm, nominal_gib: 24, bytes: total, bf16_tflops: 121, fp8: true }
+    }
+    if sm < 80 { fail bad("This GPU lacks native BF16. Skip T4 and select G4, A100 or L4.") }
+    fail bad("No tested sizing profile for $name (sm_$sm)")
+}
+
+@derive(std.Json)
+priv struct ColabPlan {
+    budget_bytes: u64, estimated_bytes: u64, parameters: u64,
+    hidden: u64, layers: u64, sequence: u64, microbatch: u64, accumulation: u64,
+    allow_30b: bool,
+}
+
+// Full-attention Qwen3.5 text profile, head width 64, GQA 4:1, SwiGLU
+// width 3d, tied embedding and one Block AttnRes query per layer. Count
+// q+gate, k, v, o, three FFN matrices, two RMS, q/k norms and the query.
+priv fn colab_parameters(d: u64, layers: u64, vocab: u64) -> u64 {
+    vocab*d+d+layers*(25*d*d/2+3*d+128)
+}
+
+// Size in discrete widths so all heads and GQA groups divide exactly.
+// Reserve 20% of free bytes. Up to half of free bytes for states and
+// transient optimizer buffers, then a token-dependent activation budget.
+// This is an admission estimate, not a guarantee about XLA or CUDA arenas.
+priv fn colab_plan(hw: Accelerator, free_bytes: u64, vocab: u64 = 8192, sequence: u64 = 1024)
+    -> ColabPlan fails { Problem } {
+    if vocab < 256 || vocab > 1000000 || sequence < 16 || sequence > 8192 || 16384%sequence != 0 {
+        fail bad("Expected a byte vocabulary and a power-of-two context in 16..8192")
+    }
+    let free = std.num.min(free_bytes,std.num.min(hw.bytes,hw.nominal_gib*COLAB_GIB))
+    if free < 4*COLAB_GIB { fail bad("Too little free accelerator memory for a preset") }
+    let budget = free*4/5
+    let d = 2304u64
+    while d >= 256 {
+        let layers = d/64
+        let params = colab_parameters(d,layers,vocab)
+        let states = params*24
+        let sample = sequence*((32*layers+128)*d+16*vocab)
+        if states <= free/2 && states+sample <= budget {
+            let b = 1u64
+            while 2*b*sequence <= 16384 && states+2*b*sample <= budget { b *= 2 }
+            return ColabPlan {
+                budget_bytes: budget, estimated_bytes: states+b*sample, parameters: params,
+                hidden: d, layers, sequence, microbatch: b, accumulation: 16384/(sequence*b),
+                allow_30b: hw.runtime == "G4" && free >= 30485198848*2+16*COLAB_GIB,
+            }
+        }
+        d -= 256
+    }
+    fail bad("No preset fits the available memory at this vocabulary and sequence length")
+}

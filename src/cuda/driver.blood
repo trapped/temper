@@ -1,0 +1,232 @@
+namespace temper
+
+// Only fixed sonames and typed, private call sites. Never accept a library,
+// symbol, pointer or kernel program from a model, dataset or RPC.
+priv shareable extern service AcceleratorLink {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn find(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(handle: u64) -> i32 = "dlclose"
+    // A zero-byte memmove returns the address of the live argument array.
+    fn address(@ptr mut dst: [u64], @ptr src: [u64], size: u64) -> u64 = "memmove"
+}
+
+priv linear struct DeviceLibrary { handle: u64 }
+
+priv fn device_library(names: [std.ffi.CStr]) -> DeviceLibrary needs { AcceleratorLink } fails { Problem } {
+    if names.len == 0 { fail bad("Missing accelerator library name") }
+    // RTLD_NOW | RTLD_LOCAL. Darwin uses 4 for LOCAL, glibc uses 0.
+    let flags: i32 = if std.os.macos() { 6 } else { 2 }
+    for name in names {
+        let handle = AcceleratorLink.open(name,flags)
+        if handle != 0 { return DeviceLibrary { handle } }
+    }
+    let first = names[0].to_str() ?? "device runtime"
+    fail bad("Cannot load $first. Check the Linux runtime and dynamic library search path.")
+}
+
+priv fn library_symbol(lib: DeviceLibrary, name: std.ffi.CStr) -> u64 needs { AcceleratorLink } fails { Problem } {
+    let addr = AcceleratorLink.find(lib.handle,name)
+    if addr == 0 {
+        let label = name.to_str() ?? "unknown"
+        fail bad("Missing accelerator ABI symbol $label")
+    }
+    addr
+}
+
+priv fn close_library(move lib: DeviceLibrary) needs { AcceleratorLink } {
+    let DeviceLibrary { handle } = move lib
+    let _ = AcceleratorLink.close(handle)
+}
+
+// CUDA's LP64 ABI uses 32-bit device indices and status, pointers for
+// contexts/programs and size_t for buffer lengths. All CUDA_*_v2 names
+// below are the size_t variants, never the older unsigned-int ABI.
+priv shareable extern service CudaCall {
+    @indirect fn init(fp: u64, flags: u32) -> i32
+    @indirect fn integer(fp: u64, mut value: i32) -> i32
+    @indirect fn device(fp: u64, mut device: i32, index: i32) -> i32
+    @indirect fn name(fp: u64, @ptr mut out: [u8], bytes: i32, device: i32) -> i32
+    @indirect fn attribute(fp: u64, mut value: i32, attribute: i32, device: i32) -> i32
+    @indirect fn retain(fp: u64, mut context: u64, device: i32) -> i32
+    @indirect fn memory(fp: u64, mut bytes: u64, device: i32) -> i32
+    @indirect fn release(fp: u64, device: i32) -> i32
+    @indirect fn handle(fp: u64, value: u64) -> i32
+    @indirect fn output(fp: u64, mut value: u64) -> i32
+    @indirect fn info(fp: u64, mut free: u64, mut total: u64) -> i32
+    @indirect fn blas_version(fp: u64, handle: u64, mut version: i32) -> i32
+    @indirect fn version(fp: u64, mut major: i32, mut minor: i32) -> i32
+    @indirect fn create(fp: u64, mut program: u64, source: std.ffi.CStr, name: std.ffi.CStr,
+                        count: i32, headers: u64, includes: u64) -> i32
+    @indirect fn compile(fp: u64, program: u64, count: i32, @ptr options: [u64]) -> i32
+    @indirect fn size(fp: u64, program: u64, mut size: u64) -> i32
+    @indirect fn bytes(fp: u64, program: u64, @ptr mut out: [u8]) -> i32
+    @indirect fn load(fp: u64, mut module: u64, @ptr ptx: [u8]) -> i32
+    @indirect fn kernel(fp: u64, mut kernel: u64, module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn allocate(fp: u64, mut device: u64, size: u64) -> i32
+    @indirect fn upload(fp: u64, device: u64, @ptr host: [f32], size: u64) -> i32
+    @indirect fn download(fp: u64, @ptr mut host: [f32], device: u64, size: u64) -> i32
+    @indirect fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
+                        shared_bytes: u32, stream: u64, @ptr args: [u64], extra: u64) -> i32
+}
+
+priv fn cuda_ok(code: i32, what: str) fails { Problem } {
+    if code != 0 { fail bad("$what failed with status $code") }
+}
+
+priv fn cuda_string(buf: [u8]) -> str fails { Problem } {
+    for i in 0..buf.len {
+        if buf[i] == 0 { return std.text.from_utf8_slice(buf[0..i]) ?? fail bad("Invalid CUDA string") }
+    }
+    fail bad("Unterminated CUDA string")
+}
+
+priv fn cuda_arch(sm: u64, major: i32, minor: i32) -> str fails { Problem } {
+    if major < 12 || minor < 0 || (sm == 120 && major == 12 && minor < 8) {
+        fail bad("Use CUDA 12 or later and CUDA 12.8+ for G4 Blackwell")
+    }
+    if sm != 80 && sm != 89 && sm != 120 { fail bad("Unknown CUDA target sm_$sm") }
+    "--gpu-architecture=compute_$sm"
+}
+
+priv fn cuda_ptx(rtc: DeviceLibrary, sm: u64) -> Vec<u8> needs { AcceleratorLink, CudaCall } fails { Problem } {
+    let major = 0i32
+    let minor = 0i32
+    cuda_ok(CudaCall.version(library_symbol(rtc,c"nvrtcVersion")?,mut major,mut minor),"nvrtcVersion")?
+    let arch = cuda_arch(sm,major,minor)?
+    let destroy = library_symbol(rtc,c"nvrtcDestroyProgram")?
+    provide { std.mem.Arena } {
+        let source = std.ffi.CStr.from_str(CUDA_SOURCE) ?? fail bad("Invalid CUDA source")
+        let target = std.ffi.CStr.from_str(arch) ?? fail bad("Invalid CUDA target")
+        let opts = [target.as_ptr(),c"--std=c++17".as_ptr()]
+        let p = 0u64
+        cuda_ok(CudaCall.create(library_symbol(rtc,c"nvrtcCreateProgram")?,mut p,source,c"temper.cu",0,0,0),"nvrtcCreateProgram")?
+        if p == 0 { fail bad("NVRTC returned a null program") }
+        defer { let _ = CudaCall.output(destroy,mut p) }
+        let status = CudaCall.compile(library_symbol(rtc,c"nvrtcCompileProgram")?,p,2,opts)
+        let n = 0u64
+        if status != 0 {
+            let code = CudaCall.size(library_symbol(rtc,c"nvrtcGetProgramLogSize")?,p,mut n)
+            if code == 0 && n > 0 && n <= 1048576 {
+                let log = Vec.filled(n,0u8)
+                if CudaCall.bytes(library_symbol(rtc,c"nvrtcGetProgramLog")?,p,mut log) == 0 {
+                    fail bad("NVRTC $status on $arch. ${cuda_string(log)?}")
+                }
+            }
+            fail bad("NVRTC compilation failed with status $status on $arch")
+        }
+        cuda_ok(CudaCall.size(library_symbol(rtc,c"nvrtcGetPTXSize")?,p,mut n),"nvrtcGetPTXSize")?
+        if n < 2 || n > 67108864 { fail bad("Invalid PTX size $n") }
+        let image = Vec.filled(n,0u8)
+        cuda_ok(CudaCall.bytes(library_symbol(rtc,c"nvrtcGetPTX")?,p,mut image),"nvrtcGetPTX")?
+        if image[n-1] != 0 { fail bad("Unterminated PTX") }
+        move image
+    }
+}
+
+// Load every kernel before launching the small, numerically checked smoke
+// dispatch. Synchronous readback on the same default stream fences the launch.
+priv fn cuda_smoke(cu: DeviceLibrary, ptx: [u8]) needs { AcceleratorLink, CudaCall } fails { Problem } {
+    let unload = library_symbol(cu,c"cuModuleUnload")?
+    let module = 0u64
+    cuda_ok(CudaCall.load(library_symbol(cu,c"cuModuleLoadData")?,mut module,ptx),"cuModuleLoadData")?
+    defer { let _ = CudaCall.handle(unload,module) }
+    let get = library_symbol(cu,c"cuModuleGetFunction")?
+    let launch = 0u64
+    for name in cuda_entries() {
+        let kernel = 0u64
+        provide { std.mem.Arena } {
+            let symbol = std.ffi.CStr.from_str(name) ?? fail bad("Invalid CUDA kernel name")
+            cuda_ok(CudaCall.kernel(get,mut kernel,module,symbol),name)?
+        }
+        if name == "temper_swiglu" { launch = kernel }
+    }
+    if launch == 0 { fail bad("Missing CUDA SwiGLU entry") }
+    let release = library_symbol(cu,c"cuMemFree_v2")?
+    let addr = 0u64
+    cuda_ok(CudaCall.allocate(library_symbol(cu,c"cuMemAlloc_v2")?,mut addr,12),"cuMemAlloc")?
+    defer { let _ = CudaCall.handle(release,addr) }
+    cuda_ok(CudaCall.upload(library_symbol(cu,c"cuMemcpyHtoD_v2")?,addr,[1.0,2.0,-1.0],12),"cuMemcpyHtoD")?
+    let values = [addr,addr+4,addr+8,1u64]
+    let base = AcceleratorLink.address(mut values,[0u64],0)
+    let argv = [base,base+8,base+16,base+24]
+    cuda_ok(CudaCall.launch(library_symbol(cu,c"cuLaunchKernel")?,launch,1,1,1,32,1,1,0,0,argv,0),"cuLaunchKernel")?
+    // Keep storage live through the call that copies the argument values.
+    assert values[3] == 1
+    let y: [f32;1] = [0.0]
+    cuda_ok(CudaCall.download(library_symbol(cu,c"cuMemcpyDtoH_v2")?,mut y,addr+8,4),"cuMemcpyDtoH")?
+    if !((y[0]-1.4621172).abs() < 0.00001) { fail bad("CUDA SwiGLU result failed validation") }
+}
+
+@derive(std.Json)
+priv struct CudaReceipt {
+    name: str, driver: i32, cublas: i32, free_bytes: u64,
+    hardware: Accelerator, plan: ColabPlan, ptx_bytes: u64,
+}
+
+priv fn cuda_run(cu: DeviceLibrary, blas: DeviceLibrary, rtc: DeviceLibrary)
+    -> CudaReceipt needs { AcceleratorLink, CudaCall } fails { Problem } {
+    cuda_ok(CudaCall.init(library_symbol(cu,c"cuInit")?,0),"cuInit")?
+    let driver = 0i32
+    let count = 0i32
+    let dev = 0i32
+    cuda_ok(CudaCall.integer(library_symbol(cu,c"cuDriverGetVersion")?,mut driver),"cuDriverGetVersion")?
+    cuda_ok(CudaCall.integer(library_symbol(cu,c"cuDeviceGetCount")?,mut count),"cuDeviceGetCount")?
+    if count < 1 { fail bad("No visible GPU. Select a CUDA accelerator in Colab.") }
+    cuda_ok(CudaCall.device(library_symbol(cu,c"cuDeviceGet")?,mut dev,0),"cuDeviceGet")?
+    let title: [u8;256] = [0;256]
+    cuda_ok(CudaCall.name(library_symbol(cu,c"cuDeviceGetName")?,mut title,256,dev),"cuDeviceGetName")?
+    let name = cuda_string(title)?
+    let attr = library_symbol(cu,c"cuDeviceGetAttribute")?
+    let major = 0i32
+    let minor = 0i32
+    cuda_ok(CudaCall.attribute(attr,mut major,75,dev),"COMPUTE_CAPABILITY_MAJOR")?
+    cuda_ok(CudaCall.attribute(attr,mut minor,76,dev),"COMPUTE_CAPABILITY_MINOR")?
+    if major < 1 || major > 99 || minor < 0 || minor > 9 { fail bad("Invalid CUDA compute capability") }
+    let total = 0u64
+    cuda_ok(CudaCall.memory(library_symbol(cu,c"cuDeviceTotalMem_v2")?,mut total,dev),"cuDeviceTotalMem")?
+    let hw = cuda_hardware(name,(major*10+minor).to_u64(),total)?
+    let ptx = cuda_ptx(rtc,hw.sm)?
+
+    // Retain the process primary context, preserving any caller context.
+    let release = library_symbol(cu,c"cuDevicePrimaryCtxRelease_v2")?
+    let pop = library_symbol(cu,c"cuCtxPopCurrent_v2")?
+    let ctx = 0u64
+    cuda_ok(CudaCall.retain(library_symbol(cu,c"cuDevicePrimaryCtxRetain")?,mut ctx,dev),"cuDevicePrimaryCtxRetain")?
+    defer { let _ = CudaCall.release(release,dev) }
+    cuda_ok(CudaCall.handle(library_symbol(cu,c"cuCtxPushCurrent_v2")?,ctx),"cuCtxPushCurrent")?
+    defer { let old = 0u64; let _ = CudaCall.output(pop,mut old) }
+    let destroy = library_symbol(blas,c"cublasDestroy_v2")?
+    let handle = 0u64
+    cuda_ok(CudaCall.output(library_symbol(blas,c"cublasCreate_v2")?,mut handle),"cublasCreate")?
+    defer { let _ = CudaCall.handle(destroy,handle) }
+    let cublas = 0i32
+    cuda_ok(CudaCall.blas_version(library_symbol(blas,c"cublasGetVersion_v2")?,handle,mut cublas),"cublasGetVersion")?
+    let _ = library_symbol(blas,c"cublasGemmEx")?
+    cuda_smoke(cu,ptx)?
+    let free = 0u64
+    let limit = 0u64
+    cuda_ok(CudaCall.info(library_symbol(cu,c"cuMemGetInfo_v2")?,mut free,mut limit),"cuMemGetInfo")?
+    if free > limit || limit == 0 { fail bad("Invalid CUDA memory limits") }
+    let plan = colab_plan(hw,free)?
+    CudaReceipt { name: move name, driver, cublas, free_bytes: free, hardware: move hw, plan: move plan, ptx_bytes: ptx.len() }
+}
+
+priv fn cuda_probe() -> CudaReceipt needs { AcceleratorLink, CudaCall } fails { Problem } {
+    if !std.os.linux() { fail bad(accelerator_hint("cuda")) }
+    let cu = device_library([c"libcuda.so.1",c"libcuda.so"])?
+    defer close_library(move cu)
+    let blas = device_library([c"libcublas.so.13",c"libcublas.so.12",c"libcublas.so"])?
+    defer close_library(move blas)
+    let rtc = device_library([c"libnvrtc.so.13",c"libnvrtc.so.12",c"libnvrtc.so"])?
+    defer close_library(move rtc)
+    cuda_run(cu,blas,rtc)?
+}
+
+// Ahead-of-launch validation works on a Linux CPU with NVRTC alone.
+// The returned PTX includes its trailing NUL for cuModuleLoadData.
+priv fn compile_cuda_target(sm: u64) -> Vec<u8> needs { AcceleratorLink, CudaCall } fails { Problem } {
+    if !std.os.linux() { fail bad(accelerator_hint("cuda")) }
+    let rtc = device_library([c"libnvrtc.so.13",c"libnvrtc.so.12",c"libnvrtc.so"])?
+    defer close_library(move rtc)
+    cuda_ptx(rtc,sm)?
+}

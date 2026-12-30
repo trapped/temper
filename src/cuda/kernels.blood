@@ -1,0 +1,330 @@
+namespace temper
+
+// Standalone NVRTC translation unit with no CUDA SDK header dependency.
+// Kernel names and argument order are part of the driver ABI.
+pub const CUDA_SOURCE: str = r#"
+// Flat contiguous FP32 reference kernels. Unless specified, use 128 threads
+// per CTA, zero all atomic gradient outputs, and pass distinct input/output
+// buffers. Row indices are int32, element offsets widen before multiplication.
+using Index = unsigned long long;
+__device__ float warp_sum(float x) {
+    for (int mask=16; mask; mask>>=1) x += __shfl_xor_sync(0xffffffffu,x,mask);
+    return x;
+}
+template<bool Max=false> __device__ float reduce128(float x) {
+    __shared__ float buf[128];
+    int i=threadIdx.x;
+    buf[i]=x;
+    __syncthreads();
+    for (int s=64; s; s>>=1) {
+        if (i<s) buf[i] = Max ? fmaxf(buf[i],buf[i+s]) : buf[i]+buf[i+s];
+        __syncthreads();
+    }
+    float r=buf[0];
+    __syncthreads();
+    return r;
+}
+__device__ float inner(const float *a, const float *b, int d) {
+    float x=0;
+    for (int j=0; j<d; ++j) x=fmaf(a[j],b[j],x);
+    return x;
+}
+
+// Cut cross entropy. One CTA per token. Fuse head projection, online
+// log-sum-exp and target gather without a [tokens,vocab] allocation.
+// The caller normalizes the loss. -1 masks a padding row.
+extern "C" __global__ void temper_cce(const float *x, const float *w, const int *labels,
+                                      float *loss, float *lse, int d, int vocab) {
+    int t=blockIdx.x, y=labels[t], i=threadIdx.x;
+    if (blockDim.x!=128 || d<=0 || vocab<=0) return;
+    if (y<0 || y>=vocab) {
+        if (!i) loss[t]=lse[t]=(y==-1 ? 0.f : __int_as_float(0x7fc00000));
+        return;
+    }
+    float m=-3.402823466e38f, z=0, target=0;
+    for (int j=i; j<vocab; j+=128) {
+        float a=inner(x+Index(t)*d,w+Index(j)*d,d);
+        float next=fmaxf(m,a);
+        z=z*expf(m-next)+expf(a-next);
+        m=next;
+        if (y==j) target=a;
+    }
+    float top=reduce128<true>(m);
+    float normal=top+logf(reduce128(z*expf(m-top)));
+    float label=reduce128(target);
+    if (!i) { lse[t]=normal; loss[t]=normal-label; }
+}
+
+extern "C" __global__ void temper_cce_grad(const float *x, const float *w, const int *labels,
+                                           const float *lse, const float *dl, float *dx,
+                                           float *dw, int d, int vocab) {
+    int t=blockIdx.x, y=labels[t];
+    if (y<0 || y>=vocab) return;
+    Index a=Index(t)*d;
+    for (int j=threadIdx.x; j<vocab; j+=blockDim.x) {
+        Index b=Index(j)*d;
+        float g=dl[t]*(expf(inner(x+a,w+b,d)-lse[t])-(j==y));
+        for (int k=0;k<d;++k) {
+            atomicAdd(dx+a+k,g*w[b+k]);
+            atomicAdd(dw+b+k,g*x[a+k]);
+        }
+    }
+}
+
+// One CTA per head row. pos[] includes the local packed-document position.
+// rotary is the even, half-split prefix, offset=1 for Qwen3.5 RMS gains.
+template<bool Back> __device__ void norm_rope(
+    const float *x, const float *gain, const int *pos, const float *dy,
+    float *out, float *dg, int d, int rotary, float theta, float eps, float offset) {
+    if (blockDim.x!=128 || d<=0 || rotary<0 || rotary>d || rotary%2 || theta<=0 || eps<=0) return;
+    int r=blockIdx.x, i=threadIdx.x;
+    Index b=Index(r)*d;
+    float sq=0;
+    for (int j=i;j<d;j+=128) sq+=x[b+j]*x[b+j];
+    float inv=rsqrtf(reduce128(sq)/d+eps), dot=0;
+    for (int j=i;j<d;j+=128) {
+        float a = Back ? dy[b+j] : x[b+j]*inv*(offset+gain[j]);
+        if (j<rotary) {
+            int u=j%(rotary/2), k=j<rotary/2 ? j+rotary/2 : j-rotary/2;
+            float v=Back ? dy[b+k] : x[b+k]*inv*(offset+gain[k]);
+            float phi=pos[r]*powf(theta,-2.f*u/rotary)*(Back ? -1.f : 1.f);
+            a=a*cosf(phi)+(j<rotary/2 ? -v : v)*sinf(phi);
+        }
+        if (Back) {
+            atomicAdd(dg+j,a*x[b+j]*inv);
+            a*=offset+gain[j];
+            dot+=a*x[b+j];
+        }
+        out[b+j]=a;
+    }
+    if (Back) {
+        float proj=reduce128(dot)*inv*inv/d;
+        for (int j=i;j<d;j+=128) out[b+j]=inv*(out[b+j]-proj*x[b+j]);
+    }
+}
+extern "C" __global__ void temper_norm_rope(const float *x, const float *gain, const int *pos,
+    float *out, int d, int rotary, float theta, float eps, float offset) {
+    norm_rope<false>(x,gain,pos,nullptr,out,nullptr,d,rotary,theta,eps,offset);
+}
+extern "C" __global__ void temper_norm_rope_grad(const float *x, const float *gain, const int *pos,
+    const float *dy, float *dx, float *dg, int d, int rotary, float theta, float eps, float offset) {
+    norm_rope<true>(x,gain,pos,dy,dx,dg,d,rotary,theta,eps,offset);
+}
+
+// FA2 sliced-Q schedule. Grid [ceil(T/4), heads], four warps share a
+// 16-row K/V tile (32 KiB). Each warp owns one complete query and keeps
+// its online numerator/denominator in registers. start[t] is the first
+// token of t's contiguous document. No scores matrix or global mask.
+template<bool Back> __device__ void packed_attention(
+    const float *q, const float *k, const float *v, const int *start,
+    float *output, float *normal, const float *saved, const float *lse,
+    const float *dy, float *dk, float *dv, int n, int heads, int kv, int d, int window) {
+    if (blockDim.x!=128 || kv<1 || heads%kv || d<1 || d>256) return;
+    __shared__ float keys[16*256], vals[16*256];
+    int i=threadIdx.x, lane=i%32, first=4*blockIdx.x, h=blockIdx.y;
+    if (first>=n || h>=heads) return;
+    int t=first+i/32, kh=h/(heads/kv);
+    bool live=t<n;
+    Index row=Index(t)*heads+h, a=row*d;
+    int from=live ? start[t] : n;
+    int lo=start[first];
+    if (window>0) { from=max(from,t+1-window); lo=max(lo,first+1-window); }
+    // A malformed interval cannot issue an out-of-range load.
+    if (lo<0 || lo>first) return;
+    live=live && from>=lo && from<=t;
+    float qr[8]={}, out[8]={}, grad[8]={};
+    float m=-3.402823466e38f, z=0, scale=rsqrtf(float(d)), delta=0;
+    for (int j=lane;j<d && live;j+=32) {
+        qr[j/32]=q[a+j];
+        if (Back) { grad[j/32]=dy[a+j]; delta+=dy[a+j]*saved[a+j]; }
+    }
+    if (Back) delta=warp_sum(delta);
+    int end=min(n,first+4);
+    for (int u=lo; u<end; u+=16) {
+        int count=min(16,end-u);
+        for (int p=i;p<count*d;p+=128) {
+            Index at=(Index(u+p/d)*kv+kh)*d+p%d;
+            keys[p]=k[at]; vals[p]=v[at];
+        }
+        __syncthreads();
+        for (int s=max(from,u);live && s<=t && s<u+count;++s) {
+            int b=(s-u)*d;
+            float score=0, dp=0;
+            for (int j=lane;j<d;j+=32) {
+                score+=qr[j/32]*keys[b+j];
+                if (Back) dp+=grad[j/32]*vals[b+j];
+            }
+            score=warp_sum(score)*scale;
+            if (Back) {
+                float p=expf(score-lse[row]);
+                float ds=p*(warp_sum(dp)-delta)*scale;
+                Index dst=(Index(s)*kv+kh)*d;
+                for (int j=lane;j<d;j+=32) {
+                    out[j/32]+=ds*keys[b+j];
+                    atomicAdd(dk+dst+j,ds*qr[j/32]);
+                    atomicAdd(dv+dst+j,p*grad[j/32]);
+                }
+            } else {
+                float next=fmaxf(m,score), old=expf(m-next), p=expf(score-next);
+                z=old*z+p;
+                for (int j=lane;j<d;j+=32) out[j/32]=out[j/32]*old+p*vals[b+j];
+                m=next;
+            }
+        }
+        __syncthreads();
+    }
+    if (!live) return;
+    for (int j=lane;j<d;j+=32) output[a+j]=Back ? out[j/32] : out[j/32]/z;
+    if (!Back && !lane) normal[row]=m+logf(z);
+}
+extern "C" __global__ void temper_packed_fa2(const float *q, const float *k, const float *v,
+    const int *start, float *y, float *lse, int n, int heads, int kv, int d, int window) {
+    packed_attention<false>(q,k,v,start,y,lse,nullptr,nullptr,nullptr,nullptr,nullptr,n,heads,kv,d,window);
+}
+extern "C" __global__ void temper_packed_fa2_grad(const float *q, const float *k, const float *v,
+    const int *start, const float *y, const float *lse, const float *dy,
+    float *dq, float *dk, float *dv, int n, int heads, int kv, int d, int window) {
+    packed_attention<true>(q,k,v,start,dq,nullptr,y,lse,dy,dk,dv,n,heads,kv,d,window);
+}
+
+// Block AttnRes on [blocks, tokens, width]. Values remain unnormalized.
+// Each token attends to the RMS-normalized keys with one learned query.
+template<bool Back> __device__ void attnres(const float *x, const float *query,
+    float *out, float *normal, const float *y, const float *lse, const float *dy,
+    float *dq, int blocks, int d, float eps) {
+    if (blockDim.x!=128 || blocks<=0 || d<=0 || eps<=0) return;
+    int t=blockIdx.x, i=threadIdx.x;
+    Index a=Index(t)*d;
+    float m=-3.402823466e38f, z=0;
+    if (!Back) for (int j=i;j<d;j+=128) out[a+j]=0;
+    for (int r=0;r<blocks;++r) {
+        Index b=(Index(r)*gridDim.x+t)*d;
+        float sq=0, dot=0, diff=0;
+        for (int j=i;j<d;j+=128) {
+            sq+=x[b+j]*x[b+j]; dot+=x[b+j]*query[j];
+            if (Back) diff+=dy[a+j]*(x[b+j]-y[a+j]);
+        }
+        float inv=rsqrtf(reduce128(sq)/d+eps);
+        float score=reduce128(dot)*inv;
+        if (Back) {
+            float p=expf(score-lse[t]), ds=p*reduce128(diff);
+            for (int j=i;j<d;j+=128) {
+                float key=x[b+j]*inv;
+                out[b+j]=p*dy[a+j]+ds*inv*(query[j]-key*score/d);
+                atomicAdd(dq+j,ds*key);
+            }
+        } else {
+            float next=fmaxf(m,score), old=expf(m-next), p=expf(score-next);
+            for (int j=i;j<d;j+=128) out[a+j]=out[a+j]*old+p*x[b+j];
+            z=old*z+p;
+            m=next;
+        }
+    }
+    if (!Back) {
+        for (int j=i;j<d;j+=128) out[a+j]/=z;
+        if (!i) normal[t]=m+logf(z);
+    }
+}
+extern "C" __global__ void temper_attnres(const float *x, const float *query, float *y, float *lse,
+    int blocks, int d, float eps) {
+    attnres<false>(x,query,y,lse,nullptr,nullptr,nullptr,nullptr,blocks,d,eps);
+}
+extern "C" __global__ void temper_attnres_grad(const float *x, const float *query, const float *y,
+    const float *lse, const float *dy, float *dx, float *dq, int blocks, int d, float eps) {
+    attnres<true>(x,query,dx,nullptr,y,lse,dy,dq,blocks,d,eps);
+}
+
+extern "C" __global__ void temper_swiglu(const float *gate, const float *up, float *y, Index n) {
+    Index i=Index(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i<n) y[i]=gate[i]*up[i]/(1.f+expf(-gate[i]));
+}
+extern "C" __global__ void temper_swiglu_grad(const float *gate, const float *up, const float *dy,
+    float *dg, float *du, Index n) {
+    Index i=Index(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i<n) {
+        float s=1.f/(1.f+expf(-gate[i]));
+        dg[i]=dy[i]*up[i]*s*(1.f+gate[i]*(1.f-s));
+        du[i]=dy[i]*gate[i]*s;
+    }
+}
+
+// One CTA per small matrix [r,c] oriented with r<=c. Four disjoint
+// scratch planes per matrix (two r*c and two r*r). Reference schedule
+// for equivalence, large dense trainers should use GEMMs for both Grams.
+// Odd minimax quintics, lower bound 1e-3, cushion 0.02 and 2% margin
+// except on the final pass. Fitted for exactly three iterations.
+extern "C" __global__ void temper_muon3(float *weight, const float *grad, float *mom, float *scratch,
+    int r, int c, float beta, float lr, float decay) {
+    if (blockDim.x!=128 || r<1 || c<r) return;
+    Index n=Index(r)*c, m=Index(r)*r, base=blockIdx.x*n;
+    float *x=scratch+blockIdx.x*(2*n+2*m), *y=x+n, *gram=y+n, *poly=gram+m;
+    int i=threadIdx.x;
+    float sq=0;
+    for (Index j=i;j<n;j+=128) {
+        Index k=base+j;
+        mom[k]=beta*mom[k]+grad[k];
+        x[j]=grad[k]+beta*mom[k];
+        sq+=x[j]*x[j];
+    }
+    float inv=1.f/fmaxf(sqrtf(reduce128(sq)),1e-7f);
+    for (Index j=i;j<n;j+=128) x[j]*=inv;
+    const float a[]={8.156554525f,4.042929935f,3.969501158f};
+    const float b[]={-22.48329293f,-2.808917466f,-2.942182363f};
+    const float e[]={15.87876992f,0.5000178451f,0.5587364506f};
+    for (int step=0;step<3;++step) {
+        __syncthreads();
+        for (Index j=i;j<m;j+=128) gram[j]=inner(x+(j/r)*c,x+(j%r)*c,c);
+        __syncthreads();
+        for (Index j=i;j<m;j+=128) {
+            float g2=inner(gram+(j/r)*r,gram+(j%r)*r,r);
+            poly[j]=b[step]*gram[j]+e[step]*g2;
+        }
+        __syncthreads();
+        for (Index j=i;j<n;j+=128) {
+            float f=a[step]*x[j];
+            for (int k=0;k<r;++k) f+=poly[(j/c)*r+k]*x[Index(k)*c+j%c];
+            y[j]=f;
+        }
+        float *tmp=x; x=y; y=tmp;
+    }
+    for (Index j=i;j<n;j+=128) weight[base+j]=weight[base+j]*(1.f-lr*decay)-lr*x[j];
+}
+
+// Grouped fake quantization. Int4 is symmetric [-7,7]. E4M3FN includes
+// subnormals at 2^-9, finite max 448 and round-to-nearest-even.
+// This simulates the training grid, not hardware NVFP4 acceleration.
+__device__ float e4m3fn(float x) {
+    float a=fminf(fabsf(x),448.f);
+    float step=a<0.015625f ? 0.001953125f : exp2f(floorf(log2f(a))-3.f);
+    return copysignf(nearbyintf(a/step)*step,x);
+}
+extern "C" __global__ void temper_qat(const float *x, float *y, float *scales,
+    Index n, int group, int bits) {
+    if (blockDim.x!=128 || group<1 || (bits!=4 && bits!=8)) return;
+    Index b=Index(blockIdx.x)*group;
+    if (b>=n) return;
+    float peak=0.f;
+    for (Index j=b+threadIdx.x;j<n && j<b+group;j+=128) peak=fmaxf(peak,fabsf(x[j]));
+    peak=reduce128<true>(peak);
+    float scale=peak==0 ? 1.f : fmaxf(peak/(bits==4 ? 7.f : 448.f),1.17549435e-38f);
+    if (!threadIdx.x) scales[blockIdx.x]=scale;
+    for (Index j=b+threadIdx.x;j<n && j<b+group;j+=128) {
+        float z=x[j]/scale;
+        y[j]=scale*(bits==4 ? nearbyintf(z) : e4m3fn(z));
+    }
+}
+extern "C" __global__ void temper_qat_ste(const float *dy, float *dx, Index n) {
+    Index i=Index(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i<n) dx[i]=dy[i];
+}
+"#
+
+priv fn cuda_entries() -> Vec<str> {
+    [
+        "temper_cce", "temper_cce_grad", "temper_norm_rope",
+        "temper_norm_rope_grad", "temper_packed_fa2", "temper_packed_fa2_grad",
+        "temper_attnres", "temper_attnres_grad", "temper_swiglu",
+        "temper_swiglu_grad", "temper_muon3", "temper_qat",
+        "temper_qat_ste",
+    ]
+}
