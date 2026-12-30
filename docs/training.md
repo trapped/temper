@@ -100,7 +100,7 @@ Use UTF-8 JSON Lines. Blank lines are ignored. A positive numeric `weight` up to
 | `decision` | A JSON `state`, optional `questions` and an `expected_output` value. Learn the serialized answer. |
 | `dpo` | `prompt`, `chosen` and `rejected` strings. Preference loss relative to the frozen base with `--beta` and zero adapter dropout. |
 | `simpo` | The same preference pairs as DPO. Compare mean completion log probabilities with a margin of 0.5 before scaling by `--beta`. No reference model is needed. |
-| `distill` | `prompt` or `messages` ending before the reply. The student samples completions and minimizes reverse KL against a frozen `--teacher MODEL_OR_DIR` with the same tokenizer. Use `teacher:` in YAML. |
+| `distill` | `prompt` or `messages` ending before the reply. The student samples completions and minimizes reverse KL against a frozen `--teacher MODEL_OR_DIR` with the same tokenizer. Use `teacher:` in YAML. See [the online shortcut and offline cache](posttrain-multipliers.md#offline-teacher-cache). |
 | `embedding` | `query`, `positive`, optional `negatives`. Contrastive learning with in-batch and explicit negatives. |
 | `router` | Multiple traces for each prompt with model ID, quality and cost. Learn a choice among candidate models. |
 | `grpo` or `rlvr` | `prompt` or `messages` ending before the reply. Generate a group, run a deterministic checker and train against relative reward. |

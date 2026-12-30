@@ -4,7 +4,42 @@ Use [cached distillation](#offline-teacher-cache) to reuse a teacher's distribut
 
 ## Offline teacher cache
 
-[The Blood API](../src/train/distill_cache.blood) separates teacher export from student training. The existing `temper train --recipe distill` still samples the student and scores it with a live teacher. Offline training runs through these native functions inside the `temper` namespace.
+Score a fixed dataset once, then train students with matching tokenizer files. This local CPU example uses the built-in decoder and a [quantized](usage.md#quantize-a-checkpoint) copy to exercise the workflow without a download.
+
+```sh
+temper quantize test/tiny-qwen3 -o ./teacher --verify
+temper distill cache examples/support.jsonl --teacher ./teacher --plan
+temper distill cache examples/support.jsonl --teacher ./teacher -o ./cache \
+  --top-k 64 --temperature 1.0
+temper distill train ./cache --model test/tiny-qwen3 --plan
+temper distill train ./cache --model test/tiny-qwen3 --loss forward-kl \
+  --iters 12 --batch-size 3 --lora --rank 8 --adapter-path ./student
+temper infer test/tiny-qwen3 --adapter ./student "Hello" --device cpu --max-tokens 1 --json
+```
+
+**Inputs.** Each unweighted JSONL row can contain `text`, a `prompt` and `completion` pair, or chat `messages`. Text trains next-token predictions including EOS. Chat uses the assistant mask. A prompt alone, or a chat ending in a user or tool turn, yields one distribution at the start of the reply. Its final alignment marker never enters the decoder or loss. Cache plans tokenize and count targets without scoring or creating files. The limit defaults to the smaller of the teacher context and 8,192 tokens. Set `--max-length` explicitly to allow truncation of supervised rows. Prompt-only rows must fit.
+
+**Integrity.** Keep the entire cache directory private. The IDs in `sequences.nvme` can reveal the original text. `targets.nvme` holds F16 top-k scores and an FP32 log-sum-exp over all omitted logits. The directory is published atomically with `manifest.json` and `manifest.sha256`. The manifest binds both file digests, the exact tokenizer file SHA-256, vocabulary size, k and temperature. Rebuild the cache if any of these inputs change. `dataset_sha256` covers trimmed nonempty lines with one LF each. Checksums detect corruption. Only use caches from trusted sources.
+
+**Training.** `--plan` verifies both files in full and checks the student vocabulary and tokenizer before any update. Training uses the same checks, then streams one aligned `F_NOCACHE` slab per file on macOS. No teacher weights or source rows are needed. `staging_bytes` counts the two cursor buffers including alignment slack. Decoder memory, gradients and optimizer state are separate.
+
+Choose `forward-kl`, `reverse-kl` or `js`. Each update averages the gradients over the actual target tokens in its batch. The last batch can be shorter. The default is one pass with batch size 1. `--iters` counts optimizer updates and repeats the cache in order as needed. `--learning-rate` defaults to 0.0001 for LoRA and 0.00001 for dense updates. Use `--json` for structured reports.
+
+**Outputs.** Supply a new directory with `--adapter-path` or use the generated path under `TEMPER_HOME/distill`. LoRA writes standard MLX and PEFT weights plus a manifest. `--dense` trains full matrices for the selected decoder projections and merges them into a standalone checkpoint. The plan reports the layer and parameter counts for both modes. `metrics.jsonl` records each update. `distill.json` compares the first training batch before and after the run. Use a held-out evaluation to assess generalization.
+
+### Online distillation
+
+For student-generated completions, use a live teacher with matching token IDs, BPE merges and special tokens. The shortcut forwards [training options](training.md) to `temper train --recipe distill`. Supply prompts or chats ending before the reply.
+
+```sh
+printf '%s\n' '{"prompt":"What is two plus two?"}' > prompts.jsonl
+temper distill prompts.jsonl --model test/tiny-qwen3 --teacher ./teacher \
+  --device cpu --max-new-tokens 8 --plan
+```
+
+### Blood API
+
+[The lower-level API](../src/train/distill_cache.blood) also supports mixed losses, optional hidden targets and one update over a complete shard.
 
 1. Prepare an ordered shard of ordinary `Sequence` values with matching token IDs and label masks. Teacher and student must agree on tokenizer semantics. Each row describes the distribution predicting the **next** unmasked token. Masked prompts still condition the hidden state.
 2. Call `kd_export` with a frozen teacher. Save the returned `KdShard` descriptor with the corresponding sequences, then release the teacher, its backend and mapped weights. Use one unique path per shard. With `hidden: true`, preserve the paired `.hidden` file too.

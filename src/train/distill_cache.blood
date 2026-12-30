@@ -254,19 +254,24 @@ priv struct KdFormat {
     stride: u64 = 1048576, hidden: bool = false,
 }
 
+priv fn kd_sequence_tokens(seq: Sequence, s: Shape) -> u64 fails { Problem } {
+    let n = seq.ids.len()
+    if n < 2 || n-1 > s.context || seq.mask.len() != n || !seq.classes.is_empty() ||
+       !seq.seq_idx.is_empty() || !seq.local_pos.is_empty() { fail bad("Expected an unpacked distillation sequence") }
+    let count = 0u64
+    for i in 0..n {
+        if seq.ids[i] >= s.vocab { fail bad("Invalid distillation token") }
+        if i > 0 && seq.mask[i] { count += 1 }
+    }
+    if count == 0 { fail bad("No labels in distillation sequence") }
+    count
+}
+
 priv fn kd_alignment(seqs: [Sequence], s: Shape) -> (str,u64) fails { Problem } {
     let sha = std.crypto.Sha256.new()
     let tokens = 0u64
     for seq in seqs {
-        let n = seq.ids.len()
-        if n < 2 || n-1 > s.context || seq.mask.len() != n || !seq.classes.is_empty() ||
-           !seq.seq_idx.is_empty() || !seq.local_pos.is_empty() { fail bad("Expected an unpacked distillation sequence") }
-        let count = 0u64
-        for i in 0..n {
-            if seq.ids[i] >= s.vocab { fail bad("Invalid distillation token") }
-            if i > 0 && seq.mask[i] { count += 1 }
-        }
-        if count == 0 { fail bad("No labels in distillation sequence") }
+        let count = kd_sequence_tokens(seq,s)?
         sha.update(std.json.encode(seq.ids))
         sha.update(std.json.encode(seq.mask))
         tokens += count
@@ -283,6 +288,22 @@ priv fn kd_push_hidden(mut dst: NvmeSink, mut buf: NvmeSlab, x: [f32])
     let at = buf.used
     buf.used += width
     nvme_floats(mut buf,at,x)?
+}
+
+priv fn kd_cache_sequence(teacher: Weights, s: Shape, seq: Sequence, fmt: KdFormat,
+                          mut sinks: Vec<NvmeSink>, mut buffers: Vec<NvmeSlab>)
+    needs { Apple, std.os.Libc, NvmeMemory } fails { Problem } {
+    let n = seq.ids.len()-1
+    let h = decoder(teacher,s,seq.ids.view_of()[0..n])?
+    for i in 0..n {
+        if !seq.mask[i+1] { continue }
+        let x = h.view_of()[i*s.hidden..(i+1)*s.hidden]
+        let z = base_scores(teacher,s,x)?
+        finish_logits(s,mut z.slice_mut(0,s.vocab))
+        let row = kd_teacher_row(z,seq.ids[i+1],fmt.k,fmt.temperature)?
+        nvme_teacher_push(mut sinks[0],mut buffers[0],row)?
+        if fmt.hidden { kd_push_hidden(mut sinks[1],mut buffers[1],x)? }
+    }
 }
 
 // Run once, while the teacher exists. Stream one vocabulary row at a
@@ -308,19 +329,7 @@ priv fn kd_export(path: str, teacher: Weights, s: Shape, seqs: [Sequence], fmt: 
         cache.hidden = s.hidden
         cache.hidden_generation = sinks[1].index.generation
     }
-    for seq in seqs {
-        let n = seq.ids.len()-1
-        let h = decoder(teacher,s,seq.ids.view_of()[0..n])?
-        for i in 0..n {
-            if !seq.mask[i+1] { continue }
-            let x = h.view_of()[i*s.hidden..(i+1)*s.hidden]
-            let z = base_scores(teacher,s,x)?
-            finish_logits(s,mut z.slice_mut(0,s.vocab))
-            let row = kd_teacher_row(z,seq.ids[i+1],fmt.k,fmt.temperature)?
-            nvme_teacher_push(mut sinks[0],mut buffers[0],row)?
-            if fmt.hidden { kd_push_hidden(mut sinks[1],mut buffers[1],x)? }
-        }
-    }
+    for seq in seqs { kd_cache_sequence(teacher,s,seq,fmt,mut sinks,mut buffers)? }
     if sinks[0].index.records != tokens { fail bad("Incomplete teacher export") }
     while !sinks.is_empty() {
         let i = sinks.len()-1

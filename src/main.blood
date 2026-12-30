@@ -42,6 +42,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
     }
     if topic == "tokenize" { say(BPE_HELP)?; return }
     if topic == "quantize" { say(QUANTIZE_HELP)?; return }
+    if topic == "distill" { say(DISTILL_HELP)?; return }
     if topic == "worker" { say(worker_help())?; return }
     if topic == "train" { say(training_help())?; return }
     say(r#"temper  ·  train and serve language models
@@ -53,6 +54,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   temper datasets import hf OWNER/NAME --split train
   temper tokenize train|eval            Train or compare byte-level tokenizers
   temper quantize MODEL -o DIR          Export MLX Q4/Q8, FP8 or block Int4 weights
+  temper distill cache|train|DATA       Distill cached targets or live teacher scores
   temper train --dataset FILE --model NAME --lora --wait
   temper eval MODEL_OR_RUN [--dataset FILE] [--metric loss|exact|retrieval|router|reward] [--baseline base]
   temper evals list|get
@@ -84,7 +86,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
 
 pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
-    terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, NvmeMemory, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
 } fails { Problem } {
     if args.len() == 3 && args[0] == "__worker" { dispatch_training_job(args[1],args[2])?; return 0 }
     let a = parse_args(args)?
@@ -102,6 +104,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "metal" => metal_cli(a)?
         "fuse" => fuse_cli(e,a)?
         "quantize" => quantize_cli(e,a)?
+        "distill" => return distill_cli(e,a)?
         "infer" => inference_cli(e,a)?
         "route" => route_cli(e,a)?
         "embed" => embed_cli(e,a)?
@@ -126,7 +129,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, Apple, objc.BlockSys, objc.DarwinBlockRuntime, http.DnsLookup } {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, Apple, NvmeMemory, objc.BlockSys, objc.DarwinBlockRuntime, http.DnsLookup } {
         // New datasets, checkpoints, exports and worker logs are private
         // even in shells with a permissive umask. Workers inherit this mask.
         let _ = Apple.file_mask(0o077)

@@ -1,0 +1,233 @@
+namespace temper
+
+priv const CACHE_ROWS: str = r#"{"prompt":"Answer X","completion":"Why"}
+{"text":"teach me to predict"}
+{"prompt":"X?"}"#
+
+test "distill CLI keeps offline options local and delegates the online shortcut to train" {
+    provide { std.sys.Host } {
+        let args = parse_args(["distill","prompts.jsonl","--model","test/tiny-qwen3","--teacher","test/tiny-qwen3",
+                               "--device","cpu","--iters","7","--plan","--json"])?
+        let online = online_distill_args(args)?
+        let expected = parse_args(["train","prompts.jsonl","--model","test/tiny-qwen3","--teacher","test/tiny-qwen3",
+                                   "--device","cpu","--iters","7","--plan","--json","--recipe","distill"])?
+        assert online.pos == expected.pos && online.names == expected.names
+        for key in online.names { assert online.opt(key) == expected.opt(key) }
+        let cfg = training_config(with_training_file(online)?)?
+        assert cfg.teacher == "test/tiny-qwen3" && cfg.recipe == "distill" && cfg.iters == 7
+        assert (try online_distill_args(parse_args(["distill","x","--teacher","t"])?)).is_err()
+        assert (try online_distill_args(parse_args(["distill","x","--teacher","t","--model","m","--recipe","cpt"])?)).is_err()
+        let flags = std.text.split_whitespace(TRAIN_KEYS)
+        assert !flags.contains("loss") && !flags.contains("top-k") && !flags.contains("verify")
+        assert (try distill_mix("unknown")).is_err()
+    }
+}
+
+test "distill cache sizes match both aligned files and preserve masks, temperature and omitted mass" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-kd")?
+        defer tmp.close_quiet()
+        let data = tmp.join("rows.jsonl")?
+        let root = tmp.join("root")?
+        let dir = tmp.join("cache")?
+        atom(data,CACHE_ROWS)?
+        let base = parse_args(["distill","cache",data.clone(),"--teacher","test/tiny-qwen3","-o",dir.clone(),
+                               "--top-k","16","--temperature","1.25","--max-length","64"])?
+        let dry = base.clone()
+        dry.put("plan","true")?
+        let plan = distill_cache(root,dry)?
+        assert plan.planned && !exists(dir) && !exists(root)
+        assert plan.cache.sequences == 3 && plan.cache.tokens == 24 && plan.cache.prompt_only == 1
+        let actual = distill_cache(root,base)?
+        assert !actual.planned && !exists(root)
+        let (m,sha) = cache_manifest(dir)?
+        assert m.cache_bytes == plan.cache.cache_bytes && m.cache_bytes == 360448
+        assert std.sys.Fs.stat("$dir/targets.nvme")?.len+std.sys.Fs.stat("$dir/sequences.nvme")?.len == m.cache_bytes
+        assert sha == actual.manifest_sha256 && sha == digest(read_text("$dir/manifest.json")?)
+        assert plan.cache.fingerprint_sha256 == m.fingerprint_sha256 && m.temperature == 1.25
+        assert (try distill_cache(root,base)).is_err()
+        let teacher = tiny_weights()?
+        defer teacher.close()
+        let s = tiny_shape()
+        let sources = Vec.new_linear<NvmeSource>()
+        defer sources.drain_with { move src => nvme_close(move src) }
+        let (targets,sequences) = cache_files(dir,m,mut sources)?
+        assert targets == m.targets_sha256 && sequences == m.sequences_sha256
+        let r = cache_replay(sources,m)?
+        let t = Tokenizer { family: "tiny" }
+        for line in CACHE_ROWS.lines() {
+            let (expected,_) = cache_example(t,line,m.max_length)?
+            let seq = cache_sequence_read(sources[1],mut r.cursors[1],m,s)?
+            assert seq.ids == expected.ids && seq.mask == expected.mask && !seq.mask[0]
+            let n = seq.ids.len()-1
+            let h = decoder(teacher,s,seq.ids.view_of()[0..n])?
+            for i in 0..n {
+                if !seq.mask[i+1] { continue }
+                let row = nvme_teacher_next(sources[0],mut r.cursors[0])? ?? fail bad("Lost teacher target")
+                let z = base_scores(teacher,s,h.view_of()[i*s.hidden..(i+1)*s.hidden])?
+                finish_logits(s,mut z.slice_mut(0,s.vocab))
+                let ref = kd_teacher_row(z,seq.ids[i+1],m.top_k,m.temperature)?
+                assert row.top_k_ids == ref.top_k_ids && row.token_id == ref.token_id
+                assert row.tail_logsumexp.to_bits() == ref.tail_logsumexp.to_bits()
+                for j in 0..m.top_k { assert row.top_k_logits[j] == ref.top_k_logits[j].to_f16().to_f32() }
+            }
+        }
+        assert r.cursors[0].records == m.tokens && nvme_teacher_next(sources[0],mut r.cursors[0])? is .None
+        let altered = tmp.join("altered")?
+        atom(data,"{\"text\":\"abcdef\"}\n")?
+        let short = parse_args(["distill","cache",data.clone(),"--teacher","test/tiny-qwen3","-o",altered.clone(),"--max-length","4"])?
+        let short_plan = short.clone()
+        short_plan.put("plan","true")?
+        let reduced = distill_cache(root,short_plan)?
+        assert reduced.cache.truncated == 1 && reduced.cache.tokens == 3
+        atom(data,"{\"text\":\"abc\"}\n{bad input}\n")?
+        assert (try distill_cache(root,short)).is_err() && !exists(altered)
+        for key in ["top-k","temperature","max-length"] {
+            let bad_args = parse_args(["distill","cache",data.clone(),"--teacher","test/tiny-qwen3","--$key","0","--plan"])?
+            let .Err(problem) = try distill_cache(root,bad_args) else { fail bad("Accepted zero $key") }
+            assert problem.message.contains(key)
+        }
+    }
+}
+
+test "distill train reduces all three losses without teacher or data and reloads LoRA and dense students" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-kd-fit")?
+        defer tmp.close_quiet()
+        let data = tmp.join("rows.jsonl")?
+        let root = tmp.join("root")?
+        let dir = tmp.join("cache")?
+        let teacher = tmp.join("teacher")?
+        let base = "test/tiny-qwen3"
+        atom(data,CACHE_ROWS)?
+        let _ = quantize_model(root,parse_args(["quantize",base.clone(),"-o",teacher.clone()])?)?
+        let receipt = distill_cache(root,parse_args(["distill","cache",data.clone(),"--teacher",teacher.clone(),
+                                      "-o",dir.clone(),"--top-k","16","--temperature","1.25"])?)?
+        std.sys.Fs.remove_tree(teacher)?
+        std.sys.Fs.remove(data)?
+        let m = receipt.cache
+        let sources = Vec.new_linear<NvmeSource>()
+        defer sources.drain_with { move src => nvme_close(move src) }
+        let _ = cache_files(dir,m,mut sources)?
+        for mode in ["lora","dense"] {
+            for loss in ["forward-kl","reverse-kl","js"] {
+                let out = tmp.join("$mode-$loss")?
+                let a = parse_args(["distill","train",dir.clone(),"--model",base.clone(),"--loss",loss.clone(),
+                                    "--$mode","--iters","12","--batch-size","3","--adapter-path",out.clone()])?
+                let dry = a.clone()
+                dry.put("plan","true")?
+                let plan = distill_train(root,dry)?
+                assert plan.planned && plan.optimizer_step == 0 && !exists(out)
+                assert plan.staging_bytes == 360446 && plan.iters == 12 && plan.num_layers == 2
+                let result = distill_train(root,a)?
+                assert !result.planned && result.optimizer_step == 12 && result.trained_tokens == 12*m.tokens
+                assert result.manifest_sha256 == receipt.manifest_sha256 && result.trainable == plan.trainable
+                let start = result.initial_loss ?? fail bad("Missing initial loss")
+                let finish = result.final_loss ?? fail bad("Missing probe")
+                say("distill $mode $loss $start -> $finish")?
+                assert start > 0.0 && finish >= 0.0 && finish < 0.5*start
+                let n = 0u64
+                for row in read_text("$out/metrics.jsonl")?.lines() {
+                    if row.is_empty() { continue }
+                    n += 1
+                    let metric = std.json.decode<DistillMetric>(row) ?? fail bad("Invalid update metric")
+                    assert metric.optimizer_step == n && metric.tokens == m.tokens && metric.grad_norm > 0.0
+                }
+                assert n == 12 && exists("$out/distill.json")
+                let load = parse_args(["infer","--device","cpu"])?
+                if mode == "lora" {
+                    assert exists("$out/adapter_model.safetensors") && exists("$out/adapters.safetensors")
+                    assert exists("$out/adapter_config.json") && exists("$out/peft_config.json")
+                    load.put("adapter",out)?
+                } else { assert exists("$out/model.safetensors") && exists("$out/config.json") }
+                let session = if mode == "lora" { model_session(root,base,load,root)? }
+                    else { model_session(root,out,load,root)? }
+                defer session.close()
+                let kd = KdStudent { mix: distill_mix(loss)? }
+                let replay = cache_replay(sources,m)?
+                let opt = Updates { rng: Generator { state: 0 } }
+                let probe = replay_batch(sources,m,mut replay,mut session,mut kd,mut opt,3,0.0)?
+                assert (finish-probe.loss).abs() < 1e-8 && probe.tokens == result.probe_tokens
+                assert (try distill_train(root,a)).is_err()
+            }
+        }
+        let opts = parse_args(["distill","train",dir.clone(),"--model",base.clone(),"--batch-size","2","--iters","3",
+                               "--rank","3","--adapter-path",tmp.join("partial")?,"--learning-rate","0.00005"])?
+        let partial = distill_train(root,opts)?
+        assert partial.rank == 3 && partial.trained_tokens == m.tokens+partial.probe_tokens && partial.probe_tokens == 23
+        assert partial.optimizer_step == 3 && partial.learning_rate == 0.00005f32
+        opts.put("dense","true")?
+        assert (try distill_train(root,opts)).is_err()
+    }
+}
+
+test "distill train rejects manifest, temperature, tokenizer and late target corruption before publication" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-kd-integrity")?
+        defer tmp.close_quiet()
+        let root = tmp.join("root")?
+        let data = tmp.join("rows.jsonl")?
+        let dir = tmp.join("cache")?
+        let dest = tmp.join("student")?
+        let base = "test/tiny-qwen3"
+        let lines = ""
+        for _ in 0..4u64 { lines.push("{\"text\":\"01234567890123456789012345678901234567890123456789\"}\n") }
+        atom(data,lines)?
+        let receipt = distill_cache(root,parse_args(["distill","cache",data.clone(),"--teacher",base.clone(),
+                                            "-o",dir.clone(),"--top-k","256"])?)?
+        let m = receipt.cache
+        assert m.tokens == 200 && m.cache_bytes == 622592
+        let live = parse_args(["distill","train",dir.clone(),"--model",base.clone(),"--iters","1","--adapter-path",dest.clone()])?
+        let dry = live.clone()
+        dry.put("plan","true")?
+        let valid = distill_train(root,dry)?
+        assert valid.planned && valid.iters == 1 && valid.staging_bytes < m.cache_bytes && !exists(dest)
+        let manifest = read_text("$dir/manifest.json")?
+        let stale = m.clone()
+        stale.temperature = 2.0
+        let altered = std.json.encode(stale)
+        atom("$dir/manifest.json",altered)?
+        let .Err(changed) = try distill_train(root,live) else { fail bad("Manifest substitution accepted") }
+        assert changed.message.contains("SHA-256") && !exists(dest)
+        atom("$dir/manifest.sha256",digest(altered))?
+        let .Err(t) = try distill_train(root,dry) else { fail bad("Inconsistent temperature accepted") }
+        assert t.message.contains("fingerprint")
+        atom("$dir/manifest.json",manifest)?
+        atom("$dir/manifest.sha256",receipt.manifest_sha256)?
+
+        let other = tmp.join("unrelated")?
+        let _ = quantize_model(root,parse_args(["quantize",base.clone(),"-o",other.clone()])?)?
+        let specials: Vec<str> = ["<|im_end|>","<|startoftext|>","<|endoftext|>"]
+        atom("$other/tokenizer.json",bpe_artifact(initial_vocab(specials)?,specials,false))?
+        let mismatch = live.clone()
+        mismatch.values.insert("model",other.clone())
+        let .Err(tokens) = try distill_train(root,mismatch) else { fail bad("Different tokenizer IDs accepted") }
+        assert tokens.message.contains("tokenizer fingerprint") && !exists(dest)
+        let online = online_distill_args(parse_args(["distill",data.clone(),"--teacher",other.clone(),"--model",base.clone(),"--plan"])?)?
+        let .Err(parity) = try with_training_file(online) else { fail bad("Online tokenizer mismatch accepted") }
+        assert parity.message.contains("token IDs")
+
+        // --iters 1 won't reach the second target slot. Preflight still
+        // checks its SHA, and resealing a slot cannot bypass the file digest.
+        let path = "$dir/targets.nvme"
+        let src = nvme_open(path,NVME_F16)?
+        defer nvme_close(move src)
+        assert src.index.slots == 2
+        let buf = nvme_buffer(src.index.stride)?
+        nvme_read(src,1,mut buf)?
+        let i = buf.start+NVME_PAGE+16
+        buf.bytes.set(i,buf.bytes.byte(i)^1)
+        let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        nvme_nocache(fd.borrow())?
+        nvme_write_at(fd.borrow(),buf.size,mut buf)?
+        let .Err(slot) = try distill_train(root,live) else { fail bad("Late slot corruption accepted") }
+        assert slot.message.contains("NVMe SHA-256") && !exists(dest)
+        nvme_hash(mut buf)
+        nvme_write_at(fd.borrow(),buf.size,mut buf)?
+        let .Err(file) = try distill_train(root,dry) else { fail bad("Resealed target corruption accepted") }
+        assert file.message.contains("file SHA-256") && !exists(dest)
+        std.sys.Fs.truncate(fd,buf.size+17)?
+        assert (try distill_train(root,live)).is_err() && !exists(dest)
+    }
+}

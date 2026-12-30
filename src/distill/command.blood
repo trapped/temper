@@ -1,0 +1,67 @@
+namespace temper
+
+priv const DISTILL_HELP: str = r#"temper distill   ·   transfer a teacher's predictions to a student
+
+  Offline, with a reusable local cache
+    temper distill cache DATA.jsonl --teacher TEACHER -o CACHE_DIR
+        [--top-k 64] [--temperature 1.0] [--max-length N] [--plan] [--json]
+    temper distill train CACHE_DIR --model STUDENT
+        [--loss forward-kl|reverse-kl|js] [--iters N] [--batch-size N]
+        [--learning-rate LR] [--lora | --dense] [--rank N]
+        [--adapter-path DIR] [--plan] [--json]
+
+    Cache text, assistant responses or the next distribution for a prompt.
+    Each target retains the top k and the log-sum-exp of every omitted logit.
+    Set the temperature at export. Use matching tokenizer files for replay.
+    Cache plans count targets without scoring. Train plans verify all hashes.
+    Offline CPU training defaults to one pass, batch 1, forward KL and LoRA.
+    --dense merges the updated decoder projections into a new checkpoint.
+
+  Online, with student rollouts
+    temper distill DATA.jsonl --model STUDENT --teacher TEACHER [train options]
+
+    Equivalent to temper train DATA.jsonl --recipe distill. Use prompt rows
+    and see temper train --help for rollout, device and monitoring options."#
+
+// Reuse the normal training path, including YAML overrides, local/remote
+// model resolution and the teacher/student tokenizer parity preflight.
+priv fn online_distill_args(a: Args) -> Args fails { Problem } {
+    if a.has("resume") { fail bad("Use temper train --resume RUN to resume an online run") }
+    if a.opt("recipe","distill") != "distill" { fail bad("temper distill selects --recipe distill") }
+    if !a.has("file") && (!a.has("model") || !a.has("teacher")) {
+        fail bad("Use temper distill DATA.jsonl --model STUDENT --teacher TEACHER")
+    }
+    let train = a.clone()
+    train.pos[0] = "train"
+    if !train.has("recipe") { train.put("recipe","distill")? }
+    move train
+}
+
+priv fn distill_cli(e: Endpoint, a: Args) -> u8 needs {
+    std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.sys.Process,std.sys.Net,std.sys.Poll,
+    http.Client,terminal.HostSys,std.os.Libc,std.os.ExitCleanup,Apple,objc.BlockRuntime,NvmeMemory,
+} fails { Problem } {
+    let subcommand = a.word(1)
+    if subcommand != "cache" && subcommand != "train" { return train_cli(e,online_distill_args(a)?)? }
+    if !e.remote.is_empty() { fail bad("Offline distillation needs a local cache on this Mac") }
+    if subcommand == "cache" {
+        let r = distill_cache(e.root,a)?
+        if a.has("json") { json_out(r)?; return 0 }
+        let m = r.cache
+        say("${m.teacher} · top ${m.top_k} + tail · temperature ${m.temperature}")?
+        say("${m.sequences} sequences · ${m.tokens} targets · ${m.prompt_only} prompt-only · ${m.truncated} truncated")?
+        say("${m.cache_bytes} bytes in two aligned streams")?
+        if !r.planned { say("Saved ${r.output} · SHA-256 ${r.manifest_sha256}")? }
+    } else {
+        let r = distill_train(e.root,a)?
+        if a.has("json") { json_out(r)?; return 0 }
+        say("${r.model} · ${r.mode} · ${r.num_layers} decoder layers · ${r.trainable} trainable parameters")?
+        say("${r.objective} · ${r.iters} updates · batch ${r.batch_size} · learning rate ${r.learning_rate}")?
+        say("Verified ${r.tokens} targets · ${r.staging_bytes} bytes of cache staging")?
+        if r.initial_loss is .Some(before) {
+            say("Loss $before → ${r.final_loss ?? 0.0} on the first ${r.probe_tokens} targets")?
+        }
+        if !r.planned { say("Saved ${r.output}")? }
+    }
+    0
+}
