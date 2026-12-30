@@ -1,0 +1,5 @@
+model: test/tiny-qwen3
+dataset: rlvr.jsonl
+recipe: rlvr
+env: retry
+max_new_tokens: 8
