@@ -40,11 +40,17 @@ priv fn kv_pack_row(mut data: Vec<u8>, row: [f32]) {
     }
 }
 
-priv fn kv_fp4_append(mut cache: KvFp4, k: [f32], v: [f32]) fails { Problem } {
+priv fn kv_fp4_stride(cache: KvFp4) -> u64 fails { Problem } {
     kv_width(cache.width)?
     let stride = fp4_stride(cache.width)
-    if k.len != cache.width || v.len != cache.width || cache.keys.len() != cache.values.len() ||
+    if cache.keys.len() != cache.values.len() ||
        cache.keys.len()%stride != 0 || cache.keys.len()/stride != cache.tokens { fail bad("Invalid FP4 cache extent") }
+    stride
+}
+
+priv fn kv_fp4_append(mut cache: KvFp4, k: [f32], v: [f32]) fails { Problem } {
+    let _ = kv_fp4_stride(cache)?
+    if k.len != cache.width || v.len != cache.width { fail bad("Invalid FP4 row width") }
     // Both rows must validate before either plane advances.
     kv_finite(k)?
     kv_finite(v)?
@@ -53,29 +59,42 @@ priv fn kv_fp4_append(mut cache: KvFp4, k: [f32], v: [f32]) fails { Problem } {
     cache.tokens += 1
 }
 
-priv fn kv_unpack_row(data: [u8], token: u64, mut out: [f32]) fails { Problem } {
-    let stride = fp4_stride(out.len)
-    if stride == 0 || data.len%stride != 0 || token >= data.len/stride { fail bad("Invalid FP4 cache row") }
-    for g in 0..stride/9 {
-        let offset = token*stride+g*9
+// Check both scales and all unused nibbles before exposing either row.
+// Full nonzero groups need only a scale check.
+priv fn kv_check_row(data: [u8], width: u64) fails { Problem } {
+    for g in 0..data.len/9 {
+        let offset = g*9
         let code = data[offset]
         if code > 126 { fail bad("Invalid E4M3 group scale") }
-        let scale = fp8_e4m3(code)
-        for i in 0..16u64 {
-            let j = 16*g+i
+        let used = if code == 0 { 0u64 } else { std.num.min(16u64,width-16*g) }
+        for i in used..16u64 {
             let byte = data[offset+1+i/2]
             let nibble = if i%2 == 0 { byte&15 } else { byte>>4 }
-            if (j >= out.len || code == 0) && nibble != 0 { fail bad("Noncanonical FP4 padding or zero group") }
-            if j < out.len { out[j] = scale*fp4(nibble) }
+            if nibble != 0 { fail bad("Noncanonical FP4 padding or zero group") }
+        }
+    }
+}
+
+priv fn kv_unpack_row(data: [u8], mut out: [f32]) {
+    for g in 0..data.len/9 {
+        let scale = fp8_e4m3(data[9*g])
+        for i in 0..std.num.min(16u64,out.len-16*g) {
+            let byte = data[9*g+1+i/2]
+            out[16*g+i] = scale*fp4(if i%2 == 0 { byte&15 } else { byte>>4 })
         }
     }
 }
 
 priv fn kv_fp4_read(cache: KvFp4, token: u64, mut k: [f32], mut v: [f32]) fails { Problem } {
-    kv_width(cache.width)?
+    let stride = kv_fp4_stride(cache)?
     if token >= cache.tokens || k.len != cache.width || v.len != cache.width { fail bad("Invalid FP4 cache read") }
-    kv_unpack_row(cache.keys,token,mut k)?
-    kv_unpack_row(cache.values,token,mut v)?
+    let start = token*stride
+    let keys = cache.keys.view_of()[start..start+stride]
+    let values = cache.values.view_of()[start..start+stride]
+    kv_check_row(keys,cache.width)?
+    kv_check_row(values,cache.width)?
+    kv_unpack_row(keys,mut k)
+    kv_unpack_row(values,mut v)
 }
 
 @derive(Copy)
@@ -105,11 +124,7 @@ priv fn kv_quality(reference: [f32], restored: [f32]) -> KvQuality fails { Probl
 priv struct KvSpace { payload_bytes: u64, fp16_bytes: u64, bytes_per_token: f64 }
 
 priv fn kv_fp4_space(cache: KvFp4) -> KvSpace fails { Problem } {
-    kv_width(cache.width)?
-    let stride = fp4_stride(cache.width)
-    if cache.keys.len() != cache.values.len() || cache.keys.len()%stride != 0 || cache.keys.len()/stride != cache.tokens {
-        fail bad("Invalid FP4 plane size")
-    }
+    let stride = kv_fp4_stride(cache)?
     KvSpace { payload_bytes: 2*cache.keys.len(), fp16_bytes: 4*cache.width*cache.tokens, bytes_per_token: 2.0*stride.to_f64() }
 }
 
@@ -164,8 +179,10 @@ priv fn swa_history(replay: SwaReplay, w: Weights, s: Shape) -> LayerState needs
 
 priv fn swa_replay_tick(mut replay: SwaReplay, w: Weights, s: Shape, x: [f32]) -> Vec<f32>
     needs { Apple } fails { Problem } {
-    if replay.layer >= s.kinds.len() || s.kinds[replay.layer] != "sliding_attention" ||
-       s.window == 0 || replay.window != s.window || replay.hidden != s.hidden || x.len != s.hidden ||
+    kv_width(s.hidden)?
+    if replay.layer >= s.layers || replay.layer >= s.kinds.len() || s.kinds[replay.layer] != "sliding_attention" ||
+       s.window == 0 || s.window > s.context || s.window > 67108864/s.hidden ||
+       replay.window != s.window || replay.hidden != s.hidden || x.len != s.hidden ||
        replay.position >= s.context || replay.inputs.len() != (s.window-1)*s.hidden {
         fail bad("Sliding replay state does not match the model or context")
     }
@@ -297,6 +314,7 @@ priv fn kv_finish(state: KvSum, d: u64) -> Vec<f32> fails { Problem } {
 }
 
 priv fn clsa_attention(s: Shape, q: [f32], keys: [f32], values: [f32], route: KvRoute) -> Vec<f32> fails { Problem } {
+    if s.hd == 0 || s.kv > 1048576/s.hd { fail bad("Invalid grouped KV attention dimensions") }
     let d = s.kv*s.hd
     kv_width(d)?
     if keys.len%d != 0 || keys.len != values.len { fail bad("Mismatched cache planes") }
@@ -331,10 +349,23 @@ priv fn tri_queries(width: u64, heads: u64) -> TriQueries fails { Problem } {
     TriQueries { width,heads,mean: Vec.filled(width*heads,0.0f64),magnitude: Vec.filled(width*heads/2,0.0f64) }
 }
 
-priv fn tri_observe(mut stats: TriQueries, q: [f32]) fails { Problem } {
-    if q.len != stats.heads*stats.width || q.len != stats.mean.len() || stats.magnitude.len()*2 != q.len {
-        fail bad("Invalid pre-RoPE query")
+priv fn tri_validate(stats: TriQueries) fails { Problem } {
+    let d = stats.width
+    kv_width(d)?
+    if d%2 != 0 || stats.heads == 0 || stats.heads > 1048576/d ||
+       stats.mean.len() != d*stats.heads || stats.magnitude.len() != stats.mean.len()/2 {
+        fail bad("Invalid pre-RoPE statistics")
     }
+    // The accumulator receives only finite FP32 pairs. Validate restored
+    // statistics before they can contaminate an update or a score.
+    let bound = 2.0*std.f32.MAX.to_f64()
+    for x in stats.mean { if !(x.abs() <= bound) { fail bad("Invalid pre-RoPE mean") } }
+    for x in stats.magnitude { if !(x >= 0.0 && x <= bound) { fail bad("Invalid pre-RoPE magnitude") } }
+}
+
+priv fn tri_observe(mut stats: TriQueries, q: [f32]) fails { Problem } {
+    tri_validate(stats)?
+    if stats.count == std.u64.MAX || q.len != stats.mean.len() { fail bad("Invalid pre-RoPE query") }
     kv_finite(q)?
     let half = stats.width/2
     stats.count += 1
@@ -385,6 +416,7 @@ priv fn tri_head(stats: TriQueries, head: u64, k: [f32], positions: [u64], curre
 
 priv fn tri_scores(stats: TriQueries, k: [f32], positions: [u64], current: u64,
                          theta: f64, powers: u64 = 16) -> Vec<f64> fails { Problem } {
+    tri_validate(stats)?
     if stats.count == 0 || positions.len == 0 || stats.width == 0 || k.len%stats.width != 0 ||
        k.len/stats.width != positions.len || !(theta >= 1.0 && theta.is_finite()) || powers > 30 {
         fail bad("Invalid TriAttention scoring request")
@@ -401,14 +433,20 @@ priv fn tri_scores(stats: TriQueries, k: [f32], positions: [u64], current: u64,
     let all = Vec.filled(positions.len,0.0f64)
     for h in 0..stats.heads {
         let raw = tri_head(stats,h,k,positions,current,theta,powers)
+        // Center before summing. The mean of equal, nonzero values can
+        // otherwise differ by one ulp, turning zero evidence into ±1.
+        let origin = raw[0]
         let mean = 0.0f64
-        for value in raw { mean += value }
+        for value in raw { mean += value-origin }
         mean /= positions.len.to_f64()
         let sum = 0.0f64
-        for value in raw { sum += (value-mean)*(value-mean) }
+        for value in raw {
+            let residual = (value-origin)-mean
+            sum += residual*residual
+        }
         let sd = (sum/positions.len.to_f64()).sqrt()
         for i in 0..positions.len {
-            let score = if sd == 0.0 { 0.0f64 } else { (raw[i]-mean)/sd }
+            let score = if sd == 0.0 { 0.0f64 } else { ((raw[i]-origin)-mean)/sd }
             if h == 0 || score > all[i] { all[i] = score }
         }
     }
@@ -458,9 +496,27 @@ priv fn xkv_group(keys: Vec<Vec<f32>>, values: Vec<Vec<f32>>, width: u64, rank: 
     XkvGroup { tokens,layers,width,keys: xkv_fit(keys,tokens,width,rank)?,values: xkv_fit(values,tokens,width,rank)? }
 }
 
-priv fn xkv_row(plane: XkvPlane, tokens: u64, columns: u64, layer: u64, t: u64, mut out: [f32]) fails { Problem } {
+priv fn xkv_plane_size(plane: XkvPlane, tokens: u64, columns: u64) fails { Problem } {
     let r = plane.rank
-    if plane.a.len() != tokens*r || plane.b.len() != columns*r { fail bad("Invalid xKV factors") }
+    if r > 128 || r > tokens || r > columns ||
+       (r == 0 && (!plane.a.is_empty() || !plane.b.is_empty())) ||
+       (r != 0 && (plane.a.len()%r != 0 || plane.a.len()/r != tokens || plane.b.len()%r != 0 || plane.b.len()/r != columns)) {
+        fail bad("Invalid xKV factors")
+    }
+}
+
+priv fn xkv_columns(group: XkvGroup) -> u64 fails { Problem } {
+    kv_width(group.width)?
+    if group.layers == 0 || group.layers > std.u64.MAX/4/group.width { fail bad("Invalid xKV layer count") }
+    let columns = group.layers*group.width
+    if group.tokens == 0 || group.tokens > std.u64.MAX/4/columns { fail bad("Invalid xKV token count") }
+    xkv_plane_size(group.keys,group.tokens,columns)?
+    xkv_plane_size(group.values,group.tokens,columns)?
+    columns
+}
+
+priv fn xkv_row(plane: XkvPlane, columns: u64, layer: u64, t: u64, mut out: [f32]) fails { Problem } {
+    let r = plane.rank
     for j in 0..out.len {
         let at = layer*out.len+j
         let v = 0.0f64
@@ -474,14 +530,15 @@ priv fn xkv_read(group: XkvGroup, layer: u64, t: u64, mut k: [f32], mut v: [f32]
     if layer >= group.layers || t >= group.tokens || k.len != group.width || v.len != group.width {
         fail bad("Invalid cross-layer KV row")
     }
-    xkv_row(group.keys,group.tokens,group.layers*group.width,layer,t,mut k)?
-    xkv_row(group.values,group.tokens,group.layers*group.width,layer,t,mut v)?
+    let columns = xkv_columns(group)?
+    xkv_row(group.keys,columns,layer,t,mut k)?
+    xkv_row(group.values,columns,layer,t,mut v)?
 }
 
 priv fn xkv_space(group: XkvGroup) -> KvSpace fails { Problem } {
-    if group.tokens == 0 { fail bad("No xKV tokens") }
+    let columns = xkv_columns(group)?
     let words = group.keys.a.len()+group.keys.b.len()+group.values.a.len()+group.values.b.len()
-    KvSpace { payload_bytes: 4*words,fp16_bytes: 4*group.tokens*group.layers*group.width,
+    KvSpace { payload_bytes: 4*words,fp16_bytes: 4*group.tokens*columns,
               bytes_per_token: (4*words).to_f64()/group.tokens.to_f64() }
 }
 
@@ -496,4 +553,123 @@ priv fn xkv_attention(group: XkvGroup, layer: u64, s: Shape, q: [f32], route: Kv
         kv_accumulate(mut state,s,q,k,v)?
     }
     kv_finish(state,s.hd)?
+}
+
+// Keep these boundary checks with the CPU reference implementation.
+test "KV boundary invalid or shortened FP4 planes must not partially overwrite the caller's row" {
+    let c = KvFp4 { width: 17 }
+    let input = Vec.filled(17,1.0f32)
+    kv_fp4_append(mut c,input,input)?
+    kv_fp4_append(mut c,input,input)?
+    let k = Vec.filled(17,42.0f32)
+    let v = Vec.filled(17,43.0f32)
+    let broken = c.clone()
+    broken.values[17] = 1
+    assert (try kv_fp4_read(broken,0,mut k.slice_mut(0,17),mut v.slice_mut(0,17))).is_err()
+    assert k == Vec.filled(17,42.0f32) && v == Vec.filled(17,43.0f32)
+    broken.values.truncate(18)
+    broken.values[17] = 0
+    assert (try kv_fp4_read(broken,0,mut k.slice_mut(0,17),mut v.slice_mut(0,17))).is_err()
+    assert k == Vec.filled(17,42.0f32) && v == Vec.filled(17,43.0f32)
+}
+
+test "KV boundary grouped nonzero constant evidence has zero standardized score" {
+    let stats = tri_queries(2,2)?
+    tri_observe(mut stats,[1.0,0.0,1.0,0.0])?
+    tri_observe(mut stats,[-1.0,0.0,-1.0,0.0])?
+    let scores = tri_scores(stats,[3.0,5.0,3.0,5.0,3.0,5.0],[0,1,2],2,10000.0)?
+    assert scores == [0.0,0.0,0.0]
+    let one = tri_scores(stats,[3.0,5.0],[0],0,10000.0)?
+    assert one == [0.0]
+}
+
+test "KV boundary malformed TriAttention statistics and xKV storage cannot be reported as finite data" {
+    let stats = tri_queries(2,1)?
+    tri_observe(mut stats,[1.0,2.0])?
+    stats.mean[0] = std.f64.NAN
+    assert (try tri_scores(stats,[1.0,0.0],[0],0,10000.0)).is_err()
+    let x = xkv_group([[1.0,2.0]],[[1.0,2.0]],2,1)?
+    x.values.b.truncate(1)
+    assert (try xkv_space(x)).is_err()
+}
+
+test "KV boundary singleton and window one preserve causal selection and padded zero rows" {
+    let single = kv_route([0.0],1,std.u64.MAX,1)?
+    assert single.ids == [0] && single.visible == 1
+    assert kv_route([5.0,1.0,10.0],2,5,1)?.ids == [1]
+    assert clsa_index([1.0],[5.0,1.0,10.0],2,5,1)?.ids == [1]
+    for width in [1u64,3,7,15,16,17,31,33] {
+        let c = KvFp4 { width }
+        let x = zeros(width)
+        let s = tiny_shape()
+        s.hd = width
+        s.heads = 2
+        s.kv = 1
+        let q = Vec.filled(2*width,1.0f32)
+        kv_fp4_append(mut c,x,x)?
+        assert kv_fp4_space(c)?.payload_bytes == 18*((width+15)/16)
+        let route = clsa_index(x,x,1,std.u64.MAX)?
+        assert route.ids == single.ids
+        assert kv_fp4_attention(c,s,q,route)? == zeros(2*width)
+        let plane: Vec<Vec<f32>> = [x.clone()]
+        let group = xkv_group(plane,plane,width,1)?
+        assert xkv_attention(group,0,s,q,route)? == zeros(2*width)
+        assert (try xkv_group(plane,plane,width,2)).is_err()
+        assert (try xkv_group(plane,plane,width,std.u64.MAX)).is_err()
+    }
+    let narrow: Vec<Vec<f32>> = [zeros(8)]
+    assert (try xkv_group(narrow,narrow,2,3)).is_err()
+}
+
+test "KV boundary FP4 outlier reports saturation and leaves the next group independent" {
+    provide { std.sys.Host } {
+        let c = KvFp4 { width: 17 }
+        let row = Vec.filled(17,0.001f32)
+        row[0] = 10000.0
+        kv_fp4_append(mut c,row,row)?
+        let k = zeros(17)
+        let v = zeros(17)
+        kv_fp4_read(c,0,mut k.slice_mut(0,17),mut v.slice_mut(0,17))?
+        assert k == v && k[0] == 2688.0 && k[16] == 1.0/1024.0
+        for i in 1..16u64 { assert k[i] == 0.0 }
+        let report = kv_quality(row,k)?
+        assert report.snr_db.is_finite() && !report.exact && report.max_abs == 7312.0
+        say("FP4 1e4 near 1e-3 -> ${k[0]}, ${k[1]} | next group ${k[16]} | SNR ${report.snr_db} dB")?
+    }
+}
+
+test "KV boundary nonfinite inputs fail before changing cache replay or rotary statistics" {
+    provide { Apple,std.sys.Host } {
+        let s = tiny_shape()
+        s.window = 1
+        s.kinds[0] = "sliding_attention"
+        let replay = swa_replay(s,0)?
+        let w = tiny_weights()?
+        defer w.close()
+        let c = KvFp4 { width: 2 }
+        let stats = tri_queries(2,1)?
+        let route = kv_route([0.0],1,2)?
+        tri_observe(mut stats,[0.0,1.0])?
+        for bad_value in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY] {
+            let x = [bad_value,1.0f32]
+            let y = [0.0f32,1.0f32]
+            assert (try kv_fp4_append(mut c,x,y)).is_err() && (try kv_fp4_append(mut c,y,x)).is_err()
+            assert c.tokens == 0 && c.keys.is_empty() && c.values.is_empty()
+            assert (try kv_quality(x,y)).is_err()
+            assert (try clsa_index(x,y,1,1)).is_err() && (try clsa_index(y,x,1,1)).is_err()
+            assert (try kv_route([bad_value.to_f64()],1,1)).is_err()
+            assert (try tri_observe(mut stats,x)).is_err() && stats.count == 1 && stats.mean == [0.0,1.0]
+            assert (try tri_scores(stats,x,[0],0,10000.0)).is_err()
+            let data = zeros(s.hidden)
+            data[0] = bad_value
+            assert (try swa_replay_tick(mut replay,w,s,data)).is_err() && replay.position == 0
+            let plane = zeros(s.kv*s.hd)
+            assert (try clsa_attention(s,data,plane,plane,route)).is_err()
+            let bad_plane: Vec<Vec<f32>> = [x.to_vec()]
+            assert (try xkv_group(bad_plane,bad_plane,2,1)).is_err()
+        }
+        stats.count = std.u64.MAX
+        assert (try tri_observe(mut stats,[1.0,0.0])).is_err()
+        assert stats.count == std.u64.MAX
+    }
 }
