@@ -1,0 +1,80 @@
+namespace temper
+
+test "draft controls stay scoped to the three subcommands" {
+    let a = parse_args(["draft","train","cache","--layers=2","--arch","dflash","--block-size","4","-o","out"])?
+    a.accept(3,command_keys("draft","train"))?
+    assert a.has("layers") && !a.has("num-layers")
+    assert parse_args(["train","--layers","2"])?.has("num-layers")
+    let keys = std.text.split_whitespace(TRAIN_KEYS)
+    assert keys.len() == 70
+    for name in ["tap-layers","target","lookahead","layers","arch","block-size","unroll-steps","hidden"] {
+        assert !keys.contains(name)
+    }
+    let typo = parse_args(["draft","trian"])?
+    let .Err(p) = try check_action(typo) else { fail bad("Expected action suggestion") }
+    assert p.message.contains("Did you mean train?")
+    let flags = parse_args(["draft","train","cache","--unroll-stpes","3"])?
+    let .Err(hint) = try flags.accept(3,command_keys("draft","train")) else { fail bad("Expected option suggestion") }
+    assert hint.message.contains("Did you mean --unroll-steps?")
+    assert draft_layers("0, 2,last",5)? == [0,2,4]
+    for v in ["0,1,1","2,1","-1","1,5","0,","2,last,last"] { assert (try draft_layers(v,5)).is_err() }
+}
+
+test "draft cache matches unobserved decoder logits, FP32 taps, labels and direct tail sums across slabs" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-taps")?
+        defer tmp.close_quiet()
+        let dir = tmp.join("cache")?
+        let data = tmp.join("rows.jsonl")?
+        let text = ""
+        for _ in 0..32u64 { text.push("test") }
+        let rows = "{\"text\":\"$text\"}\n{\"prompt\":\"A\"}\n"
+        atom(data,rows)?
+        let args = parse_args(["draft","cache",data,"-o",dir.clone(),"--target","test/tiny-qwen3",
+                               "--tap-layers","0,last","--top-k","239","--temperature","1.37"])?
+        let dry = args.clone()
+        dry.put("plan","true")?
+        let plan = draft_cache("",dry)?
+        assert plan.planned && !exists(dir)
+        let actual = draft_cache("",args)?
+        let (c,sha) = draft_read_cache(dir)?
+        assert sha == actual.manifest_sha256 && c.cache_bytes == plan.cache.cache_bytes
+        assert c.cache_bytes == std.sys.Fs.stat("$dir/data.nvme")?.len
+        let src = nvme_open("$dir/data.nvme",NVME_WEIGHTS)?
+        defer nvme_close(move src)
+        assert src.index.slots > 1 && draft_verify_stream(src,c)? == c.data_sha256
+        let r = draft_replay(src)?
+        let session = draft_session("",args)?
+        defer session.close()
+        let s = session.shape
+        let w = session.weights
+        for line in rows.lines() {
+            if line.is_empty() { continue }
+            let (seq,_) = cache_example(session.tok,line,c.max_length)?
+            let input = draft_next(src,c,mut r)?
+            let n = seq.ids.len()-1
+            let ids = seq.ids.view_of()[0..n]
+            let h = decoder(w,s,ids)?
+            let prefix = Prefix {}
+            let tape = Checkpoints { record: true }
+            let ref = training_forward(w,s,ids,mut prefix,mut tape)?
+            assert input.len() == n && ref.len() == h.len()
+            let logits = base_scores(w,s,h)?
+            for i in 0..n {
+                let x = i*s.hidden
+                assert input[i].taps.slice(0,s.hidden) == tape.inputs[1].slice(x,x+s.hidden)
+                assert input[i].taps.slice(s.hidden,2*s.hidden) == tape.raw.slice(x,x+s.hidden)
+                assert input[i].id == seq.ids[i] && input[i].learn == seq.mask[i+1]
+                let z = logits.view_of()[i*s.vocab..(i+1)*s.vocab]
+                let direct = kd_teacher_row(z,seq.ids[i+1],c.top_k,c.temperature)?
+                let got = input[i].teacher
+                assert got.token_id == direct.token_id && got.top_k_ids == direct.top_k_ids
+                assert got.top_k_logits == direct.top_k_logits
+                assert (got.tail_logsumexp-direct.tail_logsumexp).abs() < 1e-6
+            }
+        }
+        assert r.tokens == 129 && r.sequences == 2 && r.positions == c.positions
+        assert draft_next(src,c,mut r)?.len() == 128
+        assert (try draft_cache("",args)).is_err()
+    }
+}

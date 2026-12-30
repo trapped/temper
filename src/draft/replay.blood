@@ -1,0 +1,68 @@
+namespace temper
+
+priv struct DraftRow { id: u64, learn: bool, taps: Vec<f32>, teacher: TeacherTopK }
+
+priv struct DraftReplay {
+    stream: NvmeCursor, sequences: u64 = 0, positions: u64 = 0, tokens: u64 = 0,
+}
+
+priv fn draft_replay(src: NvmeSource) -> DraftReplay needs { NvmeMemory } fails { Problem } {
+    DraftReplay { stream: nvme_cursor(src,0)? }
+}
+
+// Re-center in double precision before converting to the common KD
+// partition. The omitted mass is locked to the export temperature.
+priv fn draft_read_record(c: DraftCache, b: [u8]) -> (DraftRow,bool) fails { Problem } {
+    if b.len != c.record_bytes() { fail bad("Truncated draft record") }
+    let input = le32(b,0)
+    let label = le32(b,4)
+    let id = (input&0x7fffffff).to_u64()
+    let temp = c.temperature
+    let peak = single(b,20).to_f64()
+    let tail = std.f64.from_bits(le64(b,8))
+    let teacher = TeacherTopK { token_id: label&0x7fffffff,top_k_ids: [],top_k_logits: [],
+        tail_logsumexp: (tail-peak/temp).to_f32() }
+    let v = c.target.vocab_size
+    if id >= v || teacher.token_id.to_u64() >= v ||
+       (c.top_k < v && !teacher.tail_logsumexp.is_finite()) ||
+       (c.top_k == v && tail.to_bits() != 0xfff0000000000000) { fail bad("Invalid cached token or tail") }
+    let seen: Set<u32> = Set.new()
+    let prev = peak
+    for j in 0..c.top_k {
+        let token = le32(b,16+8*j)
+        let z = single(b,20+8*j).to_f64()
+        let logit = ((z-peak)/temp).to_f32()
+        if token.to_u64() >= v || !seen.insert(token) || !logit.is_finite() || z > prev ||
+           (j > 0 && z == prev && token < teacher.top_k_ids[j-1]) { fail bad("Invalid cached top-k support") }
+        teacher.top_k_ids.push(token)
+        teacher.top_k_logits.push(logit)
+        prev = z
+    }
+    let taps = nvme_values(b,16+8*c.top_k,draft_width(c.target))?
+    (DraftRow { id,learn: input>>31 != 0,taps: move taps,teacher: move teacher },label>>31 != 0)
+}
+
+priv fn draft_next(src: NvmeSource, c: DraftCache, mut r: DraftReplay) -> Vec<DraftRow>
+    needs { std.os.Libc,NvmeMemory } fails { Problem } {
+    if r.sequences == c.sequences { r = draft_replay(src)? }
+    let rows: Vec<DraftRow> = []
+    let before = r.tokens
+    loop {
+        if r.stream.offset == r.stream.slab.used && !nvme_chunk(src,mut r.stream)? { fail bad("Incomplete draft sequence") }
+        let b = nvme_payload(r.stream.slab)
+        let at = r.stream.offset
+        let end = at+c.record_bytes()
+        if end > b.len || rows.len()+1 >= c.longest { fail bad("Invalid cached sequence boundary") }
+        let (row,last) = draft_read_record(c,b[at..end])?
+        if !rows.is_empty() && row.id != rows[rows.len()-1].teacher.token_id.to_u64() { fail bad("Misaligned draft labels") }
+        if row.learn { r.tokens += 1 }
+        r.positions += 1
+        rows.push(move row)
+        r.stream.offset = end
+        if last { break }
+    }
+    r.sequences += 1
+    if before == r.tokens || (r.sequences == c.sequences && (r.tokens != c.tokens || r.positions != c.positions ||
+        r.stream.offset != r.stream.slab.used || r.stream.next != src.index.slots)) { fail bad("Invalid draft sequence counts") }
+    move rows
+}

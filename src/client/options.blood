@@ -75,7 +75,7 @@ priv fn unknown_option(cmd: str, key: str, valid: [str]) -> Problem {
 priv fn check_action(a: Args) fails { Problem } {
     let cmd = a.word(0)
     match cmd {
-        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" | "edit" => {
+        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" | "edit" | "draft" => {
             let sub = a.word(1)
             let choices = std.text.split_whitespace(command_actions(cmd))
             if !sub.is_empty() && !choices.contains(sub) {
@@ -114,7 +114,9 @@ pub fn Args.accept(a: Args, count: u64, keys: str) fails { Problem } {
 
 priv fn option_name(raw: str, cmd: str = "") -> str {
     let key = std.text.replace(raw,"_","-")
-    if cmd == "edit" && (key == "layers" || key == "direct" || key == "alpha") { return move key }
+    // Keep architectural depth and edit selectors separate from LoRA aliases.
+    if key == "layers" && (cmd == "edit" || cmd == "draft") { return move key }
+    if cmd == "edit" && (key == "direct" || key == "alpha") { return move key }
     match key {
         "models" => "candidates"
         "config" => "file"
@@ -234,6 +236,12 @@ priv const DATA_TOKEN_KEYS: str = "model model-dir limit recipe max-length think
 priv fn command_keys(cmd: str, action: str) -> str {
     match cmd {
         "train" => "$TRAIN_CLI_KEYS resume step"
+        "draft" => match action {
+            "cache" => "target output tap-layers top-k temperature max-length plan"
+            "train" => "output arch layers block-size hidden unroll-steps iters batch-size learning-rate loss device plan"
+            "eval" => "target dataset lookahead max-tokens"
+            _ => ""
+        }
         "distill" => match action {
             "cache" => "teacher output top-k temperature max-length plan"
             "train" => "model device loss iters batch-size learning-rate lora dense rank adapter-path plan"

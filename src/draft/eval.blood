@@ -1,0 +1,103 @@
+namespace temper
+
+priv fn draft_prompt(tok: Tokenizer, line: str) -> Vec<u64> fails { Problem } {
+    let c = std.json.Cursor.new(line)
+    if (c.get_field("text") ?? .None) is .Some(_) {
+        let row = parse_one(line,"sft")?
+        return encode(tok,row.text)
+    }
+    let row = parse_one(line,"rlvr") catch {
+        Problem { message } => {
+            let item = parse_one(line,"sft") ?? fail bad(message.clone())
+            if item.messages.is_empty() || item.messages[item.messages.len()-1].role != "assistant" {
+                fail bad(message.clone())
+            }
+            let _ = item.messages.pop() ?? fail bad("Missing assistant message")
+            move item
+        }
+    }
+    policy_prompt(tok,row,false,8192)?.ids.clone()
+}
+
+priv fn draft_eval_rows(path: str, target: Session, s: DraftSpec, w: Weights, model: PreModel,
+                        mut r: DraftEval) needs { std.sys.Fs,Apple } fails { Problem } {
+    let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot find evaluation dataset $path")
+    if stat.kind != .File { fail bad("Expected a JSONL file") }
+    let fd = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open $path")
+    let reader = std.io.FdLineReader.new(move fd,path,std.io.Options.bounded(16777216))
+    defer reader.close_quiet()
+    let sha = std.crypto.Sha256.new()
+    let actual = std.crypto.Sha256.new()
+    let oracle = std.crypto.Sha256.new()
+    let index = 0u64
+    while (reader.next_line() ?? fail bad("Expected UTF-8 JSONL up to 16 MiB per line")) is .Some(raw) {
+        index += 1
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let prompt = draft_prompt(target.tok,line) catch {
+            Problem { message } => fail bad("Line $index — $message")
+        }
+        let start = std.perf.now_ns()
+        let tokens = draft_speculate(target,s,w,model,prompt,mut r)?
+        let split = std.perf.now_ns()
+        let baseline = draft_reference(target,prompt,r.max_tokens)?
+        let end = std.perf.now_ns()
+        r.speculative_seconds += (split-start).to_f64()/1e9
+        r.target_only_seconds += (end-split).to_f64()/1e9
+        if tokens.len() != baseline.len() { fail bad("Greedy length mismatch on line $index") }
+        for i in 0..tokens.len() {
+            if tokens[i] != baseline[i] {
+                fail bad("Greedy parity failed on line $index at token $i (verified ${tokens[i]}, reference ${baseline[i]})")
+            }
+            r.matched_tokens += 1
+        }
+        r.prompts += 1
+        r.tokens += tokens.len()
+        actual.update(std.json.encode(tokens))
+        oracle.update(std.json.encode(baseline))
+        sha.update(line)
+        sha.update(b"\n")
+    }
+    if r.tokens == 0 { fail bad("No draft evaluation prompts") }
+    if r.verify_steps > 0 { r.tau = r.accepted.to_f64()/r.verify_steps.to_f64() }
+    for i in 0..r.lookahead {
+        if r.attempts[i] > 0 { r.alpha[i] = r.accepted_by_position[i].to_f64()/r.attempts[i].to_f64() }
+    }
+    r.token_sha256 = std.enc.hex_str(actual.finish())
+    r.reference_sha256 = std.enc.hex_str(oracle.finish())
+    r.dataset_sha256 = std.enc.hex_str(sha.finish())
+    r.exact = r.token_sha256 == r.reference_sha256 && r.matched_tokens == r.tokens
+    r.parity = r.matched_tokens.to_f64()/r.tokens.to_f64()
+}
+
+priv fn draft_eval(root: str, a: Args) -> DraftEval needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(3,command_keys("draft","eval"))?
+    let dir = expand_home(a.required(2,"a draft checkpoint")?)
+    if !a.has("dataset") { fail bad("Use --dataset DATA.jsonl. ${example_hint(a)}") }
+    let k = a.uint("lookahead",4)?
+    let limit = a.uint("max-tokens",64)?
+    if k != 4 && k != 8 { fail bad("Expected --lookahead 4 or 8") }
+    if limit == 0 || limit > 4096 { fail bad("Expected --max-tokens between 1 and 4096") }
+    let m = draft_read_manifest(dir)?
+    let target = draft_session(root,a)?
+    defer target.close()
+    let t = m.spec.target
+    let current = draft_identity(target,t.tap_layers,draft_tokenizer_text(target)?,draft_tokenizer_config(target)?)
+    if t.tokenizer_sha256 != current.tokenizer_sha256 || t.tokenizer_config_sha256 != current.tokenizer_config_sha256 {
+        fail bad("Target and draft tokenizers differ")
+    }
+    if current.architecture_sha256 != t.architecture_sha256 || current.weights_sha256 != t.weights_sha256 ||
+       current.vocab_size != t.vocab_size || current.hidden != t.hidden || current.layers != t.layers ||
+       current.context != t.context || current.eos != t.eos || current.bytes != t.bytes ||
+       current.tokenizer_family != t.tokenizer_family { fail bad("Draft expects a different frozen target") }
+    let w = draft_load(dir,m)?
+    defer w.close()
+    w.backend = target.weights.backend
+    let model = if m.spec.arch == "standalone" { PreModel { rng: Generator { state: 42 } } }
+        else { draft_read_conditioned(w,m.spec)? }
+    let r = draft_stats(m,device_name(w.backend),k,limit)
+    draft_eval_rows(expand_home(a.opt("dataset")),target,m.spec,w,model,mut r)?
+    move r
+}

@@ -283,7 +283,10 @@ priv fn depth_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut pref
         let trace = DenseTrace {}
         let y = depth_project(w,s,j,x,h.pos,h.keep,mut h.layers[j/2],mut trace,tape.layout)?
         depth_push(mut sums,move y,tape.record && j >= 2*first)
-        if j%2 != 0 { h.finish_layer(j/2) }
+        if j%2 != 0 {
+            if h.taps.layers.contains(j/2) { h.taps.values.push(depth_read(w,s,sums,j+1)?) }
+            h.finish_layer(j/2)
+        }
     }
     let top = depth_read(w,s,sums,2*s.layers)?
     let y = norm(w,final_norm(s),top,s.hidden,s.eps,0.0)?

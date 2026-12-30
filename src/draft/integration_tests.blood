@@ -1,0 +1,121 @@
+namespace temper
+
+priv const DRAFT_ROWS: str = r#"{"text":"ABCABCABCABC"}
+{"prompt":"say ABC","completion":"ABC"}
+{"prompt":"ABC"}"#
+
+priv fn draft_flip(path: str) needs { std.sys.Fs } fails { Problem } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path,4194304) ?? fail bad("Cannot read fixture")
+    let at = b.len()-1
+    b.set(at,b.byte(at)^1)
+    atom(path,b.view_of())?
+}
+
+test "draft cache integrity and atomic publication reject malformed rows, changed tokenizer and corrupt NVMe data" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-draft-integrity")?
+        defer tmp.close_quiet()
+        let dir = tmp.join("cache")?
+        let data = tmp.join("data.jsonl")?
+        let out = tmp.join("export")?
+        let args = parse_args(["draft","cache",data.clone(),"--target","test/tiny-qwen3","-o",dir.clone(),
+                               "--top-k","259","--max-length","24"])?
+        atom(data,"{\"text\":\"abc\"}\n{bad input}")?
+        assert (try draft_cache("",args)).is_err() && !exists(dir)
+        atom(data,DRAFT_ROWS)?
+        let result = draft_cache("",args)?
+        assert result.cache.truncated == 1
+        let plan = parse_args(["draft","train",dir.clone(),"--plan","-o",out.clone()])?
+        assert draft_train(plan)?.planned && !exists(out)
+        let src = nvme_open("$dir/data.nvme",NVME_WEIGHTS)?
+        defer nvme_close(move src)
+        let r = draft_replay(src)?
+        let rows = draft_next(src,result.cache,mut r)?
+        assert rows[0].teacher.tail_logsumexp.to_bits() == 0xff800000
+        for file in ["manifest.json","manifest.sha256","tokenizer.json","tokenizer_config.json","data.nvme"] {
+            draft_flip("$dir/$file")?
+            let .Err(p) = try draft_train(plan) else { fail bad("Accepted tampered $file") }
+            assert p.message.contains("SHA-256") && !exists(out)
+            draft_flip("$dir/$file")?
+        }
+        assert draft_train(plan)?.planned
+        for key in ["layers","hidden","unroll-steps","batch-size","learning-rate"] {
+            let invalid = plan.clone()
+            invalid.put(key,"0")?
+            assert (try draft_train(invalid)).is_err()
+        }
+        let invalid = plan.clone()
+        invalid.put("block-size","4")?
+        assert (try draft_train(invalid)).is_err()
+    }
+}
+
+test "draft end to end on all three architectures lowers loss, verifies greedy IDs and rejects swapped artifacts" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-draft-roundtrip")?
+        defer tmp.close_quiet()
+        let cache = tmp.join("cache")?
+        let data = tmp.join("data.jsonl")?
+        atom(data,DRAFT_ROWS)?
+        let args = parse_args(["draft","cache",data.clone(),"--target","test/tiny-qwen3","-o",cache.clone(),
+                               "--top-k","16","--temperature","1.37"])?
+        let cached = draft_cache("",args)?
+        let expected = ""
+        for arch in ["eagle","dflash","standalone"] {
+            let dir = tmp.join(arch)?
+            let objective = match arch { "eagle" => "forward-kl", "dflash" => "js", _ => "reverse-kl" }
+            let train = parse_args(["draft","train",cache.clone(),"-o",dir.clone(),"--arch",arch.clone(),
+                "--hidden","32","--iters","12","--batch-size","2","--loss",objective,"--device","cpu"])?
+            let report = draft_train(train)?
+            assert report.trained_tokens == 6*cached.cache.tokens && report.probe_tokens == 16
+            assert (report.final_loss ?? 10.0) < (report.initial_loss ?? 0.0)
+            assert (try draft_train(train)).is_err()
+            let m = draft_read_manifest(dir)?
+            assert m.spec.arch == arch && m.cache_sha256 == cached.manifest_sha256
+            assert read_text("$dir/tokenizer.json")? == read_text("$cache/tokenizer.json")?
+            let eval = parse_args(["draft","eval",dir.clone(),"--target","test/tiny-qwen3","-d",data.clone(),
+                                   "--lookahead","8","--max-tokens","12"])?
+            let result = draft_eval("",eval)?
+            assert result.exact && result.parity == 1.0 && result.tokens == 36 && result.matched_tokens == result.tokens
+            assert result.token_sha256 == result.reference_sha256 && result.verify_steps == result.attempts[0]
+            assert result.prompts == 3 && result.tau == result.accepted.to_f64()/result.verify_steps.to_f64()
+            if expected.is_empty() { expected = result.reference_sha256.clone() }
+            assert result.token_sha256 == expected
+            for file in ["config.json","model.safetensors","draft_manifest.json","draft_manifest.sha256",
+                         "tokenizer.json","tokenizer_config.json"] {
+                draft_flip("$dir/$file")?
+                assert (try draft_eval("",eval)).is_err()
+                draft_flip("$dir/$file")?
+            }
+            // Internally consistent files from a different tokenizer still
+            // have to match the actual target. A local checksum isn't enough.
+            let swapped = m.clone()
+            let other = "${read_text("$dir/tokenizer.json")?} "
+            swapped.spec.target.tokenizer_sha256 = digest(other)
+            atom("$dir/tokenizer.json",other)?
+            let meta = std.json.encode(swapped)
+            atom("$dir/draft_manifest.json",meta)?
+            atom("$dir/draft_manifest.sha256",digest(meta))?
+            let .Err(error) = try draft_eval("",eval) else { fail bad("Accepted a different tokenizer") }
+            assert error.message.contains("tokenizers differ")
+        }
+    }
+}
+
+test "draft verification credits only the matching prefix and keeps EOS, corrections and bonuses in order" {
+    let t = Tokenizer { family: "tiny" }
+    let r = DraftEval { arch: "eagle",device: "cpu",lookahead: 4,max_tokens: 10,draft_bytes: 1,target_bytes: 2,
+        size_ratio: 0.5,attempts: Vec.filled(4,0u64),accepted_by_position: Vec.filled(4,0u64),alpha: Vec.filled(4,0.0f64) }
+    let out: Vec<u64> = []
+    assert draft_accept(t,[2,3,4,5],[2,9,4,5,6],10,mut out,mut r)? == 1
+    assert out == [2,9]
+    assert draft_accept(t,[3,4,5,6],[3,4,5,6,7],8,mut out,mut r)? == 4
+    assert out == [2,9,3,4,5,6,7]
+    assert draft_accept(t,[2,257],[2,257,8],3,mut out,mut r)? == 2
+    assert out == [2,9,3,4,5,6,7,2,257]
+    assert r.attempts == [3,3,1,1] && r.accepted_by_position == [3,2,1,1]
+    assert r.accepted == 7 && r.verify_steps == 3
+    let final: Vec<u64> = []
+    assert draft_accept(t,[8],[8],1,mut final,mut r)? == 1 && final == [8]
+    assert (try draft_accept(t,[1,2],[1],1,mut final,mut r)).is_err()
+}

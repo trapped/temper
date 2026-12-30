@@ -1,0 +1,149 @@
+namespace temper
+
+// Optional observer on ordinary causal decoding. Each forward chunk
+// replaces the observations, but leaves the decoder's KV / recurrent
+// state intact. Tap order always follows the target's execution order.
+pub struct DraftTaps { layers: Vec<u64> = [], values: Vec<Vec<f32>> = [] }
+
+pub fn DraftTaps.capture(mut t: DraftTaps, layer: u64, x: [f32]) {
+    if t.layers.contains(layer) { t.values.push(x.to_vec()) }
+}
+
+priv fn draft_layers(spec: str, depth: u64) -> Vec<u64> fails { Problem } {
+    if depth == 0 { fail bad("Target has no decoder layers") }
+    if spec.is_empty() || spec == "auto" {
+        if depth == 1 { return [0] }
+        if depth == 2 { return [0,1] }
+        return [0,depth/2,depth-1]
+    }
+    let ids: Vec<u64> = []
+    for field in std.text.split(spec,",") {
+        let v = field.trim()
+        let id = if v == "last" { depth-1 }
+            else { std.num.parse_u64(v) ?? fail bad("Use comma-separated layer indices, for example --tap-layers 0,last") }
+        if id >= depth || (!ids.is_empty() && id <= ids[ids.len()-1]) {
+            fail bad("Tap indices must increase and be in 0..${depth-1}")
+        }
+        ids.push(id)
+    }
+    if ids.is_empty() { fail bad("Expected at least one layer tap") }
+    move ids
+}
+
+priv fn draft_forward(target: Session, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    h.taps.values.clear()
+    let x = forward_chunk(target.weights,target.shape,ids,mut h)?
+    if h.taps.values.len() != h.taps.layers.len() { fail bad("Missing target layer observation") }
+    for plane in h.taps.values {
+        if plane.len() != x.len() { fail bad("Invalid target hidden width") }
+    }
+    move x
+}
+
+priv fn draft_features(h: History, i: u64, d: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(d*h.taps.values.len())
+    for plane in h.taps.values { for x in plane.view_of()[i*d..i*d+d] { v.push(x) } }
+    move v
+}
+
+@derive(std.Json)
+priv struct DraftTarget {
+    model: str, vocab_size: u64, hidden: u64, layers: u64, context: u64, eos: u64,
+    tokenizer_family: str, tokenizer_sha256: str, tokenizer_config_sha256: str,
+    architecture_sha256: str, weights_sha256: str, bytes: u64, tap_layers: Vec<u64>,
+}
+
+priv fn draft_session(root: str, a: Args) -> Session needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    if !a.has("target") { fail bad("Select a frozen checkpoint with --target MODEL. ${example_hint(a)}") }
+    let options = Args {}
+    options.put("current-date","none")?
+    if a.has("plan") { options.put("device","cpu")? }
+    let s = model_session(root,a.opt("target"),options,"")?
+    errdefer s.close()
+    if s.weights.tuning.training || !s.weights.tuning.targets.is_empty() {
+        fail bad("Use a base or merged checkpoint as --target")
+    }
+    move s
+}
+
+priv fn draft_tokenizer_config(s: Session) -> str needs { std.sys.Fs } fails { Problem } {
+    if !s.base_path.is_empty() && exists("${s.base_path}/tokenizer_config.json") {
+        return read_text("${s.base_path}/tokenizer_config.json")?
+    }
+    let stop = if s.tok.family == "tiny" { "<|im_end|>" } else { decode(s.tok,[eos(s.tok)]) }
+    "{\"tokenizer_class\":\"PreTrainedTokenizerFast\",\"eos_token\":${std.json.encode(stop)}}"
+}
+
+priv fn draft_identity(s: Session, layers: Vec<u64>, tok: str, config: str) -> DraftTarget {
+    let sha = std.crypto.Sha256.new()
+    let bytes = 0u64
+    for i in 0..s.weights.files.len() {
+        let data = s.weights.files[i].view_of()
+        bytes += data.len
+        sha.update(data)
+    }
+    DraftTarget { model: s.model.id.clone(),vocab_size: s.shape.vocab,hidden: s.shape.hidden,
+        layers: s.shape.layers,context: s.shape.context,eos: eos(s.tok),tokenizer_family: s.tok.family.clone(),
+        tokenizer_sha256: digest(tok),tokenizer_config_sha256: digest(config),
+        architecture_sha256: digest(std.json.encode(s.shape)),weights_sha256: std.enc.hex_str(sha.finish()),
+        bytes,tap_layers: layers.clone() }
+}
+
+priv fn draft_check_target(t: DraftTarget) fails { Problem } {
+    if t.vocab_size < 258 || t.vocab_size > 1000000 || t.hidden == 0 || t.hidden > 32768 ||
+       t.layers == 0 || t.layers > 512 || t.context < 2 || t.tap_layers.is_empty() ||
+       t.eos >= t.vocab_size || t.bytes == 0 || t.tokenizer_sha256.len() != 64 || t.tokenizer_config_sha256.len() != 64 ||
+       t.architecture_sha256.len() != 64 || t.weights_sha256.len() != 64 { fail bad("Invalid frozen target metadata") }
+    for i in 0..t.tap_layers.len() {
+        if t.tap_layers[i] >= t.layers || (i > 0 && t.tap_layers[i-1] >= t.tap_layers[i]) {
+            fail bad("Invalid cached tap layers")
+        }
+    }
+}
+
+priv fn draft_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? fail bad("Cannot read regular file $path")
+    raw.to_str() ?? fail bad("Expected UTF-8 data in $path")
+}
+
+priv fn draft_tokenizer(dir: str, t: DraftTarget) -> (str,str) needs { std.sys.Fs } fails { Problem } {
+    let tok = draft_file("$dir/tokenizer.json",134217728)?
+    let config = draft_file("$dir/tokenizer_config.json",16777216)?
+    if digest(tok) != t.tokenizer_sha256 || digest(config) != t.tokenizer_config_sha256 {
+        fail bad("Draft tokenizer SHA-256 mismatch")
+    }
+    (move tok,move config)
+}
+
+priv fn draft_output(a: Args) -> str needs { std.sys.Fs,std.sys.Env } fails { Problem } {
+    if !a.has("output") {
+        if a.has("plan") { return "" }
+        fail bad("Use -o DIR to save the result. ${example_hint(a)}")
+    }
+    let dest = export_target(a.opt("output"))?
+    if !a.has("plan") && exists(dest) { fail bad("Output $dest exists. Choose a new directory.") }
+    move dest
+}
+
+priv fn draft_metadata(dir: str, name: str) -> (str,str) needs { std.sys.Fs } fails { Problem } {
+    let text = draft_file("$dir/$name.json",65536)?
+    let sha = digest(text)
+    if sha != draft_file("$dir/$name.sha256",128)? { fail bad("SHA-256 mismatch for $name") }
+    (move text,move sha)
+}
+
+priv struct DraftFiles { name: str, text: str, tokenizer: str, config: str }
+
+priv fn draft_publish(stage: str, dest: str, files: DraftFiles)
+    -> str needs { Apple,std.sys.Fs } fails { Problem } {
+    let sha = digest(files.text)
+    let name = files.name
+    atom("$stage/tokenizer.json",files.tokenizer)?
+    atom("$stage/tokenizer_config.json",files.config)?
+    atom("$stage/$name.json",files.text)?
+    atom("$stage/$name.sha256",sha)?
+    publish_directory(stage,dest)?
+    move sha
+}

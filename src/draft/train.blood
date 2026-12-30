@@ -1,0 +1,100 @@
+namespace temper
+
+@derive(std.Json)
+priv struct DraftTraining {
+    planned: bool, output: str, device: str, arch: str, layers: u64, hidden: u64, block_size: u64, unroll_steps: u64,
+    loss: str, batch_size: u64, iters: u64, learning_rate: f32, trainable: u64,
+    sequences: u64, cache_tokens: u64, cache_sha256: str, trained_tokens: u64 = 0, probe_tokens: u64 = 0,
+    initial_loss: Option<f64> = .None, final_loss: Option<f64> = .None, train_seconds: f64 = 0.0,
+    metal_submissions: u64 = 0, metal_gpu_ms: f64 = 0.0, metal_scratch_bytes: u64 = 0,
+    weights_sha256: str = "", manifest_sha256: str = "",
+}
+
+priv fn draft_batch(b: Backend, mut model: PreModel, s: DraftSpec, c: DraftCache, src: NvmeSource,
+                    mut r: DraftReplay, mix: KdMix, batch: u64, backward: bool)
+    -> DraftScore needs { Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let count = std.num.min(batch,c.sequences-r.sequences%c.sequences)
+    let score = DraftScore {}
+    for _ in 0..count {
+        let rows = draft_next(src,c,mut r)?
+        let result = draft_objective(b,mut model,s,rows,mix,c.temperature,backward)?
+        score.tokens += result.tokens
+        score.loss += result.loss
+        score.matches += result.matches
+    }
+    move score
+}
+
+priv fn draft_fit(b: Backend, mut model: PreModel, s: DraftSpec, c: DraftCache, src: NvmeSource,
+                  mix: KdMix, mut train: DraftTraining) needs { Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let r = draft_replay(src)?
+    clear_stats(b)
+    let start = std.perf.now_ns()
+    for i in 0..train.iters {
+        let score = draft_batch(b,mut model,s,c,src,mut r,mix,train.batch_size,true)?
+        if i == 0 { train.initial_loss = .Some(score.loss/score.tokens.to_f64()) }
+        // Normalize once across the actual supervised positions. The last
+        // batch of each epoch is allowed to be shorter.
+        let _ = pretrain_update(b,mut model.params,i+1,train.learning_rate,score.tokens.to_f32(),0.0,1.0)?
+        train.trained_tokens += score.tokens
+    }
+    train.train_seconds = (std.perf.now_ns()-start).to_f64()/1e9
+    if b is .Metal(device) {
+        let stats = load_stats(device)
+        train.metal_submissions = stats[0]
+        train.metal_gpu_ms = stats[2].to_f64()/1e6
+        train.metal_scratch_bytes = stats[3]
+    }
+    // Same first batch, temperature and masks on both sides. A zero-step
+    // export gives the evaluator an honest, reproducible untrained control.
+    let probe = draft_replay(src)?
+    let out = draft_batch(b,mut model,s,c,src,mut probe,mix,train.batch_size,false)?
+    train.probe_tokens = out.tokens
+    train.final_loss = .Some(out.loss/out.tokens.to_f64())
+    if train.iters == 0 { train.initial_loss = train.final_loss }
+}
+
+priv fn draft_train(a: Args) -> DraftTraining needs {
+    std.sys.Fs,std.sys.Env,std.sys.Random,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
+} fails { Problem } {
+    a.accept(3,command_keys("draft","train"))?
+    let dir = expand_home(a.required(2,"a draft cache directory")?)
+    let out = draft_output(a)?
+    let (c,sha) = draft_read_cache(dir)?
+    let s = draft_options(a,c.target)?
+    let name = lower(a.opt("loss","forward-kl"))
+    let mix = distill_mix(name)?
+    let device = resolve_device(a.opt("device","auto"))?
+    if device != "metal" && device != "cpu" { fail bad("Draft training supports --device auto, metal or cpu") }
+    let batch = a.uint("batch-size",1)?
+    if batch == 0 || batch > 4096 { fail bad("Expected --batch-size between 1 and 4096") }
+    let iters = a.uint("iters",(c.sequences+batch-1)/batch)?
+    if iters > 10000000 { fail bad("Expected at most 10000000 updates") }
+    let lr = a.real("learning-rate",0.003)?
+    if !(lr > 0.0 && lr <= 1.0) { fail bad("Expected 0 < --learning-rate <= 1") }
+    let (tok,config) = draft_tokenizer(dir,c.target)?
+    let src = nvme_open("$dir/data.nvme",NVME_WEIGHTS)?
+    defer nvme_close(move src)
+    if draft_verify_stream(src,c)? != c.data_sha256 { fail bad("Draft cache SHA-256 mismatch") }
+    let train = DraftTraining { planned: a.has("plan"),output: out.clone(),device: device.clone(),
+        arch: s.arch.clone(),layers: s.layers,hidden: s.hidden,block_size: s.block_size,unroll_steps: s.unroll_steps,
+        loss: name.clone(),batch_size: batch,iters,learning_rate: lr,trainable: draft_count(s)?,
+        sequences: c.sequences,cache_tokens: c.tokens,cache_sha256: sha.clone() }
+    if train.planned { return move train }
+    let stage = export_stage(out,"draft")?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    let b = open_backend(device,"")?
+    defer close_backend(b)
+    let model = draft_init(s)?
+    draft_fit(b,mut model,s,c,src,mix,mut train)?
+    let (hash,size) = draft_save_weights("$stage/model.safetensors",model,s.arch == "standalone")?
+    let cfg = draft_config(s)
+    atom("$stage/config.json",cfg)?
+    let m = DraftManifest { spec: move s,loss: move name,temperature: c.temperature,top_k: c.top_k,
+        iters,batch_size: batch,learning_rate: lr,trainable: train.trainable,config_sha256: digest(cfg),
+        weights_sha256: hash.clone(),cache_sha256: move sha,bytes: size }
+    train.weights_sha256 = move hash
+    let files = DraftFiles { name: "draft_manifest",text: std.json.encode(m),tokenizer: move tok,config: move config }
+    train.manifest_sha256 = draft_publish(stage,out,files)?
+    move train
+}

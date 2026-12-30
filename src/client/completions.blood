@@ -162,6 +162,11 @@ complete -c temper -f -a '(__temper_candidates)'"#
 
 priv fn completion_values(fish: bool) -> str {
     let cases: Vec<(str,str)> = [
+        ("draft:--device","auto cpu metal"),
+        ("draft:--arch","eagle dflash standalone"),
+        ("draft:--layers","1 2 4"),
+        ("draft:--lookahead","4 8"),
+        ("draft:--loss","forward-kl reverse-kl js"),
         ("*:--device","auto cpu metal mlx ane"),
         ("distill:--recipe","distill"),
         ("*:--recipe","sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"),

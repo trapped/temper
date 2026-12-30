@@ -1,0 +1,191 @@
+namespace temper
+
+// One fixed record for every input position. The two high bits on the
+// input / next token mark supervision and the end of the sequence.
+// Keeping masked inputs preserves the exact prefix for autoregression.
+@derive(std.Json)
+pub struct DraftCache {
+    version: u64 = 1, target: DraftTarget, top_k: u64, temperature: f64, max_length: u64,
+    sequences: u64 = 0, positions: u64 = 0, tokens: u64 = 0, longest: u64 = 0, truncated: u64 = 0,
+    dataset_sha256: str = "", data_sha256: str = "", cache_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct DraftCacheResult {
+    planned: bool, output: str, device: str, cache: DraftCache, manifest_sha256: str = "",
+}
+
+priv fn draft_width(t: DraftTarget) -> u64 { t.tap_layers.len()*t.hidden }
+pub fn DraftCache.record_bytes(c: DraftCache) -> u64 { 16+8*c.top_k+4*draft_width(c.target) }
+pub fn DraftCache.stride(c: DraftCache) -> u64 {
+    std.num.max(262144u64,((c.record_bytes()+NVME_PAGE-1)/NVME_PAGE+1)*NVME_PAGE)
+}
+
+pub fn DraftCache.storage(c: DraftCache) -> u64 {
+    let count = (c.stride()-NVME_PAGE)/c.record_bytes()
+    ((c.positions+count-1)/count)*c.stride()+NVME_PAGE
+}
+
+priv fn draft_cache_spec(c: DraftCache) fails { Problem } {
+    draft_check_target(c.target)?
+    kd_temperature(c.temperature)?
+    if c.version != 1 || c.top_k == 0 || c.top_k > std.num.min(c.target.vocab_size,65536u64) {
+        fail bad("Expected --top-k between 1 and ${std.num.min(c.target.vocab_size,65536u64)}")
+    }
+    let limit = std.num.min(KD_MAX_LENGTH,c.target.context)
+    if c.max_length < 2 || c.max_length > limit { fail bad("Expected --max-length between 2 and $limit") }
+}
+
+priv fn draft_read_cache(dir: str) -> (DraftCache,str) needs { std.sys.Fs } fails { Problem } {
+    let (text,sha) = draft_metadata(dir,"manifest")?
+    let c = std.json.decode<DraftCache>(text) ?? fail bad("Invalid draft cache manifest")
+    draft_cache_spec(c)?
+    if c.longest < 2 || c.longest > c.max_length || c.sequences == 0 || c.truncated > c.sequences ||
+       c.sequences > c.tokens || c.tokens > c.positions || c.positions > std.sys.MAX_FILE_LEN/c.stride() ||
+       c.positions > (c.longest-1)*c.sequences || c.longest-1 > c.positions ||
+       c.cache_bytes != c.storage() || c.dataset_sha256.len() != 64 || c.data_sha256.len() != 64 {
+        fail bad("Invalid sequence counts in the draft cache")
+    }
+    (move c,move sha)
+}
+
+priv fn draft_verify_stream(src: NvmeSource, c: DraftCache) -> str needs { std.os.Libc,NvmeMemory } fails { Problem } {
+    if src.index.stride != c.stride() || src.index.bytes != c.positions*c.record_bytes() ||
+       src.index.slots*c.stride()+NVME_PAGE != c.cache_bytes {
+        fail bad("Draft cache extent mismatch")
+    }
+    cache_file_sha(src,c.stride())?
+}
+
+// Store the actual FP32 logits, not half-precision probabilities. Compute
+// log(sum(exp(z/T))) in FP64 directly over the complement of the top k.
+priv fn draft_write_record(mut dst: NvmeSink, mut buf: NvmeSlab, c: DraftCache, z: [f32],
+                           x: [f32], seq: Sequence, i: u64) needs { std.os.Libc,NvmeMemory } fails { Problem } {
+    let size = c.record_bytes()
+    if x.len != draft_width(c.target) || z.len != c.target.vocab_size { fail bad("Invalid target dimensions") }
+    if buf.used+size > buf.size-NVME_PAGE { nvme_append(mut dst,mut buf)? }
+    let ids = kd_support(z,c.top_k)?
+    let at = buf.start+NVME_PAGE+buf.used
+    let mask = if seq.mask[i+1] { 0x80000000u32 } else { 0u32 }
+    let end = if i+2 == seq.ids.len() { 0x80000000u32 } else { 0u32 }
+    buf.bytes.put_u32_le(at,seq.ids[i].to_u32()|mask)
+    buf.bytes.put_u32_le(at+4,seq.ids[i+1].to_u32()|end)
+    let selected = Vec.filled(z.len,false)
+    for j in 0..ids.len() {
+        let p = at+16+8*j
+        let id = ids[j]
+        buf.bytes.put_u32_le(p,id.to_u32())
+        buf.bytes.put_u32_le(p+4,z[id].to_bits())
+        selected[id] = true
+    }
+    let tail = if c.top_k == z.len { std.f64.from_bits(0xfff0000000000000) } else {
+        let (high,sum) = kd_tail(z,selected,c.temperature)
+        high/c.temperature+sum
+    }
+    buf.bytes.put_u64_le(at+8,tail.to_bits())
+    buf.used += size
+    nvme_floats(mut buf,buf.used-4*x.len,x)?
+}
+
+priv fn draft_score_sequence(target: Session, c: DraftCache, seq: Sequence, mut dst: NvmeSink, mut buf: NvmeSlab)
+    needs { Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let h = History.create(target.shape,true)
+    h.taps.layers = c.target.tap_layers.clone()
+    let n = seq.ids.len()-1
+    let d = target.shape.hidden
+    let tile = std.num.min(32u64,4194304/c.target.vocab_size)
+    let chunk = std.num.min(PREFILL_CHUNK,std.num.max(1u64,16777216/draft_width(c.target)))
+    while h.pos < n {
+        let first = h.pos
+        let count = std.num.min(chunk,n-first)
+        let x = draft_forward(target,seq.ids.view_of()[first..first+count],mut h)?
+        let begin = 0u64
+        while begin < count {
+            let end = std.num.min(count,begin+tile)
+            let z = base_scores(target.weights,target.shape,x.view_of()[begin*d..end*d])?
+            for i in begin..end {
+                let v = c.target.vocab_size
+                let at = (i-begin)*v
+                finish_logits(target.shape,mut z.slice_mut(at,at+v))
+                let taps = draft_features(h,i,d)
+                draft_write_record(mut dst,mut buf,c,z.view_of()[at..at+v],taps,seq,first+i)?
+            }
+            begin = end
+        }
+    }
+}
+
+priv fn draft_rows(path: str, target: Session, allow_truncation: bool, mut c: DraftCache,
+                   mut sinks: Vec<NvmeSink>, mut buffers: Vec<NvmeSlab>)
+    needs { std.sys.Fs,Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot find JSONL dataset $path")
+    if stat.kind != .File { fail bad("Expected a JSONL file") }
+    let file = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open $path")
+    let reader = std.io.FdLineReader.new(move file,path,std.io.Options.bounded(16777216))
+    defer reader.close_quiet()
+    let sha = std.crypto.Sha256.new()
+    let line_no = 0u64
+    while (reader.next_line() ?? fail bad("Expected UTF-8 JSONL up to 16 MiB per line")) is .Some(raw) {
+        line_no += 1
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let (seq,_) = cache_example(target.tok,line,c.max_length) catch {
+            Problem { message } => fail bad("Line $line_no — $message")
+        }
+        let labels = kd_sequence_tokens(seq,target.shape)?
+        if seq.truncated {
+            if !allow_truncation { fail bad("Line $line_no exceeds the context. Split it or allow truncation with --max-length.") }
+            c.truncated += 1
+        }
+        c.tokens += labels
+        c.sequences += 1
+        c.positions += seq.ids.len()-1
+        c.longest = std.num.max(c.longest,seq.ids.len())
+        sha.update(line)
+        sha.update(b"\n")
+        if !sinks.is_empty() { draft_score_sequence(target,c,seq,mut sinks[0],mut buffers[0])? }
+    }
+    if c.tokens == 0 { fail bad("No target tokens in dataset") }
+    c.dataset_sha256 = std.enc.hex_str(sha.finish())
+    c.cache_bytes = c.storage()
+}
+
+priv fn draft_cache(root: str, a: Args) -> DraftCacheResult needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
+} fails { Problem } {
+    a.accept(3,command_keys("draft","cache"))?
+    let path = expand_home(a.required(2,"a JSONL dataset")?)
+    let dest = draft_output(a)?
+    let plan = a.has("plan")
+    let target = draft_session(root,a)?
+    defer target.close()
+    let device = device_name(target.weights.backend)
+    let tok = draft_tokenizer_text(target)?
+    let config = draft_tokenizer_config(target)?
+    let layers = draft_layers(a.opt("tap-layers"),target.shape.layers)?
+    let c = DraftCache {
+        target: draft_identity(target,layers,tok,config),top_k: a.uint("top-k",64)?,
+        temperature: std.num.parse_f64(a.opt("temperature","1")) ?? fail bad("Invalid --temperature"),
+        max_length: a.uint("max-length",std.num.min(target.shape.context,KD_MAX_LENGTH))?,
+    }
+    draft_cache_spec(c)?
+    let stage = if plan { "" } else { export_stage(dest,"draft-cache")? }
+    errdefer { if !stage.is_empty() { std.sys.Fs.remove_tree(stage) ?? () } }
+    let sinks = Vec.new_linear<NvmeSink>()
+    defer sinks.drain_with { move dst => nvme_abort(move dst) }
+    let buffers: Vec<NvmeSlab> = []
+    if !plan {
+        sinks.push_linear(nvme_begin("$stage/data.nvme",NVME_WEIGHTS,c.stride())?)
+        buffers.push(nvme_buffer(c.stride())?)
+    }
+    draft_rows(path,target,a.has("max-length"),mut c,mut sinks,mut buffers)?
+    if plan { return DraftCacheResult { planned: true,output: move dest,device,cache: move c } }
+    let dst = sinks.pop_linear() ?? fail bad("Missing draft output")
+    nvme_finish(move dst,mut buffers[0])?
+    let src = nvme_open("$stage/data.nvme",NVME_WEIGHTS)?
+    defer nvme_close(move src)
+    c.data_sha256 = draft_verify_stream(src,c)?
+    let files = DraftFiles { name: "manifest",text: std.json.encode(c),tokenizer: move tok,config: move config }
+    let sha = draft_publish(stage,dest,files)?
+    DraftCacheResult { planned: false,output: move dest,device,cache: move c,manifest_sha256: move sha }
+}
