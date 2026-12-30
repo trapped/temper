@@ -204,11 +204,14 @@ priv fn di_train_lm(initial: [f32], c: DiConfig, rounds: u64, vocab: u64, rate: 
     for id in 0..c.islands { workers.push(di_island(global,id)?) }
     let uploads = 0u64
     let broadcasts = 0u64
+    // In decoupled runs rotate one unavailable island per round. It does
+    // no training or upload that round, but receives the latest broadcast.
+    let active = if c.quorum < c.islands { c.islands-1 } else { c.islands }
     for round in 0..rounds {
         let key = di_key(round)
         let now = round*100
         let r = di_begin(global,now,key)?
-        for k in 0..c.islands {
+        for k in 0..active {
             let id = (k+round)%c.islands
             for _ in 0..c.inner_steps {
                 let g = di_lm_grad(workers[id].weights,vocab,id)
@@ -219,7 +222,7 @@ priv fn di_train_lm(initial: [f32], c: DiConfig, rounds: u64, vocab: u64, rate: 
             uploads += frame.len()
         }
         let merge = di_commit(mut global,mut r,now+c.islands)?
-        assert merge.members.len() == c.islands
+        assert merge.members.len() == active
         for i in 0..c.islands {
             di_follow(mut workers[i],now,key,merge.frame.view_of())?
             assert workers[i].base.anchor == global.anchor && workers[i].weights == global.weights
@@ -242,6 +245,10 @@ test "diloco four islands converge on distinct bigram shards with at least 50x l
         let loss = di_lm_eval(start,vocab)
         let synced = di_synced_lm(start,c,rounds,vocab,rate)
         let q = di_train_lm(start,c,rounds,vocab,rate)?
+        let decoupled = c
+        decoupled.quorum = 2
+        decoupled.grace_ns = 3
+        let live = di_train_lm(start,decoupled,rounds,vocab,rate)?
         c.block = 0
         let fp = di_train_lm(start,c,rounds,vocab,rate)?
         // Across all links a ring moves 2*(N-1) payloads per collective.
@@ -252,6 +259,9 @@ test "diloco four islands converge on distinct bigram shards with at least 50x l
         let ratio = baseline.to_f64()/traffic.to_f64()
         say("DiLoCo N=${c.islands} params=${start.len()} H=${c.inner_steps} rounds=$rounds loss=$loss fp32_sync=$synced fp32_di=${fp.loss} int8=${q.loss}")?
         say("DiLoCo bytes up=${q.uploads} down=${q.broadcasts} total=$traffic fp32_di=$plain ring=$baseline ratio=$ratio")?
+        say("DiLoCo rotating-stall participants=3 loss=${live.loss} up=${live.uploads} down=${live.broadcasts}")?
+        assert live.uploads < q.uploads && live.broadcasts == q.broadcasts
+        assert (live.loss-synced).abs() <= 0.005
         assert ratio >= 50.0 && plain > 3*traffic
         assert synced < loss/3.0 && q.loss < loss/3.0 && fp.loss < loss/3.0
         assert (q.loss-fp.loss).abs() <= 0.001 && (q.loss-synced).abs() <= 0.005
