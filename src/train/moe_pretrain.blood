@@ -180,3 +180,251 @@ priv fn moe_balance(mut bias: [f32], counts: [u64], tokens: u64, k: u64, rate: f
     }
     ExpertLoad { assignments: total,dropped_tokens: tokens-total/k,max_over_mean: peak.to_f64()/mean,min_bias: low,max_bias: high }
 }
+
+// Single-device planning is a tensor ledger, independent of allocations
+// in the CPU oracles above. The preset is a class-sized design, with one
+// shared expert, tied embeddings and Q/K normalization in every block.
+@derive(std.Json)
+priv struct MoeProfile {
+    model_type: str = "temper_moe",
+    hidden_size: u64 = 2048, num_hidden_layers: u64 = 48, vocab_size: u64 = 151936,
+    num_attention_heads: u64 = 32, num_key_value_heads: u64 = 4, head_dim: u64 = 128,
+    num_experts: u64 = 128, num_experts_per_tok: u64 = 8,
+    moe_intermediate_size: u64 = 768, shared_expert_intermediate_size: u64 = 896,
+    tie_word_embeddings: bool = true, max_position_embeddings: u64 = 8192,
+    optimizer_block_size: u64 = 256, qat_group_size: u64 = 64,
+    loop_count: u64 = 1, loop_gates: bool = false,
+}
+
+priv fn moe_profile(dir: str) -> Option<MoeProfile> needs { std.sys.Fs } fails { Problem } {
+    if dir == "builtin:moe-30b-a3b" { return .Some(MoeProfile {}) }
+    if dir.is_empty() || !exists("$dir/config.json") { return .None }
+    let raw = read_text("$dir/config.json")?
+    let fields = std.json.Cursor.new(raw)
+    if get_text(fields,"model_type") != "temper_moe" { return .None }
+    let keys = std.json.Cursor.new(std.json.encode(MoeProfile {}))
+    let seen: Set<str> = Set.new()
+    while (fields.next_field() ?? fail bad("Invalid MoE configuration")) is .Some(entry) {
+        let key = entry.key_str() ?? fail bad("Invalid MoE key")
+        if !seen.insert(key.clone()) || (keys.get_field(key) ?? .None) is .None {
+            fail bad("Duplicate or unknown MoE setting $key")
+        }
+    }
+    .Some(std.json.decode<MoeProfile>(raw) ?? fail bad("Invalid MoE profile in config.json"))
+}
+
+priv fn validate_moe_profile(p: MoeProfile, c: Config) fails { Problem } {
+    // Bound the products for byte and work totals before multiplying.
+    if p.hidden_size == 0 || p.hidden_size > 8192 || p.vocab_size < 2 || p.vocab_size > 1000000 ||
+       p.num_hidden_layers == 0 || p.num_hidden_layers > 128 || p.loop_count == 0 || p.loop_count > 8 ||
+       p.num_attention_heads == 0 || p.num_attention_heads > 128 || p.num_key_value_heads == 0 ||
+       p.num_attention_heads%p.num_key_value_heads != 0 || p.head_dim == 0 || p.head_dim > 256 || p.head_dim%2 != 0 ||
+       p.num_experts == 0 || p.num_experts > 256 || p.num_experts_per_tok == 0 ||
+       p.num_experts_per_tok > std.num.min(p.num_experts,64u64) ||
+       p.moe_intermediate_size == 0 || p.moe_intermediate_size > 8192 ||
+       p.shared_expert_intermediate_size == 0 || p.shared_expert_intermediate_size > 32768 {
+        fail bad("Invalid sparse decoder dimensions")
+    }
+    if (p.optimizer_block_size != 64 && p.optimizer_block_size != 256) ||
+       p.qat_group_size == 0 || p.qat_group_size > 65536 ||
+       c.batch_size == 0 || c.batch_size > 4096 || c.max_length < 2 || c.max_length > 8192 ||
+       c.max_length > p.max_position_embeddings || c.accumulation == 0 || c.accumulation > 4096 ||
+       c.rank == 0 || c.rank > std.num.min(256u64,std.num.min(p.hidden_size,p.moe_intermediate_size)) {
+        fail bad("Check MoE context, batch, ReLoRA rank, optimizer block and quantization group")
+    }
+}
+
+@derive(std.Json)
+priv struct MoeParameters {
+    total: u64, active: u64, routed: u64, shared: u64, attention: u64, router: u64,
+    embeddings: u64, norms: u64, loop_gates: u64, factors: u64,
+}
+
+@derive(std.Json)
+priv struct MoeWorkspace {
+    inputs: u64, checkpoints: u64, routing: u64, attention: u64, expert: u64,
+    cce: u64, staging: u64, total: u64, avoided_logits: u64,
+}
+
+@derive(std.Json)
+priv struct MoeMemory {
+    routed_weights: u64, bf16_trainable: u64, master: u64, gradients: u64, moments: u64,
+    stream_buffers: u64, backing_store: u64, transfer_per_update: u64,
+    tensor_bytes: u64, with_gpu_reserve: u64, with_uma_reserve: u64, fits_96gb: bool, fits_128gb: bool,
+}
+
+@derive(std.Json, Copy)
+priv struct MoeCompute {
+    tokens_per_update: u64, train_flops_per_token: u64, replay_flops_per_token: u64,
+    relora_flops_per_token: u64, updates_day_10_tflops: f64, updates_day_50_tflops: f64,
+}
+
+@derive(std.Json)
+priv struct MoeReport {
+    profile: MoeProfile, parameters: MoeParameters, effective_layers: u64,
+    fp32_adamw_state_bytes: u64, mixed_adamw_state_bytes: u64, full_adam8_moments: u64,
+    workspace: MoeWorkspace, int4_relora: MoeMemory, bf16_relora: MoeMemory, int4_streamed: MoeMemory,
+    compute: MoeCompute,
+}
+
+priv fn moe_parameters(p: MoeProfile, rank: u64) -> MoeParameters {
+    let l = p.num_hidden_layers
+    let d = p.hidden_size
+    let h = p.moe_intermediate_size
+    let e = p.num_experts
+    let routed = 3*l*e*d*h
+    let shared = 3*l*d*p.shared_expert_intermediate_size
+    let attention = 2*l*d*p.head_dim*(p.num_attention_heads+p.num_key_value_heads)
+    let router = l*d*e
+    let embeddings = d*p.vocab_size*(if p.tie_word_embeddings { 1u64 } else { 2u64 })
+    let norms = (2*l+1)*d+2*l*p.head_dim
+    let gates = if p.loop_gates { p.loop_count } else { 0u64 }
+    let total = routed+shared+attention+router+embeddings+norms+gates
+    let unused = if p.tie_word_embeddings { 0u64 } else { d*(p.vocab_size-1) }
+    let active = total-routed+routed/e*p.num_experts_per_tok-unused
+    MoeParameters { total,active,routed,shared,attention,router,embeddings,norms,
+                    loop_gates: gates,factors: 3*l*e*rank*(d+h) }
+}
+
+// Each projection, norm and low-rank factor starts a fresh optimizer
+// block. Rounding just once at the model level undercounts short tensors.
+priv fn moe_dense_moments(p: MoeProfile) -> u64 {
+    let d = p.hidden_size
+    let b = p.optimizer_block_size
+    let l = p.num_hidden_layers
+    let tables = if p.tie_word_embeddings { 1u64 } else { 2u64 }
+    let q = d*p.head_dim*p.num_attention_heads
+    let kv = d*p.head_dim*p.num_key_value_heads
+    let per = 2*opt8_bytes(q,b)+2*opt8_bytes(kv,b)+2*opt8_bytes(p.head_dim,b)+2*opt8_bytes(d,b)+
+              3*opt8_bytes(d*p.shared_expert_intermediate_size,b)+opt8_bytes(d*p.num_experts,b)
+    let gates = if p.loop_gates { opt8_bytes(p.loop_count,b) } else { 0u64 }
+    2*(tables*opt8_bytes(d*p.vocab_size,b)+opt8_bytes(d,b)+l*per+gates)
+}
+
+priv fn moe_workspace(p: MoeProfile, c: Config) -> MoeWorkspace {
+    let n = c.batch_size*c.max_length
+    let l = p.num_hidden_layers*p.loop_count
+    let d = p.hidden_size
+    let q = p.head_dim*p.num_attention_heads
+    let kv = p.head_dim*p.num_key_value_heads
+    let e = p.num_experts
+    let k = p.num_experts_per_tok
+    let inputs = 17*n
+    let checkpoints = 2*n*d*(l+1)
+    // Save id, weight and gate slope per selection. Scores, permutation
+    // and prefix offsets are reusable. Bias and load belong to each bank.
+    let routing = 12*l*n*k+4*(n*e+n*k+e+1)+12*p.num_hidden_layers*e
+    let attention = 4*(n*(8*d+6*q+6*kv+2*p.num_attention_heads)+2*128*128*p.num_attention_heads)
+    // Even a single hot expert can accept all tokens, in 256-row tiles.
+    let h = std.num.max(p.moe_intermediate_size,p.shared_expert_intermediate_size)
+    let expert = 4*(std.num.min(n,256u64)*(4*d+6*h+6*c.rank)+n*k)
+    let v = std.num.min(4096u64,p.vocab_size)
+    let cce = 4*(2*std.num.min(n,128u64)*v+2*n+v*d)
+    let staging = 6*3*d*p.moe_intermediate_size+16*p.optimizer_block_size
+    let total = inputs+checkpoints+routing+attention+expert+cce+staging
+    MoeWorkspace { inputs,checkpoints,routing,attention,expert,cce,staging,total,avoided_logits: 4*n*p.vocab_size }
+}
+
+priv fn moe_memory(routed_weights: u64, trainable: u64, moments: u64, workspace: u64,
+                   stream_buffers: u64 = 0, backing_store: u64 = 0, traffic: u64 = 0) -> MoeMemory {
+    let tensor_bytes = routed_weights+10*trainable+moments+workspace+stream_buffers
+    let with_gpu_reserve = tensor_bytes+8*1073741824
+    let with_uma_reserve = tensor_bytes+16*1073741824
+    MoeMemory { routed_weights,bf16_trainable: 2*trainable,master: 4*trainable,gradients: 4*trainable,moments,
+                stream_buffers,backing_store,transfer_per_update: traffic,tensor_bytes,with_gpu_reserve,with_uma_reserve,
+                fits_96gb: with_gpu_reserve <= 96000000000, fits_128gb: with_uma_reserve <= 128000000000 }
+}
+
+priv fn moe_compute(p: MoeProfile, c: Config, m: MoeParameters) -> MoeCompute {
+    let routed = m.routed/p.num_experts*p.num_experts_per_tok*p.loop_count
+    let factors = m.factors/p.num_experts*p.num_experts_per_tok*p.loop_count
+    let mats = (m.shared+m.attention+m.router)*p.loop_count+routed+p.vocab_size*p.hidden_size
+    let causal = p.num_hidden_layers*p.loop_count*p.num_attention_heads*p.head_dim*(c.max_length+1)
+    // Forward, dX, dW. Replay adds one forward including the vocabulary
+    // projection and one extra QK product inside the attention backward.
+    let train = 6*(mats+causal)
+    let replay = 8*mats+9*causal
+    let relora = replay-2*routed+8*factors
+    let tokens = c.batch_size*c.max_length*c.accumulation
+    let rate = 86400.0e13/(tokens.to_f64()*relora.to_f64())
+    MoeCompute { tokens_per_update: tokens,train_flops_per_token: train,replay_flops_per_token: replay,
+                 relora_flops_per_token: relora,updates_day_10_tflops: rate,updates_day_50_tflops: 5.0*rate }
+}
+
+priv fn moe_estimate(p: MoeProfile, c: Config) -> MoeReport fails { Problem } {
+    validate_moe_profile(p,c)?
+    let m = moe_parameters(p,c.rank)
+    let work = moe_workspace(p,c)
+    let projections = 3*p.num_hidden_layers*p.num_experts
+    let n = p.hidden_size*p.moe_intermediate_size
+    let g = p.qat_group_size
+    let b = p.optimizer_block_size
+    let q4 = projections*((n+1)/2+4*((n+g-1)/g))
+    let dense = m.total-m.routed
+    let trainable = dense+m.factors
+    let plain = moe_dense_moments(p)
+    let factors = 2*projections*(opt8_bytes(c.rank*p.hidden_size,b)+opt8_bytes(c.rank*p.moe_intermediate_size,b))
+    let states = 2*projections*opt8_bytes(n,b)
+    // Full training streams masters, accumulated gradients and moments
+    // through two single-expert slots. One gradient read/write per visit.
+    let backing = 8*m.routed+states
+    let traffic = 2*(4*m.routed*(1+c.accumulation*p.loop_count)+states)
+    let slots = 2*3*(8*n+2*opt8_bytes(n,b))
+    MoeReport {
+        profile: p.clone(),parameters: m.clone(),effective_layers: p.num_hidden_layers*p.loop_count,
+        fp32_adamw_state_bytes: (4+4+8)*m.total,mixed_adamw_state_bytes: (2+4+2+8)*m.total,
+        full_adam8_moments: plain+states,workspace: work.clone(),
+        int4_relora: moe_memory(q4,trainable,plain+factors,work.total),
+        bf16_relora: moe_memory(2*m.routed,trainable,plain+factors,work.total),
+        int4_streamed: moe_memory(q4,dense,plain,work.total,slots,backing,traffic),
+        compute: moe_compute(p,c,m),
+    }
+}
+
+priv fn moe_defaults(a: Args, mut c: Config, p: MoeProfile, raw: str, validation: str, uma: u64)
+    -> TrainingDefaults fails { Problem } {
+    if !a.has("plan") || a.has("preflight") || a.has("yaml") || a.has("peers") ||
+       a.has("adapter-from") || a.has("adapter-path") || a.has("model") {
+        fail bad("Sparse pretraining is planning only. Use --model-dir with --plan or --plan --json.")
+    }
+    if a.has("num-layers") && c.num_layers != p.num_hidden_layers { fail bad("Set physical MoE layers in config.json") }
+    if !a.has("max-length") { c.max_length = std.num.min(p.max_position_embeddings,2048u64) }
+    c.num_layers = p.num_hidden_layers
+    c.mask_prompt = false
+    let report = moe_estimate(p,c)?
+    let (count,_) = pre_counts(c,raw,validation,false)?
+    schedule_defaults(a,mut c,count)
+    let q = fixed(report.int4_relora.tensor_bytes.to_f32()/1073741824.0,2)
+    let b = fixed(report.bf16_relora.tensor_bytes.to_f32()/1073741824.0,2)
+    let sizes = "${quantity(report.parameters.total.to_f32())} total · ${quantity(report.parameters.active.to_f32())} active"
+    let info = TrainingDefaults { uma_gib: uma,reason: "Projection only · $sizes · ReLoRA Int4 $q GiB / BF16 $b GiB before reserves" }
+    for key in ["max-length","batch-size","accumulation","rank","num-layers","schedule","learning-rate"] {
+        info.sources.insert(std.text.replace(key,"-","_"),if a.has(key) { "set" } else { "auto" })
+    }
+    move info
+}
+
+// The planner never makes a sparse run executable. In particular, a
+// direct API request cannot fall back to dense training or create a run.
+priv fn moe_plan(c: Config, raw: str, validation: str, dir: str, p: MoeProfile) -> Plan fails { Problem } {
+    let report = moe_estimate(p,c)?
+    let (count,held) = pre_counts(c,raw,validation,true)?
+    let (per,group,budget,planned,steps) = training_budget(c,count,false)
+    let horizon = if c.schedule_steps == 0 { planned } else { c.schedule_steps }
+    if steps > 10000000 || c.warmup_steps >= horizon { fail bad("Check pretraining steps and warmup") }
+    let microbatches = std.num.min(budget,steps*group)
+    let model = Model { id: "temper/moe",repo: "Temper sparse MoE (plan only)",family: "temper_moe",
+                        params: quantity(report.parameters.total.to_f32()) }
+    let config = c.clone()
+    config.model = model.id.clone()
+    config.num_layers = p.num_hidden_layers
+    config.mask_prompt = false
+    config.schedule_steps = horizon
+    if c.iters > 0 { config.epochs = (microbatches+per-1)/per }
+    Plan {
+        config: move config,model: move model,device: resolve_device(c.device)?,sha256: digest(raw),
+        eval_sha256: digest(validation),records: count,eval_records: held,steps,per_epoch: per,microbatches,
+        bytes: raw.len()+validation.len(),trainable: report.parameters.total-report.parameters.routed+report.parameters.factors,
+        weights_available: false,base_path: dir.clone(),moe: .Some(move report),
+    }
+}

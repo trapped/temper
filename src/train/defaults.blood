@@ -251,7 +251,10 @@ priv fn adapter_depth(path: str, s: Shape) -> u64 needs { std.sys.Fs } fails { P
 
 priv fn resolve_defaults(a: Args, mut c: Config, m: Model, raw: str, validation: str,
     dir: str, uma: u64) -> TrainingDefaults needs { std.sys.Fs } fails { Problem } {
-    if c.recipe == "pretrain" { return pre_defaults(a,mut c,m,raw,validation,dir,uma)? }
+    if c.recipe == "pretrain" {
+        if moe_profile(dir)? is .Some(p) { return moe_defaults(a,mut c,p,raw,validation,uma)? }
+        return pre_defaults(a,mut c,m,raw,validation,dir,uma)?
+    }
     let rows = parse_dataset(raw,record_recipe(c.recipe),c.router)?
     // Count only training rows for the update budget.
     let count = rows.len()

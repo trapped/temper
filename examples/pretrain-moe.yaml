@@ -1,0 +1,10 @@
+# Planning only. Run temper train -f examples/pretrain-moe.yaml --plan --json
+# Override model_dir with a directory containing a temper_moe config.json.
+name: single-node-moe
+recipe: pretrain
+model_dir: builtin:moe-30b-a3b
+dataset: support.jsonl
+device: cpu
+batch_size: 1
+max_length: 8192
+rank: 8

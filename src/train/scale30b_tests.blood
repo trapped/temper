@@ -618,3 +618,103 @@ test "scale30 three shared passes match an independent six-layer decoder and its
         assert !(try loop_backward(w,s,mut model,pass,[0.0])).is_ok()
     }
 }
+
+test "scale30 allocation-free 30B-A3B totals at 2048, 4096 and 8192 tokens" {
+    let q4: Vec<u64> = [40147211588,40930155844,42496044356]
+    let bf: Vec<u64> = [81821816132,82604760388,84170648900]
+    let stream: Vec<u64> = [35246069060,36029013316,37594901828]
+    let flops: Vec<u64> = [26656571392,30280450048,37528207360]
+    for i in 0..3u64 {
+        let c = Config { max_length: 2048<<i,rank: 8 }
+        let r = moe_estimate(MoeProfile {},c)?
+        let m = r.parameters
+        assert m.total == 30485198848 && m.active == 3306108928 && m.factors == 415236096
+        assert m.routed == 28991029248 && m.shared == 264241152 && m.embeddings == 311164928
+        assert r.fp32_adamw_state_bytes == 487763181568 && r.mixed_adamw_state_bytes == 487763181568
+        assert r.full_adam8_moments == 61923060544
+        assert r.int4_relora.tensor_bytes == q4[i] && r.bf16_relora.tensor_bytes == bf[i]
+        assert r.int4_relora.routed_weights == 16307453952 && r.int4_relora.moments == 3878480704
+        assert r.int4_streamed.tensor_bytes == stream[i] && r.int4_streamed.backing_store == 290816262144
+        assert r.int4_streamed.transfer_per_update == 581632524288 && r.bf16_relora.backing_store == 0
+        assert r.int4_relora.fits_96gb && r.int4_relora.fits_128gb && r.bf16_relora.fits_96gb && r.bf16_relora.fits_128gb
+        assert r.compute.relora_flops_per_token == flops[i] && r.compute.tokens_per_update == c.max_length
+        assert r.workspace.checkpoints == 2*49*2048*c.max_length && r.workspace.avoided_logits == 4*151936*c.max_length
+        assert r.workspace.cce < r.workspace.avoided_logits
+    }
+    let big = moe_estimate(MoeProfile {},Config { max_length: 8192,rank: 64 })?
+    assert !big.bf16_relora.fits_96gb && !big.bf16_relora.fits_128gb
+    let a = moe_estimate(MoeProfile {},Config { max_length: 8192,accumulation: 4 })?
+    assert a.int4_relora.tensor_bytes == q4[2] && a.compute.tokens_per_update == 32768
+    assert a.int4_streamed.transfer_per_update == 581632524288+3*8*a.parameters.routed
+}
+
+priv fn scale_packed_pair(n: u64) -> u64 fails { Problem } {
+    let m = opt8_pack(zeros(n),64,false)?
+    let v = opt8_pack(zeros(n),64,true)?
+    scale_state_bytes(m)+scale_state_bytes(v)
+}
+
+test "scale30 odd projection tails match physical QAT and optimizer buffers, including every norm and factor" {
+    let p = MoeProfile {
+        hidden_size: 9,num_hidden_layers: 2,vocab_size: 259,num_attention_heads: 2,num_key_value_heads: 1,head_dim: 4,
+        num_experts: 3,num_experts_per_tok: 2,moe_intermediate_size: 11,shared_expert_intermediate_size: 15,
+        tie_word_embeddings: false,optimizer_block_size: 64,qat_group_size: 13,loop_count: 3,loop_gates: true,
+    }
+    let c = Config { rank: 3,max_length: 31,batch_size: 2,accumulation: 3 }
+    let r = moe_estimate(p,c)?
+    let s = Shape { family: "tiny",hidden: 9,layers: 2,heads: 2,kv: 1,hd: 4,rotary: 4,vocab: 259,
+                    inter: 15,context: 96,kinds: ["full_attention","full_attention"],tied: false }
+    // A dense decoder supplies every non-routed tensor except the router
+    // and loop gates. Count real allocations independently of the formulas.
+    let model = pre_init(s,11)?
+    let shared = 2*scale_packed_pair(3*9)?+scale_packed_pair(3)?
+    for param in model.params { shared += scale_packed_pair(param.value.len())? }
+    let packed = 0u64
+    let full = 0u64
+    let factors = 0u64
+    let rng = Generator { state: 27 }
+    for _ in 0..2*3*3u64 {
+        let z = qat_pack(zeros(9*11),.Int4,13,false,mut rng)?
+        packed += z.data.len()+4*z.peaks.len()
+        full += scale_packed_pair(z.count)?
+        let l = adapter(9,11,3,6.0,0.0,91)
+        factors += scale_packed_pair(l.a.len())?+scale_packed_pair(l.b.len())?
+    }
+    assert r.int4_relora.routed_weights == packed && r.int4_relora.moments == shared+factors
+    assert r.full_adam8_moments == shared+full && r.int4_streamed.moments == shared
+    assert r.parameters.total == pre_count(s)?+2*3*9+3+2*3*3*9*11
+    assert r.parameters.active == r.parameters.total-258*9-2*3*9*11
+    assert r.compute.tokens_per_update == 186 && r.effective_layers == 6
+}
+
+test "scale30 MoE planning accepts explicit profiles only and blocks run creation and invalid shapes" {
+    provide { std.sys.MemFs } {
+        make_dir("sparse")?
+        let raw = "{\"text\":\"abc\"}\n{\"text\":\"xyz\"}\n"
+        let a = parse_args(["train","docs.jsonl","--recipe","pretrain","--model-dir","sparse","--device","cpu","--plan"])?
+        let c = training_config(a)?
+        let m = lookup(c.model)?
+        atom("sparse/config.json",r#"{"model_type":"temper_moe","loop_count":2,"optimizer_block_size":64}"#)?
+        let info = resolve_defaults(a,mut c,m,raw,"","sparse",16)?
+        assert info.reason.contains("Projection only") && c.max_length == 2048 && c.num_layers == 48
+        let plan = plan_run(c,raw,"","sparse")?
+        let .Some(report) = plan.moe else { fail bad("Missing memory projection") }
+        assert plan.model.family == "temper_moe" && !plan.weights_available && plan.records == 2
+        assert plan.trainable == 1909405696 && report.effective_layers == 96 && report.profile.optimizer_block_size == 64
+        assert !(try resolve_defaults(Args {},mut c,m,raw,"","sparse",16)).is_ok()
+        assert !(try moe_estimate(MoeProfile { num_experts_per_tok: 129 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { num_key_value_heads: 0 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { qat_group_size: 0 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { loop_count: 0 },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile { num_hidden_layers: std.u64.MAX },c)).is_ok()
+        assert !(try moe_estimate(MoeProfile {},Config { rank: 0 })).is_ok()
+        for config in [r#"{"model_type":"temper_moe","num_expert":42}"#,
+                       r#"{"model_type":"temper_moe","loop_count":1,"loop_count":3}"#,
+                       r#"{"model_type":"temper_moe","hidden_size":"not a number"}"#] {
+            atom("sparse/config.json",config)?
+            assert !(try moe_profile("sparse")).is_ok()
+        }
+        atom("sparse/config.json",r#"{"model_type":"transformer","hidden_size":16,"num_attention_heads":2,"num_hidden_layers":1}"#)?
+        assert moe_profile("sparse")? is .None
+    }
+}
