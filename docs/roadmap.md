@@ -65,3 +65,15 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 **Ultra-sparse MoE lesson.** [Prime Intellect reports](https://www.primeintellect.ai/pretraining) 87B total and 3.6B active parameters per token for INTELLECT-5-mini. Track active compute separately from total weight storage, expert imbalance and bytes moved. No checkpoint support or matching training result is implied.
 
 **Planned** — integrate multi-node fragment transport, authenticated membership, replayable checkpoints and measured failure recovery. In a separate CUDA backend, test Blackwell [NVFP4](https://developer.nvidia.com/nvfp4) kernels against high-precision gradients and matched-quality runs. The current Int4 storage and simulated QAT tests provide no NVFP4 performance evidence.
+
+## 9. KV cache compression and cross-layer / last-layer KV
+
+**Planned.** Compare adjacent-layer KV sharing in [CLA](https://arxiv.org/abs/2405.12981), a shared global cache in [YOCO](https://arxiv.org/abs/2405.05254) and last-layer keys and values in [LCKV](https://arxiv.org/abs/2405.10637). Test shared sparse routing in [CLSA](https://arxiv.org/abs/2606.06467) and cross-layer reuse with CSA2 and FP4 in [DeepSeek-V4.1-Flash](https://arxiv.org/abs/2609.19969).
+
+**Next** — ablate CLA, YOCO and LCKV separately on FineWeb-Edu at matched compute. Score BPB on identical held-out bytes. At inference, compare FP4 KV storage, pre-RoPE key selection with [TriAttention](https://arxiv.org/abs/2604.04921) and shared low-rank factors with [xKV](https://arxiv.org/abs/2503.18893). Report quality, cache bytes per token, prefill time and decode throughput at fixed context lengths.
+
+## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
+
+**Planned.** Export each edit as a standalone checkpoint. Test directional abliteration by orthogonalizing residual writes against a measured direction. For thinkingless generation, suppress chain-of-thought triggers and compare with an orthogonal control direction. For surgical capability removal (“lobotomization”), project each weight update into the null space of the retain set’s activation matrix.
+
+**Next** — require two independent checks after reloading the export. Target performance must drop by a predeclared amount, and unrelated retain canaries must stay within their regression limits. Reject the edit if either check fails.
