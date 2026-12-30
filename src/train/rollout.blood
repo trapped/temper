@@ -15,13 +15,14 @@ priv fn policy_token(mut logits: [f32], temperature: f32, draw: f32) -> u64 {
     last
 }
 
-// A capped answer loses half a reward point at the default 64-token
-// budget. The penalty grows smoothly towards one for runaway generations.
+// Short budgets can cut off a valid answer. Grow the penalty quadratically
+// near zero, keep the half-point at 64 tokens and approach one for long runs.
 // A stop token on the last allowed draw is a completed answer.
 priv fn shaped_reward(reward: f32, tokens: u64, stopped: bool) -> f32 {
     if stopped { return reward }
     let n = tokens.to_f32()
-    reward-n/(64.0+n)
+    let squared = n*n
+    reward-squared/(64.0*64.0+squared)
 }
 
 priv fn verifier_request(t: Tokenizer, ex: Example, generated: Vec<u64>, thinking: bool) -> (str,str) {
@@ -206,7 +207,9 @@ priv fn rollout_group(w: Weights, s: Shape, t: Tokenizer, plan: Plan, ex: Exampl
 }
 
 test "a capped rollout receives a smooth bounded penalty and the last stop token still wins" {
+    assert shaped_reward(0.0,8,false) == -1.0f32/65.0f32
     assert shaped_reward(1.0,64,true) == 1.0 && shaped_reward(1.0,64,false) == 0.5
+    assert shaped_reward(0.0,128,false) == -0.8f32
     let previous: f32 = 1.0
     for i in 1..4097u64 {
         let score = shaped_reward(1.0,i,false)
