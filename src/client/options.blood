@@ -164,7 +164,7 @@ pub fn training_config(a: Args) -> Config fails { Problem } {
     if a.has("rank") && a.uint("rank")? == 0 { fail bad("Use a positive rank or --dense") }
     let c = text_config(a)?
     if a.has("env") && !reinforcement(c.recipe) { fail bad("--env requires --recipe rlvr or grpo") }
-    c.device = lower(a.opt("device",if a.has("env") { "cpu" } else { c.device }))
+    c.device = lower(a.opt("device",c.device))
     c.epochs = a.uint("epochs",c.epochs)?
     if a.has("iters") && (a.has("epochs") || a.uint("iters")? == 0) { fail bad("Specify positive --iters or --epochs") }
     c.iters = a.uint("iters")?

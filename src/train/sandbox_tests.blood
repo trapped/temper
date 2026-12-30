@@ -107,7 +107,7 @@ test "sandbox JSONL enforces types, framing, size and deadlines" {
 test "sandbox env config is local and exclusive with a verifier" {
     let a = training_file("recipe: rlvr\ndataset: d\nenv: [/bin/sh, -c, 'echo ok']")?
     let c = training_config(a)?
-    assert c.device == "cpu" && c.policy.verifier == [ENV_TAG,"/bin/sh","-c","echo ok"]
+    assert c.device == "auto" && c.policy.verifier == [ENV_TAG,"/bin/sh","-c","echo ok"]
     assert (try authorize_policy(c,["server"])).is_err()
     assert (try validate_dist_recipe(c)).is_err()
     let remote = a.clone()
@@ -116,6 +116,18 @@ test "sandbox env config is local and exclusive with a verifier" {
     a.put("verifier","server")?
     assert (try training_config(a)).is_err()
     assert (try training_config(training_file("dataset: d\nenv: retry")?)).is_err()
+}
+
+test "sandbox policy uses the normal device default and honors explicit CPU" {
+    let a = training_file("recipe: rlvr\ndataset: d\nenv: retry")?
+    let c = training_config(a)?
+    assert resolve_device(c.device)? == resolve_device("auto")?
+    a.put("device","cpu")?
+    assert training_config(a)?.device == "cpu"
+    if std.os.macos() {
+        let metal = training_file("recipe: rlvr\ndataset: d\npolicy:\n  env: retry\ndevice: metal")?
+        assert training_config(metal)?.device == "metal"
+    }
 }
 
 priv fn check_turn_mask(t: Tokenizer) fails { Problem } {
@@ -172,6 +184,8 @@ test "sandbox DAPO and KL match dense zero-weight gradients exactly" {
         let cache = Prefix {}
         let unused = updates(w.tuning,577)
         let base = decoder_objective(w,s,dense,mut cache,mut unused,0.0,[],p.temperature)?
+        let device = if std.os.macos() { Backend.Metal(open_metal()?) } else { Backend.Cpu }
+        defer close_backend(device)
         for advantage in [1.0f32,-1.0f32,0.0f32] {
             let rule = PolicyLoss { policy: p.clone(),old: [],reference: [],advantage }
             let weights = zeros(base.tokens)
@@ -191,7 +205,7 @@ test "sandbox DAPO and KL match dense zero-weight gradients exactly" {
             let expected = updates(w.tuning,577)
             let actual = updates(w.tuning,577)
             let _ = decoder_objective(w,s,dense,mut cache,mut expected,1.0,weights,p.temperature)?
-            let score = decoder_objective(w,s,seq,mut cache,mut actual,4.0,[],p.temperature,.Some(move rule))?
+            let score = decoder_objective(w,s,seq,mut cache,mut actual,4.0,[],p.temperature,.Some(rule.clone()))?
             assert score.tokens == 4 && score.terms.len() == 4 && has_gradient(actual)
             let at = 0u64
             for j in 0..base.tokens {
@@ -208,6 +222,21 @@ test "sandbox DAPO and KL match dense zero-weight gradients exactly" {
             for i in 0..actual.states.len() {
                 assert actual.states[i].a.grad == expected.states[i].a.grad
                 assert actual.states[i].b.grad == expected.states[i].b.grad
+            }
+            if device is .Metal(m) {
+                w.backend = device
+                clear_stats(device)
+                let gpu = updates(w.tuning,577)
+                let fresh = Prefix {}
+                let masked = decoder_objective(w,s,seq,mut fresh,mut gpu,4.0,[],p.temperature,.Some(move rule))?
+                w.backend = .Cpu
+                assert load_stats(m)[0] > 0 && masked.tokens == 4 && masked.terms.len() == 4
+                assert max_difference(masked.logprobs,score.logprobs) < 0.00001
+                for i in 0..masked.tokens {
+                    assert masked.terms[i].clipped == score.terms[i].clipped
+                    assert (masked.terms[i].kl-penalties[labels[i]-1]).abs() < 0.00001
+                }
+                assert has_gradient(gpu) && packing_grad_error(expected,gpu) < 0.0001
             }
         }
     }
@@ -228,31 +257,44 @@ for my $turn (1,2) {
 }
 die if defined <STDIN>;"#
 
-test "sandbox two-turn CPU RLVR restores exact rollout hashes, KL and adapter" {
+priv fn check_env_resume(root: str, device: str) -> Vec<Metric>
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, Apple, objc.BlockRuntime }
+    fails { Problem } {
+    let raw = r#"{"system":"rules","prompt":"Count"}"#
+    let c = Config { recipe: "rlvr",model: "test/tiny-qwen3",dataset: "rows",device: device.clone(),iters: 2,
+                     save_every: 1,policy: Policy { group_size: 2,max_new_tokens: 4,
+                     verifier: [ENV_TAG,"/usr/bin/perl","-e",TWO_TURNS] } }
+    let p = plan_run(c,raw,"","")?
+    let run = create_run(root,p,raw,"")?
+    dispatch_training_job(root,run.id)?
+    let dir = run_dir(root,run.id)?
+    let before = get_metrics(dir)?
+    assert before.len() == 2 && before[1].active == 1 && before[1].kl > 0.0 && before[1].policy_updates == 4
+    let child = resume_run(root,run.id,Resume { step: 1 })?
+    dispatch_training_job(root,child.id)?
+    let next = run_dir(root,child.id)?
+    let after = get_metrics(next)?
+    assert after.len() == 1 && after[0].rollout_sha256.len() == 2
+    assert after[0].rollout_sha256 == before[1].rollout_sha256 && after[0].rollout_sha256 != before[0].rollout_sha256
+    assert after[0].kl == before[1].kl && after[0].loss == before[1].loss
+    assert read_checkpoint(next,2)?.sha256 == read_checkpoint(dir,2)?.sha256
+    assert read_artifact(next)?.sha256 == read_artifact(dir)?.sha256
+    move before
+}
+
+test "sandbox two-turn CPU and Metal RLVR agree and resume exact rollout hashes, KL and adapter" {
     if !std.os.macos() { return }
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
         let tmp = std.r#test.TempDir.with_prefix("temper-rl-env")?
         defer tmp.close() ?? ()
-        let root = tmp.path()
-        let raw = r#"{"system":"rules","prompt":"Count"}"#
-        let c = Config { recipe: "rlvr",model: "test/tiny-qwen3",dataset: "rows",device: "cpu",iters: 2,
-                         save_every: 1,policy: Policy { group_size: 2,max_new_tokens: 4,
-                         verifier: [ENV_TAG,"/usr/bin/perl","-e",TWO_TURNS] } }
-        let p = plan_run(c,raw,"","")?
-        let run = create_run(root,p,raw,"")?
-        policy_worker(root,run.id)?
-        let dir = run_dir(root,run.id)?
-        let before = get_metrics(dir)?
-        assert before.len() == 2 && before[1].active == 1 && before[1].kl > 0.0 && before[1].policy_updates == 4
-        let child = resume_run(root,run.id,Resume { step: 1 })?
-        policy_worker(root,child.id)?
-        let next = run_dir(root,child.id)?
-        let after = get_metrics(next)?
-        assert after.len() == 1 && after[0].rollout_sha256.len() == 2
-        assert after[0].rollout_sha256 == before[1].rollout_sha256 && after[0].rollout_sha256 != before[0].rollout_sha256
-        assert after[0].kl == before[1].kl && after[0].loss == before[1].loss
-        assert read_checkpoint(next,2)?.sha256 == read_checkpoint(dir,2)?.sha256
-        assert read_artifact(next)?.sha256 == read_artifact(dir)?.sha256
-        say("rollout_sha256 ${std.json.encode(after[0].rollout_sha256)}")?
+        let cpu = check_env_resume(tmp.path(),"cpu")?
+        let gpu = check_env_resume(tmp.path(),"metal")?
+        for i in 0..cpu.len() {
+            assert cpu[i].metal_submissions == 0 && gpu[i].metal_submissions > 0
+            assert gpu[i].rollout_sha256 == cpu[i].rollout_sha256 && gpu[i].tokens == cpu[i].tokens
+            assert gpu[i].reward == cpu[i].reward && gpu[i].active == cpu[i].active
+            assert (gpu[i].loss-cpu[i].loss).abs() < 0.00001 && (gpu[i].kl-cpu[i].kl).abs() < 0.00001
+            assert cpu[i].grad_norm > 0.0 && (gpu[i].grad_norm/cpu[i].grad_norm-1.0).abs() < 0.001
+        }
     }
 }

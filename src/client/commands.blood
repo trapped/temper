@@ -55,7 +55,7 @@ Advanced / Compatibility Overrides
     --group-size N  --rollout-batch-size N  --max-new-tokens N  --temperature N
 
   GRPO and RLVR only
-    --env retry|ARGV             Local CPU environment. See temper sandbox --help.
+    --env retry|ARGV             Local sandbox, CPU or Metal policy. See temper sandbox --help.
     --verifier PROGRAM  --verifier-args JSON  --verifier-timeout SECONDS
     --clip-epsilon N  --grpo-beta N  --policy-steps N  --kl-ref initial|base
 

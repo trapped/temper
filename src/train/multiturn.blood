@@ -117,10 +117,10 @@ priv fn env_group(w: Weights, s: Shape, t: Tokenizer, c: Config, row: Record, di
 // Environment jobs use the normal snapshot, permutation, objective,
 // optimizer and checkpoint formats. Only the source of Rollout differs.
 priv fn env_steps(root: str, dir: str, p: Plan, mut run: Run, start: u64)
-    needs { Apple, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    needs { Apple, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
     let c = p.config
-    if p.serial || p.device != "cpu" || !reinforcement(c.recipe) || c.policy.verifier.len() < 2 {
-        fail bad("Environment training requires a local CPU policy job")
+    if p.serial || (p.device != "cpu" && p.device != "metal") || !reinforcement(c.recipe) || c.policy.verifier.len() < 2 {
+        fail bad("Environment training requires a local CPU or Metal policy job")
     }
     validate_config(c)?
     let raw = read_text("$dir/train.jsonl")?
@@ -131,8 +131,16 @@ priv fn env_steps(root: str, dir: str, p: Plan, mut run: Run, start: u64)
     if rows.len() != p.records+p.eval_records { fail bad("Incorrect snapshot record count") }
     let s = read_shape(p.model,p.base_path)?
     let t = training_tokenizer(p,s)?
-    let w = base_weights(p)?
+    // Keep the model and its Metal bindings in the trainer. Only the JSONL
+    // reset and action frames cross into a fresh sandbox for each episode.
+    let shards = open_shards()
+    defer shards.close()
+    let w = if p.device == "metal" && !p.base_path.is_empty() { read_weights(p.base_path,mut shards,true)? } else { base_weights(p)? }
     defer w.close()
+    let device = open_backend(p.device,dir)?
+    defer close_backend(device)
+    w.backend = device
+    if p.reference_sha256 != run.reference_sha256 { fail bad("KL reference checksum differs from the run record") }
     w.tuning = starting_tuning(root,dir,p,s)?
     let u = updates(w.tuning,c.seed)
     if !p.reference_sha256.is_empty() { u.reference = w.tuning.clone() }
@@ -143,6 +151,7 @@ priv fn env_steps(root: str, dir: str, p: Plan, mut run: Run, start: u64)
     let order: Vec<u64> = []
     phase(dir,mut run,"Training")?
     while run.step < p.steps {
+        clear_stats(w.backend)
         let tick = std.sys.Clock.now()
         let pass = run.microbatch/p.per_epoch
         let first = run.microbatch%p.per_epoch*c.batch_size
@@ -152,6 +161,7 @@ priv fn env_steps(root: str, dir: str, p: Plan, mut run: Run, start: u64)
         let b = Batch {}
         let previous = u.rng.state
         w.tuning.training = false
+        pin_factors(w.backend,s,mut w.tuning)?
         for i in first..last {
             env_group(w,s,t,c,rows[order[i]],dir,mut u.rng,mut draws,mut b) catch { Problem { message } => {
                 if message != "Cancelled" { fail bad(move message) }
@@ -177,6 +187,7 @@ priv fn env_steps(root: str, dir: str, p: Plan, mut run: Run, start: u64)
             reward: run.reward, reward_std: b.reward_std/b.reward_weight, kl: b.kl/b.count,
             kl_before_update: b.kl_before_update/b.count, clip_fraction: b.clip_fraction/b.count,
         }
+        step_stats(w.backend,mut m)
         for r in draws { m.rollout_sha256.push(r.ids_sha256.clone()) }
         if !m.loss.is_finite() || !norm.is_finite() || !m.kl.is_finite() || !m.reward.is_finite() { fail bad("Nonfinite policy metric") }
         m.health = training_health(mut guard,c.recipe,m,b)
