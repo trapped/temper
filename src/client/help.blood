@@ -2,10 +2,11 @@ namespace temper
 
 // The public vocabulary also drives typo hints and shell completions.
 // Internal worker entry points must never appear here.
-priv const CLI_COMMANDS: str = "train distill runs projects worker quantize fuse artifacts eval evals models infer chat embed route serve deploy ps logs stop ui server datasets tokenize metal doctor sandbox verify completions help version"
+priv const CLI_COMMANDS: str = "train distill draft runs projects worker quantize fuse artifacts eval evals models infer chat embed route serve deploy ps logs stop ui server datasets tokenize metal doctor sandbox verify completions help version"
 
 priv fn command_actions(cmd: str) -> str {
     match cmd {
+        "draft" => "cache train eval"
         "distill" => "cache train"
         "runs" => "plan create list counts get watch wait view cancel resume metrics checkpoints logs events"
         "projects" => "list create link current move"
@@ -35,6 +36,11 @@ priv fn example_hint(a: Args, key: str = "") -> str {
         } else if key == "file" || key == "name" { "temper train -f examples/quickstart.yaml -n trial --plan" }
         else { TRAIN_EXAMPLE }
         "quantize" => "temper quantize test/tiny-qwen3 -o ./tiny-q4 --bits 4 --plan"
+        "draft" => match action {
+            "train" => "temper draft train ./cache -o ./draft --arch eagle"
+            "eval" => "temper draft eval ./draft --target test/tiny-qwen3 -d examples/rlvr.jsonl"
+            _ => "temper draft cache examples/support.jsonl --target test/tiny-qwen3 -o ./cache --plan"
+        }
         "distill" => match action {
             "cache" => "temper distill cache examples/support.jsonl -t test/tiny-qwen3 -o ./targets --plan"
             "train" => "temper distill train ./targets -m test/tiny-qwen3 --plan"
@@ -84,6 +90,7 @@ Quickstart
 Train & Distill
   train       Train from a dataset or YAML recipe
   distill     Train from cached targets or live teacher scores
+  draft       Cache target features, train a draft and verify greedy decoding
   runs        Plan, watch, resume or inspect training runs
   projects    Organize runs and link the current directory
   worker      Serve a distributed training shard
@@ -134,6 +141,7 @@ priv fn help_text(topic: str) -> str fails { Problem } {
         "help" => "temper help [COMMAND]\n\n  Show the command list or the same guide as temper COMMAND --help."
         "version" => "temper version\n\n  Print the installed version. Also accepts -V or --version."
         "train" => training_help()
+        "draft" => DRAFT_HELP
         "distill" => DISTILL_HELP
         "quantize" => QUANTIZE_HELP
         "fuse" => FUSE_HELP

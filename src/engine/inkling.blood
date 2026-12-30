@@ -134,6 +134,7 @@ pub fn ink_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32>
     let empty = PriorPass {}
     for i in 0..6u64 {
         x = ink_layer(w,s,i,x,mut blocks,empty,queries,h.pos,mut h.layers[i])?
+        h.taps.capture(i,x)
         h.finish_layer(i)
     }
     let initial = x.clone()
@@ -150,11 +151,13 @@ pub fn ink_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32>
         for i in 6..18u64 {
             let slot = i+12*pass
             x = ink_layer(w,s,i,x,mut blocks,prior,queries,h.pos,mut h.layers[slot])?
+            if pass == 2 { h.taps.capture(i,x) }
             h.finish_layer(slot)
         }
     }
     for i in 18..24u64 {
         x = ink_layer(w,s,i,x,mut blocks,empty,queries,h.pos,mut h.layers[i+24])?
+        h.taps.capture(i,x)
         h.finish_layer(i+24)
     }
     let q = w.vector(ink_key(w,"attn_res.output_query","final_input.query","final_input.query"),d)?

@@ -1,0 +1,44 @@
+namespace temper
+
+priv const DRAFT_HELP: str = r#"temper draft   ·   train and verify speculative decoders
+
+  temper draft cache DATA.jsonl --target MODEL -o CACHE_DIR
+      [--tap-layers SPEC] [--top-k 64] [--temperature 1.0] [--max-length N]
+      [--plan] [--json]
+  temper draft train CACHE_DIR -o DRAFT_DIR
+      [--arch eagle|dflash|standalone] [--layers 1|2|4] [--hidden N]
+      [--block-size 8] [--unroll-steps 3] [--iters N] [--batch-size N]
+      [--learning-rate LR] [--loss forward-kl|reverse-kl|js]
+      [--device auto|metal|cpu] [--plan] [--json]
+  temper draft eval DRAFT_DIR --target MODEL --dataset DATA.jsonl
+      [--lookahead 4|8] [--max-tokens 64] [--json]
+
+  Cache text, assistant responses or prompts once. Select zero-based
+  post-layer states with --tap-layers 0,7,last (default low, middle, last).
+  Replay checks the cache hashes and needs no target checkpoint.
+  Eagle unrolls predicted features. DFlash predicts a whole masked block.
+  Standalone writes a complete causal decoder with the target tokenizer.
+
+  Eval compares every greedy token with an independent target-only run.
+  Use text for raw prefixes, prompt or messages for chat. Tau counts
+  accepted draft tokens per verification, excluding the target bonus.
+  Cache plans skip scoring. Train plans validate every file without writing."#
+
+priv fn draft_cli(e: Endpoint, a: Args) needs {
+    std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
+} fails { Problem } {
+    if !e.remote.is_empty() { fail bad("Draft commands use local checkpoints and NVMe storage") }
+    match a.word(1) {
+        "cache" => {
+            let r = draft_cache(e.root,a)?
+            if a.has("json") { json_out(r)?; return }
+            if r.planned || a.show_status() {
+                let c = r.cache
+                say("${c.target.model} · top ${c.top_k} + tail · layer taps ${std.json.encode(c.target.tap_layers)}")?
+                say("${c.sequences} sequences · ${c.tokens} labels · ${c.truncated} truncated · ${c.cache_bytes} bytes")?
+            }
+            if !r.planned { say("Saved ${r.output} · SHA-256 ${r.manifest_sha256}")? }
+        }
+        _ => fail bad("Choose cache, train or eval. See temper draft --help.")
+    }
+}

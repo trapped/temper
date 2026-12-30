@@ -167,7 +167,13 @@ priv fn qwen4_moe(w: Weights, s: Shape, layer: u64, x: [f32]) -> Vec<f32> needs 
 
 pub fn qwen4_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
     let streams = q4_embeddings(w,s,ids)?
-    for layer in 0..s.layers { q4_block(w,s,layer,mut streams,ids,mut h)? }
+    for layer in 0..s.layers {
+        q4_block(w,s,layer,mut streams,ids,mut h)?
+        if h.taps.layers.contains(layer) {
+            let mixed = mix_streams(w,s,"hyper_connection_mixer",streams,false)?
+            h.taps.values.push(move mixed.hidden)
+        }
+    }
     mix_streams(w,s,"hyper_connection_mixer",streams,false)?.hidden.clone()
 }
 

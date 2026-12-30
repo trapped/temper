@@ -75,7 +75,7 @@ priv fn unknown_option(cmd: str, key: str, valid: [str]) -> Problem {
 priv fn check_action(a: Args) fails { Problem } {
     let cmd = a.word(0)
     match cmd {
-        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" => {
+        "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" | "draft" => {
             let sub = a.word(1)
             let choices = std.text.split_whitespace(command_actions(cmd))
             if !sub.is_empty() && !choices.contains(sub) {
@@ -174,8 +174,14 @@ priv fn short_key(word: str) -> str {
     }
 }
 
+// Draft depth is an architectural choice. Keep --layers as the usual
+// --num-layers shorthand on training and adapter commands.
+priv fn Args.canonical(a: Args, raw: str) -> str {
+    if raw == "layers" && a.word(0) == "draft" { "layers" } else { option_name(raw) }
+}
+
 pub fn Args.put(mut a: Args, key: str, value: str) fails { Problem } {
-    let name = option_name(key)
+    let name = a.canonical(key)
     if a.has(name) { fail bad("Duplicate option --$name") }
     if name.is_empty() || value.is_empty() { fail bad("Expected a value for --$name") }
     a.names.push(name.clone())
@@ -197,7 +203,7 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
         if raw.contains("=") {
             let pair = std.text.split_once(raw,"=") ?? fail bad("Invalid option")
             if flag(option_name(pair.before),a.word(0)) { fail bad("Flag --${pair.before} takes no value") }
-            if pair.after.is_empty() { fail missing_value(a,option_name(pair.before)) }
+            if pair.after.is_empty() { fail missing_value(a,a.canonical(pair.before)) }
             a.put(pair.before,pair.after)?
         } else if a.word(0) == "chat" && raw == "resume" && (i == argv.len() || argv[i].starts_with("-")) {
             a.put("resume","latest")?
@@ -205,7 +211,7 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
             a.put(raw,"true")?
         } else {
             if i >= argv.len() || argv[i].starts_with("--") || !short_key(argv[i]).is_empty() {
-                fail missing_value(a,option_name(raw))
+                fail missing_value(a,a.canonical(raw))
             }
             a.put(raw,argv[i])?
             i += 1
@@ -232,6 +238,12 @@ priv const DATA_TOKEN_KEYS: str = "model model-dir limit recipe max-length think
 priv fn command_keys(cmd: str, action: str) -> str {
     match cmd {
         "train" => "$TRAIN_CLI_KEYS resume step"
+        "draft" => match action {
+            "cache" => "target output tap-layers top-k temperature max-length plan"
+            "train" => "output arch layers block-size hidden unroll-steps iters batch-size learning-rate loss device plan"
+            "eval" => "target dataset lookahead max-tokens"
+            _ => ""
+        }
         "distill" => match action {
             "cache" => "teacher output top-k temperature max-length plan"
             "train" => "model loss iters batch-size learning-rate lora dense rank adapter-path plan"

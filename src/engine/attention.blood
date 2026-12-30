@@ -285,13 +285,14 @@ pub fn dense_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f3
     }
     let d = s.hidden
     let x = dense_embeddings(w,s,ids)?
-    if w.backend is .Metal(m) && muse_eligible(s) {
+    if w.backend is .Metal(m) && muse_eligible(s) && h.taps.layers.is_empty() {
         let y = muse_chain(m,w,s,move x,mut h,s.layers)?
         return norm(w,"norm.weight",y,d,s.eps,0.0)?
     }
     for l in 0..s.layers {
         let tape = DenseTrace {}
         x = dense_block(w,s,l,x,h.pos,h.keep,mut h.layers[l],mut tape)?
+        h.taps.capture(l,x)
         h.finish_layer(l)
     }
     norm(w,final_norm(s),x,d,s.eps,final_bias(w,s))?
