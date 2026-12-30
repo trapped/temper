@@ -167,7 +167,7 @@ priv fn completion_values(fish: bool) -> str {
         ("draft:*:--device","auto cpu metal"),
         ("draft:*:--arch","eagle dflash standalone"),
         ("draft:*:--layers","1 2 4"),
-        ("draft:*:--lookahead","4 8"),
+        ("draft:*:--lookahead","1 2 4 8"),
         ("draft:*:--loss","forward-kl reverse-kl js"),
         ("*:*:--device","auto cpu metal mlx ane"),
         ("distill:*:--recipe","distill"),

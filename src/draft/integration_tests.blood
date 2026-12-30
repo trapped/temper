@@ -25,8 +25,20 @@ test "draft cache integrity and atomic publication reject malformed rows, change
         atom(data,DRAFT_ROWS)?
         let result = draft_cache("",args)?
         assert result.cache.truncated == 1
+        let invalid_k = parse_args(["draft","cache",data,"--target","test/tiny-qwen3","--top-k","260","--plan"])?
+        assert (try draft_cache("",invalid_k)).is_err()
         let plan = parse_args(["draft","train",dir.clone(),"--plan","-o",out.clone()])?
         assert draft_train(plan)?.planned && !exists(out)
+        for size in [0u64,1,128,1000] {
+            let block = parse_args(["draft","train",dir.clone(),"--plan","--arch","dflash","--block-size","$size"])?
+            assert (try draft_train(block)).is_ok() == (size == 1 || size == 128)
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/data.nvme",4194304)?
+        for n in [0u64,1u64,NVME_PAGE,bytes.len()-NVME_PAGE,bytes.len()-1] {
+            atom("$dir/data.nvme",bytes.view_range(0,n))?
+            assert (try draft_train(plan)).is_err() && !exists(out)
+        }
+        atom("$dir/data.nvme",bytes.view_of())?
         let src = nvme_open("$dir/data.nvme",NVME_WEIGHTS)?
         defer nvme_close(move src)
         let r = draft_replay(src)?
@@ -81,6 +93,22 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
             assert result.prompts == 3 && result.tau == result.accepted.to_f64()/result.verify_steps.to_f64()
             if expected.is_empty() { expected = result.reference_sha256.clone() }
             assert result.token_sha256 == expected
+            // Same tokenizer and vocabulary, with one weight changed in a
+            // standalone target. Only the pinned checkpoint hash differs.
+            if arch == "standalone" {
+                let second = tmp.join("second")?
+                let target_cache = tmp.join("second-cache")?
+                let a = parse_args(["draft","cache",data.clone(),"--target",dir.clone(),"-o",target_cache.clone()])?
+                let _ = draft_cache("",a)?
+                let b = parse_args(["draft","train",target_cache,"--iters","0","--device","cpu","-o",second.clone()])?
+                let _ = draft_train(b)?
+                let check = parse_args(["draft","eval",second,"--target",dir.clone(),"-d",data.clone(),"--lookahead","1","--max-tokens","1"])?
+                assert draft_eval("",check)?.exact
+                draft_flip("$dir/model.safetensors")?
+                let .Err(err) = try draft_eval("",check) else { fail bad("Accepted changed target weights") }
+                assert err.message.contains("different frozen target")
+                draft_flip("$dir/model.safetensors")?
+            }
             for file in ["config.json","model.safetensors","draft_manifest.json","draft_manifest.sha256",
                          "tokenizer.json","tokenizer_config.json"] {
                 draft_flip("$dir/$file")?
