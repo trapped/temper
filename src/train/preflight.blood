@@ -111,6 +111,7 @@ priv fn check_sequence(t: Tokenizer, c: Config, row: Record, mut stats: TokenSta
 }
 
 priv fn preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.sys.Fs } fails { Problem } {
+    if p.config.recipe == "pretrain" { return pretrain_preflight(p,raw,validation)? }
     let c = p.config
     let s = read_shape(p.model,p.base_path)?
     let t = training_tokenizer(p,s)?

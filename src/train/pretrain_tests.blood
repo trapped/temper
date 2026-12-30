@@ -353,3 +353,25 @@ test "pretrain learns, resumes inside an epoch bit-exactly, exports only weights
         assert failed.status == "failed" && failed.artifact.is_empty() && failed.error.contains("Checksum mismatch")
     }
 }
+
+test "pretrain preflight shares byte tokenization, context boundaries and held-out splits without a checkpoint" {
+    provide { std.sys.MemFs } {
+        make_dir("config")?
+        let raw = "{\"text\":\"abcdefghijkl\"}\n{\"text\":\"xyz\"}\n{\"text\":\"test\"}\n"
+        for family in ["tiny","lfm3","qwen3.5"] {
+            let s = pre_fixture(family)
+            if family != "tiny" { s.vocab = 261 }
+            atom("config/config.json",pre_config(s))?
+            let c = Config { recipe: "pretrain",model: local_model("config")?.id.clone(),dataset: "train",max_length: 5,eval_split: 0.25 }
+            let check = preflight(plan_run(c,raw,"","config")?,raw,"")?
+            assert check.train.records == 2 && check.train.max_tokens == 13 && check.train.supervised == 15
+            assert check.train.truncated == 0 && check.validation.records == 1 && check.validation.supervised == 4
+            c.eval_split = 0.0
+            let val = r#"{"prompt":"abc","completion":"x"}"#
+            let extra = preflight(plan_run(c,raw,val,"config")?,raw,val)?
+            assert extra.train.records == 3 && extra.train.supervised == 19 && extra.validation.prefix_checks == 1
+            assert extra.validation.supervised+1 == extra.validation.total_tokens && extra.validation.truncated == 0
+            assert !exists("config/tokenizer.json") && !exists("config/model.safetensors")
+        }
+    }
+}

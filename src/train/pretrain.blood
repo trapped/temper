@@ -635,6 +635,61 @@ priv fn pre_add(mut total: PreScore, score: PreScore) {
 
 priv struct PreRows { docs: Vec<Sequence> = [], weights: Vec<f32> = [] }
 
+priv fn pre_fragment(seq: Sequence, limit: u64, mut start: u64) -> Sequence {
+    let end = std.num.min(start+limit,seq.ids.len())
+    let part = Sequence { ids: seq.ids.slice(start,end),mask: seq.mask.slice(start,end) }
+    part.mask[0] = false
+    start = end-1
+    move part
+}
+
+// Report source-document lengths. A context break reuses an input token
+// and loses no labels, so it is not a truncation. Scan one record at a time.
+priv fn pre_check_document(t: Tokenizer, c: Config, s: Shape, row: Record, mut stats: TokenStats) fails { Problem } {
+    let seq = prepare(t,row,std.u64.MAX,c.thinking)?
+    let n = seq.ids.len()
+    if !row.messages.is_empty() {
+        let turns = row.messages.slice(0,row.messages.len()-1)
+        let thinking = if t.family == "lfm3" { c.thinking } else { reason_in_example(row.messages,c.thinking) }
+        let prompt = chat_sequence(t,turns,true,thinking,"",row.context)?
+        let count = prompt.ids.len()
+        if count >= n || seq.ids.view_of()[0..count] != prompt.ids.view_of() || !seq.mask[count] {
+            fail bad("The generation prompt does not match the pretraining sequence")
+        }
+        for turn in row.messages { stats.thinking_tokens += encode(t,turn.reasoning_content).len() }
+        stats.prefix_checks += 1
+    }
+    let start: u64 = 0
+    while start+1 < n {
+        let part = pre_fragment(seq,c.max_length,mut start)
+        for i in 0..part.ids.len() {
+            if part.ids[i] >= s.vocab || part.mask[i] != (i > 0) { fail bad("Invalid pretraining token or mask") }
+        }
+        stats.supervised += part.ids.len()-1
+    }
+    if stats.records == 0 || n < stats.min_tokens { stats.min_tokens = n }
+    stats.max_tokens = std.num.max(stats.max_tokens,n)
+    stats.records += 1
+    stats.total_tokens += n
+    stats.mean_tokens = stats.total_tokens.to_f32()/stats.records.to_f32()
+}
+
+priv fn pretrain_preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.sys.Fs } fails { Problem } {
+    let s = pre_source(p.model,p.base_path)?
+    let t = pre_tokenizer(pre_tokenizer_text(p.base_path,s)?,s)?
+    let check = Preflight {}
+    let offset: u64 = 0
+    for i in 0..p.records+p.eval_records {
+        let external = i >= p.records && !validation.is_empty()
+        if external && i == p.records { offset = 0 }
+        let line = if external { pre_line(validation,mut offset)? } else { pre_line(raw,mut offset)? }
+        let row = parse_one(line.trim(),"cpt")?
+        if i < p.records { pre_check_document(t,p.config,s,row,mut check.train)? }
+        else { pre_check_document(t,p.config,s,row,mut check.validation)? }
+    }
+    move check
+}
+
 priv fn pre_flush(w: Weights, s: Shape, c: Config, mut model: PreModel, mut rows: PreRows, backward: bool,
                   mut score: PreScore) needs { Apple } fails { Problem } {
     if rows.docs.is_empty() { return }
@@ -650,13 +705,10 @@ priv fn pre_batch(w: Weights, s: Shape, c: Config, t: Tokenizer, mut model: PreM
     for _ in 0..count {
         let doc = parse_one(pre_line(raw,mut offset)?.trim(),"cpt")?
         let seq = prepare(t,doc,std.u64.MAX,c.thinking)?
-        if seq.ids.len() < 2 { fail bad("A pretraining document needs at least one next-token target") }
         let start: u64 = 0
         while start+1 < seq.ids.len() {
-            let end = std.num.min(start+c.max_length,seq.ids.len())
-            rows.docs.push(Sequence { ids: seq.ids.slice(start,end),mask: seq.mask.slice(start,end) })
+            rows.docs.push(pre_fragment(seq,c.max_length,mut start))
             rows.weights.push(doc.weight)
-            start = end-1
             if rows.docs.len() == c.batch_size { pre_flush(w,s,c,mut model,mut rows,backward,mut score)? }
         }
     }
