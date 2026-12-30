@@ -40,6 +40,8 @@ The two-layer export produced identical six-token greedy continuations in Temper
 
 ## Measuring acceptance
 
+Choose `--lookahead` 1, 2, 4 (default) or 8. DFlash proposes at most its configured block size. A one-token budget or an immediate stop uses only the target's first token, with zero verification steps and no acceptance observations.
+
 The target chooses the first token. Each verification checks a candidate block in a single causal target pass, accepts the matching prefix and emits the target correction or bonus when budget permits. After rejection, replaying the committed prefix restores recurrent and convolution state as well as KV state. An independent greedy target-only run then checks every output ID, including any stop token. A mismatch fails evaluation.
 
 - `tau` counts accepted draft tokens per verification, excluding the initial token, corrections and bonuses.

@@ -219,7 +219,8 @@ priv const DILOCO_HELP: str = r#"temper worker diloco NODE.json [--model NAME|PA
   Run one CPU coordinator or training island for a decoder fragment.
   NODE.json sets the job, private state directory and, for islands, the
   island ID, local data shard and coordinator address. Only the coordinator
-  takes --port. Use --port 0 --json to print the bound address at startup.
+  takes --port. With --json, read the bound address on stderr at startup
+  and the single final result on stdout. Use --port 0 for a free port.
 
   Set TEMPER_CLUSTER_TOKEN to one private 32-byte hex key per island.
   The coordinator takes a comma-separated list in island order. Give each

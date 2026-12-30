@@ -4,7 +4,10 @@ The [DiLoCo module](../src/dist/diloco.blood) and [activation verifier](../src/d
 
 ## Reproduce the measurements
 
+Build the executable first. The `diloco` filter also runs the loopback tests, which launch `.build/temper` as separate processes.
+
 ```sh
+make build
 TEMPER_WAVE7_BENCH=1 BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 \
   blood --db .blood/build --frozen test --release --engine native --show-output -k diloco
 blood --db .blood/build --frozen test --release --engine native --show-output -k toploc

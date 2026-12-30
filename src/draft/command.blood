@@ -11,7 +11,7 @@ priv const DRAFT_HELP: str = r#"temper draft   ·   train and verify speculative
       [--learning-rate LR] [--loss forward-kl|reverse-kl|js]
       [--device auto|metal|cpu] [--plan] [--json]
   temper draft eval DRAFT_DIR --target MODEL --dataset DATA.jsonl
-      [--lookahead 4|8] [--max-tokens 64] [--json]
+      [--lookahead 1|2|4|8] [--max-tokens 64] [--json]
 
   Use -o, --output for a new directory and -q, --quiet for results only.
   Cache text, assistant responses or prompts once. Select zero-based

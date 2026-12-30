@@ -1,0 +1,131 @@
+namespace temper
+
+// Cover the inline links, ATX headings and image sources used by the guides.
+// Never open a URL or run a command from a document.
+priv fn guide_link(source: str, url: str) needs { std.sys.Fs } fails { Problem } {
+    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { return }
+    let parts = std.text.split(url,"#")
+    let target = if url.starts_with("#") { source.clone() }
+        else if source == "README.md" { parts[0].clone() } else { "docs/${parts[0]}" }
+    if !exists(target) { fail bad("$source links to missing $url") }
+    if parts.len() == 1 { return }
+    for line in read_text(target)?.lines() {
+        if !line.starts_with("#") { continue }
+        let slug = ""
+        for c in lower(line).chars() {
+            if std.text.is_alphanumeric(c) || c == '-' || c == '_' { slug.push(std.text.from_scalar(c)) }
+            else if c == ' ' && !slug.is_empty() { slug.push("-") }
+        }
+        if slug == parts[1] { return }
+    }
+    fail bad("$source links to missing heading $url")
+}
+
+priv fn guide_command(text: str) fails { Problem } {
+    let words = std.text.split_whitespace(text)
+    if words.is_empty() { return }
+    match words[0] { "temper" | ".build/temper" | "\"$$g\"" => {}, _ => return }
+    // Only check verbs and option names. Shell quoting, expanded variables
+    // and example paths are outside the CLI parser's responsibility.
+    let argv: Vec<str> = []
+    let quote = ""
+    for i in 1..words.len() {
+        let w = words[i]
+        if !quote.is_empty() {
+            if w.ends_with(quote) { quote = "" }
+            continue
+        }
+        if (w.starts_with("\"") || w.starts_with("'")) && !w.ends_with(w[0..1]) {
+            quote = w[0..1].clone()
+        }
+        match words[i] { "|" | ">" | ">>" | "&&" | "&" => break, _ => {} }
+        argv.push(words[i].clone())
+    }
+    let a = parse_args(argv)?
+    let cmd = a.word(0)
+    if !std.text.split_whitespace(CLI_COMMANDS).contains(cmd) { fail unknown_command(cmd) }
+    check_action(a)?
+    let action = if cmd == "train" && a.has("resume") { "--resume" }
+        else if cmd == "chat" && a.has("list") { "--list" }
+        else if cmd == "doctor" && a.has("metal-profile") { "--metal-profile" }
+        else if cmd == "doctor" && a.has("gradients") { "--gradients" }
+        else { a.word(1) }
+    a.accept(a.pos.len(),command_keys(cmd,action))?
+}
+
+priv fn check_guide(path: str) needs { std.sys.Fs } fails { Problem } {
+    let code = false
+    for line in std.text.replace(read_text(path)?,"\\\n"," ").lines() {
+        let row = line.trim()
+        if row.starts_with("```") || row.starts_with("~~~") { code = !code; continue }
+        if code {
+            guide_command(row)?
+            if (try std.text.split_once(row," | ")) is .Ok(pipe) { guide_command(pipe.after)? }
+            continue
+        }
+        for marker in ["](","<img src=\""] {
+            let links = std.text.split(row,marker)
+            for i in 1..links.len() {
+                let end = if marker == "](" { ")" } else { "\"" }
+                let match_url = std.text.split_once(links[i],end) ?? fail bad("Unclosed link in $path")
+                guide_link(path,match_url.before)?
+            }
+        }
+        let segments = std.text.split(row,"`")
+        for i in 0..segments.len() {
+            if i%2 == 1 && segments[i].starts_with("temper ") { guide_command(segments[i])? }
+        }
+    }
+    if code { fail bad("Unclosed code block in $path") }
+}
+
+test "CLI documentation resolves links, headings, commands and flags in the README and every guide" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = ["README.md"]
+        for file in std.sys.Fs.list("docs")? {
+            if file.name.ends_with(".md") { files.push("docs/${file.name}") }
+        }
+        for path in files {
+            check_guide(path) catch { Problem { message } => {
+                std.sys.Stdio.eprintln("$path  $message")
+                fail bad(message)
+            } }
+        }
+        assert (try guide_link("README.md","#nonexistent-heading")).is_err()
+        assert (try guide_command("temper draft missing-action")).is_err()
+        assert (try guide_command("temper infer model --learning-rate 1")).is_err()
+    }
+}
+
+test "CLI documentation tracks the generated Metal count independently of historical measurements" {
+    provide { std.sys.Host } {
+        assert read_text("docs/validation.md")?.contains("$METAL_KERNEL_COUNT kernels")
+        assert read_text("docs/compute-multipliers.md")?.contains("Historical AOT executable at `dbd08fb` (223 kernels")
+    }
+}
+
+test "CLI documentation distinguishes SuperBPE tokenizers from unmarked Qwen notebook exports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-doc-bpe")?
+        defer tmp.close_quiet()
+        let config = tmp.join("config.json")?
+        let sample = "New York City"
+        let corpus = bpe_corpus(std.text.repeat("{\"text\":\"$sample\"}\n",24),true)?
+        let fitted = train_bpe(corpus,"superbpe",272,265,["<|startoftext|>","<|im_end|>"])?
+        atom(tmp.join("tokenizer.json")?,fitted.json)?
+        let s = tiny_shape()
+        s.family = "qwen3.5"
+        s.vocab = fitted.vocab_size
+        atom(config,r#"{"model_type":"qwen3_5_text","temper_pretrained":true}"#)?
+        let generic = tokenizer(tmp.path(),s)?
+        let regular = encode(generic,sample)
+        atom(config,r#"{"model_type":"qwen3_5_text","temper_tokenizer_family":"superbpe"}"#)?
+        let tagged = tokenizer(tmp.path(),s)?
+        let merged = encode(tagged,sample)
+        assert regular.len() == 5 && merged.len() == 1
+        assert decode(tagged,merged) == sample && decode(generic,regular) == sample
+        let guide = read_text("docs/colab.md")?
+        assert guide.contains("temper_tokenizer_family") && guide.contains("--token-ids")
+        assert guide.contains("[SuperBPE](tokenization.md)")
+    }
+}

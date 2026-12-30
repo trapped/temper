@@ -6,8 +6,12 @@ pub fn say(line: str) needs { std.sys.Stdio } fails { Problem } {
 
 pub fn clean(value: str) -> str { terminal.sanitize(value) }
 
+priv fn json_result<T: std.Json>(value: T) -> str {
+    "{\"ok\":true,\"data\":${std.json.encode(value)}}"
+}
+
 pub fn json_out<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Problem } {
-    say("{\"ok\":true,\"data\":${std.json.encode(value)}}")?
+    say(json_result(value))?
 }
 
 pub fn json_event<T: std.Json>(kind: str, data: T) needs { std.sys.Stdio } fails { Problem } {

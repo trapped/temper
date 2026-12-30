@@ -10,7 +10,6 @@ make check
 make smoke
 make verify-quantize-distill
 make doctor
-make lint
 make verify-access
 make verify-remote-policy
 # With Xcode’s optional Metal component
@@ -18,6 +17,10 @@ make verify-metallib
 make verify-aot
 make audit
 ```
+
+The generated Metal library currently has **235 kernels**. Check `temper metal info --json` for the count in your executable. Older benchmark receipts identify the binary used for that measurement.
+
+Run `make lint` separately to review diagnostics. With Blood 0.0.25 it exits nonzero on existing warnings in the Metal code and training tests. `make check` does not run the linter.
 
 `make verify-quantize-distill` uses `jq` and the built-in CPU decoder. It compares planned sizes with verified Q4, Q8, FP8 and Int4 exports, checks cache hashes independently with `shasum`, removes access to the teacher and data, then trains and reloads LoRA and dense students. It also exercises tokenizer and manifest rejection, compares online plans and runs one live teacher update.
 

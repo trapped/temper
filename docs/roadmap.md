@@ -1,6 +1,6 @@
 # Temper research roadmap
 
-Measure wall time, memory and quality on the same task. Language-model runs report bits per byte (BPB) on the same 961,928 held-out FineWeb-Edu text bytes. Decision tests report calibration. Control tests report closed-loop tracking error. Results below identify the device and workload because speedups from different experiments cannot simply be multiplied.
+Measure wall time, memory and quality on the same task. The B0–B3 final evaluations and cross-layer KV ablations report bits per byte (BPB) on the same 961,928 held-out FineWeb-Edu text bytes. Decision tests report calibration. Control tests report closed-loop tracking error. Results below identify the device and workload because speedups from different experiments cannot simply be multiplied.
 
 **CLI** identifies a command you can run. **Reference** identifies a tested Blood API or experimental path. **Projection** identifies a cost model. **Open pending cloud hardware** applies to the two live accelerator checks in section 2.
 
@@ -106,6 +106,8 @@ The [four-island in-process test](prime-intellect-diloco.md) separately measured
 YOCO had the lowest BPB. CLA g=2 had the highest throughput. LCKV minimized retained KV and worsened BPB. Across 492 independent gradient probes, maximum relative error was 2.716e−8 on CPU, 1.243e−6 on FP32 Metal and 0.001663 on mixed Metal.
 
 **M1 and M4 Max CPU reference.** [Inference tests](../src/engine/kv_compress_tests.blood) cover grouped E2M1 storage with E4M3 scales, [TriAttention](https://arxiv.org/abs/2604.04921) pre-RoPE scoring and shared [CLSA](https://arxiv.org/abs/2606.06467) routes. On 96 tiny-decoder tokens, keys and values together used 36 B/token versus 96 in FP16. Key/value SNR was 20.92/20.82 dB. Sliding replay matched all 512 ticks exactly. A synthetic four-layer rank-two [xKV](https://arxiv.org/abs/2503.18893) cache used 3,584 bytes of FP32 factors versus 49,152 dense FP16 bytes, excluding SVD workspace. Standard CLI generation retains its existing cache. These tests establish no deployed [CSA2 and FP4](https://arxiv.org/abs/2609.19969) decode speedup.
+
+**FP4 limits.** The [CPU codec](../src/engine/kv_compress.blood) uses nine bytes per group of up to 16 scalars and pads the last group of each row. Its largest magnitude is 6 × 448 = 2,688. In a 17-value test with one 10,000 and sixteen 0.001 values, the outlier saturated, the next 15 values rounded to zero, and the final value in its own group reconstructed as 0.0009765625. SNR on that row was 2.72 dB. Small padded rows can use more bytes than FP16.
 
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 

@@ -40,6 +40,17 @@ if command -v bash >/dev/null; then
         check_temper diloco worker di
         check_temper cpu worker diloco node.json --device c
         check_temper wsd train --schedule w
+        check_temper --lookahead=1 draft eval --lookahead=1
+        check_temper xhigh chat --reasoning-effort x
+        check_temper 2 draft eval --lookahead = 2
+        check_temper --ephemeral chat --resume --ep
+        check_temper --step train --resume trial --st
+        check_temper cache help draft ca
+        if check_temper dpo eval --recipe d || check_temper --split datasets import file --sp ||
+            check_temper --rank train --resume trial --ra || check_temper --model chat --list --mo ||
+            check_temper --format artifacts get --fo || check_temper --limit datasets validate --li ||
+            check_temper --help infer --stop --he || check_temper cpu doctor --metal-profile --device c ||
+            check_temper --remote draft train --rem; then exit 1; fi
     ' sh "$dir/temper.bash"
 fi
 
@@ -71,6 +82,15 @@ if command -v zsh >/dev/null; then
         check_temper diloco worker di
         check_temper cpu worker diloco node.json --device c
         check_temper fp8 quantize --format f
+        check_temper --lookahead=2 draft eval --lookahead=2
+        check_temper xhigh eval --reasoning-effort x
+        check_temper --ephemeral chat --resume --ep
+        check_temper --step runs create --resume trial --st
+        check_temper cache help draft ca
+        if check_temper dpo eval --recipe d || check_temper --split datasets import file --sp ||
+            check_temper --rank train --resume trial --ra || check_temper --model chat --list --mo ||
+            check_temper --output datasets versions --ou || check_temper cpu doctor --metal-profile --device c ||
+            check_temper --remote distill cache --rem; then exit 1; fi
     ' sh "$dir/temper.zsh"
 fi
 
@@ -91,6 +111,18 @@ if command -v fish >/dev/null; then
         contains -- metal (complete -C "temper worker diloco node.json --device "); and exit 1
         contains -- mlx (complete -C "temper quantize --format "); or exit 1
         contains -- --bits (complete -C "temper quantize MODEL --bi"); or exit 1
+        contains -- --lookahead=1 (complete -C "temper draft eval --lookahead=1"); or exit 1
+        contains -- xhigh (complete -C "temper infer --reasoning-effort x"); or exit 1
+        contains -- --ephemeral (complete -C "temper chat --resume --ep"); or exit 1
+        contains -- --step (complete -C "temper train --resume trial --st"); or exit 1
+        contains -- cache (complete -C "temper help draft ca"); or exit 1
+        contains -- dpo (complete -C "temper eval --recipe "); and exit 1
+        contains -- --split (complete -C "temper datasets import file --sp"); and exit 1
+        contains -- --rank (complete -C "temper train --resume trial --ra"); and exit 1
+        contains -- --model (complete -C "temper chat --list --mo"); and exit 1
+        contains -- cpu (complete -C "temper doctor --metal-profile --device "); and exit 1
+        contains -- --remote (complete -C "temper edit thinkingless --rem"); and exit 1
+        contains -- --split (complete -C "temper datasets import hf --sp"); or exit 1
 FISH
 fi
 
@@ -108,3 +140,17 @@ if "$temper" trian -q --json >"$dir/error"; then exit 1; fi
 grep -q '^{"ok":false,.*Did you mean train?' "$dir/error"
 if "$temper" train --modle tiny --progress-jsonl >"$dir/error"; then exit 1; fi
 grep -q '^{"type":"error".*Did you mean --model?' "$dir/error"
+
+# A read-only destination must leave the directory empty and still produce a
+# diagnostic with --quiet. An elevated user may retain write permission.
+mkdir "$dir/locked"
+chmod 500 "$dir/locked"
+if [ ! -w "$dir/locked" ]; then
+    "$temper" datasets push fixture examples/support.jsonl >"$dir/result"
+    if "$temper" datasets download fixture -o "$dir/locked/result" -q --json >"$dir/error"; then exit 1; fi
+    grep -q '^{"ok":false,"error":{"message":' "$dir/error"
+    if "$temper" artifacts export cli -o "$dir/locked/model" -q 2>"$dir/error"; then exit 1; fi
+    test -s "$dir/error"
+    test -z "$(ls -A "$dir/locked")"
+fi
+chmod 700 "$dir/locked"

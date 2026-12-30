@@ -62,7 +62,9 @@ ReLoRA targets Q/K/V/O in the final four layers, accumulates `(alpha/r) BA` into
 
 ## Mac interchange
 
-Copy the entire `export` directory for a dense run. Use the prompt IDs from the receipt to avoid consumer-specific tokenization differences. The current Temper branch predates its SuperBPE front end. All-attention configurations receive one extra identity residual at export so Inferrax can infer the RMSNorm convention from the convolution shape. The notebook verifies unchanged probe logits.
+Copy the entire `export` directory for a dense run. Compare the first generated ID using the exact prompt IDs in `ready.json`. Temper supports [SuperBPE](tokenization.md), but the notebooks export a Qwen3.5 config without `temper_tokenizer_family`. That selects Qwen pre-tokenization, which can split a learned multiword token even when the tokenizer files match.
+
+All-attention configurations receive one extra identity residual at export so Inferrax can infer the RMSNorm convention from the convolution shape. The notebook verifies unchanged probe logits.
 
 ```sh
 ids=$(jq -r '.input_ids | map(tostring) | join(",")' export/ready.json)
@@ -80,7 +82,7 @@ For sparse jobs, choose the full export with `FULL_MOE`. Reopening a completed r
 
 Use each folder’s own `ready.json` and substitute its path for `export` above. The routed conversion preserves every expert and router. It expresses Qwen3 attention in Inferrax’s Qwen3.5 MoE layout with a constant half gate and doubled output projection, converts norm offsets and adds a zero shared expert. Rounding and ties can change predictions.
 
-**Temper on this branch cannot route the Qwen3 MoE.** Its preview uses a fixed mixture calibrated on up to 256 training tokens. It may give substantially different answers. Keep a full copy for evaluation.
+**Temper cannot route this Qwen3 MoE export.** Its preview uses a fixed mixture calibrated on up to 256 training tokens. It may give substantially different answers. Keep a full copy for evaluation.
 
 ## Native Blood probes
 

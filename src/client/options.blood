@@ -72,21 +72,97 @@ priv fn unknown_option(cmd: str, key: str, valid: [str]) -> Problem {
     bad("Unknown option --$key.$hint See temper$topic --help.")
 }
 
+priv fn check_verb(cmd: str, sub: str) fails { Problem } {
+    let choices = std.text.split_whitespace(command_actions(cmd))
+    if !choices.contains(sub) {
+        fail bad("Unknown $cmd command $sub.${suggestion(sub,choices)} See temper $cmd --help.")
+    }
+}
+
 // Only these groups require a fixed verb. Other commands can take arbitrary
 // model names, dataset paths or (for sandbox) an executable in this position.
 priv fn check_action(a: Args) fails { Problem } {
     let cmd = a.word(0)
     match cmd {
         "runs" | "projects" | "artifacts" | "evals" | "models" | "datasets" | "tokenize" | "metal" |
-        "edit" | "draft" | "worker" => {
-            let sub = a.word(1)
-            let choices = std.text.split_whitespace(command_actions(cmd))
-            if !sub.is_empty() && !choices.contains(sub) {
-                fail bad("Unknown $cmd command $sub.${suggestion(sub,choices)} See temper $cmd --help.")
-            }
-        }
+        "edit" | "draft" | "worker" | "completions" => if a.pos.len() > 1 { check_verb(cmd,a.word(1))? }
         _ => {}
     }
+}
+
+// Plans and saved configurations should not accept a date that cannot
+// appear on the calendar. Family-specific templates further restrict effort.
+priv const EFFORT_NAMES: str = "none minimal low medium high xhigh max"
+
+priv fn check_template_options(a: Args) fails { Problem } {
+    let date = a.opt("current-date","none")
+    if date != "none" && (!valid_date(date) || (try std.time.parse_rfc3339("${date}T00:00:00Z")).is_err()) {
+        fail bad("Expected a valid --current-date YYYY-MM-DD or none")
+    }
+    if a.has("reasoning-effort") && !std.text.split_whitespace(EFFORT_NAMES).contains(lower(a.opt("reasoning-effort"))) {
+        fail bad("Unknown --reasoning-effort. Choose from $EFFORT_NAMES")
+    }
+}
+
+// A plan, an empty list, or a detached job can return before the consumer
+// reads its options. Check those inputs before any I/O or job creation.
+priv fn check_cli_inputs(a: Args, tty: bool = false) fails { Problem } {
+    let cmd = a.word(0)
+    if a.has("timeout") { let _ = a.uint("timeout")? }
+    if a.has("port") {
+        let port = a.uint("port")?
+        if port > 65535 || (port == 0 && cmd != "worker") {
+            fail bad(if cmd == "worker" { "Use --port 0–65535" } else { "Use --port 1–65535" })
+        }
+    }
+    if cmd == "runs" && a.word(1) == "view" {
+        let w = a.uint("width",100)?
+        let h = a.uint("height",28)?
+        if w == 0 || w > 512 || h == 0 || h > 256 { fail bad("Expected 1–512 columns and 1–256 rows") }
+    }
+    if cmd == "eval" || cmd == "infer" || cmd == "chat" || cmd == "serve" || cmd == "deploy" {
+        check_template_options(a)?
+    }
+    if cmd == "eval" {
+        let _ = resolve_device(a.opt("device","auto"))?
+        let c = sampling(a)?
+        if c.max_tokens < 1 || c.max_tokens > 4096 || c.temperature < 0.0 ||
+           c.top_p <= 0.0 || c.top_p > 1.0 || c.top_k == 0 || c.top_k > 1024 {
+            fail bad("Use --max-tokens 1–4096, nonnegative --temperature, --top-p in (0,1] and --top-k 1–1024")
+        }
+        let limit = a.uint("max-length",8192)?
+        let timeout = a.uint("verifier-timeout",30)?
+        if limit < 2 || limit > 8192 || timeout < 1 || timeout > 600 {
+            fail bad("Use --max-length 2–8192 and --verifier-timeout 1–600")
+        }
+        let _ = a.real("pass-threshold",0.0)?
+        let threshold = a.real("min-confidence",0.0)?
+        if threshold < 0.0 || threshold > 1.0 { fail bad("Expected --min-confidence in [0,1]") }
+    }
+    if (cmd == "chat" || cmd == "serve" || cmd == "deploy") && a.has("model") && a.pos.len() > 1 {
+        fail bad("Pass the model only once")
+    }
+    if cmd == "chat" && tty && a.has("json") && !a.has("list") && !a.has("prompt") {
+        fail bad("For chat --json pass --prompt TEXT or pipe the prompt on stdin")
+    }
+    if cmd == "infer" {
+        let positional = a.pos.len() > (if a.has("model") { 1u64 } else { 2u64 })
+        if a.has("token-ids") && (positional || a.has("prompt") || a.has("system")) {
+            fail bad("Use --token-ids without a prompt or --system")
+        }
+        if a.has("raw") && a.has("system") { fail bad("--raw bypasses --system") }
+    }
+}
+
+// This also runs when parsing failed. Everything after -- is data, even if a
+// prompt or a sandbox argument happens to spell an output switch.
+priv fn output_requested(args: [str], flag_name: str) -> bool {
+    for word in args {
+        if word == "--" { break }
+        if word == flag_name || word.starts_with("$flag_name=") ||
+           (flag_name == "--progress-jsonl" && word == "--progress_jsonl") { return true }
+    }
+    false
 }
 
 pub fn Args.required(a: Args, i: u64, label: str) -> str fails { Problem } {
@@ -157,10 +233,11 @@ priv fn option_name(raw: str, cmd: str = "") -> str {
 priv fn flag(key: str, cmd: str = "") -> bool {
     match key {
         "quiet" => true
+        "stop" => cmd == "ui"
         "verify" => cmd == "quantize" || cmd == "edit"
         "preserve-norm" => cmd == "edit"
         "version" | "help" | "preflight" | "gradients" | "metal-profile" | "wait" | "detach" | "plain" | "json" | "plan" | "no-color" | "no-tui" |
-        "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "stop" | "raw" |
+        "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "raw" |
         "metrics" | "redact" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
         _ => false
     }
@@ -200,7 +277,7 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
         if positional || !word.starts_with("-") || word == "-" { a.pos.push(word.clone()); continue }
         let raw = if word.starts_with("--") { word[2..].clone() } else { short_key(word) }
         if raw.is_empty() { fail bad("Unknown option $word. See temper --help.") }
-        if raw == "no-thinking" && a.word(0) != "edit" { a.put("thinking","off")?; continue }
+        if (raw == "no-thinking" || raw == "no_thinking") && a.word(0) != "edit" { a.put("thinking","off")?; continue }
         if raw.contains("=") {
             let pair = std.text.split_once(raw,"=") ?? fail bad("Invalid option")
             if flag(option_name(pair.before,a.word(0)),a.word(0)) { fail bad("Flag --${pair.before} takes no value") }
@@ -231,14 +308,17 @@ pub const TRAIN_KEYS: str = "model teacher dataset name project recipe device ep
 // an existing run, for example, differ from those for creating a new one.
 priv const TRAIN_CLI_KEYS: str = "$TRAIN_KEYS file local compute plan preflight yaml $WATCH_KEYS"
 priv const RESUME_KEYS: str = "step name epochs iters max-steps device $WATCH_KEYS"
+priv const TRAIN_RESUME_KEYS: str = "resume $RESUME_KEYS compute local peers"
 priv const EVAL_KEYS: str = "model dataset model-dir device name metric recipe dimensions min-confidence baseline limit samples plan local wait max-length adapter adapter-path max-tokens temperature top-p top-k seed thinking reasoning-effort current-date mask-prompt no-mask-prompt verifier verifier-args verifier-timeout pass-threshold max-drop output verbose"
 priv const PROMPT_KEYS: str = "model model-dir adapter device prompt local compute offline"
 priv const GENERATE_KEYS: str = "$PROMPT_KEYS max-tokens temperature top-p top-k seed thinking reasoning-effort current-date system stream stop"
 priv const DATA_TOKEN_KEYS: str = "model model-dir limit recipe max-length thinking reasoning-effort current-date mask-prompt no-mask-prompt $ROUTER_KEYS"
+priv const DATA_IMPORT_KEYS: str = "name recipe $ROUTER_KEYS"
+priv const RECIPE_NAMES: str = "sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"
 
 priv fn command_keys(cmd: str, action: str) -> str {
     match cmd {
-        "train" => "$TRAIN_CLI_KEYS resume step"
+        "train" => if action == "--resume" { TRAIN_RESUME_KEYS } else { "$TRAIN_CLI_KEYS resume step" }
         "draft" => match action {
             "cache" => "target output tap-layers top-k temperature max-length plan"
             "train" => "output arch layers block-size hidden unroll-steps iters batch-size learning-rate loss device plan"
@@ -260,6 +340,7 @@ priv fn command_keys(cmd: str, action: str) -> str {
         "fuse" => "model model-dir adapter adapter-path output save-path dtype plan verify-against"
         "runs" => match action {
             "create" => "$TRAIN_CLI_KEYS resume step"
+            "--resume" => TRAIN_RESUME_KEYS
             "plan" => TRAIN_CLI_KEYS
             "resume" => RESUME_KEYS
             "wait" | "watch" => WATCH_KEYS
@@ -283,10 +364,12 @@ priv fn command_keys(cmd: str, action: str) -> str {
             _ => "local offline"
         }
         "datasets" => match action {
-            "inspect" | "validate" | "preview" | "view" => "limit recipe model $ROUTER_KEYS"
+            "inspect" | "validate" => "recipe model $ROUTER_KEYS"
+            "preview" | "view" => "limit recipe model $ROUTER_KEYS"
             "tokenize" => DATA_TOKEN_KEYS
-            "import" => "name recipe split subset file limit offset $ROUTER_KEYS"
-            "push" => "name recipe $ROUTER_KEYS"
+            "import" => "$DATA_IMPORT_KEYS split subset file limit offset"
+            "import-file" => DATA_IMPORT_KEYS
+            "push" => "recipe $ROUTER_KEYS"
             "download" => "output force"
             "" | "list" => "search"
             _ => ""
@@ -297,7 +380,7 @@ priv fn command_keys(cmd: str, action: str) -> str {
             _ => ""
         }
         "infer" => "$GENERATE_KEYS raw token-ids top-logits"
-        "chat" => "$GENERATE_KEYS resume ephemeral list search limit"
+        "chat" => if action == "--list" { "list search limit local" } else { "$GENERATE_KEYS resume ephemeral list search limit" }
         "route" => "$PROMPT_KEYS system min-confidence"
         "embed" => "$PROMPT_KEYS dimensions input-type pool"
         "serve" | "deploy" => "port model model-dir adapter device compute local detach offline current-date reasoning-effort"
@@ -306,7 +389,11 @@ priv fn command_keys(cmd: str, action: str) -> str {
         "server" => "port verifier verifier-args"
         "worker" => if action == "diloco" { "port model device" }
             else { "port model model-dir device verifier verifier-args verifier-timeout" }
-        "doctor" => "device gradients model model-dir rank num-layers target-modules token-ids metal-profile layer projection lengths repeats baseline"
+        "doctor" => match action {
+            "--gradients" => "device gradients model model-dir rank num-layers target-modules token-ids"
+            "--metal-profile" => "metal-profile model model-dir layer projection lengths repeats device baseline"
+            _ => "device gradients model model-dir rank num-layers target-modules token-ids metal-profile layer projection lengths repeats baseline"
+        }
         "metal" => match action {
             "compile" => "output emit"
             "check" => "metallib"
@@ -337,6 +424,7 @@ pub fn on_off(value: str) -> bool fails { Problem } {
 }
 
 priv fn text_config(a: Args) -> Config fails { Problem } {
+    check_template_options(a)?
     let recipe = a.opt("recipe","sft")
     if recipe == "decision-model" { recipe = "decision" }
     let c = Config {}

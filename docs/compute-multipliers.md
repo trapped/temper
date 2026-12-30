@@ -331,7 +331,7 @@ The crossing times therefore reflect both save costs and system load.
 | Frozen selection and trial hashes | `3f4e68d5c5b222953c47f0f59d4d1f9d4f9149d6173884fb755b104b75e679a0` |
 | Tokenizer | `8db188e2dbb6cf99e7394e2d47ddc1fd7ebb4b6b328c7c4dcd9b040e493178e9` |
 | Training windows | `1309c9c63479119c7f3ac91242551388595f5b77553b9fb16022bf4b09ffb417` |
-| AOT executable (223 kernels) | `a5aa24205c2a70caf27341233fa3487419de6ad2dd0e75e67ed37b73aba832e9` |
+| Historical AOT executable at `dbd08fb` (223 kernels, [current count](validation.md#core-checks)) | `a5aa24205c2a70caf27341233fa3487419de6ad2dd0e75e67ed37b73aba832e9` |
 | B2 FP32 model | `27c0e059084e55d0531356bcebfdf8077f45ee639e208d40ac62040f5f0ba962` |
 | B3 FP32 model | `1dfb4781b1e683558d47bf2e8cc3716d4eb5c2c261273c5fe22da1be4073212b` |
 | Paired result | `a71d338631fa88a5b1ec03fe17b2b69b117537f4cfe19b18a778ab074c8f188d` |

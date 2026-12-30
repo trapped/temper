@@ -13,10 +13,39 @@ priv fn di_fields(input: std.json.Cursor, schema: std.json.Cursor) fails { Probl
     }
 }
 
+// A node file can be copied between hosts. Require an explicit leaf and
+// reject parent traversal before expanding or creating any directories.
+priv fn di_node_path(path: str) fails { Problem } {
+    let leaf = std.path.file_name(path) ?? fail bad("Expected a DiLoCo state directory or data file")
+    if path.len() > 4096 || path.contains("\0") || leaf.trim().is_empty() || leaf == "." || path.ends_with("/.") || leaf == "~" ||
+       std.text.split(path,"/").contains("..") { fail bad("Invalid DiLoCo path. Use a named path without parent components.") }
+}
+
 priv fn di_node_config(raw: str) -> DiNode fails { Problem } {
     let node = std.json.decode<DiNode>(raw) ?? fail bad("Invalid DiLoCo node configuration")
     di_fields(std.json.Cursor.new(raw),std.json.Cursor.new(std.json.encode(node)))?
+    di_node_path(node.state)?
+    if node.island.is_some() { di_node_path(node.data)? }
     move node
+}
+
+priv enum DiEndpoint { Listen { addr: std.sys.SocketAddr }, Join { peer: Peer } }
+
+// Resolve the entire role and address before taking the state lock or
+// creating a nonce history. Port zero requests an ephemeral listener.
+priv fn di_endpoint(node: DiNode, args: Args, host: str) -> DiEndpoint fails { Problem } {
+    let n = node.job.lane.islands
+    if n == 0 || n > 128 { fail bad("Expected 1–128 DiLoCo islands") }
+    if node.island is .Some(id) {
+        if id >= n || args.has("port") { fail bad("Invalid DiLoCo island ID or listener option") }
+        let peers = parse_peers(node.coordinator) ?? fail bad("Expected a numeric DiLoCo coordinator IP:PORT")
+        if peers.len() != 1 || node.coordinator.contains("@") { fail bad("Expected one DiLoCo coordinator IP:PORT") }
+        return .Join(peers[0].clone())
+    }
+    if !node.coordinator.is_empty() || !node.data.is_empty() { fail bad("Only islands take coordinator and data fields") }
+    let port = args.uint("port",18788)?
+    if port > 65535 { fail bad("Invalid DiLoCo port") }
+    .Listen(std.sys.SocketAddr.parse_ip(host,port.to_u16()) ?? fail bad("Expected numeric IP in TEMPER_WORKER_HOST"))
 }
 
 // State includes credentials' replay counters and local optimizer state.
@@ -149,17 +178,7 @@ priv fn di_node_cli(e: Endpoint, args: Args)
     let node = di_node_config(raw.into_str() ?? fail bad("Expected UTF-8 DiLoCo configuration"))?
     let n = node.job.lane.islands
     let owner = node.island ?? n
-    if n == 0 || node.state.trim().is_empty() || (node.island.is_some() && (owner >= n || args.has("port"))) {
-        fail bad("Invalid DiLoCo island or state directory")
-    }
-    let address = Peer { address: "" }
-    if owner == n {
-        if !node.coordinator.is_empty() || !node.data.is_empty() { fail bad("Only islands take coordinator and data fields") }
-    } else {
-        let peers = parse_peers(node.coordinator)?
-        if peers.len() != 1 || peers[0].weight != 1 || node.data.is_empty() { fail bad("Expected one DiLoCo coordinator IP:PORT and a local data shard") }
-        address = peers[0].clone()
-    }
+    let route = di_endpoint(node,args,std.sys.Env.var("TEMPER_WORKER_HOST") ?? "127.0.0.1")?
     let token = cluster_token()?
     let session = distill_session(e.root,args.opt("model","test/tiny-qwen3"))?
     defer session.close()
@@ -168,7 +187,7 @@ priv fn di_node_cli(e: Endpoint, args: Args)
     let (p,initial) = di_program(node.job,session.shape,fingerprint)?
     let keys = di_keys(token,p.id,owner,n)?
     let data = if owner == n { DiShard { rows: [],sha256: "" } } else { di_shard(expand_home(node.data),p,session.tok)? }
-    let dir = expand_home(node.state)
+    let dir = std.path.normalize(expand_home(node.state))
     di_directory(dir)?
     let lock = std.sys.Fs.lock_path_within("$dir/owner.lock",std.time.millis(250)) ?? fail bad("DiLoCo state directory is busy")
     defer lock.release()
@@ -177,17 +196,14 @@ priv fn di_node_cli(e: Endpoint, args: Args)
     defer guard.restore()
     let counters = di_counters(store,if owner == n { n } else { 1u64 })?
     let state = di_load(store,p,move initial)?
-    let result = if owner == n {
-        let port = args.uint("port",18788)?
-        if port > 65535 { fail bad("Invalid DiLoCo port") }
-        let host = std.sys.Env.var("TEMPER_WORKER_HOST") ?? "127.0.0.1"
-        let addr = std.sys.SocketAddr.parse_ip(host,port.to_u16()) ?? fail bad("Expected numeric IP in TEMPER_WORKER_HOST")
-        let sync = di_restore(store,p,mut session.weights,move state,move counters)?
-        let receipt = di_listen(mut session.weights,p,store,keys,mut sync,addr,args)?
-        di_export_adapter(store,p,sync.state,session.model)?
-        move receipt
-    } else {
-        di_train_island(mut session.weights,p,data,store,keys.peers[0],address,mut state,mut counters,args)?
+    let result = match route {
+        .Listen(addr) => {
+            let sync = di_restore(store,p,mut session.weights,move state,move counters)?
+            let receipt = di_listen(mut session.weights,p,store,keys,mut sync,addr,args)?
+            di_export_adapter(store,p,sync.state,session.model)?
+            move receipt
+        }
+        .Join(peer) => di_train_island(mut session.weights,p,data,store,keys.peers[0],peer,mut state,mut counters,args)?
     }
     atom("${store.dir}/result.json",std.json.encode(result))?
     if args.has("json") { json_out(result)? }

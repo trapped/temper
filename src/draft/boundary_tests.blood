@@ -1,0 +1,65 @@
+namespace temper
+
+// Tiny tied classifier with an exact oracle. A repeats indefinitely, B
+// immediately chooses EOS. Every decoder residual branch starts at zero.
+priv fn draft_stop_fixture(s: DraftSpec) -> PreModel fails { Problem } {
+    let model = draft_init(s)?
+    for i in 0..model.params.len() { model.params[i].value = zeros(model.params[i].value.len()) }
+    let table = pre_id(model,"embed_tokens.weight")?
+    model.params[table].value[65*s.hidden] = 1.0
+    model.params[table].value[66*s.hidden+1] = 1.0
+    model.params[table].value[257*s.hidden+1] = 5.0
+    move model
+}
+
+test "draft lookahead limits preserve every greedy ID with zero random inverted and perfect proposals" {
+    provide { Apple,std.sys.Host } {
+        let (base,_,_) = draft_fixture("standalone")?
+        let target = Session { model: lookup("test/tiny-qwen3")?,base_path: "",shape: draft_shape(base),
+            shards: open_shards(),tok: Tokenizer { family: "tiny" },weights: pre_weights(draft_stop_fixture(base)?,.Cpu)? }
+        defer target.close()
+        assert draft_reference(target,[65],32)? == Vec.filled(32,65u64)
+        assert draft_reference(target,[66],32)? == [257]
+        for invalid in ["0","3","9","-1","99999999999999999999"] {
+            let a = parse_args(["draft","eval","--lookahead",invalid.clone()])?
+            assert (try draft_lookahead(a)).is_err()
+        }
+        let cases = 0u64
+        for arch in ["eagle","standalone","dflash"] {
+            let (s,_,_) = draft_fixture(arch)?
+            s.target.hidden = base.hidden
+            for mode in ["zero","random","invert","perfect"] {
+                if mode == "perfect" && arch != "standalone" { continue }
+                let student = if mode == "perfect" { draft_stop_fixture(s)? } else { draft_init(s)? }
+                let rng = Generator { state: 741 }
+                for i in 0..student.params.len() {
+                    let n = student.params[i].value.len()
+                    if mode == "zero" { student.params[i].value = zeros(n) }
+                    if mode == "random" { student.params[i].value = rng.init(n,0.15) }
+                    if mode == "invert" {
+                        for j in 0..n { student.params[i].value[j] = -student.params[i].value[j] }
+                    }
+                }
+                let w = pre_weights(student,.Cpu)?
+                defer w.close()
+                for k in [1u64,2,4,8] {
+                    let args = parse_args(["draft","eval","--lookahead","$k"])?
+                    assert draft_lookahead(args)? == k
+                    for budget in [1u64,2,7,32] {
+                        let stats = DraftEval { arch: arch.clone(),device: "cpu",lookahead: k,max_tokens: budget,
+                            draft_bytes: 1,target_bytes: 1,size_ratio: 1.0,attempts: Vec.filled(k,0u64),
+                            accepted_by_position: Vec.filled(k,0u64),alpha: Vec.filled(k,0.0f64) }
+                        assert draft_speculate(target,s,w,student,[66],mut stats)? == [257]
+                        assert stats.proposed == 0 && stats.verify_steps == 0
+                        let out = draft_speculate(target,s,w,student,[65],mut stats)?
+                        assert out == Vec.filled(budget,65u64) && stats.verify_steps == stats.attempts[0]
+                        assert (stats.proposed == 0) == (budget == 1)
+                        assert mode != "perfect" || stats.accepted == stats.proposed
+                        cases += 2
+                    }
+                }
+            }
+        }
+        assert cases == 320
+    }
+}

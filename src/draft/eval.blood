@@ -70,15 +70,20 @@ priv fn draft_eval_rows(path: str, target: Session, s: DraftSpec, w: Weights, mo
     r.parity = r.matched_tokens.to_f64()/r.tokens.to_f64()
 }
 
+priv fn draft_lookahead(a: Args) -> u64 fails { Problem } {
+    let k = a.uint("lookahead",4)?
+    if k != 1 && k != 2 && k != 4 && k != 8 { fail bad("Expected --lookahead 1, 2, 4 or 8") }
+    k
+}
+
 priv fn draft_eval(root: str, a: Args) -> DraftEval needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
 } fails { Problem } {
     a.accept(3,command_keys("draft","eval"))?
     let dir = expand_home(a.required(2,"a draft checkpoint")?)
     if !a.has("dataset") { fail bad("Use --dataset DATA.jsonl. ${example_hint(a)}") }
-    let k = a.uint("lookahead",4)?
+    let k = draft_lookahead(a)?
     let limit = a.uint("max-tokens",64)?
-    if k != 4 && k != 8 { fail bad("Expected --lookahead 4 or 8") }
     if limit == 0 || limit > 4096 { fail bad("Expected --max-tokens between 1 and 4096") }
     let m = draft_read_manifest(dir)?
     let target = draft_session(root,a)?

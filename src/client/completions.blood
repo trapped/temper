@@ -6,6 +6,17 @@ priv struct ShellRules {
     fish: bool, cases: str = "", switches: Vec<str> = [],
 }
 
+// --remote is parsed globally but only these actions have a remote handler.
+priv fn remote_completion(cmd: str, verb: str) -> bool {
+    match cmd {
+        "" | "train" | "runs" | "artifacts" => true
+        "projects" => verb != "current"
+        "distill" => verb != "cache" && verb != "train"
+        "models" => verb != "pull" && verb != "add"
+        _ => false
+    }
+}
+
 priv fn completion_rule(mut rules: ShellRules, cmd: str, verb: str, actions: str) {
     let pattern = "$cmd:$verb"
     let keys = command_keys(cmd,if verb == "*" { "" } else { verb })
@@ -13,8 +24,10 @@ priv fn completion_rule(mut rules: ShellRules, cmd: str, verb: str, actions: str
     if names.contains("thinking") && cmd != "edit" { names.push("no-thinking") }
     let opts: Vec<str> = []
     for key in names {
+        if key == "remote" && !remote_completion(cmd,verb) { continue }
         opts.push("--$key")
-        if flag(key,cmd) && !rules.switches.contains("--$key") {
+        // --stop takes text for infer/chat and is a switch only for ui.
+        if key != "stop" && flag(key,cmd) && !rules.switches.contains("--$key") {
             rules.switches.push("--$key")
         }
     }
@@ -38,12 +51,18 @@ priv fn shell_rules(fish: bool) -> ShellRules {
         let actions = command_actions(cmd)
         if !actions.is_empty() {
             completion_rule(mut rules,cmd,"",actions)
-            if cmd != "help" {
-                for verb in std.text.split_whitespace(actions) {
-                    let children = if cmd == "datasets" && verb == "import" { "file hf huggingface" } else { "" }
-                    completion_rule(mut rules,cmd,verb,children)
-                }
+            for verb in std.text.split_whitespace(actions) {
+                let children = if cmd == "help" { command_actions(verb) }
+                    else if cmd == "datasets" && verb == "import" { "file hf huggingface" } else { "" }
+                completion_rule(mut rules,cmd,verb,children)
             }
+        }
+        if cmd == "train" || cmd == "runs" { completion_rule(mut rules,cmd,"--resume","") }
+        if cmd == "chat" { completion_rule(mut rules,cmd,"--list","") }
+        if cmd == "datasets" { completion_rule(mut rules,cmd,"import-file","") }
+        if cmd == "doctor" {
+            completion_rule(mut rules,cmd,"--gradients","")
+            completion_rule(mut rules,cmd,"--metal-profile","")
         }
         // A positional model, dataset or executable can occupy the verb slot.
         completion_rule(mut rules,cmd,"*","")
@@ -66,22 +85,39 @@ _temper() {
     before=("${(@)words[2,CURRENT-1]}")"#
 
 priv const SH_CONTEXT: str = r#"
-    local cmd='' sub='' more='' key='' word opts='' verbs='' choices=''
+    local cmd='' sub='' more='' key='' word opts='' verbs='' choices='' mode='' attached=''
     for word in "${before[@]}"; do
-        if [[ -n $key ]]; then key=''; continue; fi
+        if [[ -n $key ]]; then
+            # Bash can split --option=value into three words.
+            if [[ $word == '=' ]]; then continue; fi
+            if [[ $cmd:$key != chat:--resume || $word != -* ]]; then key=''; continue; fi
+            key=''
+        fi
+        case "$cmd:${word%%=*}" in
+            ui:--stop) continue ;;
+            chat:--list|doctor:--gradients|doctor:--metal-profile|train:--resume|runs:--resume) mode=${word%%=*} ;;
+        esac
         case "$word" in
             --) return 0 ;;
-            --*=*|@switches@) continue ;;
+            --*=*|--dry-run|--gradient-checkpointing|--grad-checkpointing|@switches@) continue ;;
             -?*) key=$word; continue ;;
         esac
         if [[ -z $cmd ]]; then cmd=$word
         elif [[ -z $sub ]]; then sub=$word
-        else more=yes
+        elif [[ -z $more ]]; then more=$word
         fi
     done
+    if [[ -n $mode ]]; then sub=$mode; fi
+    if [[ $cmd:$sub == datasets:import && -n $more && $more != hf && $more != huggingface ]]; then sub=import-file; fi
+    if [[ $cmd:$key == chat:--resume && $cur == -* ]]; then key=''; fi
+    if [[ -z $key && $cur == --*=* ]]; then
+        key=${cur%%=*}; attached="$key="; cur=${cur#*=}
+    elif [[ -n $key && $cur == '=' ]]; then cur=''
+    fi
     case "$cmd:$sub" in
 @rules@    esac
     if [[ -n $key ]]; then
+        [[ " $opts " == *" $key "* ]] || return 0
         case "$cmd:$sub:$key" in
 @values@        esac
     elif [[ $cur == -* ]]; then choices=$opts
@@ -90,14 +126,16 @@ priv const SH_CONTEXT: str = r#"
 
 priv const BASH_END: str = r#"
     if [[ -n $choices ]]; then
-        while IFS= read -r word; do COMPREPLY+=("$word"); done < <(compgen -W "$choices" -- "$cur")
+        while IFS= read -r word; do COMPREPLY+=("$attached$word"); done < <(compgen -W "$choices" -- "$cur")
     fi
 }
 complete -o default -F _temper temper"#
 
 priv const ZSH_END: str = r#"
     if [[ -n $choices ]]; then
-        compadd -- ${=choices}
+        local -a candidates
+        for word in ${=choices}; do candidates+=("$attached$word"); done
+        compadd -- "${candidates[@]}"
     else
         _files
     fi
@@ -115,16 +153,28 @@ priv const FISH_SCRIPT: str = r#"function __temper_candidates
     set -l sub ''
     set -l more ''
     set -l key ''
+    set -l mode ''
+    set -l attached ''
     for word in $prior[2..-1]
         if test -n "$key"
+            if test "$cmd:$key" != 'chat:--resume'; or not string match -q -- '-*' "$word"
+                set key ''
+                continue
+            end
             set key ''
-            continue
+        end
+        set -l option (string split -m 1 '=' -- "$word")[1]
+        switch "$cmd:$option"
+            case 'ui:--stop'
+                continue
+            case 'chat:--list' 'doctor:--gradients' 'doctor:--metal-profile' 'train:--resume' 'runs:--resume'
+                set mode "$option"
         end
         if test "$word" = '--'
             __fish_complete_path
             return
         end
-        if contains -- "$word" @switches@; or string match -q -- '--*=*' "$word"
+        if contains -- "$word" --dry-run --gradient-checkpointing --grad-checkpointing @switches@; or string match -q -- '--*=*' "$word"
             continue
         end
         if string match -q -- '-*' "$word"; and test "$word" != '-'
@@ -135,9 +185,22 @@ priv const FISH_SCRIPT: str = r#"function __temper_candidates
             set cmd "$word"
         else if test -z "$sub"
             set sub "$word"
-        else
-            set more yes
+        else if test -z "$more"
+            set more "$word"
         end
+    end
+    if test -n "$mode"
+        set sub "$mode"
+    end
+    if test "$cmd:$sub" = 'datasets:import'; and test -n "$more"; and not contains -- "$more" hf huggingface
+        set sub import-file
+    end
+    if test "$cmd:$key" = 'chat:--resume'; and string match -q -- '-*' "$cur"
+        set key ''
+    end
+    if test -z "$key"; and string match -q -- '--*=*' "$cur"
+        set key (string split -m 1 '=' -- "$cur")[1]
+        set attached "$key="
     end
     set -l verbs ''
     set -l opts ''
@@ -145,6 +208,7 @@ priv const FISH_SCRIPT: str = r#"function __temper_candidates
     switch "$cmd:$sub"
 @rules@    end
     if test -n "$key"
+        contains -- "$key" (string split ' ' -- "$opts"); or return
         switch "$cmd:$sub:$key"
 @values@        end
     else if string match -q -- '-*' "$cur"
@@ -153,7 +217,9 @@ priv const FISH_SCRIPT: str = r#"function __temper_candidates
         set choices "$verbs"
     end
     if test -n "$choices"
-        string split ' ' -- "$choices"
+        for candidate in (string split ' ' -- "$choices")
+            printf '%s%s\n' "$attached" "$candidate"
+        end
     else
         __fish_complete_path
     end
@@ -163,19 +229,30 @@ complete -c temper -f -a '(__temper_candidates)'"#
 priv fn completion_values(fish: bool) -> str {
     let cases: Vec<(str,str)> = [
         ("worker:diloco:--device","cpu"),
+        ("doctor:--metal-profile:--device","metal"),
+        ("doctor:*:--projection","q k v o gate up down replay vocab"),
+        ("models:pull:--quantization","auto q4 source"),
+        ("embed:*:--input-type","query document raw"),
+        ("*:*:--pool","mean last cls"),
+        ("*:*:--kl-ref","initial base"),
         ("distill:train:--device","auto cpu metal"),
         ("draft:*:--device","auto cpu metal"),
         ("draft:*:--arch","eagle dflash standalone"),
         ("draft:*:--layers","1 2 4"),
-        ("draft:*:--lookahead","4 8"),
+        ("draft:*:--lookahead","1 2 4 8"),
         ("draft:*:--loss","forward-kl reverse-kl js"),
         ("*:*:--device","auto cpu metal mlx ane"),
         ("distill:*:--recipe","distill"),
-        ("*:*:--recipe","sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"),
+        ("eval:*:--recipe","sft cpt decision embedding router"),
+        ("*:*:--recipe",RECIPE_NAMES),
         ("*:*:--schedule","constant cosine linear wsd"),
         ("edit:*:--thinking",""),
         ("*:*:--thinking","on off"),
-        ("*:*:--compute","local remote"),
+        ("*:*:--reasoning-effort",EFFORT_NAMES),
+        ("train:*:--compute","local remote"),
+        ("runs:*:--compute","local remote"),
+        ("distill:*:--compute","local remote"),
+        ("*:*:--compute","local"),
         ("quantize:*:--bits","4 8"),
         ("quantize:*:--group-size","32 64 128"),
         ("quantize:*:--format","mlx fp8 int4"),

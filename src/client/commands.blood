@@ -59,7 +59,7 @@ pub fn resume_opts(a: Args) -> Resume fails { Problem } {
 
 pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
     if args.has("resume") {
-        args.accept(1,"resume step name epochs iters max-steps device compute local peers $WATCH_KEYS")?
+        args.accept(1,TRAIN_RESUME_KEYS)?
         let run = if args.has("peers") { resume_distributed(e,args)? } else { run_resume(e,args.opt("resume"),resume_opts(args)?)? }
         return follow(e,run,args)?
     }
@@ -210,7 +210,7 @@ pub fn artifact_cli(e: Endpoint, a: Args) needs { std.sys.Stdio, std.sys.Fs, std
         }
         return
     }
-    a.accept(3,"output format force")?
+    a.accept(3,command_keys("artifacts",cmd))?
     let key = a.required(2,"a run or artifact ID")?
     let r = run_get(e,key)?
     if r.artifact.is_empty() { fail bad("This run has no completed adapter") }

@@ -173,7 +173,11 @@ priv fn di_listen(mut w: Weights, p: DiProgram, store: DiStore, keys: DiKeys, mu
     let wire = DiBytes {}
     let n = p.job.lane.islands
     let info = WorkerInfo { address: addr.with_port(bound).text(),model: p.id.clone(),device: "cpu" }
-    if args.has("json") { json_out(info)? } else if args.show_status() { say("DiLoCo coordinator · ${info.address} · $n islands")? }
+    // The coordinator has a terminal result (or a later error). Keep stdout
+    // free until then, including when a launcher needs the ephemeral port.
+    if args.has("json") {
+        if !args.has("quiet") || addr.port() == 0 { std.sys.Stdio.eprintln(json_result(info)) }
+    } else if args.show_status() { say("DiLoCo coordinator · ${info.address} · $n islands")? }
     loop {
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { fail bad("Stopped DiLoCo coordinator at a durable checkpoint") }
         let now = std.sys.Clock.now()

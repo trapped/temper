@@ -6,13 +6,17 @@ priv struct Tokenized {
     supervised: u64, first_label: u64, text: str, truncated: bool,
 }
 
+// Contrastive training has independent sequences and no next-token mask.
+@derive(std.Json)
+priv struct TokenizedPair { query: Vec<u64>, positive: Vec<u64>, negatives: Vec<Vec<u64>> }
+
 priv fn tokenize_cli(root: str, a: Args) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     a.accept(3,DATA_TOKEN_KEYS)?
     let options = a.clone()
     localize_model(mut options)?
     let key = a.required(2,"a dataset")?
     options.put("dataset",key)?
-    let c = if reinforcement(options.opt("recipe")) {
+    let c = if on_policy(options.opt("recipe")) {
         let prompt = text_config(options)?
         validate_text(prompt)?
         if !prompt.mask_prompt { fail bad("Policy prompts are always masked") }
@@ -24,10 +28,22 @@ priv fn tokenize_cli(root: str, a: Args) needs { std.sys.Fs, std.sys.Env, std.sy
     t.mask_prompt = c.mask_prompt
     t.reasoning_effort = c.reasoning_effort.clone()
     t.current_date = if c.current_date.is_empty() { utc_date() } else if c.current_date == "none" { "" } else { c.current_date.clone() }
-    let rows = parse_dataset(dataset_input(root,key)?,c.recipe,c.router)?
+    let rows = dataset_rows(dataset_input(root,key)?,record_recipe(c.recipe),c.router)?
+    let count = std.num.min(rows.len(),a.uint("limit",1)?)
+    if c.recipe == "embedding" {
+        let pairs: Vec<TokenizedPair> = []
+        for i in 0..count {
+            let ex = retrieval_example(t,rows[i],c)?
+            let pair = TokenizedPair { query: move ex.choice.ids, positive: move ex.other.ids, negatives: move ex.negatives }
+            if !a.has("json") { say(std.json.encode(pair))? }
+            pairs.push(move pair)
+        }
+        if a.has("json") { json_out(pairs)? }
+        return
+    }
     let result: Vec<Tokenized> = []
-    for i in 0..std.num.min(rows.len(),a.uint("limit",1)?) {
-        let seq = if reinforcement(c.recipe) { policy_prompt(t,rows[i],c.thinking,c.max_length)? }
+    for i in 0..count {
+        let seq = if on_policy(c.recipe) { policy_prompt(t,rows[i],c.thinking,c.max_length)? }
             else { prepare(t,rows[i],c.max_length,c.thinking)? }
         let tokens = seq.ids.len()
         let first = tokens
