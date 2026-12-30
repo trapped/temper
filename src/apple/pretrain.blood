@@ -575,7 +575,7 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
         let mass = (group.total.mass+group.data.score.mass).to_f32()
         let active = if step <= pre_stack_end(model.math,c) { model.shallow.view_of() }
             else { model.resident.view_of() }
-        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip)?)
+        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip,model.math.express)?)
     }
     b.finish()?
     let result = read_result(b,loss)?

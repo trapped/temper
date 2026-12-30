@@ -14,8 +14,8 @@ priv struct PreModel {
 
 @derive(Copy)
 priv struct PreMath {
-    stack: bool = false,
     z_loss: f32 = 0.0, precision: PrePrecision = .Half,
+    stack: bool = false, express: bool = false,
 }
 
 priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
@@ -483,7 +483,8 @@ priv fn pre_math(c: std.json.Cursor) -> PreMath fails { Problem } {
         _ => .Half
     }
     let stack = c.bool_or("depth_stacking",false) ?? fail bad("Invalid depth_stacking")
-    PreMath { stack,z_loss,precision }
+    let express = c.bool_or("polar_express",false) ?? fail bad("Invalid polar_express")
+    PreMath { z_loss,precision,stack,express }
 }
 
 priv fn pre_math_source(dir: str) -> PreMath needs { std.sys.Fs } fails { Problem } {
@@ -704,6 +705,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     if s.softcap != 0.0 { extra.push(",\"final_logit_softcapping\":${std.json.encode(s.softcap)}") }
     if s.logit_scale != 1.0 { extra.push(",\"output_multiplier\":${std.json.encode(s.logit_scale)}") }
     if math.stack { extra.push(",\"depth_stacking\":true") }
+    if math.express { extra.push(",\"polar_express\":true") }
     if math.z_loss > 0.0 { extra.push(",\"z_loss\":${std.json.encode(math.z_loss)}") }
     if math.precision is .BFloat { extra.push(",\"torch_dtype\":\"bfloat16\"") }
     if math.precision is .Float { extra.push(",\"torch_dtype\":\"float32\"") }
@@ -1338,7 +1340,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
             pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr)?
         } else {
             let score = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
-            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip)?
+            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip,math.express)?
             (score,value)
         }
         let dt = std.num.max(1u64,std.sys.Clock.now()-tick)

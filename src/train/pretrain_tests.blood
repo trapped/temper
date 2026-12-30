@@ -34,6 +34,38 @@ test "pretrain Muon takes five polar steps on tall, wide and zero momentum" {
     }
 }
 
+test "pretrain Polar Express bounds the singular value ripple and agrees across Muon paths" {
+    provide { Apple } {
+        let math = PreMath { express: true }
+        assert pre_math(std.json.Cursor.new(pre_config(pre_fixture("tiny"),math)))?.express
+        for i in 0..1001u64 {
+            let v: f32 = 0.02+(1.0-0.02)*i.to_f32()/1000.0
+            for j in 0..polar_steps(true) {
+                let (a,b,c) = polar_coefficients(j,true)
+                v *= a+v*v*(b+c*v*v)
+            }
+            assert (v-1.0).abs() <= 0.098
+        }
+        let rng = Generator { state: 82 }
+        let x = rng.init(128*64,0.2)
+        let ref = muon_polar(.Cpu,x.clone(),128,64,true)?
+        assert max_difference(ref,transpose(muon_polar(.Cpu,transpose(x,64),64,128,true)?,128)) < 0.00001
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let b = begin_metal(m)?
+            defer b.close()
+            let src = b.upload(x)?
+            let empty = b.upload(zeros(128*64))?
+            let y = pre_polar(mut b,src,128,64,true)?
+            let z = pre_polar(mut b,empty,128,64,true)?
+            b.finish()?
+            assert max_difference(ref,read_result(b,y)?) < 0.0001
+            assert read_result(b,z)? == zeros(128*64)
+        }
+    }
+}
+
 test "pretrain clips once across AdamW and Muon and decays parameters independently of momentum" {
     provide { Apple } {
         let p: Vec<PreParam> = [
@@ -547,7 +579,7 @@ test "pretrain depth stacking resumes before and after the Metal transition with
             let source = "$root/model"
             make_dir(source)?
             let s = depth_fixture()
-            atom("$source/config.json",pre_config(s,PreMath { stack: true }))?
+            atom("$source/config.json",pre_config(s,PreMath { stack: true,express: true }))?
             let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",5)
             let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",
                              batch_size: 1,iters: 5,max_length: 32,save_every: 1,schedule: "wsd",warmup_steps: 1,
@@ -569,7 +601,8 @@ test "pretrain depth stacking resumes before and after the Metal transition with
                 assert read_checkpoint(dir,5)?.sha256 == read_checkpoint(resumed,5)?.sha256
                 assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
             }
-            assert !pre_math_source("$dir/artifact")?.stack
+            let published = pre_math_source("$dir/artifact")?
+            assert !published.stack && !published.express
         }
     }
 }
