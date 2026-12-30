@@ -30,6 +30,23 @@ Byte IDs are 0–255. Merge IDs follow rank order. Reserved tokens count toward 
 
 Load the file with Hugging Face `Tokenizer.from_file` or the Rust `tokenizers` crate used by inferrax. Decode with `skip_special_tokens=false` to preserve literal markers. In Blood, use `load_bpe_tokenizer(raw)?` followed by `encode(t,text)` and `decode(t,ids)`. This standalone path supports rank-based ByteLevel BPE without normalization or an inserted prefix space. Existing model families retain their own splitting and chat templates. Use `temper datasets tokenize` to inspect checkpoint prompts and label masks.
 
+## Pretraining a plain transformer
+
+Put the fitted tokenizer beside the transformer's `config.json`. Reserve the
+start and end markers so the plain chat template and CPT labels can use
+their actual IDs. The following command also reserves the generation stop
+marker used in the [FineWeb-Edu benchmark](compute-multipliers.md).
+
+```sh
+temper tokenize train train.jsonl --mode superbpe --vocab-size 4096 \
+  --special-tokens '["<|startoftext|>","<|im_end|>","<|endoftext|>"]' -o decoder
+```
+
+Set `model_type` to `transformer` and `vocab_size` to the reported total in
+`decoder/config.json`. Pass `--model decoder --recipe pretrain` to `temper train`.
+The training snapshot and the standalone export keep the same tokenizer.
+Omitting the tokenizer keeps the built-in byte vocabulary.
+
 ## Compression and bits per byte
 
 Evaluation encodes and decodes each document and returns a failing exit status on any round-trip error in either tokenizer. Ratios use corpus totals. `token_reduction` is `100 × (baseline_tokens − tokens) / baseline_tokens`, or null without a positive baseline. A negative value means more tokens. To verify exact ID parity, `token_ids_sha256` hashes each document's token count as little-endian u64 followed by its IDs as little-endian u32, in document order.

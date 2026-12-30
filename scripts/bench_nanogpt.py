@@ -1,9 +1,9 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.13,<3.14"
-# dependencies = ["pyarrow==27.0.0", "numpy==2.6.0", "mlx==0.33.0"]
+# dependencies = ["pyarrow==27.0.0", "numpy==2.6.0", "mlx==0.33.0", "tokenizers==0.23.3"]
 # ///
-"""Pinned FineWeb-Edu byte LM benchmark. Run prepare once, then b0, b1 or b2."""
+"""Pinned FineWeb-Edu LM benchmark. Run prepare once, then b0, b1 or b2."""
 import hashlib
 import json
 import math
@@ -157,7 +157,7 @@ def windows():
     return b"".join(ranked[key] for key in sorted(ranked)[:STEPS * BATCH])
 
 
-def train(binary, directory, source):
+def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every=STEPS):
     import ctypes
 
     # Darwin rusage_info_v4 has a UUID followed by uint64 fields. Read the
@@ -166,19 +166,34 @@ def train(binary, directory, source):
     info = (ctypes.c_uint64 * 64)()
     config = directory / "model"
     config.mkdir()
-    (config / "config.json").write_text(json.dumps(MODEL))
+    model = MODEL.copy()
+    if tokenizer is not None:
+        vocab, path = tokenizer
+        model["vocab_size"] = vocab
+        (config / "tokenizer.json").write_bytes(path.read_bytes())
+    if lengths is None:
+        lengths = [CONTEXT] * (STEPS * BATCH)
+    require(len(lengths) == source.count(b"\n") > 0 and len(lengths) % BATCH == 0
+            and BATCH == 2 and all(0 < n <= CONTEXT for n in lengths),
+            "Expected complete pairs of bounded examples")
+    steps = len(lengths) // BATCH
+    (config / "config.json").write_text(json.dumps(model))
     corpus = directory / "windows.jsonl"
     corpus.write_bytes(source)
     home = directory / "home"
     args = [binary, "train", corpus, "--model", config, "--device", "metal", "--name", "fineweb",
-            "--recipe", "pretrain", "--batch-size", str(BATCH), "--iters", str(STEPS),
+            "--recipe", "pretrain", "--batch-size", str(BATCH), "--iters", str(steps),
             "--max-length", str(CONTEXT + 1), "--accumulation", "1", "--seed", str(SEED),
             "--schedule", "wsd", "--warmup-steps", "64", "--learning-rate", "0.0005",
             "--min-lr", "0.00005", "--weight-decay", "0.01", "--max-grad-norm", "1",
-            "--save-every", str(STEPS), "--timeout", "21600", "--json"]
+            "--save-every", str(save_every), "--timeout", "21600", "--json"]
+    if steps != STEPS:
+        args += ["--schedule-steps", str(STEPS)]
     result = directory / "run.json"
     peak = 0
     pid = None
+    snapshots = {}
+    next_save = save_every
     with result.open("wb") as f:
         start = time.perf_counter()
         job = subprocess.Popen(args, env=dict(os.environ, TEMPER_HOME=str(home)), stdout=f)
@@ -189,35 +204,50 @@ def train(binary, directory, source):
                     pid = int(marker.read_text())
             if pid and usage(pid, 4, ctypes.byref(info)) == 0:
                 peak = max(peak, info[30])
+            if pid and save_every < steps and next_save <= steps:
+                marker_path = marker.parent / "checkpoints" / f"step-{next_save}.json"
+                if marker_path.exists():
+                    snapshots[str(next_save)] = time.perf_counter() - start
+                    next_save += save_every
             time.sleep(0.02)
         elapsed = time.perf_counter() - start
     require(job.returncode == 0, f"Training failed, see {result}")
     run = json.loads(result.read_bytes())["data"]
-    require(run["status"] == "succeeded" and run["step"] == STEPS and peak > 0, "Incomplete training")
+    require(run["status"] == "succeeded" and run["step"] == steps and peak > 0, "Incomplete training")
+    if save_every < steps:
+        require(len(snapshots) == steps // save_every, "Missing checkpoint timestamps")
     path = home / "runs" / run["id"]
     require(sha((path / "train.jsonl").read_bytes()) == sha(source), "Training snapshot changed")
     metrics = [json.loads(line) for line in (path / "metrics.jsonl").read_bytes().splitlines()]
-    tokens = STEPS * BATCH * CONTEXT
-    require(len(metrics) == STEPS and run["tokens"] == tokens and run["eval_records"] == 0,
+    tokens = sum(lengths)
+    require(len(metrics) == steps and run["tokens"] == tokens and run["eval_records"] == 0,
             "Token or split mismatch")
     params = json.loads((path / "plan.json").read_bytes())["trainable"]
     peak_flops = metrics[0]["peak_tflops"]
+    seen = positions = 0
     for i, m in enumerate(metrics, 1):
-        require(m["step"] == m["optimizer_step"] == i and m["tokens"] == i * BATCH * CONTEXT
-                and m["model_flops"] == 6 * params * BATCH * CONTEXT and m["step_ms"] > 0
-                and m["metal_submissions"] > 0 and math.isfinite(m["loss"]) and m["grad_norm"] > 0
+        labels = sum(lengths[(i - 1) * BATCH:i * BATCH])
+        # A packed pair includes one masked boundary. For each document
+        # the first piece is context and EOS is the final label.
+        used = labels + int(labels + BATCH <= CONTEXT + 1)
+        seen += labels
+        positions += used
+        require(m["step"] == m["optimizer_step"] == i and m["tokens"] == seen
+                and m["model_flops"] == 6 * params * used and m["step_ms"] > 0
+                and m["metal_submissions"] > 0 and math.isfinite(m["loss"]) and 0 < m["grad_norm"] < math.inf
                 and m["peak_tflops"] == peak_flops > 0, "Invalid step counters")
     seconds = sum(m["step_ms"] for m in metrics) / 1000
     subs = [m["metal_submissions"] for m in metrics]
     return path / "artifact", dict(
         parameters=params, tokens=tokens, train_loss=[metrics[0]["loss"], metrics[-1]["loss"]],
-        step_s=seconds / STEPS, wall_s=elapsed, tok_s=tokens / seconds, wall_tok_s=tokens / elapsed,
+        step_s=seconds / steps, wall_s=elapsed, tok_s=tokens / seconds, wall_tok_s=tokens / elapsed,
         peak_mib=peak / 2**20, peak_fp32_tflops=peak_flops,
-        mfu_pct=6 * params * tokens * 100 / (seconds * peak_flops * 1e12),
-        gpu_ms_step=sum(m["metal_gpu_ms"] for m in metrics) / STEPS,
-        submissions_step=sum(subs) / STEPS, submissions_range=[min(subs), max(subs)],
-        upload_step=sum(m["metal_upload"] for m in metrics) / STEPS,
-        readback_step=sum(m["metal_readback"] for m in metrics) / STEPS)
+        positions=positions, checkpoint_wall_s=snapshots,
+        mfu_pct=6 * params * positions * 100 / (seconds * peak_flops * 1e12),
+        gpu_ms_step=sum(m["metal_gpu_ms"] for m in metrics) / steps,
+        submissions_step=sum(subs) / steps, submissions_range=[min(subs), max(subs)],
+        upload_step=sum(m["metal_upload"] for m in metrics) / steps,
+        readback_step=sum(m["metal_readback"] for m in metrics) / steps)
 
 
 def logits(mx, weights, ids):
@@ -252,14 +282,10 @@ def logits(mx, weights, ids):
     return norm(x, "norm") @ weights["lm_head.weight"].T
 
 
-def evaluate(artifact, binary, probe, expected_bytes):
-    import mlx.core as mx
+def probe_logits(mx, weights, artifact, binary, ids):
     import numpy as np
 
-    weights = mx.load(str(artifact / "model.safetensors"))
     require(all(w.dtype == mx.float32 for w in weights.values()), "Expected FP32 master weights")
-    # Cross-check a train-only prefix with Temper before reading any validation text.
-    ids = list(probe.encode()[:57])
     scores = np.asarray(logits(mx, weights, mx.array([ids]))[0, -1])
     raw = subprocess.check_output([binary, "infer", artifact, "--device", "cpu", "--token-ids",
                                    ",".join(map(str, ids)), "--top-logits", "5", "--max-tokens", "1",
@@ -267,14 +293,13 @@ def evaluate(artifact, binary, probe, expected_bytes):
     top = json.loads(raw)["data"]["predictions"]
     error = max(abs(float(scores[t["id"]]) - t["logit"]) for t in top)
     require(error < 0.001 and int(scores.argmax()) == top[0]["id"], "Scorer parity failed")
-    start = time.perf_counter()
-    # Each document starts with BOS. Continuations reuse the last input byte.
-    # Predict every original byte once. Padding and EOS never enter the metric.
-    segments = []
-    for line in (DATA / "val.jsonl").read_bytes().splitlines():
-        text = json.loads(line)["text"].encode()
-        for i in range(0, len(text), CONTEXT):
-            segments.append([256 if i == 0 else text[i - 1], *text[i:i + CONTEXT]])
+    return error
+
+
+def score_segments(mx, weights, segments, expected_tokens, expected_bytes):
+    """Each label contributes once. Drop padding, context and EOS before summing."""
+    import numpy as np
+
     nll, count = 0.0, 0
     for i in range(0, len(segments), 16):
         batch = segments[i:i + 16]
@@ -287,9 +312,24 @@ def evaluate(artifact, binary, probe, expected_bytes):
         for loss, tokens in zip(losses, batch):
             count += len(tokens) - 1
             nll += float(loss[:len(tokens) - 1].sum(dtype=np.float64))
-    require(count == expected_bytes and math.isfinite(nll), "Incomplete validation")
-    return dict(val_nll_nats=nll, val_utf8_bytes=count, bpb=nll / (count * math.log(2)),
-                eval_s=time.perf_counter() - start, probe_max_logit_error=error)
+    require(count == expected_tokens and math.isfinite(nll), "Incomplete validation")
+    return dict(val_nll_nats=nll, val_tokens=count, val_utf8_bytes=expected_bytes,
+                bpb=nll / (expected_bytes * math.log(2)))
+
+
+def evaluate(artifact, binary, probe, expected_bytes):
+    import mlx.core as mx
+
+    weights = mx.load(str(artifact / "model.safetensors"))
+    error = probe_logits(mx, weights, artifact, binary, list(probe.encode()[:57]))
+    start = time.perf_counter()
+    segments = []
+    for line in (DATA / "val.jsonl").read_bytes().splitlines():
+        text = json.loads(line)["text"].encode()
+        for i in range(0, len(text), CONTEXT):
+            segments.append([256 if i == 0 else text[i - 1], *text[i:i + CONTEXT]])
+    held = score_segments(mx, weights, segments, expected_bytes, expected_bytes)
+    return dict(**held, eval_s=time.perf_counter() - start, probe_max_logit_error=error)
 
 
 def bench(name):
@@ -325,5 +365,8 @@ if __name__ == "__main__":
             "Usage: uv run scripts/bench_nanogpt.py prepare|b0|b1|b2")
     if sys.argv[1] == "prepare":
         prepare()
+    elif sys.argv[1] == "b2":
+        from bench_superbpe import run
+        run()
     else:
         bench(sys.argv[1])
