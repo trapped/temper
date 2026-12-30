@@ -1,5 +1,23 @@
 namespace temper
 
+test "diloco boundary interruption after readiness returns a single JSON error" {
+    provide { Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-di-stop")?
+        defer tmp.close_quiet()
+        let w = tiny_weights()?
+        defer w.close()
+        let job = di_test_job()
+        let (p,_) = di_program(job,tiny_shape(),cluster_base(w,tiny_shape(),"")?)?
+        let keys = "${di_test_secret()?},${di_test_secret()?},${di_test_secret()?}"
+        let leader = di_spawn(tmp.path(),job,keys,3)?
+        defer di_stop(move leader)
+        let _ = di_bound(mut leader,p)?
+        std.sys.Process.kill(leader.pid().to_u64(),15)?
+        di_exit(mut leader,.Code(1))?
+        assert !exists("${tmp.path()}/node-3/result.json")
+    }
+}
+
 test "diloco boundary decoder checks every truncated length, magic, MAC, direction and oversized lengths" {
     let key = di_key(42)
     let request = di_packet(key,DI_REQUEST,"{}",b"payload")?
