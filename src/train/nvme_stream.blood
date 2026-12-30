@@ -325,10 +325,11 @@ priv fn nvme_scan<T>(src: NvmeSource, reverse: bool, move work: T,
 }
 
 priv fn nvme_update<T>(path: str, kind: u32, reverse: bool, move work: T,
-                       visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>)
+                       visit: (mut T,u64,mut NvmeSlab) -> std.Result<(),Problem>, expected: Option<u64> = .None)
     -> (T,NvmeStats) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.os.Libc, NvmeMemory } fails { Problem } {
     let src = nvme_open(path,kind)?
     defer nvme_close(move src)
+    if expected is .Some(generation) && generation != src.index.generation { fail bad("Stale NVMe forward pass") }
     std.sys.Fs.lock(src.fd,.ExclusiveNonBlocking) ?? fail bad("Another updater owns this NVMe shard")
     let fd = std.sys.Fs.stat_fd(src.fd) ?? fail bad("Cannot stat open NVMe shard")
     let live = std.sys.Fs.lstat(path) ?? fail bad("Cannot stat live NVMe shard")
@@ -467,4 +468,292 @@ priv fn nvme_teacher_next(src: NvmeSource, mut c: NvmeCursor)
     c.offset = end
     c.records += 1
     .Some(move row)
+}
+
+// Training slots hold a step counter, optional routing bias, then one
+// or more self-delimiting tensors. A slot can be an expert, a tiled
+// projection or a whole small layer. FP32 masters and gradients are
+// contiguous. Moments retain quant_opt's bytes and per-block FP32 scales.
+// Training tensors are vectors, matrices or depthwise [rows,1,cols]
+// convolutions. Bound shape metadata independently of the payload.
+priv const NVME_TENSOR_LIMIT: u64 = 4096
+
+@derive(Copy)
+priv struct NvmeTensor {
+    start: u64, n: u64, rows: u64, cols: u64, block: u64, mode: u64, rank: u64, end: u64,
+}
+
+@derive(Copy)
+priv struct NvmeStep { step: u64, lr: f32, scale: f32, decay: f32 }
+
+priv fn nvme_values(b: [u8], at: u64, n: u64) -> Vec<f32> fails { Problem } {
+    if at > b.len || n > (b.len-at)/4 { fail bad("Truncated NVMe float array") }
+    let out = zeros(n)
+    for i in 0..n {
+        out[i] = single(b,at+4*i)
+        if !out[i].is_finite() { fail bad("Nonfinite NVMe tensor") }
+    }
+    move out
+}
+
+priv fn nvme_floats(mut s: NvmeSlab, offset: u64, x: [f32]) fails { Problem } {
+    if offset > s.used || x.len > (s.used-offset)/4 { fail bad("Invalid NVMe float extent") }
+    let start = s.start+NVME_PAGE+offset
+    for i in 0..x.len {
+        if !x[i].is_finite() { fail bad("Nonfinite NVMe parameter or gradient") }
+        s.bytes.put_u32_le(start+i*4,x[i].to_bits())
+    }
+}
+
+priv fn nvme_train_slot(mut s: NvmeSlab, step: u64, bias: [f32] = []) fails { Problem } {
+    if s.size <= NVME_PAGE || bias.len > (s.size-NVME_PAGE-16)/4 { fail bad("Routing bias exceeds the NVMe slot") }
+    let b = s.start+NVME_PAGE
+    s.bytes.put_u64_le(b,step)
+    s.bytes.put_u32_le(b+8,0)
+    s.bytes.put_u32_le(b+12,bias.len.to_u32())
+    s.used = 16+4*bias.len
+    nvme_floats(mut s,16,bias)?
+}
+
+priv fn nvme_tensor_layout(at: u64, available: u64, rows: u64, cols: u64, block: u64, mode: u64, rank: u64)
+    -> NvmeTensor fails { Problem } {
+    if at > available || available-at < 24 || rows == 0 || cols == 0 || rows > (available-at-24)/8/cols ||
+       (block != 64 && block != 256) || mode > 2 || rank < 1 || rank > 3 || (rank == 1 && cols != 1) ||
+       (mode != 0 && rank != 2) { fail bad("Invalid NVMe training tensor dimensions") }
+    let n = rows*cols
+    let size = opt8_bytes(n,block)
+    let extra = if mode == 0 { size } else if mode == 2 { 4*rows } else { 0u64 }
+    let end = at+24+8*n+size+extra
+    if end > available { fail bad("NVMe optimizer state exceeds the slot") }
+    NvmeTensor { start: at+24,n,rows,cols,block,mode,rank,end }
+}
+
+priv fn nvme_tensors(s: NvmeSlab) -> Vec<NvmeTensor> fails { Problem } {
+    let b = nvme_payload(s)
+    if b.len < 16 { fail bad("Truncated NVMe training slot") }
+    let count = le32(b,8).to_u64()
+    let at = 16+4*le32(b,12).to_u64()
+    if count == 0 || count > NVME_TENSOR_LIMIT || count > b.len/24 { fail bad("Invalid NVMe tensor count") }
+    let spans: Vec<NvmeTensor> = []
+    for _ in 0..count {
+        if at+24 > b.len { fail bad("Missing NVMe tensor header") }
+        let t = nvme_tensor_layout(at,b.len,le64(b,at),le64(b,at+8),le32(b,at+16).to_u64(),
+                                   le16(b,at+20).to_u64(),le16(b,at+22).to_u64())?
+        spans.push(t)
+        at = t.end
+    }
+    if at != b.len { fail bad("Unexpected bytes after NVMe training tensors") }
+    move spans
+}
+
+priv fn nvme_put_blocks(mut s: NvmeSlab, at: u64, n: u64, first: u64, q: OptBlocks) fails { Problem } {
+    if (q.block != 64 && q.block != 256) || first%q.block != 0 || first > n || q.codes.len() > n-first ||
+       q.scales.len() != (q.codes.len()+q.block-1)/q.block || at+opt8_bytes(n,q.block) > s.used {
+        fail bad("Invalid packed moment extent")
+    }
+    for a in q.scales { if !a.is_finite() || a < 0.0 { fail bad("Invalid optimizer absmax") } }
+    s.bytes.copy_from_slice(s.start+NVME_PAGE+at+first,q.codes,0,q.codes.len())
+    nvme_floats(mut s,at+n+4*(first/q.block),q.scales)?
+}
+
+priv fn nvme_get_blocks(b: [u8], at: u64, n: u64, block: u64, first: u64, count: u64, variance: bool)
+    -> OptBlocks fails { Problem } {
+    if (block != 64 && block != 256) || first%block != 0 || first > n || count > n-first ||
+       at+opt8_bytes(n,block) > b.len { fail bad("Truncated packed optimizer state") }
+    let scales = nvme_values(b,at+n+4*(first/block),(count+block-1)/block)?
+    for scale in scales { if scale < 0.0 { fail bad("Negative optimizer absmax") } }
+    let codes = b[at+first..at+first+count].to_vec()
+    if !variance { for v in codes { if v == 128 { fail bad("Invalid signed momentum") } } }
+    OptBlocks { block,variance,codes: move codes,scales: move scales }
+}
+
+priv fn nvme_push_param(mut s: NvmeSlab, p: PreParam, q: Opt8) fails { Problem } {
+    let rank = p.dims.len()
+    if s.used < 16 || rank < 1 || rank > 3 || (rank == 3 && p.dims[1] != 1) ||
+       le32(nvme_payload(s),8).to_u64() >= NVME_TENSOR_LIMIT { fail bad("Invalid trainable tensor or count") }
+    let rows = p.dims[0]
+    let cols = if rank == 1 { 1u64 } else { p.dims[rank-1] }
+    let mode = if !p.muon { 0u64 } else if q.rows.is_empty() { 1u64 } else { 2u64 }
+    let t = nvme_tensor_layout(s.used,s.size-NVME_PAGE,rows,cols,q.m.block,mode,rank)?
+    let second = if mode == 0 { t.n } else { 0u64 }
+    if p.value.len() != t.n || p.opt.grad.len() != t.n || !p.opt.m.is_empty() || !p.opt.v.is_empty() ||
+       q.m.variance || !q.v.variance || q.m.block != q.v.block || q.m.codes.len() != t.n ||
+       q.v.codes.len() != second || (second == 0 && !q.v.scales.is_empty()) ||
+       q.rows.len() != (if mode == 2 { rows } else { 0u64 }) {
+        fail bad("Expected quant_opt packed tensor and matching gradients")
+    }
+    let begin = s.start+NVME_PAGE
+    let count = le32(nvme_payload(s),8)
+    let at = begin+s.used
+    s.bytes.put_u64_le(at,rows)
+    s.bytes.put_u64_le(at+8,cols)
+    s.bytes.put_u32_le(at+16,t.block.to_u32())
+    s.bytes.put_u16_le(at+20,t.mode.to_u16())
+    s.bytes.put_u16_le(at+22,t.rank.to_u16())
+    s.used = t.end
+    nvme_floats(mut s,t.start,p.value)?
+    nvme_floats(mut s,t.start+4*t.n,p.opt.grad)?
+    let m = t.start+8*t.n
+    nvme_put_blocks(mut s,m,t.n,0,q.m)?
+    let v = m+opt8_bytes(t.n,t.block)
+    if t.mode == 0 { nvme_put_blocks(mut s,v,t.n,0,q.v)? }
+    if t.mode == 2 { nvme_floats(mut s,v,q.rows)? }
+    s.bytes.put_u32_le(begin+8,count+1)
+}
+
+// Restore only the requested block, or the full tensor for a resident
+// consumer. Row normalization state belongs to a whole matrix.
+priv fn nvme_unpack(s: NvmeSlab, t: NvmeTensor, first: u64, count: u64)
+    -> (PreParam,Opt8) fails { Problem } {
+    if first >= t.n || count == 0 || count > t.n-first || first%t.block != 0 ||
+       (t.mode != 0 && count != t.n) { fail bad("Invalid packed tensor slice") }
+    let data = nvme_payload(s)
+    let w = nvme_values(data,t.start+4*first,count)?
+    let grad = nvme_values(data,t.start+4*(t.n+first),count)?
+    let m = t.start+8*t.n
+    let v = m+opt8_bytes(t.n,t.block)
+    let first_moment = nvme_get_blocks(data,m,t.n,t.block,first,count,false)?
+    let second_moment = if t.mode == 0 { nvme_get_blocks(data,v,t.n,t.block,first,count,true)? }
+        else { opt8_pack([],t.block,true)? }
+    let ema = if t.mode == 2 { nvme_values(data,v,t.rows)? } else { [] }
+    let dims: Vec<u64> = if count != t.n || t.rank == 1 { [count] }
+        else if t.rank == 3 { [t.rows,1u64,t.cols] } else { [t.rows,t.cols] }
+    let p = PreParam { name: "slab",dims: move dims,muon: t.mode != 0,value: move w,
+                       opt: Moments { grad: move grad,m: [],v: [] } }
+    (move p,Opt8 { m: move first_moment,v: move second_moment,rows: move ema })
+}
+
+// Update every block, including inactive experts with zero gradients.
+// The scalar already includes the global clipping and token divisor.
+// No tensor-sized FP32 moment arrays are constructed.
+priv fn nvme_adam_step(mut s: NvmeSlab, step: NvmeStep) fails { Problem } {
+    let spans = nvme_tensors(s)?
+    if step.step == 0 || le64(nvme_payload(s),0) != step.step-1 ||
+       !(step.lr > 0.0 && step.lr.is_finite()) || !(step.scale > 0.0 && step.scale.is_finite()) ||
+       !(step.decay >= 0.0 && step.decay.is_finite()) { fail bad("Invalid or stale NVMe AdamW update") }
+    for t in spans {
+        if t.mode != 0 { fail bad("Streaming AdamW needs two packed moments") }
+        let m = t.start+8*t.n
+        let v = m+opt8_bytes(t.n,t.block)
+        let first = 0u64
+        while first < t.n {
+            let count = std.num.min(t.block,t.n-first)
+            let (p,q) = nvme_unpack(s,t,first,count)?
+            adamw8(mut p,mut q,step.step,step.lr,step.scale,step.decay)?
+            nvme_floats(mut s,t.start+4*first,p.value)?
+            nvme_floats(mut s,t.start+4*(t.n+first),p.opt.grad)?
+            nvme_put_blocks(mut s,m,t.n,first,q.m)?
+            nvme_put_blocks(mut s,v,t.n,first,q.v)?
+            first += count
+        }
+    }
+    s.bytes.put_u64_le(s.start+NVME_PAGE,step.step)
+}
+
+priv fn nvme_optimizer_slot(mut step: NvmeStep, _slot: u64, mut s: NvmeSlab) -> std.Result<(),Problem> {
+    try nvme_adam_step(mut s,step)
+}
+
+priv fn nvme_optimizer_update(path: str, step: NvmeStep)
+    -> NvmeStats needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.os.Libc, NvmeMemory } fails { Problem } {
+    let (_,stats) = nvme_update(path,NVME_TRAIN,false,step,nvme_optimizer_slot)?
+    stats
+}
+
+// Small-layer CPU reference path. Larger banks use one expert per slot
+// and can submit the same blockwise optimizer sweep with stored gradients.
+// A layer slot orders tensors as router, shared SwiGLU, routed SwiGLUs.
+priv fn nvme_expert(data: [u8], spans: [NvmeTensor], i: u64, d: u64) -> SparseExpert fails { Problem } {
+    let a = spans[i]
+    let b = spans[i+1]
+    let c = spans[i+2]
+    if a.rank != 2 || b.rank != 2 || c.rank != 2 || a.cols != d || b.cols != d ||
+       b.rows != a.rows || c.rows != d || c.cols != a.rows {
+        fail bad("Invalid NVMe expert shape")
+    }
+    SparseExpert { gate: nvme_values(data,a.start,a.n)?,up: nvme_values(data,b.start,b.n)?,
+                   down: nvme_values(data,c.start,c.n)? }
+}
+
+priv fn nvme_layer(s: NvmeSlab, spans: [NvmeTensor]) -> (SparseFfn,Vec<f32>) fails { Problem } {
+    let data = nvme_payload(s)
+    let e = spans[0].rows
+    let d = spans[0].cols
+    if spans[0].rank != 2 || le32(data,12).to_u64() != e || spans.len != 4+3*e { fail bad("Invalid NVMe router or expert count") }
+    let bias = nvme_values(data,16,e)?
+    let layer = SparseFfn { router: nvme_values(data,spans[0].start,spans[0].n)?,
+                            shared: nvme_expert(data,spans,1,d)?,routed: [] }
+    for i in 0..e { layer.routed.push(nvme_expert(data,spans,4+3*i,d)?) }
+    (move layer,move bias)
+}
+
+priv fn nvme_grad(mut s: NvmeSlab, t: NvmeTensor, x: [f32]) fails { Problem } {
+    if x.len != t.n { fail bad("Invalid NVMe gradient shape") }
+    nvme_floats(mut s,t.start+4*t.n,x)?
+}
+
+priv fn nvme_expert_grad(mut s: NvmeSlab, spans: [NvmeTensor], i: u64, g: SparseExpert) fails { Problem } {
+    nvme_grad(mut s,spans[i],g.gate)?
+    nvme_grad(mut s,spans[i+1],g.up)?
+    nvme_grad(mut s,spans[i+2],g.down)?
+}
+
+priv struct NvmeTape {
+    k: u64, checkpoints: Vec<Vec<f32>>, step: NvmeStep, bias_rate: f32, delta: Vec<f32> = [],
+}
+
+priv fn nvme_forward_layer(mut tape: NvmeTape, i: u64, s: NvmeSlab) fails { Problem } {
+    let spans = nvme_tensors(s)?
+    if i+1 != tape.checkpoints.len() || tape.step.step == 0 || le64(nvme_payload(s),0) != tape.step.step-1 {
+        fail bad("Unexpected NVMe layer or training step")
+    }
+    let (w,bias) = nvme_layer(s,spans)?
+    let result = moe_forward(w,bias,tape.k,tape.checkpoints[i])?
+    residual(mut result.output,tape.checkpoints[i])
+    tape.checkpoints.push(move result.output)
+}
+
+priv fn nvme_backward_layer(mut tape: NvmeTape, i: u64, mut s: NvmeSlab) fails { Problem } {
+    if tape.checkpoints.len() != i+1 { fail bad("Unexpected reverse layer order") }
+    let spans = nvme_tensors(s)?
+    let (w,bias) = nvme_layer(s,spans)?
+    let x = tape.checkpoints.pop() ?? fail bad("Missing activation checkpoint")
+    let pass = moe_forward(w,bias,tape.k,x)?
+    let g = sparse_gradients(w)
+    let dx = moe_backward(w,x,pass,tape.delta,mut g)?
+    residual(mut dx,tape.delta)
+    let load = moe_balance(mut bias.slice_mut(0,bias.len()),pass.counts,x.len()/spans[0].cols,tape.k,tape.bias_rate)?
+    if load.dropped_tokens > 0 { fail bad("Incomplete NVMe routing") }
+    nvme_floats(mut s,16,bias)?
+    nvme_grad(mut s,spans[0],g.router)?
+    nvme_expert_grad(mut s,spans,1,g.shared)?
+    for j in 0..g.routed.len() { nvme_expert_grad(mut s,spans,4+3*j,g.routed[j])? }
+    nvme_adam_step(mut s,tape.step)?
+    tape.delta = move dx
+}
+
+priv fn nvme_forward_visit(mut tape: NvmeTape, i: u64, mut s: NvmeSlab) -> std.Result<(),Problem> {
+    try nvme_forward_layer(mut tape,i,s)
+}
+
+priv fn nvme_backward_visit(mut tape: NvmeTape, i: u64, mut s: NvmeSlab) -> std.Result<(),Problem> {
+    try nvme_backward_layer(mut tape,i,mut s)
+}
+
+// The loss callback sets dL/doutput and returns a scalar. Only activation
+// checkpoints survive the forward sweep. The original file stays live
+// through the reverse sweep, including if verification or staging fails.
+priv fn nvme_moe_step(path: str, move tape: NvmeTape,
+                      objective: (mut Vec<f32>) -> std.Result<f64,Problem>)
+    -> (f64,Vec<f32>,NvmeStats) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.os.Libc, NvmeMemory }
+    fails { Problem } {
+    let src = nvme_open(path,NVME_TRAIN)?
+    defer nvme_close(move src)
+    if src.index.slots == 0 { fail bad("Empty NVMe model") }
+    let (f,_) = nvme_scan(src,false,move tape,nvme_forward_visit)?
+    f.delta = f.checkpoints.pop() ?? fail bad("Missing NVMe model output")
+    let loss = match objective(mut f.delta) { .Ok(value) => value, .Err(e) => fail e }
+    if !loss.is_finite() { fail bad("Nonfinite NVMe objective") }
+    let (b,stats) = nvme_update(path,NVME_TRAIN,true,move f,nvme_backward_visit,.Some(src.index.generation))?
+    (loss,move b.delta,stats)
 }
