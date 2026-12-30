@@ -214,7 +214,7 @@ pub fn learning_rate(p: Plan, step: u64) -> f32 {
         // WSD holds the peak through 80% of the update horizon. When
         // warmup is longer, the decay still starts after the peak.
         if c.schedule == "wsd" { peak = std.num.max(peak,end-(end+4)/5) }
-        if step >= end && end > 1 { 1.0f32 }
+        if step >= end && step > 1 { 1.0f32 }
         else { sub(step,peak).to_f32()/std.num.max(1u64,sub(end,peak)).to_f32() }
     }
     let factor = match c.schedule {
@@ -256,5 +256,6 @@ test "WSD uses optimizer updates for warmup, a stable plateau and a final cosine
         p.config.warmup_steps = 0
         p.config.schedule_steps = 1
         assert learning_rate(p,1) == c.learning_rate
+        for i in 2..6u64 { assert learning_rate(p,i) == c.min_lr }
     }
 }
