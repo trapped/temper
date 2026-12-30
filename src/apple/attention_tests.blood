@@ -25,6 +25,12 @@ test "cooperative Metal attention matches CPU for GQA, causal prefixes, window e
                 assert max_difference(ref.q,adj.q) < 0.00001
                 assert max_difference(ref.k,adj.k) < 0.00001
                 assert max_difference(ref.v,adj.v) < 0.00001
+                // A singleton softmax is constant. Even a tiny spurious
+                // derivative can become a full-sized step after Muon.
+                if window == 1 {
+                    for x in adj.q { assert x == 0.0 }
+                    for x in adj.k { assert x == 0.0 }
+                }
             }
         }
     }
