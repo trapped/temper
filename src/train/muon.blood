@@ -1,0 +1,132 @@
+namespace temper
+
+// Hidden projection weights use Muon momentum. Vectors, depthwise
+// filters, embeddings and the vocabulary head keep both AdamW moments.
+priv struct PreParam {
+    name: str, dims: Vec<u64>, muon: bool,
+    value: Vec<f32>, opt: Moments,
+}
+
+// Work on the smaller Gram matrix. All five steps have a fixed point at
+// singular value one. The first two increase small singular values more
+// aggressively, then the cubic-convergent polar iteration refines them.
+priv fn polar_coefficients(step: u64) -> (f32,f32,f32) {
+    if step < 2 { (2.5,-2.5,1.0) } else { (1.875,-1.25,0.375) }
+}
+
+priv fn muon_gram(mut b: MetalBatch, x: Binding, rows: u64, cols: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    if rows > cols { outer_product(mut b,x,x,rows)? } else { b.dense(x,x,cols)? }
+}
+
+// ||(XX')^2||_F^(1/4) bounds the leading singular value from above,
+// and is much tighter than ||X||_F on wide, high-rank projections.
+// First normalize the magnitude so the fourth power is safe in FP32.
+priv fn muon_bound(device: Backend, x: [f32], rows: u64, cols: u64) -> f32 needs { Apple } fails { Problem } {
+    let r = std.num.min(rows,cols)
+    let square = if device is .Metal(m) {
+        let b = begin_metal(m)?
+        defer b.close()
+        let input = b.upload(x)?
+        let a = muon_gram(mut b,input,rows,cols)?
+        let aa = b.dense(a,a,r)?
+        b.finish()?
+        read_result(b,aa)?
+    } else {
+        let a = mm(device,x,x,cols)?
+        mm(device,a,a,r)?
+    }
+    let bound = dot(square,square).sqrt().sqrt().sqrt()
+    if bound <= 0.0 || !bound.is_finite() { fail bad("Invalid Muon spectral bound") }
+    bound
+}
+
+// A serial Metal encoder can recycle each intermediate as soon as its
+// last reader is encoded. Only the polar factor is read back to AdamW's
+// shared host-side parameter store.
+priv fn metal_polar(m: Metal, src: [f32], rows: u64, cols: u64) -> Vec<f32> needs { Apple } fails { Problem } {
+    let b = begin_metal(m)?
+    defer b.close()
+    let x = b.upload(src)?
+    let r = std.num.min(rows,cols)
+    for step in 0..5u64 {
+        let (alpha,beta,gamma) = polar_coefficients(step)
+        let a = muon_gram(mut b,x,rows,cols)?
+        let aa = b.dense(a,a,r)?
+        let scaled = dispatch_fields(mut b,m.scaled_copy,[a],[beta.to_bits()],r*r,1,1,2,false)?
+        b.retire(a)
+        let p = metal_add(mut b,scaled,aa,gamma)?
+        b.retire(aa)
+        b.retire(scaled)
+        let y = if rows > cols { b.dense(x,p,r)? } else { b.dense(p,x,r,true)? }
+        b.retire(p)
+        let next = metal_add(mut b,y,x,alpha)?
+        b.retire(y)
+        if step > 0 { b.retire(x) }
+        x = next
+    }
+    b.finish()?
+    read_result(b,x)?
+}
+
+priv fn muon_polar(device: Backend, move direction: Vec<f32>, rows: u64, cols: u64)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if rows == 0 || cols == 0 || direction.len() != rows*cols { fail bad("Invalid Muon matrix") }
+    let size = dot(direction,direction).sqrt()
+    if !size.is_finite() { fail bad("Nonfinite Muon momentum") }
+    if size == 0.0 { return move direction }
+    // CPU multiply consumes a row-major right operand in transposed
+    // order. Transpose tall inputs just once for the reference path.
+    let flip = rows > cols && !(device is .Metal(_))
+    let x = if flip { transpose(direction,cols) } else { move direction }
+    let d = if flip { rows } else { cols }
+    let r = if flip { cols } else { rows }
+    for i in 0..x.len() { x[i] /= size }
+    let bound = muon_bound(device,x,r,d)?
+    for i in 0..x.len() { x[i] /= bound }
+    if device is .Metal(m) { return metal_polar(m,x,r,d)? }
+    for step in 0..5u64 {
+        let (alpha,beta,gamma) = polar_coefficients(step)
+        let a = mm(device,x,x,d)?
+        let p = mm(device,a,a,r)?
+        for i in 0..p.len() { p[i] = beta*a[i]+gamma*p[i] }
+        let y = mm(device,p,transpose(x,d),r)?
+        axpy(mut y.slice_mut(0,y.len()),x,alpha)
+        x = move y
+    }
+    if flip { transpose(x,d) } else { move x }
+}
+
+priv fn pretrain_update(device: Backend, mut params: Vec<PreParam>, step: u64, lr: f32, divisor: f32,
+                        decay: f32, clip: f32) -> f32 needs { Apple } fails { Problem } {
+    if step == 0 || divisor <= 0.0 || !divisor.is_finite() { fail bad("Invalid pretraining update") }
+    let sum = 0.0f64
+    for p in params { sum += dot(p.opt.grad,p.opt.grad).to_f64() }
+    let norm = sum.sqrt().to_f32()/divisor
+    if !norm.is_finite() { fail bad("Nonfinite pretraining gradient") }
+    let scale = (if clip > 0.0 && norm > clip { clip/norm } else { 1.0f32 })/divisor
+    for i in 0..params.len() {
+        if !params[i].muon {
+            adamw(mut params[i].value,mut params[i].opt,step,lr,scale,decay)
+            continue
+        }
+        let rows = params[i].dims[0]
+        let cols = params[i].dims[1]
+        let x = zeros(rows*cols)
+        for j in 0..x.len() {
+            let g = scale*params[i].opt.grad[j]
+            let m = 0.95*params[i].opt.m[j]+0.05*g
+            params[i].opt.m[j] = m
+            params[i].opt.grad[j] = 0.0
+            x[j] = 0.95*m+0.05*g
+        }
+        let polar = muon_polar(device,move x,rows,cols)?
+        // Match an update RMS of 0.2 across rectangular matrix shapes.
+        let gain = 0.2f32*std.num.max(rows,cols).to_f32().sqrt()
+        for j in 0..polar.len() {
+            let old = params[i].value[j]
+            params[i].value[j] = old-lr*(gain*polar[j]+decay*old)
+        }
+    }
+    norm
+}

@@ -1,0 +1,364 @@
+namespace temper
+
+// Build the same logical tensor names used by dense_block and decoder.
+// Nothing is loaded from a base checkpoint, including the embedding table.
+priv struct PreSpec {
+    name: str, dims: Vec<u64>, limit: f32 = 0.0, fill: f32 = 0.0, muon: bool = false,
+}
+
+priv struct PreModel {
+    params: Vec<PreParam> = [], index: Map<str,u64> = Map.new(), rng: Generator,
+}
+
+priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
+    let d = s.hidden
+    let scale = if s.family == "qwen3.5" { 0.0f32 } else { 1.0f32 }
+    let table = 1.0f32/d.to_f32().sqrt()
+    let specs: Vec<PreSpec> = [
+        PreSpec { name: "embed_tokens.weight",dims: [s.vocab,d],limit: table },
+        PreSpec { name: final_norm(s),dims: [d],fill: scale },
+    ]
+    if !s.tied { specs.push(PreSpec { name: "lm_head.weight",dims: [s.vocab,d],limit: table }) }
+    let layout = dense_layout(s)
+    for i in 0..s.layers {
+        let p = "layers.$i"
+        for name in [layout.input.clone(),layout.mid.clone(),layout.post.clone(),layout.post_ffn.clone()] {
+            if !name.is_empty() { specs.push(PreSpec { name: "$p.$name.weight",dims: [d],fill: scale }) }
+        }
+        let kind = s.kinds[i]
+        if kind == "conv" {
+            specs.push(PreSpec { name: "$p.conv.conv.weight",dims: [d,1,s.kernel],limit: 1.0/s.kernel.to_f32().sqrt() })
+        } else if kind == "linear_attention" {
+            let width = 2*s.key_heads*s.kd+s.value_heads*s.vd
+            specs.push(PreSpec { name: "$p.linear_attn.conv1d.weight",dims: [width,1,s.kernel],limit: 1.0/s.kernel.to_f32().sqrt() })
+            specs.push(PreSpec { name: "$p.linear_attn.norm.weight",dims: [s.vd],fill: 1.0 })
+            specs.push(PreSpec { name: "$p.linear_attn.dt_bias",dims: [s.value_heads] })
+            specs.push(PreSpec { name: "$p.linear_attn.A_log",dims: [s.value_heads] })
+        } else {
+            for q in ["q","k"] { specs.push(PreSpec { name: "$p.self_attn.${q}_norm.weight",dims: [s.hd],fill: scale }) }
+        }
+    }
+    let targets = decoder_targets(s,Config { num_layers: s.layers })?
+    for t in targets {
+        let gain: f32 = 1.0/t.input.to_f32().sqrt()
+        if t.name.ends_with(".o_proj") || t.name.ends_with(".down_proj") || t.name.ends_with(".out_proj") {
+            gain /= (2.0*s.layers.to_f32()).sqrt()
+        }
+        specs.push(PreSpec { name: "${t.name}.weight",dims: [t.output,t.input],limit: gain,muon: true })
+    }
+    move specs
+}
+
+priv fn pre_elements(dims: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in dims { n *= d }
+    n
+}
+
+priv fn pre_count(s: Shape) -> u64 fails { Problem } {
+    let n: u64 = 0
+    for spec in pre_specs(s)? { n += pre_elements(spec.dims) }
+    n
+}
+
+priv fn pre_init(s: Shape, seed: u64) -> PreModel fails { Problem } {
+    let model = PreModel { rng: Generator { state: seed } }
+    for t in pre_specs(s)? {
+        let n = pre_elements(t.dims)
+        let value = if t.limit > 0.0 { model.rng.init(n,t.limit) } else { Vec.filled(n,t.fill) }
+        let opt = Moments { grad: zeros(n),m: zeros(n),v: if t.muon { [] } else { zeros(n) } }
+        model.index.insert(t.name.clone(),model.params.len())
+        model.params.push(PreParam { name: t.name.clone(),dims: t.dims.clone(),muon: t.muon,value: move value,opt: move opt })
+    }
+    move model
+}
+
+priv fn pre_id(model: PreModel, key: str) -> u64 fails { Problem } {
+    model.index.get(key) ?? fail bad("Missing trainable tensor $key")
+}
+
+// A single immutable FP32 buffer backs the complete accumulation group.
+// Construct its descriptors directly to avoid encoding, copying and
+// reparsing a safetensors file on every training step. These bindings
+// must never be treated as a persistent file mapping by the Metal cache.
+priv fn pre_weights(model: PreModel, device: Backend) -> Weights fails { Problem } {
+    let bytes: u64 = 0
+    for p in model.params {
+        if p.value.len() != pre_elements(p.dims) { fail bad("Invalid trainable tensor ${p.name}") }
+        bytes += 4*p.value.len()
+    }
+    let w = Weights.empty()
+    let body = std.bytes.Bytes.with_capacity(bytes)
+    for p in model.params {
+        w.tensors.insert(p.name.clone(),Tensor { file: 0,start: body.len(),size: 4*p.value.len(),dtype: "F32",shape: p.dims.clone() })
+        for value in p.value { body.push_u32_le(value.to_bits()) }
+    }
+    w.files.push_linear(std.ReadMap.from_bytes(move body))
+    w.backend = device
+    w.tuning.enabled = false
+    move w
+}
+
+// Y = X W^T. Form dX and dW in a single submission. The objective
+// tiles the vocabulary pass along the token dimension.
+priv fn pre_linear(device: Backend, mut model: PreModel, key: str, x: [f32], dy: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let id = pre_id(model,"$key.weight")?
+    let rows = model.params[id].dims[0]
+    let cols = model.params[id].dims[1]
+    let n = x.len/cols
+    if n == 0 || x.len != n*cols || dy.len != n*rows { fail bad("Bad training projection $key") }
+    if device is .Metal(m) {
+        let b = begin_metal(m)?
+        defer b.close()
+        let input = b.upload(x)?
+        let g = b.upload(dy)?
+        let weight = b.upload(model.params[id].value)?
+        let dx = b.dense(g,weight,rows,true)?
+        let dw = outer_product(mut b,g,input,n)?
+        b.finish()?
+        let add = read_result(b,dw)?
+        residual(mut model.params[id].opt.grad,add)
+        return read_result(b,dx)?
+    }
+    let dx = mm(device,dy,transpose(model.params[id].value,cols),rows)?
+    let dw = mm(device,transpose(dy,rows),transpose(x,cols),n)?
+    residual(mut model.params[id].opt.grad,dw)
+    move dx
+}
+
+priv fn pre_norm(mut model: PreModel, name: str, x: [f32], dy: [f32], width: u64, eps: f32, bias: f32)
+    -> Vec<f32> fails { Problem } {
+    let id = pre_id(model,name)?
+    for i in 0..x.len/width {
+        let a = i*width
+        let v = x[a..a+width]
+        let inv: f32 = 1.0/(dot(v,v)/width.to_f32()+eps).sqrt()
+        for j in 0..width { model.params[id].opt.grad[j] += dy[a+j]*v[j]*inv }
+    }
+    norm_gradient(x,dy,width,model.params[id].value,eps,bias)
+}
+
+priv fn pre_attention(device: Backend, mut model: PreModel, s: Shape, layer: u64,
+                      x: [f32], t: AttentionTrace, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.self_attn"
+    let lfm = s.family == "lfm3"
+    let qwen = s.family == "qwen3.5"
+    let sliding = s.kinds[layer] == "sliding_attention"
+    let window = if sliding { s.window } else { 0u64 }
+    let h = s.hd
+    let n = x.len/s.hidden
+    let dc = pre_linear(device,mut model,"$p.o_proj",t.output,dy)?
+    let dg: Vec<f32> = if lfm { lfm3_gate_adjoint(t,mut dc,h) }
+        else if qwen { split_output_gate(t,mut dc) } else { [] }
+    let g = if device is .Metal(m) && gpu_attention_shape(s,n,n,false) && flash_extent(s,n) {
+        metal_attention_grad(m,s,t,dc,window)?
+    } else { attention_adjoint(s,t,dc,window,BiasTerms {}) }
+    if lfm {
+        lfm3_unrotate(mut g.q,s,sliding,s.heads,t.local_pos)
+        lfm3_unrotate(mut g.k,s,sliding,s.kv,t.local_pos)
+    } else {
+        undo_rotary(mut g.q,s.heads,h,s.rotary,s.theta,t.local_pos)
+        undo_rotary(mut g.k,s.kv,h,s.rotary,s.theta,t.local_pos)
+    }
+    let bias = if qwen { 1.0f32 } else { 0.0f32 }
+    let dq = pre_norm(mut model,"$p.q_norm.weight",t.raw_q,g.q,h,s.eps,bias)?
+    let dk = pre_norm(mut model,"$p.k_norm.weight",t.raw_k,g.k,h,s.eps,bias)?
+    let dx = pre_linear(device,mut model,"$p.k_proj",x,dk)?
+    residual(mut dx,pre_linear(device,mut model,"$p.v_proj",x,g.v)?)
+    if qwen {
+        // Qwen interleaves a query and its output gate within each head.
+        let both = zeros(2*dq.len())
+        for i in 0..dq.len()/h {
+            for j in 0..h { both[2*i*h+j] = dq[i*h+j]; both[2*i*h+h+j] = dg[i*h+j] }
+        }
+        residual(mut dx,pre_linear(device,mut model,"$p.q_proj",x,both)?)
+    } else {
+        residual(mut dx,pre_linear(device,mut model,"$p.q_proj",x,dq)?)
+        if lfm { residual(mut dx,pre_linear(device,mut model,"$p.gate_proj",x,dg)?) }
+    }
+    move dx
+}
+
+priv fn pre_short_conv(device: Backend, mut model: PreModel, s: Shape, layer: u64,
+                       x: [f32], t: Lfm3ShortConv, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.conv"
+    let d = s.hidden
+    let k = s.kernel
+    let id = pre_id(model,"$p.conv.weight")?
+    let g = pre_linear(device,mut model,"$p.out_proj",t.output,dy)?
+    for i in 0..g.len()/d {
+        for j in 0..d {
+            let df = g[i*d+j]*t.raw[3*i*d+d+j]
+            for lag in 0..t.taps[i] {
+                let b = (i-lag)*3*d+j
+                model.params[id].opt.grad[j*k+k-1-lag] += df*t.raw[b]*t.raw[b+2*d]
+            }
+        }
+    }
+    let dr = lfm3_mix_adjoint(t,model.params[id].value,d,g)
+    pre_linear(device,mut model,"$p.in_proj",x,dr)?
+}
+
+// Differentiate both the depthwise taps and their input. The first
+// 2*key_heads groups pass through an L2 normalization after SiLU.
+priv fn pre_delta_conv(mut model: PreModel, s: Shape, id: u64, trace: DeltaTrace, frame: [f32],
+                       move grad: Vec<f32>) -> Vec<f32> {
+    let width = 2*s.key_heads*s.kd+s.value_heads*s.vd
+    let raw = zeros(grad.len())
+    for i in 0..grad.len()/width {
+        for h in 0..2*s.key_heads {
+            let a = i*width+h*s.kd
+            let sum = 0.000001f32
+            for j in a..a+s.kd { let v = silu(trace.conv[j]); sum += v*v }
+            let proj = dot(grad.view_of()[a..a+s.kd],trace.mixed.view_of()[a..a+s.kd])
+            let inv = 1.0f32/sum.sqrt()
+            for j in a..a+s.kd { grad[j] = (grad[j]-proj*trace.mixed[j])*inv }
+        }
+        let count = std.num.min(s.kernel,token_position(trace.local_pos,i)+1)
+        for j in 0..width {
+            let df = grad[i*width+j]*silu_prime(trace.conv[i*width+j])
+            for lag in 0..count {
+                let wi = j*s.kernel+s.kernel-1-lag
+                let in_at = (i-lag)*width+j
+                model.params[id].opt.grad[wi] += df*frame[in_at]
+                raw[in_at] += df*model.params[id].value[wi]
+            }
+        }
+    }
+    move raw
+}
+
+priv fn pre_delta(w: Weights, mut model: PreModel, s: Shape, layer: u64,
+                  x: [f32], t: DeltaTrace, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer.linear_attn"
+    let v = s.value_heads
+    let d = s.vd
+    let g = pre_linear(w.backend,mut model,"$p.out_proj",t.out,dy)?
+    let norm_id = pre_id(model,"$p.norm.weight")?
+    let y = t.unscaled.clone()
+    let dz = zeros(y.len())
+    for i in 0..y.len()/d {
+        rms(mut y.slice_mut(i*d,i*d+d),model.params[norm_id].value,s.eps,0.0)
+        for j in i*d..i*d+d {
+            dz[j] = g[j]*y[j]*silu_prime(t.z[j])
+            g[j] *= silu(t.z[j])
+        }
+    }
+    let dc = pre_norm(mut model,"$p.norm.weight",t.unscaled,g,d,s.eps,0.0)?
+    let a = pre_id(model,"$p.A_log")?
+    let bias = pre_id(model,"$p.dt_bias")?
+    let back = recurrence_grad(s,t,dc,model.params[a].value,model.params[bias].value)
+    // decay = exp(-exp(A_log) * softplus(rate)). The rate adjoint
+    // already includes sigmoid(rate). Its ratio tends to one at -inf.
+    for i in 0..back.a.len() {
+        let h = i%v
+        let rate = t.a[i]+model.params[bias].value[h]
+        let ratio = if rate > 20.0 { rate } else if rate < -20.0 { 1.0f32 }
+            else { rate.exp().log1p()/sigmoid(rate) }
+        model.params[a].opt.grad[h] += back.a[i]*ratio
+        model.params[bias].opt.grad[h] += back.a[i]
+    }
+    let filter = pre_id(model,"$p.conv1d.weight")?
+    let frame = project(w,"$p.in_proj_qkv",x,s.hidden,2*s.key_heads*s.kd+v*d)?
+    let raw = pre_delta_conv(mut model,s,filter,t,frame,move back.mixed)
+    let dx = pre_linear(w.backend,mut model,"$p.in_proj_qkv",x,raw)?
+    residual(mut dx,pre_linear(w.backend,mut model,"$p.in_proj_a",x,back.a)?)
+    residual(mut dx,pre_linear(w.backend,mut model,"$p.in_proj_b",x,back.b)?)
+    residual(mut dx,pre_linear(w.backend,mut model,"$p.in_proj_z",x,dz)?)
+    move dx
+}
+
+priv fn pre_block_backward(w: Weights, mut model: PreModel, s: Shape, layer: u64,
+                           x: [f32], dy: [f32], layout: PackedLayout) -> Vec<f32> needs { Apple } fails { Problem } {
+    let t = DenseTrace { record: true }
+    let state = LayerState {}
+    let _ = dense_block(w,s,layer,x,0,false,mut state,mut t,layout)?
+    let p = "layers.$layer"
+    let names = dense_layout(s)
+    let bias = decoder_bias(w,s)
+    let d = s.hidden
+    let df = if names.post_ffn.is_empty() { dy.to_vec() }
+        else { pre_norm(mut model,"$p.${names.post_ffn}.weight",t.pre_out,dy,d,s.post_eps,bias)? }
+    let dg = pre_linear(w.backend,mut model,"$p.${names.down}",t.product,df)?
+    let g = gated_adjoint(t.gate,t.up,dg,false)
+    let dv = pre_linear(w.backend,mut model,"$p.${names.gate}",t.v,g.gate)?
+    residual(mut dv,pre_linear(w.backend,mut model,"$p.${names.up}",t.v,g.up)?)
+    let dx = pre_norm(mut model,"$p.${names.mid}.weight",t.mid,dv,d,s.eps,bias)?
+    residual(mut dx,dy)
+    let da = if names.post.is_empty() { dx.clone() }
+        else { pre_norm(mut model,"$p.${names.post}.weight",t.pre_post,dx,d,s.post_eps,bias)? }
+    let di = match s.kinds[layer] {
+        "conv" => pre_short_conv(w.backend,mut model,s,layer,t.input,t.attention.short,da)?
+        "linear_attention" => pre_delta(w,mut model,s,layer,t.input,t.attention.delta,da)?
+        _ => pre_attention(w.backend,mut model,s,layer,t.input,t.attention.full,da)?
+    }
+    residual(mut dx,pre_norm(mut model,"$p.${names.input}.weight",x,di,d,s.eps,bias)?)
+    move dx
+}
+
+@derive(Copy)
+priv struct PreScore {
+    nll: f64 = 0.0, mass: f64 = 0.0, labels: u64 = 0, correct: u64 = 0, positions: u64 = 0,
+}
+
+priv fn pre_objective(w: Weights, s: Shape, seq: Sequence, mut model: PreModel, backward: bool,
+                      weights: [f32] = []) -> PreScore needs { Apple } fails { Problem } {
+    validate_packing(seq,s.context)?
+    let d = s.hidden
+    let n = seq.ids.len()-1
+    let ids = seq.ids.view_of()[0..n]
+    let tape = Checkpoints { record: backward,layout: PackedLayout {
+        seq_idx: seq.seq_idx.slice(0,n),local_pos: seq.local_pos.slice(0,n) } }
+    let prefix = Prefix {}
+    let h = dense_suffix(w,s,ids,mut prefix,mut tape)?
+    let dh: Vec<f32> = if backward { zeros(n*d) } else { [] }
+    let score = PreScore { positions: n }
+    let head = if s.tied { "embed_tokens" } else { "lm_head" }
+    let tile = std.num.max(1u64,4194304/s.vocab)
+    let begin: u64 = 0
+    while begin < n {
+        let end = std.num.min(n,begin+tile)
+        let x = h.view_of()[begin*d..end*d]
+        let logits = base_scores(w,s,x)?
+        for i in begin..end {
+            let at = (i-begin)*s.vocab
+            if !seq.mask[i+1] {
+                for j in at..at+s.vocab { logits[j] = 0.0 }
+                continue
+            }
+            let target = seq.ids[i+1]
+            let row = seq.seq_idx[i+1]
+            if target >= s.vocab || (weights.len != 0 && row >= weights.len) { fail bad("Invalid pretraining label") }
+            let weight = if weights.len == 0 { 1.0f32 } else { weights[row] }
+            if argmax(logits.view_of()[at..at+s.vocab]) == target { score.correct += 1 }
+            let dist = distribution(s,mut logits.slice_mut(at,at+s.vocab),target,1.0,backward)
+            score.nll += weight.to_f64()*dist.nll
+            score.mass += weight.to_f64()
+            score.labels += 1
+            if backward { nll_gradient(s,mut logits.slice_mut(at,at+s.vocab),target,weight,1.0,dist) }
+        }
+        if backward {
+            let delta = pre_linear(w.backend,mut model,head,x,logits)?
+            for j in 0..delta.len() { dh[begin*d+j] = delta[j] }
+        }
+        begin = end
+    }
+    if score.labels == 0 || !score.nll.is_finite() { fail bad("Nonfinite or empty pretraining loss") }
+    if backward {
+        let g = pre_norm(mut model,final_norm(s),tape.raw,dh,d,s.eps,final_bias(w,s))?
+        let layer = s.layers
+        while layer > 0 {
+            layer -= 1
+            g = pre_block_backward(w,mut model,s,layer,tape.inputs[layer],g,tape.layout)?
+        }
+        // Scatter-add into the same gradient as the output projection
+        // when the configuration ties the embedding and head.
+        let id = pre_id(model,"embed_tokens.weight")?
+        for i in 0..n {
+            let at = ids[i]*d
+            axpy(mut model.params[id].opt.grad.slice_mut(at,at+d),g.view_of()[i*d..i*d+d],1.0)
+        }
+    }
+    move score
+}

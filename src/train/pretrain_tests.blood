@@ -1,0 +1,204 @@
+namespace temper
+
+priv fn polar_error(x: [f32], rows: u64, cols: u64) -> f64 {
+    let err = 0.0f64
+    for i in 0..cols {
+        for j in 0..cols {
+            let v = if i == j { -1.0f64 } else { 0.0f64 }
+            for k in 0..rows { v += x[k*cols+i].to_f64()*x[k*cols+j].to_f64() }
+            err += v*v
+        }
+    }
+    err.sqrt()
+}
+
+test "pretrain Muon takes five polar steps on tall, wide and zero momentum" {
+    provide { Apple } {
+        let r = Generator { state: 321 }
+        let x = r.init(64*16,0.2)
+        let a = muon_polar(.Cpu,x.clone(),64,16)?
+        let b = muon_polar(.Cpu,transpose(x,16),16,64)?
+        let err = polar_error(a,64,16)
+        if err > 0.001 { fail bad("Muon orthogonality error $err") }
+        assert max_difference(a,transpose(b,64)) < 0.00001
+        assert muon_polar(.Cpu,zeros(8),2,4)? == zeros(8)
+        if std.os.macos() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let tall = muon_polar(.Metal(m),x.clone(),64,16)?
+            let wide = muon_polar(.Metal(m),transpose(x,16),16,64)?
+            let gpu = polar_error(tall,64,16)
+            if gpu > 0.001 { fail bad("Metal Muon orthogonality error $gpu") }
+            assert max_difference(tall,a) < 0.00001 && max_difference(wide,b) < 0.00001
+        }
+    }
+}
+
+test "pretrain clips once across AdamW and Muon and decays parameters independently of momentum" {
+    provide { Apple } {
+        let p: Vec<PreParam> = [
+            PreParam { name: "norm",dims: [1],muon: false,value: [1.0],opt: Moments { grad: [3.0],m: [0.0],v: [0.0] } },
+            PreParam { name: "matrix",dims: [1,2],muon: true,value: [1.0,1.0],opt: Moments { grad: [4.0,0.0],m: zeros(2),v: [] } },
+        ]
+        let norm = pretrain_update(.Cpu,mut p,1,0.1,2.0,0.1,1.0)?
+        assert norm == 2.5 && (p[0].opt.m[0]-0.06).abs() < 0.000001 && (p[1].opt.m[0]-0.04).abs() < 0.000001
+        assert (p[0].value[0]-0.89).abs() < 0.000001 && (p[1].value[1]-0.99).abs() < 0.000001
+        assert p[0].opt.grad == [0.0] && p[1].opt.grad == zeros(2) && p[1].opt.v.is_empty()
+        assert !(try pretrain_update(.Cpu,mut p,2,0.1,0.0,0.1,1.0)).is_ok()
+    }
+}
+
+priv fn pre_fixture(family: str) -> Shape {
+    let s = Shape { family: family.clone(),hidden: 16,layers: 2,heads: 2,kv: 1,hd: 8,rotary: 8,
+                    vocab: 259,inter: 32,context: 96,kinds: ["full_attention","sliding_attention"],window: 3 }
+    if family == "lfm3" {
+        s.layers = 3
+        s.kinds = ["conv","sliding_attention","full_attention"]
+        s.kernel = 7
+        s.tied = true
+        s.rotary = 4
+        s.post_eps = 0.00001
+        s.eps = s.post_eps
+    } else if family == "qwen3.5" {
+        s.kinds[0] = "linear_attention"
+        s.key_heads = 1; s.value_heads = 2; s.kd = 8; s.vd = 8
+    }
+    move s
+}
+
+priv fn pre_examples() -> Vec<Sequence> {
+    [
+        Sequence { ids: [8,3,7,8,2,9,13,9,8,257],mask: [false,true,true,true,true,true,true,true,true,true] },
+        Sequence { ids: [31,23,9,3,12,5,7,43,257],mask: [false,true,true,true,true,true,true,true,true] },
+    ]
+}
+
+// Two short documents cross the 16-position threshold only when packed.
+// Check the actual block-diagonal FlashAttention kernels against the
+// independent short-document path, including partial rotary dimensions.
+priv fn pre_flash_fixture(family: str) -> Shape {
+    let s = pre_fixture(family)
+    s.hd = 128
+    s.rotary = if family == "lfm3" { 64 } else if family == "qwen3.5" { 32 } else { 128 }
+    move s
+}
+
+@derive(std.Json)
+priv struct PreErrors { checked: u64 = 0, first: f64 = 0.0, fit: f64 = 0.0, worst: str = "" }
+
+priv fn pre_shift(s: Shape, mut model: PreModel, seq: Sequence, index: u64, base: [f32], amount: f32, device: Backend)
+    -> f64 needs { Apple } fails { Problem } {
+    for j in 0..base.len { model.params[index].value[j] = base[j]+amount*model.params[index].opt.grad[j] }
+    let w = pre_weights(model,device)?
+    defer w.close()
+    pre_objective(w,s,seq,mut model,false)?.nll
+}
+
+// Probe every named tensor, including the tied table used on both sides
+// of the decoder. Rebuild the forward weights for every perturbation.
+priv fn pre_differences(s: Shape, device: Backend) -> PreErrors needs { Apple } fails { Problem } {
+    let model = pre_init(s,731)?
+    let bins = pack_sequences(pre_examples(),s.context)?
+    let seq = bins[0]
+    let w = pre_weights(model,device)?
+    defer w.close()
+    let score = pre_objective(w,s,seq,mut model,true)?
+    if score.labels != 17 { fail bad("Wrong packed label count") }
+    let errors = PreErrors {}
+    for i in 0..model.params.len() {
+        let g = model.params[i].opt.grad
+        let analytic = dot(g,g).sqrt().to_f64()
+        if !(analytic > 0.0 && analytic.is_finite()) { fail bad("Missing gradient for ${model.params[i].name}") }
+        let base = model.params[i].value.clone()
+        let eps = std.num.min(0.02f64,std.num.max(0.0005f64,0.001/analytic))
+        let num = 0.0f64
+        for radius in 1..3u64 {
+            let k = radius.to_f64()
+            let h = k*eps
+            let plus = pre_shift(s,mut model,seq,i,base,(h/analytic).to_f32(),device)?
+            let minus = pre_shift(s,mut model,seq,i,base,(-h/analytic).to_f32(),device)?
+            let slope = (plus-minus)/(2.0*h)
+            if !slope.is_finite() { fail bad("Nonfinite central difference") }
+            let err = (slope/analytic-1.0).abs()
+            if radius == 1 && err > errors.first {
+                errors.first = err
+                errors.worst = model.params[i].name.clone()
+            }
+            num += k*k*slope
+        }
+        let fit = (num/(5.0*analytic)-1.0).abs()
+        if fit > 0.01 || errors.first > 0.01 {
+            fail bad("${s.family} ${model.params[i].name} analytic $analytic first ${errors.first} fitted error $fit")
+        }
+        errors.fit = std.num.max(errors.fit,fit)
+        errors.checked += 1
+        model.params[i].value = move base
+    }
+    move errors
+}
+
+test "pretrain finite differences cover every transformer, LFM3 and Qwen3.5 parameter" {
+    provide { Apple } {
+        for family in ["tiny","lfm3","qwen3.5"] {
+            let s = pre_fixture(family)
+            let fd = pre_differences(s,.Cpu)?
+            assert fd.checked == pre_specs(s)?.len() && fd.first <= 0.01 && fd.fit <= 0.01
+            if std.os.macos() {
+                let m = open_metal()?
+                defer close_metal(m)
+                let gpu = pre_differences(s,.Metal(m))?
+                assert gpu.checked == fd.checked && gpu.first <= 0.01 && gpu.fit <= 0.01
+                let flash = pre_differences(pre_flash_fixture(family),.Metal(m))?
+                assert flash.checked == fd.checked && flash.first <= 0.01 && flash.fit <= 0.01
+            }
+        }
+    }
+}
+
+priv fn pre_isolation(s: Shape, device: Backend) needs { Apple } fails { Problem } {
+    let a = pre_init(s,93)?
+    let b = pre_init(s,93)?
+    let w = pre_weights(a,device)?
+    defer w.close()
+    let rows = pre_examples()
+    let bins = pack_sequences(rows,s.context)?
+    let joined = pre_objective(w,s,bins[0],mut a,true,[0.25,1.5])?
+    let nll = 0.0f64
+    for i in 0..rows.len() {
+        let single = pack_sequences(rows.view_of()[i..i+1],s.context)?
+        let weight = if i == 0 { 0.25f32 } else { 1.5f32 }
+        nll += pre_objective(w,s,single[0],mut b,true,[weight])?.nll
+    }
+    if joined.mass != 14.25 || (nll-joined.nll).abs() > 0.0001 { fail bad("Cross-document loss") }
+    for i in 0..a.params.len() {
+        let diff = max_difference(a.params[i].opt.grad,b.params[i].opt.grad)
+        if diff > 0.0001 { fail bad("Cross-document gradient ${s.family} ${a.params[i].name} $diff") }
+    }
+    // With only the second document supervised, arbitrary changes to
+    // the first must leave the entire loss and gradient unchanged.
+    let first = pre_init(s,93)?
+    let second = pre_init(s,93)?
+    for i in 0..rows[0].ids.len() { bins[0].mask[i] = false }
+    let old = pre_objective(w,s,bins[0],mut first,true)?
+    for i in 0..rows[0].ids.len() { bins[0].ids[i] = 100+i }
+    let next = pre_objective(w,s,bins[0],mut second,true)?
+    if old.nll != next.nll { fail bad("Leaked packed activations") }
+    for i in 0..first.params.len() {
+        if first.params[i].opt.grad != second.params[i].opt.grad { fail bad("Leaked packed gradients") }
+    }
+}
+
+test "pretrain packed loss and gradients respect weights, RoPE, conv and DeltaNet document boundaries" {
+    provide { Apple } {
+        for family in ["tiny","lfm3","qwen3.5"] {
+            let s = pre_fixture(family)
+            pre_isolation(s,.Cpu)?
+            if std.os.macos() {
+                let m = open_metal()?
+                defer close_metal(m)
+                pre_isolation(s,.Metal(m))?
+                pre_isolation(pre_flash_fixture(family),.Metal(m))?
+            }
+        }
+    }
+}
