@@ -24,6 +24,15 @@ priv fn sequence_fields(doc: yaml.Doc, value: yaml.NodeId, key: str, mut out: Ar
             }
             out.put(if key == "candidates" || key == "models" || key == "score_range" { key } else { "target-modules" },modules)?
         }
+        "peers" => {
+            let peers = ""
+            for endpoint in v {
+                if endpoint.is_empty() || endpoint.contains(",") { fail bad("Expected one worker address per peer") }
+                if !peers.is_empty() { peers.push(",") }
+                peers.push(endpoint)
+            }
+            out.put("peers",peers)?
+        }
         "matryoshka_dims" => {
             let dims = ""
             for n in v { if !dims.is_empty() { dims.push(",") }; dims.push(n) }

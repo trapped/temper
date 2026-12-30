@@ -109,6 +109,10 @@ test "sandbox env config is local and exclusive with a verifier" {
     let c = training_config(a)?
     assert c.device == "cpu" && c.policy.verifier == [ENV_TAG,"/bin/sh","-c","echo ok"]
     assert (try authorize_policy(c,["server"])).is_err()
+    assert (try validate_dist_recipe(c)).is_err()
+    let remote = a.clone()
+    remote.put("peers","127.0.0.1:18801")?
+    assert (try training_config(remote)).is_err()
     a.put("verifier","server")?
     assert (try training_config(a)).is_err()
     assert (try training_config(training_file("dataset: d\nenv: retry")?)).is_err()

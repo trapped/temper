@@ -40,6 +40,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   For a remote run, export the adapter first and run fuse beside the base model."#)?
         return
     }
+    if topic == "worker" { say(worker_help())?; return }
     if topic == "train" { say(training_help())?; return }
     say(r#"temper  ·  train and serve language models
 
@@ -66,6 +67,7 @@ temper fuse --model MODEL|PATH --adapter-path ADAPTER --save-path DIR
   temper deploy MODEL_OR_RUN [--port 8000]      Start a local model server
   temper serve MODEL_OR_RUN [--port 8000] [--detach]
   temper ps | logs MODEL | stop MODEL
+  temper worker [--model NAME|PATH]      Serve a distributed training shard
   temper server [--port 18787] [--verifier PROGRAM --verifier-args JSON]
   temper sandbox shell "COMMAND"       Run a local check in a private Seatbelt workspace
   temper verify                        Score exact or numeric answers on stdin
@@ -80,7 +82,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
     terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
 } fails { Problem } {
-    if args.len() == 3 && args[0] == "__worker" { policy_worker(args[1],args[2])?; return 0 }
+    if args.len() == 3 && args[0] == "__worker" { dispatch_training_job(args[1],args[2])?; return 0 }
     let a = parse_args(args)?
     let cmd = a.word(0)
     if a.has("version") || cmd == "version" { say("temper $VERSION")?; return 0 }
@@ -101,6 +103,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "serve" | "deploy" => serve_cli(e,a)?
         "ui" => workspace_cli(e,a)?
         "ps" | "logs" | "stop" => serving_cli(e,a)?
+        "worker" => worker_cli(e,a)?
         "server" => training_server(e,a)?
         "train" => return train_cli(e,a)?
         "eval" => return eval_cli(e,a)?

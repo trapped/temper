@@ -1,0 +1,437 @@
+namespace temper
+
+// Reconstruct complete prompt groups in serial draw order before computing
+// advantages. In particular a 3:1 split may cut through the same group.
+priv fn verified_rollouts(t: Tokenizer, c: Config, work: DistWork, answers: Vec<DistAnswer>, mut batch: Batch)
+    -> Vec<Rollout> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    if work.units != answers.len() { fail bad("Missing worker completions") }
+    let out: Vec<Rollout> = []
+    let p = c.policy
+    for row in work.rows {
+        let first = out.len()
+        if row.index != first || row.draws != p.group_size || first+row.draws > answers.len() { fail bad("Invalid prompt group") }
+        let prompt = Sequence { ids: row.ids.clone(), mask: Vec.filled(row.ids.len(),false) }
+        let ex = Example { choice: move prompt, other: Sequence {}, prompt: row.prompt.clone(), source: row.record.clone(), weight: row.weight }
+        let stream = Generator { state: row.seed }
+        for j in 0..row.draws {
+            let item = answers[first+j]
+            let n = item.ids.len()
+            if item.index != first+j || item.seed != stream.state || n == 0 || n > p.max_new_tokens {
+                fail bad("Wrong completion order, seed or length")
+            }
+            let vocab = if t.family == "tiny" { 259u64 } else { t.pieces.len() }
+            for k in 0..n {
+                if item.ids[k] >= vocab || (k+1 < n && stop_token(t,item.ids[k])) { fail bad("Invalid generated token") }
+            }
+            let stopped = stop_token(t,item.ids[n-1])
+            if !stopped && n < p.max_new_tokens { fail bad("Incomplete worker generation") }
+            let (body,hash) = verifier_request(t,ex,item.ids,c.thinking)
+            if hash != item.sha256 || digest(body) != item.verifier_sha256 { fail bad("Rollout SHA-256 mismatch") }
+            let score = cluster_reward(p.verifier,p.timeout,body)?
+            if !item.reward.is_finite() || score != item.reward { fail bad("Worker and coordinator verifier rewards differ") }
+            if score > 0.0 { batch.correct += 1 }
+            batch.tokens += n
+            batch.decisions += 1
+            let seq = ex.choice.clone()
+            add_ids(mut seq,item.ids,true)
+            out.push(Rollout { seq: move seq, reward: shaped_reward(score,n,stopped), weight: row.weight, ids_sha256: move hash })
+            advance_draws(mut stream,p.max_new_tokens)
+        }
+        let (mean,sigma) = normalize_rewards(mut out,first)
+        let weight = row.weight*p.group_size.to_f32()
+        batch.reward += mean*weight
+        batch.reward_std += sigma*weight
+        batch.count += weight
+    }
+    move out
+}
+
+priv struct Collective {
+    cluster: Cluster, base: str, hash: str,
+}
+
+priv struct RoundResult {
+    batch: Batch, norm: f32, hashes: Vec<str> = [],
+}
+
+priv fn round_request(group: Collective, c: Config, step: u64) -> DistRequest {
+    let op = if reinforcement(c.recipe) { "rollout" } else { "gradient" }
+    DistRequest { op, spec: dist_spec(c), step, base: group.base.clone(), parameters: group.hash.clone() }
+}
+
+priv fn retryable(message: str) -> bool {
+    message.starts_with("Cluster connection ") || message == "Cluster I/O timed out" || message == "Worker needs parameter replay"
+}
+
+priv fn replay_parameters(group: Collective, c: Config, step: u64, l: Tuning)
+    needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let hash = broadcast_parameters(group.cluster,c,group.base,step,l)?
+    if hash != group.hash { fail bad("Cannot replay a different parameter snapshot") }
+}
+
+// The optimizer, RNG and partial batch stay tentative until every worker
+// acknowledges the next snapshot. An interrupted broadcast can leave a
+// worker ahead. Reinstalling the last committed version is idempotent.
+priv fn attempt_round(mut w: Weights, s: Shape, t: Tokenizer, c: Config, mut group: Collective, work: DistWork,
+                      mut u: Updates, partial: Batch, lr: f32) -> RoundResult
+    needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, Apple } fails { Problem } {
+    let trial = u.clone()
+    let b = partial.clone()
+    let req = round_request(group,c,u.step)
+    let answers = gather_shards(group.cluster,req,work,mut trial,mut b)?
+    commit_reduction(mut w,s,t,c,mut group,work,mut u,lr,move trial,move b,answers)?
+}
+
+priv fn commit_reduction(mut w: Weights, s: Shape, t: Tokenizer, c: Config, mut group: Collective, work: DistWork,
+                         mut u: Updates, lr: f32, move trial: Updates, move b: Batch, answers: Vec<DistAnswer>) -> RoundResult
+    needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, Apple } fails { Problem } {
+    let previous = w.tuning.clone()
+    errdefer {
+        w.tuning = move previous
+        w.tuning.resident = []
+    }
+    let hashes: Vec<str> = []
+    let norm: f32 = 0.0
+    if reinforcement(c.recipe) {
+        let rolls = verified_rollouts(t,c,work,answers,mut b)?
+        for r in rolls { hashes.push(r.ids_sha256.clone()) }
+        w.tuning.training = false
+        norm = optimize_rollouts(mut w,s,c,mut trial,lr,mut rolls,mut b)?
+    } else {
+        let count = if c.accumulation > 1 { work.microbatches.to_f32() } else { b.count }
+        norm = update_tuning(mut w.tuning,mut trial,lr,count,c.decay,c.clip)?
+        trial.pending = 0
+    }
+    if trial.step != u.step+1 || trial.pending != 0 { fail bad("Incomplete distributed optimizer update") }
+    if b.count <= 0.0 || b.decisions == 0 || !b.count.is_finite() || !(b.loss/b.count).is_finite() || !norm.is_finite() ||
+       !b.reward.is_finite() || !b.reward_std.is_finite() || !b.kl.is_finite() || !b.kl_before_update.is_finite() ||
+       !b.clip_fraction.is_finite() { fail bad("Nonfinite distributed metric") }
+    let next = broadcast_parameters(group.cluster,c,group.base,trial.step,w.tuning)?
+    group.hash = move next
+    u = move trial
+    RoundResult { batch: move b, norm, hashes: move hashes }
+}
+
+priv fn cluster_round(mut w: Weights, s: Shape, t: Tokenizer, c: Config, mut group: Collective, work: DistWork,
+                      mut u: Updates, partial: Batch, lr: f32) -> RoundResult
+    needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, Apple } fails { Problem } {
+    attempt_round(mut w,s,t,c,mut group,work,mut u,partial,lr) catch { Problem { message } => {
+        if !retryable(message) { fail bad(move message) }
+        if message != "Worker needs parameter replay" { std.sys.Clock.sleep(std.time.millis(150)) }
+        replay_parameters(group,c,u.step,w.tuning)?
+        attempt_round(mut w,s,t,c,mut group,work,mut u,partial,lr)?
+    } }
+}
+
+@derive(std.Json)
+priv struct ClusterManifest { peers: str, base_sha256: str }
+
+@derive(std.Json)
+priv struct ShardReceipt {
+    step: u64, op: str, shards: Vec<u64>, input_sha256: str, parameters_sha256: str,
+}
+
+priv fn open_cluster(text: str) -> Cluster needs { std.sys.Env } fails { Problem } {
+    Cluster { peers: parse_peers(text)?, token: cluster_token()?, timeout_ns: cluster_timeout()? }
+}
+
+// Use the same held-out RNG stream as local evaluation. No evaluation
+// draw can advance the training stream or append to the training batch.
+priv fn fleet_evaluation(group: Collective, l: Tuning, step: u64, t: Tokenizer, p: Plan, data: Vec<Example>, end: u64, dir: str)
+    -> Batch needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let c = p.config
+    let scratch = updates(Tuning {},c.seed ^ 0x517cc1b727220a95)
+    let b = Batch {}
+    let req = round_request(group,c,step)
+    let first = p.records
+    while first < end {
+        if exists("$dir/cancel") { return Batch {} }
+        let work = DistWork { rng: scratch.rng.clone() }
+        let last = std.num.min(end,first+c.batch_size)
+        for i in first..last { assign_prompt(mut work,data[i],c.policy) }
+        let answers = gather_shards(group.cluster,req,work,mut scratch,mut b) catch { Problem { message } => {
+            if !retryable(message) { fail bad(move message) }
+            replay_parameters(group,c,step,l)?
+            gather_shards(group.cluster,req,work,mut scratch,mut b)?
+        } }
+        let _ = verified_rollouts(t,c,work,answers,mut b)?
+        first = last
+    }
+    let mean = b.reward/b.count
+    b.loss = b.count*(if mean < -20.0 { -mean } else { (-mean).exp().log1p() })
+    move b
+}
+
+priv fn coordinator_eval(mut w: Weights, s: Shape, t: Tokenizer, p: Plan, mut data: Vec<Example>, group: Collective,
+                         mut u: Updates, dir: str, mut run: Run, mut metric: Metric) -> bool
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, Apple } fails { Problem } {
+    let c = p.config
+    let end = if c.val_batches > 0 { std.num.min(p.records+c.val_batches*c.batch_size,data.len()) } else { data.len() }
+    let policy = reinforcement(c.recipe)
+    let b = Batch {}
+    if policy {
+        b = fleet_evaluation(group,w.tuning,u.step,t,p,data,end,dir)?
+    } else {
+        let remaining: u64 = 0
+        for i in p.records..end {
+            if exists("$dir/cancel") { return false }
+            accumulate(mut w,s,c,mut u,mut data[i],mut b,mut remaining,false)?
+        }
+    }
+    if exists("$dir/cancel") { return false }
+    if b.count <= 0.0 || !b.count.is_finite() || !(b.loss/b.count).is_finite() || !(b.reward/b.count).is_finite() {
+        fail bad("Nonfinite evaluation metric")
+    }
+    metric.eval_loss = b.loss/b.count
+    metric.eval_reward = b.reward/b.count
+    metric.eval_tokens = b.tokens
+    if b.decisions > 0 { metric.eval_accuracy = b.correct.to_f32()/b.decisions.to_f32() }
+    run.eval_loss = metric.eval_loss
+    run.eval_reward = metric.eval_reward
+    let value = if policy { "reward ${fixed(run.eval_reward,4)}" } else { "loss ${fixed(run.eval_loss,4)}" }
+    event(dir,run,"Eval at step ${run.step}  ·  $value")?
+    let better = if policy { run.eval_reward > run.best_reward } else { run.eval_loss < run.best_loss }
+    if run.best_step != 0 && !better { return false }
+    run.best_reward = run.eval_reward
+    run.best_loss = run.eval_loss
+    run.best_step = run.step
+    true
+}
+
+priv fn distributed_metric(run: Run, u: Updates, work: DistWork, b: Batch, lr: f32, norm: f32, prior: u64, dt: u64) -> Metric {
+    let m = Metric {
+        step: u.step, optimizer_step: u.step, microbatch: work.end, epoch: work.epoch,
+        tokens: run.tokens+b.tokens, elapsed_ms: run.elapsed_ms, tok_s: sub(b.tokens,prior).to_f32()*1e9/dt.to_f32(),
+        loss: b.loss/b.count, lr, grad_norm: norm, accuracy: b.correct.to_f32()/b.decisions.to_f32(), step_ms: dt.to_f32()/1e6,
+    }
+    if reinforcement(run.config.recipe) {
+        m.active = b.active
+        m.skipped_tied = b.skipped_tied
+        m.reward = b.reward/b.reward_weight
+        m.reward_std = b.reward_std/b.reward_weight
+        m.kl = b.kl/b.count
+        m.kl_before_update = b.kl_before_update/b.count
+        m.clip_fraction = b.clip_fraction/b.count
+        m.generations = b.decisions
+        m.policy_updates = u.policy_updates
+    }
+    move m
+}
+
+priv fn distributed_steps(root: str, dir: str, mut run: Run, start: u64)
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, Apple, objc.BlockRuntime }
+    fails { Problem } {
+    let manifest = wire_json<ClusterManifest>(read_text("$dir/peers.json")?)?
+    let cluster = open_cluster(manifest.peers)?
+    let p = read_plan(dir)?
+    let c = p.config
+    validate_collective(p)?
+    if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    phase(dir,mut run,"Loading model")?
+    let s = read_shape(p.model,p.base_path)?
+    let shards = open_shards()
+    defer shards.close()
+    let w = if p.device == "metal" && !p.base_path.is_empty() { read_weights(p.base_path,mut shards,true)? } else { base_weights(p)? }
+    defer w.close()
+    let base = cluster_base(w,s,p.base_path)?
+    if base != manifest.base_sha256 { fail bad("Coordinator and workers require identical weights, model shape and tokenizer") }
+    let device = open_backend(p.device,dir)?
+    defer close_backend(device)
+    w.backend = device
+    if p.reference_sha256 != run.reference_sha256 { fail bad("KL reference checksum differs from the run record") }
+    w.tuning = starting_tuning(root,dir,p,s)?
+    let u = updates(w.tuning,c.seed)
+    if !p.reference_sha256.is_empty() { u.reference = w.tuning.clone() }
+    let guard = HealthWindow {}
+    let partial = Batch {}
+    if !p.resume_from.is_empty() { partial = restore_checkpoint(root,p,mut run,mut w.tuning,mut u,mut guard)? }
+    phase(dir,mut run,"Tokenizing")?
+    let raw = read_text("$dir/train.jsonl")?
+    let val = read_text("$dir/eval.jsonl")?
+    if digest(raw) != p.sha256 || digest(val) != p.eval_sha256 { fail bad("Input snapshot checksum mismatch") }
+    let t = training_tokenizer(p,s)?
+    let truncated: u64 = 0
+    let data = examples(t,p,raw,val,mut truncated)?
+    let policy = reinforcement(c.recipe)
+    if policy {
+        for ex in data {
+            if ex.choice.ids.len()+c.policy.max_new_tokens > s.context { fail bad("Rollout exceeds model context") }
+        }
+    }
+    if truncated > 0 {
+        let rate = truncated.to_f32()/data.len().to_f32()
+        record_warning(dir,mut run,HealthWarning { code: "truncation", step: run.step, value: rate, limit: 0.0 })?
+    }
+    phase(dir,mut run,"Synchronizing ${cluster.peers.len()} workers")?
+    let hash = broadcast_parameters(cluster,c,base,u.step,w.tuning)?
+    let group = Collective { cluster: move cluster, base: move base, hash: move hash }
+    atom("$dir/shards.jsonl","")?
+    phase(dir,mut run,"Training")?
+    while run.step < p.steps {
+        if exists("$dir/cancel") {
+            let pending: Option<Batch> = if u.pending > 0 { .Some(move partial) } else { .None }
+            save_checkpoint(dir,mut run,w.tuning,u,-1.0,pending,guard)?
+            return cancelled(dir,mut run)?
+        }
+        let tick = std.sys.Clock.now()
+        clear_stats(w.backend)
+        let lr = learning_rate(p,u.step+1)
+        let work = round_work(p,data,run.microbatch,u)?
+        let receipt = ShardReceipt { step: u.step+1, op: if policy { "rollout" } else { "gradient" },
+            shards: shard_sizes(group.cluster.peers,work.units,u.step), input_sha256: group.hash.clone(), parameters_sha256: "" }
+        let result = cluster_round(mut w,s,t,c,mut group,work,mut u,partial,lr)?
+        let dt = std.num.max(1u64,std.sys.Clock.now()-tick)
+        let b = result.batch
+        run.elapsed_ms = elapsed(start)
+        let m = distributed_metric(run,u,work,b,lr,result.norm,partial.tokens,dt)
+        partial = Batch {}
+        step_stats(w.backend,mut m)
+        m.rollout_sha256 = result.hashes.clone()
+        m.health = training_health(mut guard,c.recipe,m,b)
+        run.step = m.step
+        run.microbatch = work.end
+        run.tokens = m.tokens
+        run.loss = m.loss
+        run.reward = m.reward
+        for warning in m.health { record_warning(dir,mut run,warning)? }
+        if !run.stop_reason.is_empty() {
+            append_line("$dir/metrics.jsonl",std.json.encode(m))?
+            fail bad("Training stopped at step ${run.step} by ${run.stop_reason}")
+        }
+        receipt.parameters_sha256 = group.hash.clone()
+        append_line("$dir/shards.jsonl",std.json.encode(receipt))?
+        let last = run.step == p.steps
+        let best = false
+        if p.eval_records > 0 && (last || run.step%c.eval_every == 0) && !exists("$dir/cancel") {
+            run.phase = "Evaluating"
+            save_run(dir,run)?
+            best = coordinator_eval(mut w,s,t,p,mut data,group,mut u,dir,mut run,mut m)?
+            run.phase = "Training"
+        }
+        run.elapsed_ms = elapsed(start)
+        m.elapsed_ms = run.elapsed_ms
+        append_line("$dir/metrics.jsonl",std.json.encode(m))?
+        if best || last || run.step%c.save_every == 0 || exists("$dir/cancel") {
+            save_checkpoint(dir,mut run,w.tuning,u,m.eval_loss,.None,guard)?
+        } else { save_run(dir,run)? }
+        if exists("$dir/cancel") { return cancelled(dir,mut run)? }
+    }
+    phase(dir,mut run,"Saving adapter")?
+    publish_adapter(dir,mut run,p,mut w.tuning)?
+    if !p.export_path.is_empty() { publish_mlx(dir,p.export_path,run.id)? }
+    run.elapsed_ms = elapsed(start)
+    run.status = "succeeded"
+    phase(dir,mut run,"Completed")?
+}
+
+// Only distributed jobs have this sidecar. The local dispatcher handles
+// sandboxed environments and forwards ordinary jobs to the trainer.
+priv fn dispatch_training_job(root: str, id: str)
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, Apple, objc.BlockRuntime }
+    fails { Problem } {
+    let dir = run_dir(root,id)?
+    if !exists("$dir/peers.json") { return policy_worker(root,id)? }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$dir/worker") ?? fail bad("Cannot lock worker") else { fail bad("Worker already active") }
+    defer lock.release()
+    let pipes = std.sys.ignore_sigpipe_scoped() ?? fail bad("Cannot protect coordinator socket writes")
+    defer pipes.restore()
+    let run = read_run(dir)?
+    if run.status != "queued" || run.id != id { fail bad("Run is no longer queued") }
+    let start = std.sys.Clock.now()
+    run.status = "running"
+    phase(dir,mut run,"Starting coordinator")?
+    distributed_steps(root,dir,mut run,start) catch { Problem { message } => {
+        run.elapsed_ms = elapsed(start)
+        run.status = "failed"
+        run.error = move message
+        let error = run.error.clone()
+        protect_best(dir,mut run,error) catch { Problem { message: detail } => {
+            run.error.push(". Checkpoint recovery failed — $detail")
+        } }
+        phase(dir,mut run,if run.stop_reason.is_empty() { "Failed" } else { "Stopped by health guard" })?
+        event(dir,run,run.error)?
+        fail bad(run.error.clone())
+    } }
+}
+
+// Authenticate before creating any run or staging data. Only endpoint
+// names, weights and the base fingerprint are persisted. The detached
+// coordinator inherits its credential from the environment.
+priv fn verify_peers(text: str, c: Config) -> ClusterManifest
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Problem } {
+    let cluster = open_cluster(text)?
+    let pipes = std.sys.ignore_sigpipe_scoped() ?? fail bad("Cannot protect coordinator socket writes")
+    defer pipes.restore()
+    let base = probe_workers(cluster,c)?
+    ClusterManifest { peers: text.clone(), base_sha256: move base }
+}
+
+priv fn launch_distributed(root: str, move run: Run, manifest: ClusterManifest) -> Run
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let dir = run_dir(root,run.id)?
+    atom("$dir/peers.json",std.json.encode(manifest)) catch { Problem { message } => {
+        run.status = "failed"
+        run.error = message.clone()
+        phase(dir,mut run,"Failed")?
+        fail bad(move message)
+    } }
+    start_run(root,move run)?
+}
+
+priv fn validate_collective(p: Plan) fails { Problem } {
+    validate_dist_recipe(p.config)?
+    if p.microbatches == 0 { fail bad("Distributed jobs require an optimizer-step checkpoint") }
+    if p.trainable > DIST_BODY_MAX/4 { fail bad("Worker adapter exceeds 256 MiB. Reduce --rank or --num-layers.") }
+    if p.config.policy.verifier == ["server"] { fail bad("A cluster requires a local verifier") }
+}
+
+priv fn resume_distributed(e: Endpoint, a: Args) -> Run
+    needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Problem } {
+    if !e.remote.is_empty() { fail bad("--peers requires a local coordinator") }
+    let prior = resolve_run(e.root,a.opt("resume"))?
+    let p = read_plan(run_dir(e.root,prior.id)?)?
+    validate_collective(p)?
+    let manifest = verify_peers(a.opt("peers"),p.config)?
+    let run = resume_run(e.root,prior.id,resume_opts(a)?)?
+    launch_distributed(e.root,move run,manifest)?
+}
+
+priv fn distributed_cli(e: Endpoint, a: Args, data: Submission, explicit: str, initial: str, dest: str,
+                        info: TrainingDefaults) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env,
+            std.sys.Process, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+    let text = a.opt("peers")
+    let peers = parse_peers(text)?
+    let p = local_training_plan(e,data,explicit,initial,dest)?
+    validate_collective(p)?
+    if a.has("plan") {
+        if a.has("preflight") {
+            let manifest = verify_peers(text,p.config)?
+            let w = base_weights(p)?
+            defer w.close()
+            let shape = read_shape(p.model,p.base_path)?
+            if manifest.base_sha256 != cluster_base(w,shape,p.base_path)? { fail bad("Coordinator and worker base mismatch") }
+        }
+        if a.has("yaml") {
+            let config = p.config.clone()
+            config.dataset = a.opt("dataset",a.word(1))
+            let recipe = recipe_yaml(config,explicit,a.opt("eval-dataset"),a.opt("adapter-from"))
+            yaml_text(mut recipe,"peers",text)
+            say(recipe.trim_end())?
+        } else if a.has("json") {
+            let out = std.json.decode<Map<str,std.json.Value>>(std.json.encode(p)) ?? fail bad("Cannot encode cluster plan")
+            out.insert("defaults",std.json.decode<std.json.Value>(std.json.encode(info)) ?? fail bad("Cannot encode defaults"))
+            out.insert("peers",std.json.decode<std.json.Value>(std.json.encode(peers)) ?? fail bad("Cannot encode peers"))
+            json_out(out)?
+        } else {
+            report_training_plan(p,info,false)?
+            let mode = if reinforcement(p.config.recipe) { "rollouts" } else { "gradients" }
+            say("Workers     ${peers.len()}  ·  $mode  ·  $text")?
+        }
+        return 0
+    }
+    let manifest = verify_peers(text,p.config)?
+    let run = create_run(e.root,p,data.raw,data.validation)?
+    let started = launch_distributed(e.root,move run,manifest)?
+    follow(e,started,a)?
+}

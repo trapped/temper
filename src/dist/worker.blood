@@ -1,0 +1,210 @@
+namespace temper
+
+priv struct WorkerState {
+    model: Model, shape: Shape, tokenizer: Tokenizer, base: str, scratch: str,
+    verifier: Vec<str> = [], verify_seconds: u64 = 30, installed: str = "",
+}
+
+// The worker operator chooses the executable. No shell, interpolated
+// command, or cluster credential is passed to the verifier.
+priv fn cluster_reward(argv: Vec<str>, seconds: u64, body: str) -> f32
+    needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    if body.len() > 4194304 { fail bad("Verifier request exceeds 4 MiB") }
+    if argv.is_empty() || argv == ["temper","verify"] { return exact_reward(body)? }
+    validate_command(argv)?
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd,argv[i]) }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (key,value) = pair
+        if key != "TEMPER_CLUSTER_TOKEN" { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    std.sys.timeout(mut cmd,seconds*1000000000)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd,opts) ?? fail bad("Cannot launch cluster verifier")
+    let raw = communicate(mut child,"$body\n") catch { Problem { message } => {
+        child.abort()
+        fail bad(move message)
+    } }
+    let status = child.close_exit() ?? fail bad("Cluster verifier timed out")
+    if status != .Code(0) { fail bad("Cluster verifier failed") }
+    reward_value(raw)?
+}
+
+priv fn advance_draws(mut rng: Generator, n: u64) {
+    for _ in 0..n { let _ = rng.next() }
+}
+
+priv fn rollout_shard(w: Weights, worker: WorkerState, c: Config, rows: Vec<DistItem>) -> Vec<DistAnswer>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Apple } fails { Problem } {
+    let answers: Vec<DistAnswer> = []
+    let s = worker.shape
+    for row in rows {
+        if row.draws == 0 || row.draws > 64 || !row.other.is_empty() || !row.other_mask.is_empty() ||
+           row.record.len() > 4194304 || row.ids.len()+c.policy.max_new_tokens > c.max_length {
+            fail bad("Invalid rollout dimensions")
+        }
+        let source = parse_one(row.record,c.recipe)?
+        if source.messages[source.messages.len()-1].content != row.prompt || source.weight != row.weight {
+            fail bad("Inconsistent rollout record")
+        }
+        let seq = dist_sequence(row.ids,row.mask,s,true)?
+        let ex = Example { choice: move seq, other: Sequence {}, prompt: row.prompt.clone(), source: row.record.clone(), weight: row.weight }
+        let p = c.policy.clone()
+        p.group_size = row.draws
+        let base = History.create(s,true)
+        let storage = DecodeStorage {}
+        defer storage.close()
+        let logits = prefill_policy(w,s,row.ids,p,p.max_new_tokens,mut base,mut storage)?
+        let rng = Generator { state: row.seed }
+        let saved: Vec<Prefix> = []
+        let ids = policy_responses(w,s,worker.tokenizer,p,base,logits,worker.scratch,p.max_new_tokens,mut rng,mut saved,storage.group)?
+        let stream = Generator { state: row.seed }
+        for j in 0..ids.len() {
+            let (body,hash) = verifier_request(worker.tokenizer,ex,ids[j],c.thinking)
+            let score = cluster_reward(worker.verifier,worker.verify_seconds,body)?
+            answers.push(DistAnswer { index: row.index+j, seed: stream.state, ids: ids[j].clone(), reward: score,
+                sha256: move hash, verifier_sha256: digest(body) })
+            advance_draws(mut stream,p.max_new_tokens)
+        }
+        if stream.state != rng.state { fail bad("Unexpected rollout draw count") }
+    }
+    move answers
+}
+
+priv fn installation(req: DistRequest) -> str {
+    digest("${std.json.encode(req.spec)}:${req.step}:${req.parameters}")
+}
+
+// Only a fully validated parameter frame can replace the cache. An
+// idempotent install also recovers a worker restarted between rounds.
+priv fn worker_request(mut w: Weights, mut worker: WorkerState, frame: DistFrame)
+    -> (DistReply,std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Apple } fails { Problem } {
+    let req = wire_json<DistRequest>(frame.meta)?
+    let reply = DistReply { op: req.op.clone(), base: worker.base.clone(), request_sha256: digest(frame.meta) }
+    let body = std.bytes.Bytes.new()
+    if req.spec.model != worker.model.id { fail bad("Worker model mismatch") }
+    let c = cluster_config(req.spec,worker.shape)?
+    if req.op == "probe" {
+        if !req.items.is_empty() || !req.parameters.is_empty() || !req.base.is_empty() || req.step != 0 || frame.body.len() != 0 {
+            fail bad("Invalid worker probe")
+        }
+        return (move reply,move body)
+    }
+    if req.base != worker.base || req.parameters.len() != 64 { fail bad("Inconsistent cluster snapshot") }
+    let key = installation(req)
+    if req.op == "parameters" {
+        if !req.items.is_empty() || frame.sha256 != req.parameters { fail bad("Invalid parameter frame") }
+        let next = read_parameters(c,worker.shape,frame.body.view_of())?
+        let actual = parameter_bytes(next)?
+        let hash = digest(actual.view_of())
+        if hash != req.parameters { fail bad("Parameter installation mismatch") }
+        w.tuning = move next
+        worker.installed = move key
+        reply.parameters = move hash
+        return (move reply,move body)
+    }
+    let op = if reinforcement(c.recipe) { "rollout" } else { "gradient" }
+    if req.op != op || frame.body.len() != 0 || req.items.len() > 16384 { fail bad("Invalid worker task") }
+    if worker.installed != key {
+        reply.op = "stale"
+        return (move reply,move body)
+    }
+    reply.parameters = req.parameters.clone()
+    reply.rows = req.items.len()
+    if !req.items.is_empty() {
+        if op == "rollout" {
+            w.tuning.training = false
+            pin_factors(w.backend,worker.shape,mut w.tuning)?
+            reply.answers = rollout_shard(w,worker,c,req.items)?
+        } else {
+            body = gradient_shard(mut w,worker.shape,c,req.items,mut reply.batch)?
+        }
+    }
+    (move reply,move body)
+}
+
+priv fn worker_link(fd: std.os.Fd, token: str, timeout: u64, mut w: Weights, mut state: WorkerState)
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Apple }
+    fails { Problem } {
+    let key = worker_handshake(fd,token,std.sys.Clock.now()+DIST_HANDSHAKE_NS)?
+    let frame = read_frame(fd,key,DIST_REQUEST,std.sys.Clock.now()+timeout)?
+    let (reply,body) = worker_request(mut w,mut state,frame) catch { Problem { message } => {
+        std.sys.Stdio.eprintln("Worker rejected a request — ${clean(message)}")
+        (DistReply { op: "rejected", request_sha256: digest(frame.meta), base: state.base.clone() },std.bytes.Bytes.new())
+    } }
+    write_frame(fd,key,DIST_REPLY,std.json.encode(reply),body.view_of(),std.sys.Clock.now()+timeout)?
+}
+
+@derive(std.Json)
+priv struct WorkerInfo { address: str, model: str, device: str }
+
+priv fn worker_cli(e: Endpoint, args: Args)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.Stdio,
+        std.sys.Fs, std.sys.Env, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
+    args.accept(1,"port model model-dir device verifier verifier-args verifier-timeout")?
+    if !e.remote.is_empty() { fail bad("A worker must be started locally") }
+    let token = cluster_token()?
+    let timeout = cluster_timeout()?
+    let port = args.uint("port",18788)?
+    if port > 65535 { fail bad("Invalid worker port") }
+    let host = std.sys.Env.var("TEMPER_WORKER_HOST") ?? "127.0.0.1"
+    let address = std.sys.SocketAddr.parse_ip(host,port.to_u16()) ?? fail bad("Use a numeric IP in TEMPER_WORKER_HOST")
+    let verifier = verifier_argv(args)?
+    if !verifier.is_empty() { validate_command(verifier)? }
+    let seconds = args.uint("verifier-timeout",30)?
+    if seconds < 1 || seconds > 600 { fail bad("Verifier timeout must be 1–600 seconds") }
+    let a = args.clone()
+    localize_model(mut a)?
+    let m = lookup(a.opt("model","test/tiny-qwen3"))?
+    let dir = model_path(e.root,m,expand_home(a.opt("model-dir")))?
+    if !weights_ready(m,dir) { fail bad("The worker needs a local copy of ${m.repo}") }
+    let s = read_shape(m,dir)?
+    let t = tokenizer(dir,s)?
+    let name = resolve_device(a.opt("device","cpu"))?
+    let tmp = std.r#test.TempDir.with_prefix("temper-worker") ?? fail bad("Cannot prepare worker scratch")
+    defer tmp.close() ?? ()
+    let shards = open_shards()
+    defer shards.close()
+    let w = if dir.is_empty() { tiny_weights()? } else { read_weights(dir,mut shards,name == "metal")? }
+    defer w.close()
+    let backend = open_backend(name,tmp.path())?
+    defer close_backend(backend)
+    w.backend = backend
+    let base = cluster_base(w,s,dir)?
+    let state = WorkerState { model: m.clone(), shape: move s, tokenizer: move t, base: move base,
+        scratch: tmp.path().clone(), verifier: move verifier, verify_seconds: seconds }
+    let guard = std.sys.ignore_sigpipe_scoped() ?? fail bad("Cannot protect worker socket writes")
+    defer guard.restore()
+    let listener = std.sys.Net.listen(address,std.sys.ListenOptions { backlog: 16 }) ?? fail bad("Cannot bind worker listener")
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true) ?? fail bad("Cannot configure worker listener")
+    let bound = std.sys.Net.local_port(listener) ?? fail bad("Cannot inspect worker address")
+    let poll = std.sys.Poll.open() ?? fail bad("Cannot open worker listener poller")
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable)) ?? fail bad("Cannot watch worker listener")
+    let signals = std.sys.Signals.open([.Int,.Term]) ?? fail bad("Cannot watch worker signals")
+    defer signals.close() ?? ()
+    let info = WorkerInfo { address: address.with_port(bound).text(), model: m.id.clone(), device: name.clone() }
+    if a.has("json") { json_out(info)? } else { say("temper worker   ${info.address}   ${m.id}   $name")? }
+    let events: Vec<std.sys.PollEvent> = []
+    while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
+        events.clear()
+        if (std.sys.Poll.wait(mut poll,mut events,.Some(200_000_000)) ?? fail bad("Cannot poll worker listener")) == 0 { continue }
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? continue
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,true) ?? continue
+        // A bad frame terminates its connection only. Never log the wire data.
+        worker_link(fd,token,timeout,mut w,mut state) ?? ()
+    }
+}
+
+priv fn worker_help() -> str {
+    r#"temper worker [--model NAME|PATH] [--port 18788] [--device cpu|metal|mlx|ane]
+              [--verifier PROGRAM --verifier-args JSON --verifier-timeout 30]
+
+  Serve one pinned checkpoint. Defaults to test/tiny-qwen3 on 127.0.0.1.
+  Set TEMPER_CLUSTER_TOKEN on every Mac and use SSH tunnels between hosts.
+  Workers run the built-in answer verifier unless configured locally."#
+}
