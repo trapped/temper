@@ -1,0 +1,279 @@
+namespace temper
+
+// One lane represents a whole model or a disjoint fragment. Lanes have
+// independent versions, quorums and clocks. Nothing here opens a socket.
+// Use a monotonic clock at the syncer and one session key per trusted group.
+@derive(std.Json, Copy)
+priv struct DiConfig {
+    islands: u64, quorum: u64, inner_steps: u64,
+    fragment: u64 = 0, block: u64 = 256,
+    rate: f32 = 0.7, momentum: f32 = 0.9,
+    grace_ns: u64 = 0, timeout_ns: u64 = 30000000000,
+}
+
+priv struct DiModel {
+    config: DiConfig, version: u64, weights: Vec<f32>, velocity: Vec<f32>, anchor: str,
+}
+
+priv struct DiIsland {
+    id: u64, base: DiModel, weights: Vec<f32>, steps: u64 = 0, tokens: u64 = 0,
+}
+
+priv fn di_anchor(c: DiConfig, version: u64, weights: [f32], velocity: [f32]) -> str fails { Problem } {
+    let h = std.crypto.Sha256.new()
+    h.update("temper-diloco-v1")
+    h.update(std.json.encode(c))
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(version)
+    dist_floats(mut body,weights)?
+    dist_floats(mut body,velocity)?
+    h.update(body.view_of())
+    std.enc.hex_str(h.finish())
+}
+
+priv fn di_init(config: DiConfig, weights: [f32]) -> DiModel fails { Problem } {
+    if config.islands == 0 || config.islands > 1024 || config.quorum == 0 || config.quorum > config.islands ||
+       config.inner_steps == 0 || config.inner_steps > 1000000000 || config.timeout_ns == 0 ||
+       (config.block != 0 && config.block != 64 && config.block != 256) ||
+       !(config.rate.is_finite() && config.rate > 0.0 && config.momentum >= 0.0 && config.momentum < 1.0) ||
+       weights.len == 0 || weights.len > (DIST_BODY_MAX-8)/8 || weights.len*config.islands > 134217728 {
+        fail bad("Invalid DiLoCo optimizer, quorum or fragment size")
+    }
+    let velocity = zeros(weights.len)
+    let anchor = di_anchor(config,0,weights,velocity)?
+    DiModel { config,version: 0,weights: weights.to_vec(),velocity: move velocity,anchor: move anchor }
+}
+
+priv fn di_island(global: DiModel, id: u64) -> DiIsland fails { Problem } {
+    if id >= global.config.islands { fail bad("Unknown DiLoCo island") }
+    DiIsland { id,base: global.clone(),weights: global.weights.clone() }
+}
+
+// An external inner optimizer can hand off its updated parameters here.
+// Strict DiLoCo stops at H. Decoupled lanes can keep doing useful local
+// work while waiting for the syncer to snapshot them.
+priv fn di_inner(mut learner: DiIsland, move next: Vec<f32>, tokens: u64) fails { Problem } {
+    let c = learner.base.config
+    if next.len() != learner.weights.len() || tokens == 0 || tokens > 9007199254740991-learner.tokens ||
+       learner.steps == 1000000000 || (c.quorum == c.islands && learner.steps >= c.inner_steps) {
+        fail bad("Invalid DiLoCo inner step or sync due")
+    }
+    for v in next { if !v.is_finite() { fail bad("Nonfinite DiLoCo local weight") } }
+    learner.weights = move next
+    learner.steps += 1
+    learner.tokens += tokens
+}
+
+priv fn di_sgd(mut learner: DiIsland, gradient: [f32], rate: f32, tokens: u64) fails { Problem } {
+    if gradient.len != learner.weights.len() || !(rate > 0.0 && rate.is_finite()) { fail bad("Invalid DiLoCo SGD input") }
+    let next = zeros(gradient.len)
+    for i in 0..gradient.len { next[i] = learner.weights[i]-rate*gradient[i] }
+    di_inner(mut learner,move next,tokens)?
+}
+
+// The distributed transport already has a bounded, authenticated header.
+// Count the exact bytes that traverse it, including canonical metadata,
+// scale tails, both SHA-256 digests and the HMAC.
+priv const DI_UP: u32 = 3
+priv const DI_DOWN: u32 = 4
+
+@derive(std.Json)
+priv struct DiMeta {
+    anchor: str, round: u64, sender: u64, steps: u64, tokens: u64,
+}
+
+priv struct DiReport { meta: DiMeta, delta: Vec<f32> }
+
+priv fn di_payload(values: [f32], block: u64) -> std.bytes.Bytes fails { Problem } {
+    let body = std.bytes.Bytes.new()
+    if block == 0 {
+        dist_floats(mut body,values)?
+    } else {
+        let q = opt8_pack(values,block,false)?
+        body.push_bytes(q.codes)
+        dist_floats(mut body,q.scales)?
+    }
+    move body
+}
+
+priv fn di_decode(body: [u8], n: u64, block: u64) -> Vec<f32> fails { Problem } {
+    if n == 0 || n > DIST_BODY_MAX/4 || (block != 0 && block != 64 && block != 256) {
+        fail bad("Invalid DiLoCo shape or codec")
+    }
+    let expected = if block == 0 { n*4 } else { opt8_bytes(n,block) }
+    if body.len != expected { fail bad("Incorrect DiLoCo fragment length") }
+    let out = zeros(n)
+    let at = 0u64
+    if block == 0 {
+        read_dist_floats(body,mut at,mut out,false)?
+        return move out
+    }
+    at = n
+    let scales = zeros((n+block-1)/block)
+    read_dist_floats(body,mut at,mut scales,false)?
+    let q = OptBlocks { block,variance: false,codes: body[0..n].to_vec(),scales: move scales }
+    for i in 0..n {
+        let a = q.scales[i/block]
+        if a < 0.0 || q.codes[i] == 128 || (a == 0.0 && q.codes[i] != 0) {
+            fail bad("Invalid signed DiLoCo block")
+        }
+        out[i] = opt8_read(q,i)
+    }
+    move out
+}
+
+priv fn di_frame(key: [u8], kind: u32, meta: DiMeta, body: [u8]) -> std.bytes.Bytes fails { Problem } {
+    if key.len != 32 { fail bad("Expected DiLoCo session key") }
+    let json = std.json.encode(meta)
+    let frame = frame_header(key,kind,json,body)?
+    frame.push_str(json)
+    frame.push_bytes(body)
+    move frame
+}
+
+priv fn di_parse(base: DiModel, key: [u8], kind: u32, bytes: [u8]) -> DiReport fails { Problem } {
+    if key.len != 32 || bytes.len < DIST_HEADER { fail bad("Missing DiLoCo key or truncated frame") }
+    let h = bytes[0..DIST_HEADER]
+    let (a,b) = frame_sizes(key,kind,h)?
+    if a > 1024 || bytes.len != DIST_HEADER+a+b { fail bad("Invalid DiLoCo frame length") }
+    let json = bytes[DIST_HEADER..DIST_HEADER+a]
+    let body = bytes[DIST_HEADER+a..bytes.len]
+    if !std.crypto.ct_eq(std.crypto.sha256(json),h[20..52]) || !std.crypto.ct_eq(std.crypto.sha256(body),h[52..84]) {
+        fail bad("DiLoCo SHA-256 mismatch")
+    }
+    let meta = wire_json<DiMeta>(std.bytes.to_str(json) ?? fail bad("Invalid DiLoCo metadata"))?
+    if meta.anchor != base.anchor { fail bad("Stale DiLoCo version or different fragment") }
+    let delta = di_decode(body,base.weights.len(),base.config.block)?
+    DiReport { meta: move meta,delta: move delta }
+}
+
+priv fn di_upload(learner: DiIsland, round: u64, key: [u8]) -> std.bytes.Bytes fails { Problem } {
+    let base = learner.base
+    if learner.steps < base.config.inner_steps || learner.weights.len() != base.weights.len() {
+        fail bad("DiLoCo island has not completed its local interval")
+    }
+    let delta = zeros(learner.weights.len())
+    for i in 0..delta.len() { delta[i] = base.weights[i]-learner.weights[i] }
+    let body = di_payload(delta,base.config.block)?
+    let meta = DiMeta { anchor: base.anchor.clone(),round,sender: learner.id,steps: learner.steps,tokens: learner.tokens }
+    di_frame(key,DI_UP,meta,body.view_of())?
+}
+
+priv struct DiRound {
+    anchor: str, started: u64, deadline: u64, cutoff: u64, last: u64,
+    key: [u8;32], slots: Vec<Option<DiReport>>, received: u64 = 0,
+    uploads: u64 = 0, committed: bool = false,
+}
+
+priv struct DiMerge {
+    members: Vec<u64>, frame: std.bytes.Bytes, uploads: u64, broadcasts: u64,
+}
+
+// started is also the attempt nonce. Use a new monotonic start if a
+// previous attempt expired with no quorum on this same model version.
+priv fn di_begin(base: DiModel, started: u64, key: [u8;32]) -> DiRound fails { Problem } {
+    let c = base.config
+    if started > std.u64.MAX-c.timeout_ns { fail bad("DiLoCo deadline overflow") }
+    let deadline = started+c.timeout_ns
+    let slots: Vec<Option<DiReport>> = Vec.filled(c.islands,.None)
+    DiRound { anchor: base.anchor.clone(),started,deadline,cutoff: deadline,last: started,key,slots: move slots }
+}
+
+// Nonblocking event interface. The first quorum starts a half-open grace
+// interval. Waiting never extends the original timeout. A complete quorum
+// can publish immediately even when there is unused slack.
+priv fn di_ready(base: DiModel, r: DiRound, now: u64) -> bool fails { Problem } {
+    if r.committed || r.anchor != base.anchor { fail bad("Stale or closed DiLoCo round") }
+    if now < r.last { fail bad("DiLoCo clock regressed") }
+    if r.received < base.config.quorum {
+        if now >= r.deadline { fail bad("DiLoCo quorum timed out") }
+        return false
+    }
+    r.received == base.config.islands || now >= r.cutoff
+}
+
+priv fn di_offer(base: DiModel, mut r: DiRound, sender: u64, now: u64, frame: [u8])
+    -> bool fails { Problem } {
+    let c = base.config
+    if di_ready(base,r,now)? { return false }
+    if sender >= c.islands || r.slots[sender] is .Some(_) { fail bad("Unknown or duplicate DiLoCo sender") }
+    let report = di_parse(base,r.key,DI_UP,frame)?
+    let m = report.meta
+    if m.sender != sender || m.round != r.started || m.steps < c.inner_steps || m.steps > 1000000000 ||
+       (c.quorum == c.islands && m.steps != c.inner_steps) || m.tokens < m.steps || m.tokens > 9007199254740991 {
+        fail bad("Wrong DiLoCo sender, interval or attempt")
+    }
+    r.slots[sender] = .Some(move report)
+    r.received += 1
+    r.uploads += frame.len
+    r.last = now
+    if r.received == c.quorum { r.cutoff = now+std.num.min(c.grace_ns,r.deadline-now) }
+    true
+}
+
+// Vanilla DiLoCo averages equal-H islands. In the decoupled case weight
+// by the amount of data times the average tokens per local step. Iterate
+// by identity, not arrival order, and round once after normalization.
+priv fn di_combine(base: DiModel, r: DiRound, mut members: Vec<u64>) -> Vec<f32> fails { Problem } {
+    let sum = Vec.filled(base.weights.len(),0.0f64)
+    let total = 0.0f64
+    for i in 0..r.slots.len() {
+        if r.slots[i] is .Some(report) {
+            let tokens = report.meta.tokens.to_f64()
+            let a = if base.config.quorum == base.config.islands { 1.0f64 }
+                    else { tokens*(tokens/report.meta.steps.to_f64()) }
+            members.push(i)
+            total += a
+            for j in 0..sum.len() { sum[j] += a*report.delta[j].to_f64() }
+        }
+    }
+    if !(total > 0.0) || members.len() != r.received { fail bad("Invalid DiLoCo reduction") }
+    Vec.from_fn(sum.len(),{ i => (sum[i]/total).to_f32() })
+}
+
+// Both syncer and islands integrate the decoded broadcast. Applying a
+// higher-precision mean only at the syncer would cause silent anchor drift.
+priv fn di_nesterov(base: DiModel, delta: [f32]) -> DiModel fails { Problem } {
+    let c = base.config
+    if base.version == std.u64.MAX || delta.len != base.weights.len() { fail bad("Invalid DiLoCo outer step") }
+    let velocity = zeros(delta.len)
+    let weights = zeros(delta.len)
+    for i in 0..delta.len {
+        velocity[i] = c.momentum*base.velocity[i]+delta[i]
+        weights[i] = base.weights[i]-c.rate*(delta[i]+c.momentum*velocity[i])
+    }
+    let version = base.version+1
+    let anchor = di_anchor(c,version,weights,velocity)?
+    DiModel { config: c,version,weights: move weights,velocity: move velocity,anchor: move anchor }
+}
+
+priv fn di_commit(mut base: DiModel, mut r: DiRound, now: u64) -> DiMerge fails { Problem } {
+    if !di_ready(base,r,now)? { fail bad("DiLoCo quorum or grace interval pending") }
+    let members: Vec<u64> = []
+    let mean = di_combine(base,r,mut members)?
+    let body = di_payload(mean,base.config.block)?
+    let meta = DiMeta { anchor: base.anchor.clone(),round: r.started,sender: base.config.islands,
+                        steps: base.config.inner_steps,tokens: 0 }
+    let frame = di_frame(r.key,DI_DOWN,meta,body.view_of())?
+    let decoded = di_decode(body.view_of(),mean.len(),base.config.block)?
+    let next = di_nesterov(base,decoded)?
+    let broadcasts = frame.len()*base.config.islands
+    base = move next
+    r.committed = true
+    DiMerge { members: move members,frame: move frame,uploads: r.uploads,broadcasts }
+}
+
+// An excluded learner may apply the missed broadcasts in order. Never
+// apply a stale local pseudo-gradient to a newer global version.
+priv fn di_follow(mut learner: DiIsland, round: u64, key: [u8], frame: [u8]) fails { Problem } {
+    let report = di_parse(learner.base,key,DI_DOWN,frame)?
+    if report.meta.round != round || report.meta.sender != learner.base.config.islands ||
+       report.meta.steps != learner.base.config.inner_steps || report.meta.tokens != 0 {
+        fail bad("Wrong DiLoCo broadcast")
+    }
+    let next = di_nesterov(learner.base,report.delta)?
+    learner.weights = next.weights.clone()
+    learner.base = move next
+    learner.steps = 0
+    learner.tokens = 0
+}
