@@ -1,0 +1,137 @@
+namespace temper
+
+@derive(std.Json)
+priv struct CacheReceipt { planned: bool, output: str, cache: DistillCache, manifest_sha256: str = "" }
+
+priv fn distill_session(root: str, spec: str) -> Session needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    let a = Args {}
+    a.put("device","cpu")?
+    // An implicit wall-clock date would change the inputs on each export.
+    a.put("current-date","none")?
+    model_session(root,spec,a,"")?
+}
+
+priv fn cache_example(t: Tokenizer, line: str, limit: u64) -> (Sequence,bool) fails { Problem } {
+    let row = std.json.Cursor.new(line)
+    let record = parse_one(line,"sft") catch {
+        Problem { message } => {
+            if (try row.field("text")).is_ok() || (try row.field("completion")).is_ok() { fail bad(message.clone()) }
+            parse_one(line,"rlvr") ?? fail bad(message.clone())
+        }
+    }
+    if record.weight != 1.0 { fail bad("Offline distillation expects unweighted rows") }
+    if !record.messages.is_empty() && record.messages[record.messages.len()-1].role != "assistant" {
+        // A prompt alone defines exactly one next-token distribution. EOS
+        // is an alignment marker only. It never enters the decoder or loss.
+        let seq = policy_prompt(t,record,false,limit-1)?
+        add_ids(mut seq,[eos(t)],true)
+        return (move seq,true)
+    }
+    (prepare(t,record,limit,false)?,false)
+}
+
+// Make the plan and the writer share tokenization, mask decisions and
+// padding arithmetic. Neither path retains the corpus or any past logits.
+priv fn cache_rows(path: str, teacher: Session, allow_truncation: bool, fmt: KdFormat, mut m: DistillCache,
+                   mut sinks: Vec<NvmeSink>, mut buffers: Vec<NvmeSlab>)
+    needs { std.sys.Fs,Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot find JSONL dataset $path")
+    if stat.kind != .File { fail bad("Expected a JSONL file") }
+    let fd = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open JSONL dataset $path")
+    let reader = std.io.FdLineReader.new(move fd,path,std.io.Options.bounded(16777216))
+    defer reader.close_quiet()
+    let sha = std.crypto.Sha256.new()
+    let used = 0u64
+    let slots = 1u64
+    let index = 0u64
+    while (reader.next_line() ?? fail bad("Expected UTF-8 JSONL with at most 16 MiB per line")) is .Some(raw) {
+        index += 1
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let (seq,one) = cache_example(teacher.tok,line,m.max_length) catch {
+            Problem { message } => fail bad("Line $index — $message")
+        }
+        let count = kd_sequence_tokens(seq,teacher.shape)?
+        if seq.truncated {
+            if !allow_truncation { fail bad("Line $index exceeds ${m.max_length} tokens. Split it or set --max-length to allow truncation.") }
+            m.truncated += 1
+        }
+        if one { m.prompt_only += 1 }
+        m.sequences += 1
+        m.input_tokens += seq.ids.len()
+        m.tokens += count
+        m.longest = std.num.max(m.longest,seq.ids.len())
+        sha.update(line)
+        sha.update(b"\n")
+        let bytes = 4*(1+seq.ids.len())
+        if used+bytes > KD_SEQUENCE_STRIDE-NVME_PAGE { slots += 1; used = 0 }
+        used += bytes
+        if !sinks.is_empty() {
+            cache_sequence_write(seq,mut sinks[1],mut buffers[1])?
+            kd_cache_sequence(teacher.weights,teacher.shape,seq,fmt,mut sinks,mut buffers)?
+        }
+    }
+    if m.tokens == 0 { fail bad("No teacher targets in dataset") }
+    let rows = (fmt.stride-NVME_PAGE)/(12+6*fmt.k)
+    let target_slots = (m.tokens+rows-1)/rows
+    m.cache_bytes = slots*KD_SEQUENCE_STRIDE+target_slots*fmt.stride+2*NVME_PAGE
+    m.dataset_sha256 = std.enc.hex_str(sha.finish())
+}
+
+priv fn distill_cache(root: str, a: Args) -> CacheReceipt needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
+} fails { Problem } {
+    a.accept(3,command_keys("distill","cache"))?
+    let path = expand_home(a.required(2,"a JSONL dataset")?)
+    if !a.has("teacher") { fail bad("Use --teacher MODEL to select the frozen teacher. ${example_hint(a)}") }
+    let plan = a.has("plan")
+    if !plan && !a.has("output") { fail bad("Use -o CACHE_DIR to save the teacher targets. ${example_hint(a)}") }
+    let dest = if a.has("output") { export_target(a.opt("output"))? } else { "" }
+    if !plan && exists(dest) { fail bad("Cache $dest already exists. Choose a new directory.") }
+    let teacher = distill_session(root,a.opt("teacher"))?
+    defer teacher.close()
+    let vocab = teacher.shape.vocab
+    let k = a.uint("top-k",64)?
+    let t = std.num.parse_f64(a.opt("temperature","1.0")) ?? fail bad("Expected a numeric --temperature")
+    kd_temperature(t)?
+    if teacher.weights.tuning.training { fail bad("Cache generation requires a frozen teacher") }
+    if k == 0 || k > 65536 || k > vocab || vocab > 0x7fffffff { fail bad("Expected --top-k between 1 and ${std.num.min(vocab,65536u64)}") }
+    let max = std.num.min(teacher.shape.context,KD_MAX_LENGTH)
+    let limit = a.uint("max-length",max)?
+    if limit < 2 || limit > max { fail bad("Expected --max-length between 2 and $max") }
+    let m = DistillCache { version: 1,teacher: teacher.model.id.clone(),vocab_size: vocab,tokenizer_sha256: tokenizer_sha256(teacher)?,
+        top_k: k,temperature: t,max_length: limit,fingerprint_sha256: "" }
+    m.fingerprint_sha256 = cache_fingerprint(m)
+    let fmt = KdFormat { k,temperature: t,stride: target_stride(k) }
+    let stage = if plan { "" } else { export_stage(dest,"cache")? }
+    errdefer { if !stage.is_empty() { std.sys.Fs.remove_tree(stage) ?? () } }
+    let sinks = Vec.new_linear<NvmeSink>()
+    defer sinks.drain_with { move dst => nvme_abort(move dst) }
+    let buffers: Vec<NvmeSlab> = []
+    if !plan {
+        sinks.push_linear(nvme_begin("$stage/targets.nvme",NVME_F16,fmt.stride)?)
+        sinks.push_linear(nvme_begin("$stage/sequences.nvme",NVME_CORPUS,KD_SEQUENCE_STRIDE)?)
+        buffers.push(nvme_buffer(fmt.stride)?)
+        buffers.push(nvme_buffer(KD_SEQUENCE_STRIDE)?)
+    }
+    cache_rows(path,teacher,a.has("max-length"),fmt,mut m,mut sinks,mut buffers)?
+    if plan { return CacheReceipt { planned: true,output: move dest,cache: move m } }
+    while !sinks.is_empty() {
+        let i = sinks.len()-1
+        let dst = sinks.pop_linear() ?? fail bad("Missing cache sink")
+        nvme_finish(move dst,mut buffers[i])?
+    }
+    let sources = Vec.new_linear<NvmeSource>()
+    defer sources.drain_with { move src => nvme_close(move src) }
+    let (targets,sequences) = cache_files(stage,m,mut sources)?
+    m.targets_sha256 = move targets
+    m.sequences_sha256 = move sequences
+    let text = std.json.encode(m)
+    let sha = digest(text)
+    atom("$stage/manifest.json",text)?
+    atom("$stage/manifest.sha256",sha)?
+    publish_directory(stage,dest)?
+    CacheReceipt { planned: false,output: move dest,cache: move m,manifest_sha256: move sha }
+}

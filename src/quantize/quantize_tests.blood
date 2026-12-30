@@ -1,0 +1,152 @@
+namespace temper
+
+test "quantize CLI scopes verify and rejects contradictory layouts" {
+    let a = parse_args(["quantize","dir","--verify","--format","fp8","--dtype","bf16"])?
+    let q = quant_options(a)?
+    assert a.has("verify") && q.bits == 8 && q.dtype == "BF16" && q.group_size == 32
+    assert (try parse_args(["train","d","--verify"])).is_err()
+    assert (try parse_args(["quantize","dir","--verify=1"])).is_err()
+    assert (try quant_options(parse_args(["quantize","dir","--format","int4","--bits","8"])?)).is_err()
+    assert (try quant_options(parse_args(["quantize","dir","--group-size","16"])?)).is_err()
+    assert (try quant_options(parse_args(["quantize","dir","--bits","6"])?)).is_err()
+    assert (try quant_options(parse_args(["quantize","dir","--dtype","f32"])?)).is_err()
+}
+
+test "quantize L2 refits improve stored grids and signed block encodings preserve extrema" {
+    let row = Vec.from_fn(64,{ i => (i%16).to_f32()/15.0 })
+    row[0] = -0.02
+    row[63] = 1.02
+    let grid = fit_affine(row,15,3)?
+    let minmax = AffineGrid { scale: represented(1.04/15.0,3),offset: represented(-0.02,3) }
+    assert quant_error(row,grid,15) < quant_error(row,minmax,15)
+    for k in [BLOCK_INT4,BLOCK_FP8] {
+        let v = zeros(32)
+        v[0] = -1.0; v[1] = 1.0
+        let t = FusedTile {}
+        encode_block(mut t,v,k,3)?
+        let b = t.data.view_of()
+        if k == BLOCK_INT4 { assert b.len == 16 && b[0] == 0x79 }
+        else { assert b.len == 32 && b[0] == 0xfe && b[1] == 0x7e }
+        let out = zeros(32)
+        unpack_block(b,0,k,half(t.scales.view_of(),0),mut out.slice_mut(0,32))
+        assert (out[0]+1.0).abs() < 0.001 && (out[1]-1.0).abs() < 0.001 && out[2] == 0.0
+    }
+}
+
+test "quantize plan matches written Q4 Q8 FP8 and Int4 and each decoder reloads on CPU" {
+    provide { Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-quant")?
+        defer tmp.close_quiet()
+        let root = tmp.join("models")?
+        let source = tiny_weights()?
+        defer source.close()
+        for i in 0..4u64 {
+            let format = ["mlx","mlx","fp8","int4"][i]
+            let bits = [4u64,8u64,8u64,4u64][i]
+            let kind = [4u64,8u64,BLOCK_FP8,BLOCK_INT4][i]
+            let dest = tmp.join("test-$i")?
+            let args: Vec<str> = ["quantize","test/tiny-qwen3","-o",dest.clone(),"--bits","$bits","--format",format.clone(),
+                        "--dtype",if i%2 == 0 { "f16" } else { "bf16" }]
+            let dry = parse_args(args)?
+            dry.put("plan","true")?
+            let plan = quantize_model(root,dry)?
+            assert plan.planned && plan.quantized_tensors == 2 && plan.kept_tensors == 23
+            assert plan.source_bytes == 266496 && !exists(dest) && !exists(root)
+            let live = parse_args(args)?
+            live.put("verify","true")?
+            let actual = quantize_model(root,live)?
+            assert actual.verified && actual.decoder_verified && !actual.planned
+            assert actual.quantized_bytes == plan.quantized_bytes && actual.compression_ratio > 1.0
+            assert actual.output_file_bytes == std.sys.Fs.stat("$dest/model.safetensors")?.len
+            assert actual.tensors.len() == 2 && actual.tensors[0].elements == 4608
+            let .Some(sums) = actual.aggregate else { fail bad("Missing metrics") }
+            assert sums.elements == 9216 && sums.rmse < 0.006 && sums.max_abs_error < 0.01
+            assert (sums.snr_db ?? 0.0) > 20.0
+            let opts = parse_args(["infer",dest.clone(),"--device","cpu"])?
+            let s = model_session(root,dest,opts,root)?
+            defer s.close()
+            let m = matrix(s.weights,"layers.1.mlp.down_proj.weight",96)?
+            assert m.kind == kind && m.group == 32 && m.scale_kind == (if i%2 == 0 { 3u64 } else { 2u64 })
+            let repeated = quant_tile(s.weights,m,quant_options(live)?,true,0,m.rows)?
+            assert repeated.data.view_of() == parts(s.weights,m.data)
+            assert repeated.scales.view_of() == parts(s.weights,m.scales)
+            assert repeated.biases.view_of() == parts(s.weights,m.biases)
+            let h = History.create(s.shape,false)
+            assert logits(s,[1,5,9],mut h)?.len() == 259
+            for key in ["embed_tokens.weight","layers.1.input_layernorm.weight","norm.weight"] {
+                assert source.bytes(source.tensor(key)?) == s.weights.bytes(s.weights.tensor(key)?)
+            }
+            assert (try quantize_model(root,live)).is_err()
+            if i == 0 {
+                live.put("force","true")?
+                let replaced = quantize_model(root,live)?
+                assert exists("${replaced.previous_output}/model.safetensors")
+                assert (try quant_destination(dest,dest,true)).is_err()
+            }
+        }
+    }
+}
+
+test "quantize preserves sharded metadata and routers across affine and block conversion" {
+    provide { Apple, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-shards")?
+        defer tmp.close_quiet()
+        let input = tmp.join("source")?
+        make_dir(input)?
+        atom("$input/config.json",r#"{"model_type":"fixture","eos_token_id":3,"custom":[1,2]}"#)?
+        atom("$input/tokenizer.json",r#"{"version":"1.0"}"#)?
+        let a = TensorFile {}
+        let rng = Generator { state: 657 }
+        let v = rng.init(768,0.12)
+        a.put("model.layers.0.mlp.experts.up_proj.weight",[2,3,128],v)
+        a.put("model.layers.0.mlp.gate.weight",[2,128],v.view_of()[0..256])
+        let first = a.finish()
+        atom("$input/a.safetensors",first.view_of())?
+        let b = TensorFile {}
+        b.put("model.embed_tokens.weight",[6,128],v)
+        b.put("lm_head.weight",[6,128],v)
+        b.put("lm_head.bias",[6],v.view_of()[0..6])
+        let second = b.finish()
+        atom("$input/b.safetensors",second.view_of())?
+        let table = r#"{"metadata":{"custom":42},"weight_map":{"model.layers.0.mlp.experts.up_proj.weight":"a.safetensors","model.layers.0.mlp.gate.weight":"a.safetensors","model.embed_tokens.weight":"b.safetensors","lm_head.weight":"b.safetensors","lm_head.bias":"b.safetensors"}}"#
+        atom("$input/model.safetensors.index.json",table)?
+        let root = tmp.join("root")?
+        let base = input.clone()
+        for i in 0..3u64 {
+            let dest = tmp.join("step-$i")?
+            let fmt = ["mlx","int4","mlx"][i]
+            let group = if i == 1 { 64u64 } else { 128u64 }
+            let args = parse_args(["quantize",base.clone(),"-o",dest.clone(),"--group-size","$group","--format",fmt.clone(),"--verify"])?
+            let r = quantize_model(root,args)?
+            assert r.verified && !r.decoder_verified && r.kept_tensors == 3 && r.quantized_tensors == 2
+            let index = read_text("$dest/model.safetensors.index.json")?
+            let meta = std.json.Cursor.new(index).field("metadata") ?? fail bad("Lost metadata")
+            assert number(meta,"custom",0) == 42 && number(meta,"total_size",0) == r.quantized_bytes
+            assert read_text("$dest/tokenizer.json")? == read_text("$input/tokenizer.json")?
+            let config = read_text("$dest/config.json")?
+            let c = std.json.Cursor.new(config)
+            assert number(c,"eos_token_id",0) == 3
+            if fmt == "mlx" {
+                let quant = c.field("quantization") ?? fail bad("Missing MLX config")
+                assert number(quant,"group_size",0) == group && number(quant,"bits",0) == 4
+                assert (try c.field("temper_quantization")).is_err()
+            } else { assert (try c.field("quantization")).is_err() }
+            let w = load_weights(dest)?
+            defer w.close()
+            assert w.tensor("layers.0.mlp.experts.up_proj.scales")?.shape == [2u64,3,128/group]
+            assert w.tensor("layers.0.mlp.gate.weight")?.dtype == "F32" && !w.has("embed_tokens.scales")
+            assert w.has("lm_head.bias") && w.has("lm_head.biases") == (fmt == "mlx")
+            base = dest.clone()
+        }
+        // Conversion failure must leave the entire previous output in place.
+        let invalid = TensorFile {}
+        v[0] = std.f32.from_bits(0x7fc00000)
+        invalid.put("model.layers.0.mlp.experts.up_proj.weight",[2,3,128],v)
+        let damaged = invalid.finish()
+        atom("$input/a.safetensors",damaged.view_of())?
+        let before = read_text("$base/config.json")?
+        let args = parse_args(["quantize",input.clone(),"-o",base.clone(),"--force"])?
+        assert (try quantize_model(root,args)).is_err()
+        assert read_text("$base/config.json")? == before && exists("$base/b.safetensors")
+    }
+}

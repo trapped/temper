@@ -6,21 +6,22 @@ priv struct ShellRules {
     fish: bool, cases: str = "", switches: Vec<str> = [],
 }
 
-priv fn completion_rule(mut rules: ShellRules, pattern: str, actions: str, keys: str) {
+priv fn completion_rule(mut rules: ShellRules, cmd: str, verb: str, actions: str) {
+    let pattern = "$cmd:$verb"
+    let keys = command_keys(cmd,if verb == "*" { "" } else { verb })
     let names = std.text.split_whitespace("$GLOBAL_KEYS $keys")
     if names.contains("thinking") { names.push("no-thinking") }
     let opts: Vec<str> = []
     for key in names {
         opts.push("--$key")
-        // Quantize owns --verify in the companion CLI.
-        if (flag(key) || key == "verify") && !rules.switches.contains("--$key") {
+        if flag(key,cmd) && !rules.switches.contains("--$key") {
             rules.switches.push("--$key")
         }
     }
     for short in ["-h","-V","-q","-o","-m","-t","-d","-n","-f"] {
         let key = short_key(short)
         if names.contains(key) { opts.push(short.clone()) }
-        if flag(key) && !rules.switches.contains(short) { rules.switches.push(short.clone()) }
+        if flag(key,cmd) && !rules.switches.contains(short) { rules.switches.push(short.clone()) }
     }
     let options = std.text.join(opts," ")
     if rules.fish {
@@ -32,20 +33,20 @@ priv fn completion_rule(mut rules: ShellRules, pattern: str, actions: str, keys:
 
 priv fn shell_rules(fish: bool) -> ShellRules {
     let rules = ShellRules { fish }
-    completion_rule(mut rules,":",CLI_COMMANDS,"")
+    completion_rule(mut rules,"","",CLI_COMMANDS)
     for cmd in std.text.split_whitespace(CLI_COMMANDS) {
         let actions = command_actions(cmd)
         if !actions.is_empty() {
-            completion_rule(mut rules,"$cmd:",actions,command_keys(cmd,""))
+            completion_rule(mut rules,cmd,"",actions)
             if cmd != "help" {
                 for verb in std.text.split_whitespace(actions) {
                     let children = if cmd == "datasets" && verb == "import" { "file hf huggingface" } else { "" }
-                    completion_rule(mut rules,"$cmd:$verb",children,command_keys(cmd,verb))
+                    completion_rule(mut rules,cmd,verb,children)
                 }
             }
         }
         // A positional model, dataset or executable can occupy the verb slot.
-        completion_rule(mut rules,"$cmd:*","",command_keys(cmd,""))
+        completion_rule(mut rules,cmd,"*","")
     }
     move rules
 }
@@ -162,6 +163,7 @@ complete -c temper -f -a '(__temper_candidates)'"#
 priv fn completion_values(fish: bool) -> str {
     let cases: Vec<(str,str)> = [
         ("*:--device","auto cpu metal mlx ane"),
+        ("distill:--recipe","distill"),
         ("*:--recipe","sft cpt pretrain decision dpo simpo embedding router grpo rlvr distill"),
         ("*:--schedule","constant cosine linear wsd"),
         ("*:--thinking","on off"),
@@ -241,4 +243,23 @@ test "completion options follow the selected action" {
     assert command_keys("runs","plan").contains("learning-rate")
     assert !command_keys("runs","get").contains("learning-rate")
     assert command_keys("deploy","") == command_keys("serve","")
+}
+
+test "quantize and offline distill help cover their accepted flags" {
+    for topic in ["quantize","distill"] {
+        let guide = help_text(topic)?
+        assert guide.contains("--quiet") && guide.contains("--json")
+        for action in ["cache","train"] {
+            for key in std.text.split_whitespace(command_keys(topic,action)) {
+                assert guide.contains("--$key")
+            }
+        }
+    }
+    let args = parse_args(["quantize","model","--verify","-q","-o","out"])?
+    args.accept(2,command_keys("quantize",""))?
+    assert args.has("verify") && !args.show_status()
+    let .Err(typo) = try online_distill_args(parse_args(["distill","cahce","data","-t","model"])?) else { assert false; return }
+    assert typo.message.contains("Did you mean cache?")
+    let online = online_distill_args(parse_args(["distill","cahce","-m","student","-t","teacher","-q"])?)?
+    assert online.word(1) == "cahce" && online.has("quiet")
 }

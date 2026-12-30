@@ -34,6 +34,12 @@ priv fn example_hint(a: Args, key: str = "") -> str {
             "temper train --recipe distill -m test/tiny-qwen3 -t test/tiny-qwen3 -d examples/rlvr.jsonl --plan"
         } else if key == "file" || key == "name" { "temper train -f examples/quickstart.yaml -n trial --plan" }
         else { TRAIN_EXAMPLE }
+        "quantize" => "temper quantize test/tiny-qwen3 -o ./tiny-q4 --bits 4 --plan"
+        "distill" => match action {
+            "cache" => "temper distill cache examples/support.jsonl -t test/tiny-qwen3 -o ./targets --plan"
+            "train" => "temper distill train ./targets -m test/tiny-qwen3 --plan"
+            _ => "temper distill examples/rlvr.jsonl -m test/tiny-qwen3 -t test/tiny-qwen3 --plan"
+        }
         "eval" => EVAL_EXAMPLE
         "infer" => "temper infer test/tiny-qwen3 \"Hello\" --max-tokens 16"
         "chat" => "temper chat test/tiny-qwen3 --ephemeral"
@@ -77,13 +83,13 @@ Quickstart
 
 Train & Distill
   train       Train from a dataset or YAML recipe
-  distill     Transfer a teacher's predictions to a student
+  distill     Train from cached targets or live teacher scores
   runs        Plan, watch, resume or inspect training runs
   projects    Organize runs and link the current directory
   worker      Serve a distributed training shard
 
 Quantize & Fuse
-  quantize    Reduce checkpoint precision
+  quantize    Export MLX Q4/Q8, FP8 or signed block Int4 weights
   fuse        Merge an adapter into a standalone checkpoint
   artifacts   List, inspect or export trained adapters
 
@@ -128,21 +134,8 @@ priv fn help_text(topic: str) -> str fails { Problem } {
         "help" => "temper help [COMMAND]\n\n  Show the command list or the same guide as temper COMMAND --help."
         "version" => "temper version\n\n  Print the installed version. Also accepts -V or --version."
         "train" => training_help()
-        "distill" => r#"temper distill cache DATA.jsonl --teacher TEACHER -o CACHE_DIR
-    [--top-k 64] [--temperature 1.0] [--max-length N] [--plan] [--json]
-temper distill train CACHE_DIR --model STUDENT
-    [--loss forward-kl|reverse-kl|js] [--iters N] [--batch-size N]
-    [--learning-rate LR] [--lora | --dense] [--rank N] [--adapter-path DIR]
-    [--plan] [--json]
-temper distill DATA.jsonl --model STUDENT --teacher TEACHER [training options]
-
-  Cache once to train without loading the teacher. The last form runs on-policy
-  distillation with a shared tokenizer. Use -m for the student and -t for the teacher."#
-        "quantize" => r#"temper quantize MODEL -o DIR [--bits 4|8] [--group-size 32|64|128]
-    [--format mlx|fp8|int4] [--dtype f16|bf16] [--plan] [--verify] [--force] [--json]
-
-  Write a lower-precision checkpoint. Preview the conversion before writing
-  with temper quantize MODEL -o ./quantized --bits 4 --plan."#
+        "distill" => DISTILL_HELP
+        "quantize" => QUANTIZE_HELP
         "fuse" => FUSE_HELP
         "eval" => r#"temper eval MODEL_OR_RUN [--dataset FILE] [--metric METRIC] [--baseline base]
 temper eval plan -m MODEL -d FILE

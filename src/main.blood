@@ -4,7 +4,7 @@ pub const VERSION: str = "0.1.0"
 
 pub fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
-    terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Apple, NvmeMemory, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
 } fails { Problem } {
     if args.len() == 3 && args[0] == "__worker" { dispatch_training_job(args[1],args[2])?; return 0 }
     let a = parse_args(args)?
@@ -24,6 +24,8 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
         "verify" => verify_cli(a)?
         "metal" => metal_cli(a)?
         "fuse" => fuse_cli(e,a)?
+        "quantize" => quantize_cli(e,a)?
+        "distill" => return distill_cli(e,a)?
         "infer" => inference_cli(e,a)?
         "route" => route_cli(e,a)?
         "embed" => embed_cli(e,a)?
@@ -48,7 +50,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, Apple, objc.BlockSys, objc.DarwinBlockRuntime, http.DnsLookup } {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, Apple, NvmeMemory, objc.BlockSys, objc.DarwinBlockRuntime, http.DnsLookup } {
         // New datasets, checkpoints, exports and worker logs are private
         // even in shells with a permissive umask. Workers inherit this mask.
         let _ = Apple.file_mask(0o077)

@@ -62,6 +62,7 @@ Use `temper models list` to check local availability or pass a checkpoint direct
 
 - [Training recipes](docs/training.md) · [MLX-LM YAML](examples/muse-sft.yaml) · [GRPO and RLVR](docs/training.md#grpo-with-deterministic-verification)
 - [Local workflows](docs/usage.md) · [Export and fusion](docs/usage.md#export-and-fuse) · [Remote training](docs/remote.md)
+- [Quantize a checkpoint](docs/usage.md#quantize-a-checkpoint) · [Offline and online distillation](docs/posttrain-multipliers.md#offline-teacher-cache)
 - [Blood to Metal](pkg/metal/README.md) · [Tests and benchmarks](docs/validation.md) · [Security and privacy](SECURITY.md)
 
 ## License

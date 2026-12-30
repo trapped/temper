@@ -1,0 +1,109 @@
+namespace temper
+
+// Row-major signed low-nibble-first Int4 or finite E4M3. Unlike NVFP4
+// and MXFP8 these have ordinary floating point multipliers per group.
+priv const BLOCK_INT4: u64 = 24
+priv const BLOCK_FP8: u64 = 28
+
+priv fn block_kind(bits: u64) -> u64 { if bits == 4 { BLOCK_INT4 } else { BLOCK_FP8 } }
+
+priv fn block_format(kind: u64) -> bool { kind == BLOCK_INT4 || kind == BLOCK_FP8 }
+
+priv fn block_matrix(t: Tensor, st: Tensor, d: u64, rows: u64, name: str) -> Matrix fails { Problem } {
+    let n = t.shape.len()
+    let last = n-1
+    let bits = if t.dtype == "U8" { 4u64 } else { 8u64 }
+    let kind = scalar_format(st.dtype)
+    if n != st.shape.len() || t.shape.view_of()[0..last] != st.shape.view_of()[0..last] ||
+       t.shape[last]*8 != d*bits || st.shape[last] == 0 || d%st.shape[last] != 0 || kind < 2 {
+        fail bad("Invalid block scales for $name")
+    }
+    let group = d/st.shape[last]
+    if group != 32 && group != 64 && group != 128 { fail bad("Invalid block size in $name") }
+    Matrix { data: span(t), kind: block_kind(bits), cols: d, rows, scales: span(st), group, scale_kind: kind }
+}
+
+priv fn unpack_block(data: [u8], start: u64, kind: u64, scale: f32, mut dest: [f32]) {
+    if kind == BLOCK_INT4 {
+        for j in 0..dest.len/2 {
+            let b = data[start/2+j]
+            let a = b&15
+            let c = b>>4
+            dest[j*2] = scale*(if a < 8 { a.to_f32() } else { a.to_f32()-16.0 })
+            dest[j*2+1] = scale*(if c < 8 { c.to_f32() } else { c.to_f32()-16.0 })
+        }
+    } else {
+        for j in 0..dest.len {
+            let c = data[start+j]
+            dest[j] = if (c&127) == 127 { std.f32.from_bits(0x7fc00000) } else { scale*fp8_e4m3(c) }
+        }
+    }
+}
+
+// Quantize against the *stored* scale. Saturation and ties-to-even match
+// QAT evaluation. A zero group gets a unit scale and all-zero codes.
+priv fn encode_block(mut out: FusedTile, group: [f32], kind: u64, format: u64) fails { Problem } {
+    let peak = 0.0f32
+    for v in group { peak = std.num.max(peak,v.abs()) }
+    let int4 = kind == BLOCK_INT4
+    let range = if int4 { 7.0f32 } else { 448.0f32 }
+    let step = if peak == 0.0 { 1.0f32 } else { represented(peak/range,format) }
+    if step == 0.0 { step = if format == 3 { std.f16.from_bits(1).to_f32() } else { std.f32.from_bits(65536) } }
+    if !step.is_finite() { fail bad("Unrepresentable block scale. Try --dtype bf16.") }
+    emit_float(mut out.scales,step,format)
+    let rng = Generator { state: 0 }
+    let lo = 0u8
+    for j in 0..group.len {
+        let v = std.num.max(-1.0f32,std.num.min(1.0f32,(group[j]/step)/range))
+        if int4 {
+            let q = qat_code(v,.Int4,false,mut rng)
+            if j%2 == 0 { lo = q } else { out.data.push_byte(lo|(q<<4)) }
+        } else { out.data.push_byte(qat_code(v,.E4M3,false,mut rng)) }
+    }
+}
+
+// Choose the minimum squared-error grid among the rounded endpoint grid
+// and successive least-squares refits. Keep the previous candidate if
+// rounding the resulting scale or bias to the checkpoint dtype hurts it.
+priv fn fit_affine(values: [f32], limit: u64, format: u64) -> AffineGrid fails { Problem } {
+    let lo = values[0]
+    let hi = values[0]
+    for v in values { lo = std.num.min(lo,v); hi = std.num.max(hi,v) }
+    let scale = represented((hi-lo)/limit.to_f32(),format)
+    let offset = represented(lo,format)
+    if !scale.is_finite() || !offset.is_finite() || !represented(hi,format).is_finite() {
+        fail bad("Unrepresentable affine range. Try --dtype bf16.")
+    }
+    let grid = AffineGrid { scale,offset }
+    if hi == lo { return grid }
+    let err = quant_error(values,grid,limit)
+    for _ in 0..6u64 {
+        let next = refit(values,grid,limit,format)
+        if next.scale == grid.scale && next.offset == grid.offset { break }
+        let cost = quant_error(values,next,limit)
+        if cost >= err { break }
+        grid = next
+        err = cost
+    }
+    grid
+}
+
+// Metal has no kernel for the two portable block formats. Decode just
+// the requested row slice into the existing FP32 product pipeline. Keep
+// this out of the affine and native MXFP8 fast paths.
+priv fn block_product(mut b: MetalBatch, w: Weights, x: Binding, data: Span, dims: [u32],
+                      scales: Span, backward: bool, dest: Option<Binding>) -> Binding needs { Apple } fails { Problem } {
+    let d = dims[0].to_u64()
+    let width = dims[1].to_u64()
+    let cols = if backward { width } else { d }
+    let rows = if backward { d } else { width }
+    let m = Matrix { data,cols,rows,kind: dims[2].to_u64(),group: dims[3].to_u64(),
+                     scale_kind: dims[4].to_u64(),scales }
+    if rows*cols > 0x1fffffffu64 { fail bad("Block projection exceeds the Metal staging limit. Use --device cpu.") }
+    let values = zeros(rows*cols)
+    for i in 0..rows { unpack(w,m,i,mut values.slice_mut(i*cols,(i+1)*cols)) }
+    let weights = b.upload(values)?
+    let tile = backward || (x.bytes >= 8*d*4 && width >= 8)
+    let pipe = if backward { b.m.transpose_tile } else if tile { b.m.dense_tile } else { b.m.pipeline }
+    b.encode(pipe,x,weights,dims[0..2],weights,weights,tile,dest)?
+}

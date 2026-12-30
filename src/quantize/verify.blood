@@ -1,0 +1,92 @@
+namespace temper
+
+@derive(std.Json)
+priv struct QuantError {
+    name: str, elements: u64, rmse: f64, max_abs_error: f64, snr_db: Option<f64> = .None,
+}
+
+@derive(Copy)
+priv struct ErrorSums {
+    elements: u64 = 0, power: f64 = 0.0, noise: f64 = 0.0, peak: f64 = 0.0,
+}
+
+priv fn quant_error_summary(s: ErrorSums, name: str) -> QuantError {
+    let metric = QuantError { name: name.clone(),elements: s.elements,
+        rmse: (s.noise/s.elements.to_f64()).sqrt(),max_abs_error: s.peak }
+    // A noiseless reconstruction has no finite decibel value.
+    if s.noise > 0.0 && s.power > 0.0 { metric.snr_db = .Some(10.0*(s.power/s.noise).log10()) }
+    move metric
+}
+
+priv fn quant_measure(a: Weights, b: Weights, original: Matrix, actual: Matrix, name: str)
+    -> ErrorSums fails { Problem } {
+    if original.rows != actual.rows || original.cols != actual.cols { fail bad("Shape changed for $name") }
+    let d = original.cols
+    let x = zeros(d)
+    let y = zeros(d)
+    let sums = ErrorSums { elements: d*original.rows }
+    for i in 0..original.rows {
+        unpack(a,original,i,mut x.slice_mut(0,d))
+        unpack(b,actual,i,mut y.slice_mut(0,d))
+        for j in 0..d {
+            let v = x[j].to_f64()
+            let delta = v-y[j].to_f64()
+            if !delta.is_finite() { fail bad("Nonfinite reconstructed value in $name") }
+            sums.power += v*v
+            sums.noise += delta*delta
+            sums.peak = std.num.max(sums.peak,delta.abs())
+        }
+    }
+    move sums
+}
+
+// Compare the re-opened tensors rather than a live encoder buffer. A
+// supported model must also pass its regular tokenizer and decoder path.
+priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut report: QuantReport)
+    needs { std.sys.Fs, Apple } fails { Problem } {
+    let result = load_weights(dir)?
+    defer result.close()
+    if read_text("$dir/config.json")? != p.config { fail bad("Quantized configuration changed during export") }
+    let all = ErrorSums {}
+    for shard in p.shards {
+        if shard.fields.is_empty() { continue }
+        let index = for i in 0..result.paths.len() {
+            if result.paths[i] == "$dir/${shard.filename}" { break i }
+        } else { fail bad("Missing quantized shard ${shard.filename}") }
+        let payload = result.files[index].view_of()
+        let offset = le64(payload,0)+8
+        if payload.len-offset != shard.bytes { fail bad("Unexpected quantized shard size") }
+        for f in shard.fields {
+            if f.matrix is .Some(m) {
+                let actual = matrix(result,f.key,m.cols)?
+                let kind = if !f.quantize { scalar_format(p.options.dtype) }
+                    else if p.options.format == "mlx" { p.options.bits } else { block_kind(p.options.bits) }
+                if actual.kind != kind || (f.quantize && (actual.group != p.options.group_size ||
+                   actual.scale_kind != scalar_format(p.options.dtype))) { fail bad("Incorrect output layout for ${f.name}") }
+                let s = quant_measure(w,result,m,actual,f.name)?
+                all.elements += s.elements
+                all.noise += s.noise
+                all.power += s.power
+                all.peak = std.num.max(all.peak,s.peak)
+                report.tensors.push(quant_error_summary(s,f.name))
+            } else {
+                let from = offset+f.weight.start
+                if parts(w,f.source) != payload[from..from+f.weight.size] { fail bad("Unchanged tensor ${f.name} differs") }
+            }
+        }
+    }
+    if all.elements == 0 { fail bad("No quantized weights verified") }
+    report.aggregate = .Some(quant_error_summary(all,"all"))
+    if source.is_empty() || (try local_model(source)).is_ok() {
+        let model = local_model(dir)?
+        let shape = read_shape(model,dir)?
+        let tok = tokenizer(dir,shape)?
+        if !matching_tokens(tok,tokenizer(source,shape)?) { fail bad("The output tokenizer changed") }
+        let h = History.create(shape,false)
+        let z = decoder_logits(result,shape,[0],mut h)?
+        if z.len() != shape.vocab { fail bad("Failed to reload the quantized decoder") }
+        for value in z { if !value.is_finite() { fail bad("Nonfinite logits from the quantized decoder") } }
+        report.decoder_verified = true
+    }
+    report.verified = true
+}

@@ -1,0 +1,240 @@
+namespace temper
+
+@derive(std.Json)
+priv struct QuantOptions {
+    format: str = "mlx", bits: u64 = 4, group_size: u64 = 32, dtype: str = "F16",
+}
+
+priv fn quant_options(a: Args) -> QuantOptions fails { Problem } {
+    let format = lower(a.opt("format","mlx"))
+    let bits = a.uint("bits",if format == "fp8" { 8u64 } else { 4u64 })?
+    let group = a.uint("group-size",32)?
+    let dtype = match lower(a.opt("dtype","f16")) {
+        "f16" => "F16"
+        "bf16" => "BF16"
+        _ => fail bad("Expected --dtype f16 or bf16")
+    }
+    if format != "mlx" && format != "fp8" && format != "int4" { fail bad("Expected --format mlx, fp8 or int4") }
+    if (bits != 4 && bits != 8) || (format == "fp8" && bits != 8) || (format == "int4" && bits != 4) {
+        fail bad("Use 4 or 8 bits for MLX, 8 for FP8 or 4 for Int4")
+    }
+    if group != 32 && group != 64 && group != 128 { fail bad("Expected --group-size 32, 64 or 128") }
+    QuantOptions { format: move format,bits,group_size: group,dtype: dtype.clone() }
+}
+
+@derive(std.Json)
+priv struct QuantReport {
+    planned: bool = true, output: str, previous_output: str = "",
+    format: str, bits: u64, group_size: u64, dtype: str,
+    source_bytes: u64 = 0, quantized_bytes: u64 = 0, compression_ratio: f64 = 0.0,
+    source_file_bytes: u64 = 0, output_file_bytes: u64 = 0,
+    quantized_tensors: u64 = 0, kept_tensors: u64 = 0, restored_tensors: u64 = 0, unaligned_tensors: u64 = 0,
+    verified: bool = false, decoder_verified: bool = false,
+    aggregate: Option<QuantError> = .None, tensors: Vec<QuantError> = [],
+}
+
+priv struct QuantField {
+    name: str, key: str, dtype: str, shape: Vec<u64>, source: Span,
+    matrix: Option<Matrix> = .None, quantize: bool = false,
+    weight: Span = Span {}, scales: Span = Span {}, biases: Span = Span {},
+}
+
+priv struct QuantShard {
+    filename: str, header: str = "{", bytes: u64 = 0, fields: Vec<QuantField> = [],
+}
+
+priv struct QuantPlan {
+    options: QuantOptions, report: QuantReport, config: str, shards: Vec<QuantShard> = [],
+    index: str = "{", outputs: Set<str> = Set.new(),
+}
+
+priv fn quant_linear(name: str, shape: [u64]) -> bool {
+    if !name.ends_with(".weight") || (shape.len != 2 && shape.len != 3) { return false }
+    // gate_proj is a trainable feature projection. A bare gate or
+    // shared_expert_gate chooses experts and stays in floating point.
+    let key = lower(name)
+    if key.contains("embed") || key.contains("norm") || key.contains("router") ||
+       key.contains("conv1d.") || key.ends_with(".conv.weight") || key.contains("position") ||
+       key.contains("classifier") || key.ends_with(".bias.weight") { return false }
+    for part in std.text.split(key,".") {
+        if part == "wte" || part == "wpe" || part == "gate" || part == "shared_expert_gate" ||
+           part == "routing" || part == "vision" || part == "visual" || part == "audio" || part == "mtp" { return false }
+    }
+    shape[shape.len-1] != 0
+}
+
+priv fn quant_config(raw: str, q: QuantOptions) -> str fails { Problem } {
+    let c = std.json.Cursor.new(raw)
+    let out = "{"
+    while (c.next_field() ?? fail bad("Malformed checkpoint config")) is .Some(f) {
+        let key = f.key_str() ?? fail bad("Invalid config key")
+        if key == "quantization" || key == "quantization_config" || key == "temper_quantization" { continue }
+        let value = f.value.raw() ?? fail bad("Malformed config field")
+        out.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(value)},")
+    }
+    if q.format == "mlx" {
+        let cfg = "{\"group_size\":${q.group_size},\"bits\":${q.bits},\"mode\":\"affine\"}"
+        out.push("\"quantization\":$cfg,\"quantization_config\":$cfg")
+    } else { out.push("\"temper_quantization\":${std.json.encode(q)}") }
+    out.push("}")
+    move out
+}
+
+// Input can be a float checkpoint, a previous block export, or an affine
+// MLX checkpoint. Never run the quantizer over packed integer words.
+priv fn quant_matrix(w: Weights, key: str, t: Tensor, cfg: std.json.Cursor, name: str) -> Matrix fails { Problem } {
+    let last = t.shape.len()-1
+    let d = t.shape[last]
+    if scalar_format(t.dtype) != 0 { return matrix(w,key,d)? }
+    let base = name[0..name.len()-7].clone()
+    if t.dtype == "U32" {
+        let table = cfg.field("quantization") ?? cfg.field("quantization_config") ?? fail bad("Missing MLX format for $name")
+        let format = table.field(base) ?? table
+        let bits = number(format,"bits",0)
+        if bits != 4 && bits != 8 { fail bad("Expected MLX affine Q4 or Q8 in $name") }
+        let m = matrix(w,key,d*(32/bits))?
+        if m.kind != bits || m.group != number(format,"group_size",0) { fail bad("Inconsistent MLX layout in $name") }
+        return m
+    }
+    if (t.dtype == "F8_E4M3" || t.dtype == "U8") && (try cfg.field("temper_quantization")).is_ok() {
+        let m = matrix(w,key,if t.dtype == "U8" { 2*d } else { d })?
+        if block_format(m.kind) { return m }
+    }
+    fail bad("Cannot convert ${t.dtype} matrix $name. Use a float, MLX affine or Temper block checkpoint.")
+}
+
+priv fn quant_shards(w: Weights, raw: str, mut p: QuantPlan) -> Set<str> fails { Problem } {
+    let cfg = std.json.Cursor.new(raw)
+    let omit: Set<str> = Set.new()
+    // Look up normalized engine keys by extent. Original, possibly
+    // multimodal names and every untouched tensor stay in the output.
+    let keys: Map<str,str> = Map.new()
+    for key in w.tensors.keys() {
+        let t = w.tensor(key)?
+        if t.size > 0 { keys.insert("${t.file}:${t.start}",key.clone()) }
+    }
+    let seen: Set<str> = Set.new()
+    for file in 0..w.files.len() {
+        let src = w.files[file].view_of()
+        let offset = le64(src,0)+8
+        let table = std.json.Cursor.new(src[8..offset])
+        let filename = if w.paths.is_empty() { "model.safetensors" }
+            else { std.path.file_name(w.paths[file]) ?? fail bad("Invalid shard filename") }
+        let shard = QuantShard { filename: filename.clone() }
+        p.report.source_file_bytes += src.len
+        p.report.source_bytes += src.len-offset
+        while (table.next_field() ?? fail bad("Invalid shard header")) is .Some(f) {
+            let name = f.key_str() ?? fail bad("Invalid tensor name")
+            if name == "__metadata__" {
+                let meta = f.value.raw() ?? fail bad("Invalid safetensors metadata")
+                if shard.header.len() > 1 { shard.header.push(",") }
+                shard.header.push("\"__metadata__\":${std.text.from_utf8_lossy(meta)}")
+                continue
+            }
+            if !seen.insert(name.clone()) { fail bad("Duplicate input $name") }
+            let e = f.value.decode<Entry>() ?? fail bad("Invalid tensor $name")
+            if e.data_offsets.len() != 2 || e.data_offsets[0] > e.data_offsets[1] || e.data_offsets[1] > src.len-offset {
+                fail bad("Invalid byte range for $name")
+            }
+            let source = Span { file,start: offset+e.data_offsets[0],size: e.data_offsets[1]-e.data_offsets[0] }
+            let key = keys.get("$file:${source.start}") ?? ""
+            let field = QuantField { name: name.clone(),key: key.clone(),source,dtype: move e.dtype,shape: move e.shape }
+            if !key.is_empty() && key.ends_with(".weight") && field.shape.len() >= 2 && source.size > 0 {
+                let eligible = quant_linear(name,field.shape)
+                let packed = scalar_format(field.dtype) == 0
+                if eligible || packed {
+                    let t = w.tensor(key)?
+                    let m = quant_matrix(w,key,t,cfg,name)?
+                    if m.cols > 1048576 { fail bad("Projection $name exceeds the row limit") }
+                    if packed {
+                        let base = name[0..name.len()-7].clone()
+                        let _ = omit.insert("$base.scales")
+                        if m.biases.size > 0 { let _ = omit.insert("$base.biases") }
+                    }
+                    if eligible && m.cols%p.options.group_size == 0 {
+                        field.quantize = true
+                        field.matrix = .Some(m)
+                    } else {
+                        if eligible { p.report.unaligned_tensors += 1 }
+                        if packed { field.matrix = .Some(m) }
+                    }
+                }
+            }
+            shard.fields.push(move field)
+        }
+        p.shards.push(move shard)
+    }
+    for key in omit.items_view() { if !seen.contains(key) { fail bad("Missing scale or offset $key") } }
+    move omit
+}
+
+priv fn quant_place(mut p: QuantPlan, file: u64, name: str, dtype: str, move shape: Vec<u64>) -> Span fails { Problem } {
+    if !p.outputs.insert(name.clone()) { fail bad("Quantization would overwrite tensor $name") }
+    let bytes = elem_size(dtype)
+    if bytes == 0 { fail bad("Unsupported dtype $dtype") }
+    for d in shape {
+        if d > 1000000000 || (d > 0 && bytes > 0x7fffffffffffffffu64/d) { fail bad("Invalid shape for $name") }
+        bytes *= d
+    }
+    let start = p.shards[file].bytes
+    if start > 0x7fffffffffffffffu64-bytes { fail bad("Oversized shard") }
+    let info = Entry { dtype: dtype.clone(),shape: move shape,data_offsets: [start,start+bytes] }
+    let key = std.json.encode(name)
+    if p.shards[file].header.len() > 1 { p.shards[file].header.push(",") }
+    p.shards[file].header.push("$key:${std.json.encode(info)}")
+    p.shards[file].bytes += bytes
+    if p.index.len() > 1 { p.index.push(",") }
+    p.index.push("$key:${std.json.encode(p.shards[file].filename)}")
+    Span { file,start,size: bytes }
+}
+
+priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantPlan fails { Problem } {
+    if !w.pack.is_empty() { fail bad("Expected a safetensors checkpoint, not a native pack") }
+    let report = QuantReport { output: output.clone(),format: q.format.clone(),bits: q.bits,
+                               group_size: q.group_size,dtype: lower(q.dtype) }
+    let p = QuantPlan { options: q.clone(),report: move report,config: quant_config(raw,q)? }
+    let omit = quant_shards(w,raw,mut p)?
+    for file in 0..p.shards.len() {
+        let fields = std.mem.take(mut p.shards[file].fields)
+        for f in fields {
+            if omit.contains(f.name) { continue }
+            let item = f.clone()
+            if f.matrix is .Some(m) {
+                let last = f.shape.len()-1
+                let shape = f.shape.clone()
+                if f.quantize {
+                    let mlx = q.format == "mlx"
+                    let dtype = if mlx { "U32" } else if q.bits == 8 { "F8_E4M3" } else { "U8" }
+                    let (width,groups) = if mlx { affine_widths(m.cols,q.bits,q.group_size)? }
+                        else { (m.cols/(8/q.bits),m.cols/q.group_size) }
+                    shape[last] = width
+                    item.weight = quant_place(mut p,file,f.name,dtype,shape.clone())?
+                    let base = f.name[0..f.name.len()-7]
+                    shape[last] = groups
+                    item.scales = quant_place(mut p,file,"$base.scales",q.dtype,shape.clone())?
+                    if mlx { item.biases = quant_place(mut p,file,"$base.biases",q.dtype,move shape)? }
+                    p.report.quantized_tensors += 1
+                } else {
+                    shape[last] = m.cols
+                    item.weight = quant_place(mut p,file,f.name,q.dtype,move shape)?
+                    p.report.restored_tensors += 1
+                }
+            } else {
+                item.weight = quant_place(mut p,file,f.name,f.dtype,f.shape.clone())?
+                if item.weight.size != f.source.size { fail bad("Invalid storage for ${f.name}") }
+                p.report.kept_tensors += 1
+            }
+            p.shards[file].fields.push(move item)
+        }
+        if p.shards[file].fields.is_empty() { continue }
+        p.shards[file].header.push("}")
+        while p.shards[file].header.len()%8 != 0 { p.shards[file].header.push(" ") }
+        if p.shards[file].header.len() > 100000000 { fail bad("Quantized shard header exceeds safetensors limits") }
+        p.report.quantized_bytes += p.shards[file].bytes
+        p.report.output_file_bytes += 8+p.shards[file].header.len()+p.shards[file].bytes
+    }
+    if p.report.quantized_tensors == 0 { fail bad("No linear projections divisible by group size ${q.group_size}. Try --group-size 32.") }
+    p.report.compression_ratio = p.report.source_bytes.to_f64()/p.report.quantized_bytes.to_f64()
+    p.index.push("}")
+    move p
+}

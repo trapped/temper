@@ -42,7 +42,7 @@ That M4 Max pair went from 372 submissions to one per step and from 1,001 to 10,
 
 ## 5. Post-training
 
-**CLI and reference.** [Training](training.md) covers decoder adapters, preference losses and verifier-driven rollouts. [Sparse-to-dense distillation and policy objectives](posttrain-multipliers.md) cover NVMe top-k plus tail, hidden targets, DAPO dynamic sampling, SAPO, GSPO, CISPO, IPO probability masks, IcePop ratio masks and label-free TTRL. Cached distillation runs through the Blood API. The ordinary distillation CLI uses a live teacher.
+**CLI and reference.** [Training](training.md) covers decoder adapters, preference losses and verifier-driven rollouts. [Distillation](posttrain-multipliers.md) supports a live teacher or offline CPU training from an NVMe top-k and tail cache. The Blood API also supports hidden targets. [Checkpoint conversion](usage.md#quantize-a-checkpoint) covers MLX Q4/Q8, FP8 and block Int4. Policy objectives include DAPO dynamic sampling, SAPO, GSPO, CISPO, IPO probability masks, IcePop ratio masks and label-free TTRL.
 
 **Next** — validate the effect of tail aggregation against a dense teacher. Include teacher generation cost, verifier accuracy and rejected group counts in policy comparisons. Test asynchronous lag against real transport.
 

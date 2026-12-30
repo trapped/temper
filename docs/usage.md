@@ -108,6 +108,33 @@ For HTTP chat, provide `tools` with OpenAI function definitions. Use `tool_choic
 
 Use `temper serve MODEL --current-date YYYY-MM-DD` to pin the date in the Muse system turn. The same setting works with `--detach`.
 
+## Quantize a checkpoint
+
+Start with floating-point weights when possible. Use a local model name or a directory containing `config.json` and a single or sharded safetensors checkpoint. Plan first to see the actual storage change.
+
+```sh
+temper quantize ./model -o ./model-q4 --group-size 64 --plan
+temper quantize ./model -o ./model-q4 --group-size 64 --verify --json
+temper infer ./model-q4 "Hello" --device cpu --max-tokens 8
+temper quantize ./model -o ./model-q8 --bits 8 --dtype bf16 --verify
+temper quantize ./model -o ./model-fp8 --format fp8 --verify
+temper quantize ./model -o ./model-int4 --format int4 --verify
+```
+
+| Format | Codes | Parameters per group |
+| --- | --- | --- |
+| `mlx`, the default | 4 or 8 bits per value packed into U32 words | Scale and bias. Temper refits both by least squares and retains the grid with the lowest squared error after rounding. |
+| `fp8` | Finite E4M3, safetensors `F8_E4M3` | One scale, absolute maximum divided by 448 |
+| `int4` | Signed integers from −7 to 7, two per U8, low nibble first | One scale, absolute maximum divided by 7 |
+
+`--group-size` takes 32 (default), 64 or 128 consecutive values from one row. `--dtype` selects `f16` (default) or `bf16` for the grid parameters and restored floating-point tensors. MLX affine exports use `weight`, `scales` and `biases` with an affine `quantization` block. The two symmetric block formats use `weight` and `scales` with `temper_quantization` metadata. They require a reader familiar with these layouts. Temper decodes their rows for computation.
+
+Norms, biases, embeddings, routers and rows that cannot form full groups stay in floating point. At least one projection must fit the group size. Existing supported packed weights are decoded before conversion. Restoring a large packed embedding can **increase** the size of an already quantized model.
+
+`--plan` creates no files. The compression ratio divides source tensor bytes by output tensor bytes, including scales and biases. The separate file byte counts include safetensors headers. `--verify` reopens the staged checkpoint, compares unchanged bytes, and measures RMSE, maximum absolute error and SNR for each converted tensor and globally. A noiseless result has a null dB value. Supported decoders must also load the tokenizer and produce logits. Check `decoder_verified` for unfamiliar architectures and evaluate task quality separately.
+
+Publication requires a fresh directory. On macOS, `--force` swaps the completed export with the old directory and reports the retained backup in `previous_output`. Keep room for both versions.
+
 ## Export and fuse
 
 ```sh

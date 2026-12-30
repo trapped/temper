@@ -148,9 +148,10 @@ priv fn option_name(raw: str) -> str {
     }
 }
 
-priv fn flag(key: str) -> bool {
+priv fn flag(key: str, cmd: str = "") -> bool {
     match key {
         "quiet" => true
+        "verify" => cmd == "quantize"
         "version" | "help" | "preflight" | "gradients" | "metal-profile" | "wait" | "detach" | "plain" | "json" | "plan" | "no-color" | "no-tui" |
         "progress-jsonl" | "local" | "lora" | "dense" | "force" | "grad-checkpoint" | "mask-prompt" | "no-mask-prompt" | "all" | "no-open" | "stop" | "raw" |
         "metrics" | "redact" | "link" | "all-projects" | "list" | "ephemeral" | "stream" | "follow" | "offline" | "best" | "verbose" | "yaml" | "no-thinking" => true
@@ -195,12 +196,12 @@ pub fn parse_args(argv: Vec<str>) -> Args fails { Problem } {
         if raw == "no-thinking" { a.put("thinking","off")?; continue }
         if raw.contains("=") {
             let pair = std.text.split_once(raw,"=") ?? fail bad("Invalid option")
-            if flag(option_name(pair.before)) { fail bad("Flag --${pair.before} takes no value") }
+            if flag(option_name(pair.before),a.word(0)) { fail bad("Flag --${pair.before} takes no value") }
             if pair.after.is_empty() { fail missing_value(a,option_name(pair.before)) }
             a.put(pair.before,pair.after)?
         } else if a.word(0) == "chat" && raw == "resume" && (i == argv.len() || argv[i].starts_with("-")) {
             a.put("resume","latest")?
-        } else if flag(option_name(raw)) {
+        } else if flag(option_name(raw),a.word(0)) {
             a.put(raw,"true")?
         } else {
             if i >= argv.len() || argv[i].starts_with("--") || !short_key(argv[i]).is_empty() {

@@ -83,13 +83,16 @@ priv fn matrix(w: Weights, name: str, d: u64) -> Matrix fails { Problem } {
         return Matrix { data, kind: 14, cols: d, rows, scales: span(st), group,
             outer: span(amax), expert_rows: t.shape[1], global_scale: 1.0/denom }
     }
-    if rows == 0 || !name.ends_with(".weight") || (t.dtype != "U32" && t.dtype != "U8") {
+    if rows == 0 || !name.ends_with(".weight") || (t.dtype != "U32" && t.dtype != "U8" && t.dtype != "F8_E4M3") {
         fail bad("Unsupported projection $name (${t.dtype})")
     }
     let base = name[0..name.len()-7]
     let st = w.tensor("$base.scales")?
     let scales = span(st)
     let scale_kind = scalar_format(st.dtype)
+    if t.dtype == "F8_E4M3" || (t.dtype == "U8" && scale_kind != 0 && !w.has("$base.biases")) {
+        return block_matrix(t,st,d,rows,name)?
+    }
     if elem_size(st.dtype) == 0 { fail bad("Invalid scale type for $name") }
     let count = scales.size / elem_size(st.dtype)
     if count == 0 || rows*d % count != 0 || t.size*8 % (rows*d) != 0 { fail bad("Inconsistent scale shape for $name") }
@@ -157,7 +160,9 @@ priv fn unpack(w: Weights, m: Matrix, row: u64, mut a: [f32]) {
             let from_col = g*m.group
             let pos = start+from_col
             let k = pos/m.group
-            if m.kind == 14 {
+            if block_format(m.kind) {
+                unpack_block(b,pos,m.kind,scalar(scales,m.scale_kind,k),mut a[from_col..from_col+m.group])
+            } else if m.kind == 14 {
                 let s = fp8_e4m3(scales[k]) * factor
                 for j in 0..m.group/2 {
                     let v = b[pos/2+j]
@@ -229,12 +234,12 @@ pub fn project_rows(w: Weights, name: str, x: [f32], d: u64, out: u64, first: u6
     let y = zeros(n*out)
     if n == 0 || out == 0 { return y }
     if w.backend is .Metal(device) {
-        if metal_extent(m,first,out) {
+        if !block_format(m.kind) && metal_extent(m,first,out) {
             metal_rows(device,w,m,x,first,out,false,mut y)?
             return y
         }
     }
-    if (w.backend is .Metal(_)) || ((w.backend is .Mlx(_)) && mlx_native(m)) {
+    if ((w.backend is .Metal(_)) && !block_format(m.kind)) || ((w.backend is .Mlx(_)) && mlx_native(m)) {
         gpu_project(w,m,x,first,out,mut y)?
         return y
     }

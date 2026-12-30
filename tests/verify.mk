@@ -626,3 +626,64 @@ verify-lfm3 verify-lfm3-q4: $(TEMPER)
 	fi; \
 	(cd "$$model" && shasum -a 256 -c "$$dir/base.sha256"); \
 	echo "Passed LFM3 $$kind chat, forward, derivatives, SFT and fusion. Receipts in $$dir"
+
+# Standalone CPU workflow. All fixtures are local, including the quantized
+# teacher and a second valid byte tokenizer with incompatible special IDs.
+.PHONY: verify-quantize-distill
+verify-quantize-distill: $(TEMPER)
+	@set -eu; command -v jq >/dev/null; mkdir -p .build; \
+	dir=$$(mktemp -d "$$PWD/.build/quantize-distill.XXXXXX"); \
+	export TEMPER_HOME="$$dir/home"; model=test/tiny-qwen3; \
+	probe() { "$$TEMPER" infer "$$@" --device cpu --token-ids 10,255 --max-tokens 1 --json | \
+	  jq -e '.ok and (.data.ids | length) == 1' >/dev/null; }; \
+	for variant in q4 q8 fp8 int4; do \
+	  case "$$variant" in \
+	    q4) set -- --bits 4 --format mlx ;; \
+	    q8) set -- --bits 8 --dtype bf16 ;; \
+	    *) set -- --format "$$variant" ;; \
+	  esac; \
+	  out="$$dir/$$variant"; \
+	  "$$TEMPER" quantize "$$model" -o "$$out" "$$@" --group-size 32 --plan --json >"$$out-plan.json"; \
+	  test ! -e "$$out"; \
+	  "$$TEMPER" quantize "$$model" -o "$$out" "$$@" --verify --json >"$$out.json"; \
+	  jq -e --slurpfile p "$$out-plan.json" '.ok and $$p[0].data.planned and (.data | \
+	    .verified and .decoder_verified and .quantized_bytes == $$p[0].data.quantized_bytes and \
+	    .quantized_tensors == 2 and .kept_tensors == 23 and .compression_ratio > 1 and \
+	    .aggregate.snr_db > 20 and (.tensors | length) == 2)' "$$out.json" >/dev/null; \
+	  probe "$$out"; \
+	done; \
+	printf '%s\n' '{"prompt":"X?"}' >"$$dir/prompts.jsonl"; \
+	printf '%s\n' '{"prompt":"Answer X","completion":"Why"}' '{"text":"teach me to predict"}' '{"prompt":"X?"}' >"$$dir/data.jsonl"; \
+	set -- "$$dir/prompts.jsonl" --model "$$model" --teacher "$$dir/q4" --device cpu --iters 1 --group-size 2 --max-length 64 --max-new-tokens 2; \
+	"$$TEMPER" distill "$$@" --plan --json >"$$dir/online.json"; \
+	"$$TEMPER" train "$$@" --recipe distill --plan --json >"$$dir/ordinary.json"; \
+	jq -e --slurpfile p "$$dir/ordinary.json" '.ok and .data == $$p[0].data and .data.config.recipe == "distill"' "$$dir/online.json" >/dev/null; \
+	"$$TEMPER" distill "$$@" --wait --json >"$$dir/live.json"; \
+	jq -e '.ok and (.data | .step == 1 and .status == "succeeded" and .tokens > 0)' "$$dir/live.json" >/dev/null; \
+	cache="$$dir/cache"; \
+	set -- "$$dir/data.jsonl" --teacher "$$dir/q4" -o "$$cache" --top-k 16 --temperature 1.25; \
+	"$$TEMPER" distill cache "$$@" --plan --json >"$$dir/cache-plan.json"; \
+	test ! -e "$$cache"; \
+	"$$TEMPER" distill cache "$$@" --json >"$$dir/cache.json"; \
+	jq -e --slurpfile p "$$dir/cache-plan.json" '.ok and (.data.cache | .tokens == 24 and .cache_bytes == $$p[0].data.cache.cache_bytes)' "$$dir/cache.json" >/dev/null; \
+	for file in targets sequences; do \
+	  test "$$(shasum -a 256 "$$cache/$$file.nvme" | cut -d' ' -f1)" = "$$(jq -r --arg file "$$file" '.[$$file + "_sha256"]' "$$cache/manifest.json")"; \
+	done; \
+	mv "$$dir/q4" "$$dir/teacher-offline"; mv "$$dir/data.jsonl" "$$dir/input-offline"; \
+	for mode in lora dense; do \
+	  out="$$dir/$$mode"; \
+	  set -- "$$cache" --model "$$model" "--$$mode" --loss forward-kl --batch-size 3 --iters 12 --adapter-path "$$out"; \
+	  "$$TEMPER" distill train "$$@" --plan --json >"$$out-plan.json"; test ! -e "$$out"; \
+	  "$$TEMPER" distill train "$$@" --json >"$$out.json"; \
+	  jq -e '.ok and (.data | .optimizer_step == 12 and .trained_tokens == 288 and .final_loss < .initial_loss * 0.5)' "$$out.json" >/dev/null; \
+	  jq -se 'length == 12 and .[-1].optimizer_step == 12' "$$out/metrics.jsonl" >/dev/null; \
+	done; \
+	probe "$$model" --adapter "$$dir/lora"; probe "$$dir/dense"; \
+	printf 'text\n' >"$$dir/bytes.txt"; \
+	"$$TEMPER" tokenize train "$$dir/bytes.txt" --mode bpe --vocab-size 259 --special-tokens '["<|im_end|>","<|startoftext|>","<|endoftext|>"]' -o "$$dir/other" --json >"$$dir/bpe.json"; \
+	cp "$$dir/other/tokenizer.json" "$$dir/int4/tokenizer.json"; \
+	reject() { if "$$TEMPER" distill train "$$cache" --model "$$1" --adapter-path "$$dir/rejected" --json >"$$dir/reject.json"; then exit 1; fi; \
+	  test ! -e "$$dir/rejected"; jq -e --arg msg "$$2" '(.ok == false) and (.error.message|contains($$msg))' "$$dir/reject.json" >/dev/null; }; \
+	reject "$$dir/int4" "tokenizer fingerprint"; \
+	printf ' ' >>"$$cache/manifest.json"; reject "$$model" "SHA-256"; \
+	echo "Passed CPU quantization, offline training, integrity and online distillation. Receipts in $$dir"

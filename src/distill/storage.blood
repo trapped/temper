@@ -1,0 +1,125 @@
+namespace temper
+
+// Two streams advance in lockstep. Each sequence fits one corpus slot.
+// The target stream has a fixed record width, independent of sequence
+// boundaries. Both have per-slot checksums and a generation-bound footer.
+priv const KD_SEQUENCE_STRIDE: u64 = 65536
+priv const KD_MAX_LENGTH: u64 = 8192
+
+@derive(std.Json)
+priv struct DistillCache {
+    version: u64, teacher: str, vocab_size: u64, tokenizer_sha256: str,
+    top_k: u64, temperature: f64, max_length: u64, fingerprint_sha256: str,
+    sequences: u64 = 0, input_tokens: u64 = 0, tokens: u64 = 0, longest: u64 = 0,
+    truncated: u64 = 0, prompt_only: u64 = 0, cache_bytes: u64 = 0,
+    dataset_sha256: str = "", sequences_sha256: str = "", targets_sha256: str = "",
+}
+
+priv fn target_stride(k: u64) -> u64 {
+    let row = 12+6*k
+    std.num.max(262144u64,((row+NVME_PAGE-1)/NVME_PAGE+1)*NVME_PAGE)
+}
+
+priv fn tokenizer_sha256(s: Session) -> str needs { std.sys.Fs } fails { Problem } {
+    // Includes merges, added tokens and pre-tokenizer settings. A built-in
+    // byte tokenizer and its canonical exported file have the same digest.
+    digest(pre_tokenizer_text(s.base_path,s.shape)?)
+}
+
+priv fn cache_fingerprint(m: DistillCache) -> str {
+    digest("temper-kd-v1/f16/${m.tokenizer_sha256}/${m.vocab_size}/${m.top_k}/${m.temperature.to_bits()}")
+}
+
+priv fn cache_manifest(dir: str) -> (DistillCache,str) needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json",65536) ?? fail bad("Cannot read cache manifest")
+    let sum = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.sha256",128) ?? fail bad("Missing manifest SHA-256")
+    let sha = digest(raw.view_of())
+    if std.text.from_utf8_lossy(sum.view_of()) != sha { fail bad("Cache manifest SHA-256 mismatch") }
+    let text = raw.to_str() ?? fail bad("Invalid manifest encoding")
+    let m = std.json.decode<DistillCache>(text) ?? fail bad("Invalid distillation manifest")
+    kd_temperature(m.temperature)?
+    if m.version != 1 || m.top_k == 0 || m.top_k > 65536 || m.top_k > m.vocab_size ||
+       m.vocab_size > 0x7fffffff || m.max_length > KD_MAX_LENGTH || m.longest < 2 || m.longest > m.max_length ||
+       m.sequences == 0 || m.sequences > m.tokens || m.tokens > m.input_tokens || m.input_tokens > (1u64<<50) ||
+       m.sequences > m.input_tokens/2 || m.tokens > m.input_tokens-m.sequences ||
+       m.truncated > m.sequences || m.prompt_only > m.sequences ||
+       m.tokenizer_sha256.len() != 64 || m.dataset_sha256.len() != 64 || m.targets_sha256.len() != 64 ||
+       m.sequences_sha256.len() != 64 || cache_fingerprint(m) != m.fingerprint_sha256 {
+        fail bad("Invalid distillation cache dimensions or temperature fingerprint")
+    }
+    (move m,move sha)
+}
+
+// Hash the open F_NOCACHE descriptor, including all slot headers, padding
+// and the footer. Reuse this same descriptor for every training epoch.
+priv fn cache_file_sha(src: NvmeSource, stride: u64) -> str needs { std.os.Libc,NvmeMemory } fails { Problem } {
+    if src.index.stride != stride || src.index.shard != 0 { fail bad("Unexpected cache stride or shard") }
+    let sha = std.crypto.Sha256.new()
+    let buf = nvme_buffer(stride)?
+    let bytes = 0u64
+    for i in 0..src.index.slots {
+        nvme_read(src,i,mut buf)?
+        sha.update(nvme_data(buf))
+        bytes += buf.used
+    }
+    if bytes != src.index.bytes { fail bad("Incomplete cache payload") }
+    let footer = nvme_buffer(NVME_PAGE)?
+    nvme_read_at(src.fd.borrow(),src.index.slots*stride,mut footer)?
+    nvme_verify(footer)?
+    sha.update(nvme_data(footer))
+    std.enc.hex_str(sha.finish())
+}
+
+priv fn cache_files(dir: str, m: DistillCache, mut sources: Vec<NvmeSource>)
+    -> (str,str) needs { std.sys.Fs,std.os.Libc,NvmeMemory } fails { Problem } {
+    sources.push_linear(nvme_open("$dir/targets.nvme",NVME_F16)?)
+    sources.push_linear(nvme_open("$dir/sequences.nvme",NVME_CORPUS)?)
+    let t = sources[0].index
+    let s = sources[1].index
+    let stride = target_stride(m.top_k)
+    let width = 12+6*m.top_k
+    if t.stride != stride || s.stride != KD_SEQUENCE_STRIDE || t.records != m.tokens ||
+       t.bytes%width != 0 || t.bytes/width != m.tokens || s.bytes != 4*(m.input_tokens+m.sequences) ||
+       t.slots > (1u64<<42) || s.slots > (1u64<<42) ||
+       t.slots*stride+s.slots*KD_SEQUENCE_STRIDE+2*NVME_PAGE != m.cache_bytes {
+        fail bad("Cache counts or lengths disagree with the manifest")
+    }
+    (cache_file_sha(sources[0],stride)?,cache_file_sha(sources[1],KD_SEQUENCE_STRIDE)?)
+}
+
+// A length followed by u32 token IDs. Bit 31 identifies supervised
+// next-token positions. No text parsing or re-tokenization on replay.
+priv fn cache_sequence_write(seq: Sequence, mut dst: NvmeSink, mut buf: NvmeSlab)
+    needs { std.os.Libc,NvmeMemory } fails { Problem } {
+    let size = 4*(1+seq.ids.len())
+    if size > buf.size-NVME_PAGE { fail bad("Oversized cache sequence") }
+    if buf.used+size > buf.size-NVME_PAGE { nvme_append(mut dst,mut buf)? }
+    let at = buf.start+NVME_PAGE+buf.used
+    buf.bytes.put_u32_le(at,seq.ids.len().to_u32())
+    for i in 0..seq.ids.len() {
+        let mask = if seq.mask[i] { 0x80000000u32 } else { 0u32 }
+        buf.bytes.put_u32_le(at+4*(i+1),mask|seq.ids[i].to_u32())
+    }
+    buf.used += size
+}
+
+priv fn cache_sequence_read(src: NvmeSource, mut c: NvmeCursor, m: DistillCache, s: Shape)
+    -> Sequence needs { std.os.Libc,NvmeMemory } fails { Problem } {
+    if c.offset == c.slab.used && !nvme_chunk(src,mut c)? { fail bad("Cached input ended early") }
+    let b = nvme_payload(c.slab)
+    let at = c.offset
+    if at+4 > b.len { fail bad("Truncated input record") }
+    let n = le32(b,at).to_u64()
+    let end = at+4*(n+1)
+    if n < 2 || n > m.longest || end > b.len { fail bad("Invalid cached sequence length") }
+    let seq = Sequence { ids: Vec.with_capacity(n),mask: Vec.with_capacity(n) }
+    for i in 0..n {
+        let v = le32(b,at+4*(i+1))
+        seq.ids.push((v&0x7fffffff).to_u64())
+        seq.mask.push((v>>31) != 0)
+    }
+    if seq.mask[0] { fail bad("Invalid first-token supervision") }
+    let _ = kd_sequence_tokens(seq,s)?
+    c.offset = end
+    move seq
+}

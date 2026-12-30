@@ -1,0 +1,186 @@
+namespace temper
+
+@derive(std.Json)
+priv struct DistillResult {
+    planned: bool, model: str, objective: str, mode: str, device: str = "cpu", output: str = "",
+    top_k: u64, temperature: f64, manifest_sha256: str, dataset_sha256: str, sequences: u64, tokens: u64,
+    cache_bytes: u64, staging_bytes: u64, trainable: u64, num_layers: u64, rank: u64,
+    iters: u64, batch_size: u64, learning_rate: f32, optimizer_step: u64 = 0, trained_tokens: u64 = 0,
+    probe_tokens: u64 = 0, initial_loss: Option<f64> = .None, final_loss: Option<f64> = .None,
+}
+
+@derive(std.Json, Copy)
+priv struct DistillMetric {
+    optimizer_step: u64, tokens: u64, sequences: u64, loss: f64, grad_norm: f32, lr: f32,
+}
+
+priv fn distill_mix(name: str) -> KdMix fails { Problem } {
+    match name {
+        "forward-kl" => KdMix {}
+        "reverse-kl" => KdMix { forward: 0.0,reverse: 1.0 }
+        "js" => KdMix { forward: 0.0,js: 1.0 }
+        _ => fail bad("Expected --loss forward-kl, reverse-kl or js")
+    }
+}
+
+priv fn distill_config(a: Args, s: Session, m: DistillCache) -> Config needs { std.sys.Process } fails { Problem } {
+    if a.has("dense") && (a.has("lora") || a.has("rank")) { fail bad("Choose --dense or --lora [--rank N]") }
+    let dense = a.has("dense")
+    let rank = if dense { 0u64 } else { a.uint("rank",std.num.min(8u64,s.shape.hidden))? }
+    if (!dense && rank == 0) || rank > 256 || rank > s.shape.hidden { fail bad("Expected a positive --rank up to 256 and the student width") }
+    let batch = a.uint("batch-size",1)?
+    if batch == 0 || batch > 4096 { fail bad("Expected 1–4096 sequences per batch") }
+    let iters = a.uint("iters",(m.sequences+batch-1)/batch)?
+    if iters == 0 || iters > 10000000 { fail bad("Expected 1–10000000 optimizer updates") }
+    let lr = a.real("learning-rate",if dense { 0.00001f32 } else { 0.0001f32 })?
+    if !(lr > 0.0 && lr <= 1.0) { fail bad("Expected 0 < --learning-rate <= 1") }
+    let c = Config { recipe: "distill",model: s.model.id.clone(),teacher: m.teacher.clone(),device: "cpu",
+        max_length: m.longest,rank,alpha: if dense { 1.0f32 } else { 2.0*rank.to_f32() },
+        iters,batch_size: batch,learning_rate: lr,decay: 0.0 }
+    let info = TrainingDefaults { uma_gib: unified_memory_gib(),checkpoint_mib: s.weights.mapped_bytes/1048576 }
+    let room = memory_defaults(a,mut c,s.model,info,m.sequences)
+    fit_layers(mut c,s.shape,room)?
+    move c
+}
+
+priv struct CacheReplay {
+    cursors: Vec<NvmeCursor>, shard: KdShard, position: u64 = 0, inputs: u64 = 0,
+}
+
+priv fn cache_replay(sources: Vec<NvmeSource>, m: DistillCache) -> CacheReplay needs { NvmeMemory } fails { Problem } {
+    let shard = KdShard { ordinal: 0,generation: sources[0].index.generation,kind: NVME_F16,k: m.top_k,
+                          temperature: m.temperature,vocab: m.vocab_size,tokens: m.tokens,alignment: m.sequences_sha256.clone() }
+    CacheReplay { cursors: [nvme_cursor(sources[0],0)?,nvme_cursor(sources[1],0)?],shard: move shard }
+}
+
+priv fn rewind_cache(mut r: CacheReplay) {
+    for i in 0..r.cursors.len() {
+        r.cursors[i].next = 0
+        r.cursors[i].offset = 0
+        r.cursors[i].bytes = 0
+        r.cursors[i].records = 0
+        r.cursors[i].slab.used = 0
+    }
+    r.position = 0
+    r.inputs = 0
+}
+
+priv fn replay_batch(sources: Vec<NvmeSource>, m: DistillCache, mut r: CacheReplay, mut s: Session,
+                     mut student: KdStudent, mut u: Updates, batch: u64, lr: f32)
+    -> DistillMetric needs { Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let train = lr > 0.0
+    if r.position == m.sequences { rewind_cache(mut r) }
+    // Never cross an epoch boundary to fill a partial batch. Accumulate
+    // raw token gradients, then divide once by the actual target count.
+    let count = std.num.min(batch,m.sequences-r.position)
+    let report = KdReport {}
+    s.weights.tuning.training = train
+    for _ in 0..count {
+        let seq = cache_sequence_read(sources[1],mut r.cursors[1],m,s.shape)?
+        kd_sequence(s.weights,s.shape,seq,r.shard,sources,mut r.cursors,mut student,mut u,train,mut report)?
+        r.position += 1
+        r.inputs += seq.ids.len()
+    }
+    if r.position == m.sequences {
+        if r.inputs != m.input_tokens || r.cursors[0].records != m.tokens { fail bad("Incomplete cache epoch") }
+        for i in 0..r.cursors.len() {
+            let c = r.cursors[i]
+            if c.next != sources[i].index.slots || c.offset != c.slab.used || c.bytes != sources[i].index.bytes {
+                fail bad("Trailing cache data at end of epoch")
+            }
+        }
+    }
+    if report.tokens == 0 || !report.logits.is_finite() { fail bad("No finite distillation loss") }
+    if train {
+        report.grad_norm = update_tuning(mut s.weights.tuning,mut u,lr,report.tokens.to_f32(),0.0,1.0)?
+    }
+    DistillMetric { optimizer_step: u.step,tokens: report.tokens,sequences: count,loss: report.logits/report.tokens.to_f64(),
+                    grad_norm: report.grad_norm,lr }
+}
+
+// The first measured training batch and the final probe use precisely
+// the same targets, even when --iters ends in the middle of an epoch.
+priv fn fit_cached(sources: Vec<NvmeSource>, m: DistillCache, mut s: Session, c: Config, mix: KdMix,
+                   log: str, mut result: DistillResult)
+    needs { std.sys.Fs,Apple,std.os.Libc,NvmeMemory } fails { Problem } {
+    let replay = cache_replay(sources,m)?
+    let student = KdStudent { mix }
+    s.weights.tuning = build_tuning(s.shape,c)?
+    let u = updates(s.weights.tuning,c.seed)
+    atom(log,"")?
+    for step in 0..c.iters {
+        let metric = replay_batch(sources,m,mut replay,mut s,mut student,mut u,c.batch_size,c.learning_rate)?
+        if step == 0 { result.initial_loss = .Some(metric.loss); result.probe_tokens = metric.tokens }
+        result.trained_tokens += metric.tokens
+        append_line(log,std.json.encode(metric))?
+    }
+    rewind_cache(mut replay)
+    let probe = replay_batch(sources,m,mut replay,mut s,mut student,mut u,c.batch_size,0.0)?
+    if probe.tokens != result.probe_tokens || u.step != c.iters { fail bad("Distillation count mismatch") }
+    result.final_loss = .Some(probe.loss)
+    result.optimizer_step = u.step
+}
+
+priv fn export_student(s: Session, c: Config, id: str, dir: str, result: DistillResult)
+    needs { std.sys.Fs,std.sys.Random,Apple } fails { Problem } {
+    if c.rank > 0 {
+        make_dir(dir)?
+        let _ = write_adapter(dir,id,c.iters,s.model,c,result.dataset_sha256,"",s.weights.tuning)?
+    } else {
+        // Dense deltas become a standalone checkpoint. Keep the existing
+        // mixed-precision packing policy for native/expert banks.
+        let dtype = if s.shape.experts > 0 || !s.weights.pack.is_empty() { "auto" } else { "F32" }
+        let info = merge_model(s,plan_fusion(s,dir,dtype)?,"")?
+        info.output = "."
+        atom("$dir/temper_fusion.json",std.json.encode(info))?
+        if s.base_path.is_empty() {
+            atom("$dir/config.json",pre_config(s.shape))?
+            atom("$dir/tokenizer.json",pre_tokenizer_text("",s.shape)?)?
+        }
+    }
+    atom("$dir/distill.json",std.json.encode(result))?
+}
+
+priv fn distill_train(root: str, a: Args) -> DistillResult needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
+} fails { Problem } {
+    a.accept(3,command_keys("distill","train"))?
+    if !a.has("model") { fail bad("Use --model STUDENT to select a student checkpoint. ${example_hint(a)}") }
+    let dir = expand_home(a.required(2,"a teacher cache directory")?)
+    let objective = lower(a.opt("loss","forward-kl"))
+    let mix = distill_mix(objective)?
+    let (m,sha) = cache_manifest(dir)?
+    let s = distill_session(root,a.opt("model"))?
+    defer s.close()
+    if !s.weights.tuning.targets.is_empty() { fail bad("Use a base or merged student checkpoint") }
+    if s.shape.vocab != m.vocab_size || tokenizer_sha256(s)? != m.tokenizer_sha256 {
+        fail bad("Student tokenizer fingerprint or vocabulary differs from the teacher cache")
+    }
+    if m.longest-1 > s.shape.context { fail bad("Cached input exceeds the student context") }
+    let c = distill_config(a,s,m)?
+    let params = parameter_count(decoder_targets(s.shape,c)?,c.rank)?
+    let plan = a.has("plan")
+    let id = if plan { "" } else { new_id("run")? }
+    let dest = if plan && !a.has("adapter-path") { "" } else { export_target(a.opt("adapter-path","$root/distill/$id"))? }
+    if !plan && exists(dest) { fail bad("Refusing to overwrite $dest. Set --adapter-path to a new directory.") }
+    let sources = Vec.new_linear<NvmeSource>()
+    defer sources.drain_with { move src => nvme_close(move src) }
+    let (targets,sequences) = cache_files(dir,m,mut sources)?
+    if targets != m.targets_sha256 || sequences != m.sequences_sha256 { fail bad("Cache file SHA-256 mismatch") }
+    let result = DistillResult { planned: plan,model: s.model.id.clone(),objective: move objective,
+        mode: if c.rank == 0 { "dense" } else { "lora" },top_k: m.top_k,temperature: m.temperature,
+        manifest_sha256: move sha,dataset_sha256: m.dataset_sha256.clone(),sequences: m.sequences,tokens: m.tokens,cache_bytes: m.cache_bytes,
+        staging_bytes: sources[0].index.stride+sources[1].index.stride+2*(NVME_PAGE-1),trainable: params,
+        num_layers: c.num_layers,rank: c.rank,iters: c.iters,batch_size: c.batch_size,learning_rate: c.learning_rate }
+    if !plan {
+        let stage = export_stage(dest,"distill")?
+        defer std.sys.Fs.remove_tree(stage) ?? ()
+        fit_cached(sources,m,mut s,c,mix,"$stage/metrics.jsonl",mut result)?
+        result.output = "."
+        export_student(s,c,id,"$stage/output",result)?
+        std.sys.Fs.rename("$stage/metrics.jsonl","$stage/output/metrics.jsonl") ?? fail bad("Cannot publish distillation metrics")
+        publish_directory("$stage/output",dest)?
+    }
+    result.output = move dest
+    move result
+}

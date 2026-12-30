@@ -8,6 +8,7 @@ Start in the repository root. Tests use synthetic inputs checked into `examples/
 make setup
 make check
 make smoke
+make verify-quantize-distill
 make doctor
 make lint
 make verify-access
@@ -17,6 +18,8 @@ make verify-metallib
 make verify-aot
 make audit
 ```
+
+`make verify-quantize-distill` uses `jq` and the built-in CPU decoder. It compares planned sizes with verified Q4, Q8, FP8 and Int4 exports, checks cache hashes independently with `shasum`, removes access to the teacher and data, then trains and reloads LoRA and dense students. It also exercises tokenizer and manifest rejection, compares online plans and runs one live teacher update.
 
 `make check` verifies that the generated Metal library matches the Blood source, checks types and runs native tests. `make smoke` trains the small decoder, renders the dashboard, exports and reloads a checkpoint and checks that a mismatched reference stops publication. `make doctor` exercises CPU, Metal, MLX and Core ML with a Neural Engine compute-plan check. `make verify-access` uses `curl` and `jq` to run all three loopback services with synthetic data. It checks Host, Origin and fetch metadata, JSON content types, streaming, browser isolation, public model IDs and file permissions under a permissive shell mask. It also resumes a local run through the worker and checks both download paths for portable metadata and identical adapter bytes. The CPU loopback policy test uses isolated client and server directories, a server-selected verifier, warm-start SFT, resumed RLVR and an adapter export.
 

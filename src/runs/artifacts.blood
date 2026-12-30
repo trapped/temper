@@ -142,43 +142,51 @@ priv fn promote_adapter(dir: str, run: Run, mut l: Tuning) -> u64 needs { std.sy
 }
 
 pub fn publish_adapter(dir: str, mut run: Run, p: Plan, mut l: Tuning) needs { std.sys.Fs } fails { Problem } {
-    let c = p.config
     let out = "$dir/artifact"
     make_dir(out)?
     let step = promote_adapter(dir,run,mut l)?
+    let location = if p.serial { "" } else { p.base_path.clone() }
+    run.artifact = write_adapter(out,run.id,step,p.model,p.config,p.sha256,location,l)?
+    if run.best_step != 0 { event(dir,run,"Promoted evaluation checkpoint $step")? }
+}
+
+// Ordinary runs and standalone cache-based training publish the same
+// PEFT, MLX and manifest layouts. Standalone exports omit machine paths.
+priv fn write_adapter(out: str, id: str, step: u64, model: Model, c: Config, dataset: str,
+                      location: str, l: Tuning) -> str needs { std.sys.Fs } fails { Problem } {
     let name = adapter_name(c.rank)
     let manifest = Artifact {
-        id: "art_${run.id[4..]}", run_id: run.id.clone(), step,
-        model: p.model.id.clone(), base: p.model.repo.clone(),
-        sha256: "", bytes: 0, dataset_sha256: p.sha256.clone(),
+        id: "art_${id[4..]}", run_id: id.clone(), step,
+        model: model.id.clone(), base: model.repo.clone(),
+        sha256: "", bytes: 0, dataset_sha256: dataset.clone(),
         format: if c.rank > 0 { "peft" } else { "dense_delta" },
     }
     {
         if c.recipe == "router" { manifest.router = .Some(c.router.clone()) }
         if c.recipe == "embedding" { manifest.retrieval = .Some(c.retrieval.clone()) }
-        let file = tuning_file(l,p.model.family,false)
+        let file = tuning_file(l,model.family,false)
         manifest.sha256 = digest(file.view_of())
         manifest.bytes = file.len()
         atom("$out/$name",file.view_of())?
     }
     if c.rank > 0 {
-        let file = tuning_file(l,p.model.family,true)
+        let file = tuning_file(l,model.family,true)
         manifest.mlx_sha256 = digest(file.view_of())
         manifest.mlx_bytes = file.len()
         atom("$out/adapters.safetensors",file.view_of())?
         let config = PeftConfig {
-            base_model_name_or_path: p.model.repo.clone(), r: c.rank, lora_alpha: c.alpha, lora_dropout: c.dropout,
+            base_model_name_or_path: model.repo.clone(), r: c.rank, lora_alpha: c.alpha, lora_dropout: c.dropout,
         }
         if c.recipe == "embedding" { config.task_type = "FEATURE_EXTRACTION" }
         let modules: Vec<str> = []
         for t in l.targets {
-            config.target_modules.push("${adapter_prefix(p.model.family)}${t.name}")
+            config.target_modules.push("${adapter_prefix(model.family)}${t.name}")
             let tail = std.text.split_once(t.name,".") ?? fail bad("Invalid adapter name")
             let key = std.text.split_once(tail.after,".") ?? fail bad("Invalid layer in adapter")
             if !modules.contains(key.after) { modules.push(key.after.clone()) }
         }
         let mlx = MlxConfig {
-            model: if p.serial || p.base_path.is_empty() { p.model.repo.clone() } else { p.base_path.clone() },
+            model: if location.is_empty() { model.repo.clone() } else { location.clone() },
             num_layers: c.num_layers, mask_prompt: c.mask_prompt, lora_parameters: LoraParameters {
                 rank: c.rank, scale: c.alpha/c.rank.to_f32(), dropout: c.dropout, keys: move modules,
             },
@@ -187,8 +195,7 @@ pub fn publish_adapter(dir: str, mut run: Run, p: Plan, mut l: Tuning) needs { s
         atom("$out/adapter_config.json",std.json.encode(mlx))?
     }
     atom("$out/manifest.json",std.json.encode(manifest))?
-    run.artifact = manifest.id.clone()
-    if run.best_step != 0 { event(dir,run,"Promoted evaluation checkpoint $step")? }
+    move manifest.id
 }
 
 priv fn publish_mlx(dir: str, dest: str, id: str) needs { std.sys.Fs, Apple } fails { Problem } {

@@ -1,0 +1,119 @@
+namespace temper
+
+// Shard offsets are relative to the payload, including every scale plane.
+// Write disjoint portions with pwrite so no scale table needs to be held
+// for the full matrix or for a whole bank of experts.
+priv fn quant_write_at(fd: std.os.Fd, header: u64, area: Span, first: u64, bytes: [u8])
+    needs { std.sys.Fs } fails { Problem } {
+    if first > area.size || bytes.len > area.size-first { fail bad("Quantization tile exceeds its planned extent") }
+    let pos = 0u64
+    while pos < bytes.len {
+        let n = std.sys.Fs.write_at(fd,header+area.start+first+pos,bytes[pos..std.num.min(pos+16777216,bytes.len)])
+            ?? fail bad("Cannot write quantized checkpoint. Check available disk space.")
+        if n == 0 { fail bad("Short quantized checkpoint write") }
+        pos += n
+    }
+}
+
+priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first: u64, last: u64)
+    -> FusedTile fails { Problem } {
+    let tile = FusedTile {}
+    let row = zeros(m.cols)
+    let kind = scalar_format(q.dtype)
+    // The existing grid already has zero reconstruction error. Fitting
+    // endpoints again can move a group that uses only interior codes.
+    let target = if q.format == "mlx" { q.bits } else { block_kind(q.bits) }
+    let reuse = convert && m.kind == target && m.group == q.group_size && m.scale_kind == kind
+    for i in first..last {
+        unpack(w,m,i,mut row.slice_mut(0,m.cols))
+        for x in row {
+            if !x.is_finite() { fail bad("Nonfinite source weight at row $i") }
+            if !convert {
+                if !represented(x,kind).is_finite() { fail bad("Unrepresentable restored weight at row $i") }
+                emit_float(mut tile.data,x,kind)
+            }
+        }
+        if !convert || reuse { continue }
+        for g in 0..m.cols/q.group_size {
+            let group = row.view_of()[g*q.group_size..(g+1)*q.group_size]
+            if q.format == "mlx" {
+                let grid = fit_affine(group,(1u64<<q.bits)-1,kind)?
+                pack_grid(mut tile,group,grid,q.bits,kind)
+            } else { encode_block(mut tile,group,block_kind(q.bits),kind)? }
+        }
+    }
+    if reuse {
+        tile.data.push_bytes(parts(w,row_span(m.data,first,last-first,m.rows)))
+        tile.scales.push_bytes(parts(w,row_span(m.scales,first,last-first,m.rows)))
+        tile.biases.push_bytes(parts(w,row_span(m.biases,first,last-first,m.rows)))
+    }
+    move tile
+}
+
+priv fn quant_write_part(fd: std.os.Fd, header: u64, area: Span, rows: u64, first: u64, n: u64, data: [u8])
+    needs { std.sys.Fs } fails { Problem } {
+    if area.size%rows != 0 || data.len != n*(area.size/rows) { fail bad("Quantized tile size disagrees with plan") }
+    quant_write_at(fd,header,area,first*(area.size/rows),data)?
+}
+
+priv fn quant_write_shard(w: Weights, q: QuantOptions, shard: QuantShard, stage: str)
+    needs { std.sys.Fs } fails { Problem } {
+    let path = "$stage/${shard.filename}"
+    let fd = std.sys.Fs.open(path,.ReadWriteCreateNoFollow) ?? fail bad("Cannot create $path")
+    defer std.sys.Fs.close(move fd) ?? ()
+    let start = std.bytes.Bytes.new()
+    start.push_u64_le(shard.header.len())
+    start.push_str(shard.header)
+    append_bytes(fd,start.view_of())?
+    let header = start.len()
+    for f in shard.fields {
+        if f.matrix is .Some(m) {
+            let first = 0u64
+            let rows = std.num.max(1u64,1048576/m.cols)
+            while first < m.rows {
+                let n = std.num.min(rows,m.rows-first)
+                let tile = quant_tile(w,m,q,f.quantize,first,first+n)?
+                quant_write_part(fd,header,f.weight,m.rows,first,n,tile.data.view_of())?
+                quant_write_part(fd,header,f.scales,m.rows,first,n,tile.scales.view_of())?
+                quant_write_part(fd,header,f.biases,m.rows,first,n,tile.biases.view_of())?
+                first += n
+            }
+        } else { quant_write_at(fd,header,f.weight,0,parts(w,f.source))? }
+    }
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat $path")
+    if stat.len != header+shard.bytes { fail bad("Incomplete quantized shard ${shard.filename}") }
+    std.sys.Fs.sync(fd,.Ordered) ?? fail bad("Cannot flush $path")
+}
+
+// Keep user-defined index metadata and replace both the weight map and
+// total_size. Companion scales can move into the shard of the weight.
+priv fn quant_index(raw: str, p: QuantPlan) -> str fails { Problem } {
+    let c = std.json.Cursor.new(raw)
+    let meta = c.field("metadata") ?? std.json.Cursor.new("{}")
+    let text = "{\"metadata\":{\"total_size\":${p.report.quantized_bytes}"
+    while (meta.next_field() ?? fail bad("Invalid shard index metadata")) is .Some(f) {
+        let key = f.key_str() ?? fail bad("Invalid index field")
+        if key == "total_size" { continue }
+        let raw_value = f.value.raw() ?? fail bad("Missing index value")
+        text.push(",${std.json.encode(key)}:${std.text.from_utf8_lossy(raw_value)}")
+    }
+    text.push("},\"weight_map\":${p.index}}")
+    move text
+}
+
+priv fn quant_write(w: Weights, source: str, stage: str, p: QuantPlan) needs { std.sys.Fs, Apple } fails { Problem } {
+    for shard in p.shards {
+        if !shard.fields.is_empty() { quant_write_shard(w,p.options,shard,stage)? }
+    }
+    if source.is_empty() {
+        atom("$stage/tokenizer.json",pre_tokenizer_text("",tiny_shape())?)?
+    } else {
+        checkpoint_sidecars(source,stage,false)?
+        for name in ["temper_router.json","temper_embedding.json"] {
+            if exists("$source/$name") { copy_checkpoint_file("$source/$name","$stage/$name")? }
+        }
+        let index = "model.safetensors.index.json"
+        if exists("$source/$index") { atom("$stage/$index",quant_index(read_text("$source/$index")?,p)?)? }
+    }
+    atom("$stage/config.json",p.config)?
+}
