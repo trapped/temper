@@ -1,0 +1,198 @@
+namespace temper
+
+// Reject ambiguous local roles or misspelled settings. Use the actual
+// serialized structs as the schema so defaults are still optional.
+priv fn di_fields(input: std.json.Cursor, schema: std.json.Cursor) fails { Problem } {
+    let fields = input
+    let seen: Set<str> = Set.new()
+    while (fields.next_field() ?? fail bad("Invalid DiLoCo configuration object")) is .Some(field) {
+        let name = field.key_str() ?? fail bad("Invalid DiLoCo configuration key")
+        let expected = schema.field(name) ?? fail bad("Unknown DiLoCo setting")
+        if !seen.insert(name.clone()) { fail bad("Duplicate DiLoCo setting") }
+        if name == "job" || name == "lane" { di_fields(field.value,expected)? }
+    }
+}
+
+priv fn di_node_config(raw: str) -> DiNode fails { Problem } {
+    let node = std.json.decode<DiNode>(raw) ?? fail bad("Invalid DiLoCo node configuration")
+    di_fields(std.json.Cursor.new(raw),std.json.Cursor.new(std.json.encode(node)))?
+    move node
+}
+
+// State includes credentials' replay counters and local optimizer state.
+// Never initialize it in an unrelated directory or follow a lock symlink.
+priv fn di_directory(dir: str) needs { std.sys.Fs } fails { Problem } {
+    if !exists(dir) {
+        let parent = std.path.parent(dir) ?? fail bad("Invalid DiLoCo state path")
+        if !parent.is_empty() { make_dir(parent)? }
+        std.sys.Fs.create_dir_mode(dir,0o700) ?? fail bad("Cannot create DiLoCo state directory")
+        return
+    }
+    let info = std.sys.Fs.lstat(dir) ?? fail bad("Cannot inspect DiLoCo state directory")
+    if !(info.kind is .Dir) { fail bad("Expected a dedicated DiLoCo state directory") }
+    match try std.sys.Fs.lstat("$dir/owner.lock") {
+        .Ok(lock) => {
+            if !(lock.kind is .File) || lock.nlink != 1 { fail bad("Invalid DiLoCo owner lock") }
+        }
+        .Err(err) => if !(err.kind is .NotFound) { fail bad("Cannot inspect DiLoCo owner lock") }
+    }
+    if !exists("$dir/manifest.json") {
+        let listing = std.sys.Fs.list_lossless(dir) ?? fail bad("Cannot inspect DiLoCo state directory")
+        if !listing.invalid.is_empty() { fail bad("Expected an empty DiLoCo state directory") }
+        for item in listing.entries {
+            if item.name != "owner.lock" && item.name != "counters.json" {
+                fail bad("Expected empty DiLoCo state or a valid checkpoint")
+            }
+        }
+    }
+}
+
+priv fn di_call(peer: Peer, p: DiProgram, token: str, store: DiStore, state: DiState, mut counters: Vec<u64>,
+                round: u64, body: [u8]) -> DiResponse
+    needs { std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs } fails { Problem } {
+    if counters[0] == std.u64.MAX { fail bad("Exhausted DiLoCo nonce counter") }
+    di_nonce(store,mut counters,0,counters[0]+1)?
+    let req = di_message(store,state,counters[0],round)
+    di_rpc(peer,token,req,body,p.payload,p.job.lane.timeout_ns)?
+}
+
+// Every retry starts with a poll. If the preceding ACK was lost, either
+// the coordinator has our slot, or its journal contains the next update.
+priv fn di_train_island(mut w: Weights, p: DiProgram, data: DiShard, store: DiStore, token: str, peer: Peer,
+                        mut state: DiState, mut counters: Vec<u64>, args: Args)
+    -> DiOutcome needs { std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Clock,std.sys.Stdio,Apple } fails { Problem } {
+    let c = p.job.lane
+    let replayed = 0u64
+    let failures = 0u64
+    let idle = 10i64
+    let deadline = std.sys.Clock.now()+c.timeout_ns
+    loop {
+        if std.sys.Clock.now() >= deadline { fail bad("DiLoCo island timed out waiting for an outer update") }
+        let status = di_call(peer,p,token,store,state,mut counters,0,b"") catch { Problem { message } => {
+            if !retryable(message) { fail bad(move message) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        } }
+        match status.reply.op {
+            "advance" => {
+                let .Some(entry) = status.reply.entry else { fail bad("Missing outer update receipt") }
+                di_advance(store,p,mut state,entry,status.body.view_of())?
+                replayed += 1
+                failures = 0
+                idle = 10
+                deadline = std.sys.Clock.now()+c.timeout_ns
+                if args.show_status() { say("Island ${store.owner} · outer step ${state.learner.base.version}")? }
+            }
+            "done" => {
+                if state.learner.base.version != p.job.rounds { fail bad("Premature DiLoCo completion") }
+                let result = di_outcome(store,state)
+                result.replayed = replayed
+                return move result
+            }
+            "wait" => {
+                std.sys.Clock.sleep(std.time.millis(idle))
+                idle = std.num.min(idle*2,100i64)
+            }
+            "work" => {
+                if state.learner.base.version >= p.job.rounds || status.reply.round == 0 { fail bad("Invalid DiLoCo work assignment") }
+                let cursor = state.progress[store.owner]
+                while state.learner.steps < c.inner_steps {
+                    di_train_step(mut w,p,data,cursor,mut state.learner)?
+                    let step = state.learner.steps
+                    if step == c.inner_steps || step%std.num.max(1u64,c.inner_steps/4) == 0 { di_save(store,mut state)? }
+                }
+                let body = di_prove(mut w,p,state.learner)?
+                let reply = di_call(peer,p,token,store,state,mut counters,status.reply.round,body.view_of()) catch {
+                    Problem { message } => {
+                        if !retryable(message) { fail bad(move message) }
+                        continue
+                    }
+                }
+                if reply.reply.op != "accepted" {
+                    failures += 1
+                    if reply.reply.op != "rejected" || failures > 2 { fail bad("DiLoCo candidate or TOPLOC proof rejected") }
+                }
+            }
+            _ => fail bad("DiLoCo poll rejected. Check island identity and checkpoint history.")
+        }
+    }
+}
+
+priv fn di_export_adapter(store: DiStore, p: DiProgram, state: DiState, model: Model)
+    needs { std.sys.Fs,std.sys.Random,Apple } fails { Problem } {
+    let base = state.learner.base
+    let out = "${store.dir}/adapter-${base.version}"
+    let l = di_tuning(p,base.weights)?
+    if exists(out) {
+        let native = tuning_file(l,model.family,false)
+        let existing = di_read("$out/${adapter_name(p.job.rank)}",native.len())?
+        if existing.view_of() != native.view_of() { fail bad("DiLoCo adapter conflicts with committed checkpoint") }
+        if p.job.rank > 0 {
+            let mlx = read_external_tuning(out,p.shape)?
+            if parameter_bytes(mlx)?.view_of() != parameter_bytes(l)?.view_of() { fail bad("DiLoCo MLX adapter differs from committed checkpoint") }
+        }
+        return
+    }
+    let stage = export_stage(out,"diloco")?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    let _ = write_adapter(stage,"run_${base.anchor[0..20]}",base.version,model,p.training,"","",l)?
+    publish_directory(stage,out)?
+}
+
+priv fn di_node_cli(e: Endpoint, args: Args)
+    needs { std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Signals,std.sys.Random,std.sys.Stdio,
+            std.sys.Fs,std.sys.Env,std.sys.Process,Apple,objc.BlockRuntime } fails { Problem } {
+    args.accept(3,"port model device")?
+    if args.opt("device","cpu") != "cpu" { fail bad("DiLoCo decoder fragments currently require --device cpu") }
+    let path = expand_home(args.required(2,"a DiLoCo node JSON file")?)
+    let raw = std.sys.Fs.read_regular_bounded(path,1048576) ?? fail bad("Cannot read DiLoCo node configuration")
+    let node = di_node_config(raw.into_str() ?? fail bad("Expected UTF-8 DiLoCo configuration"))?
+    let n = node.job.lane.islands
+    let owner = node.island ?? n
+    if n == 0 || node.state.trim().is_empty() || (node.island.is_some() && (owner >= n || args.has("port"))) {
+        fail bad("Invalid DiLoCo island or state directory")
+    }
+    let address = Peer { address: "" }
+    if owner == n {
+        if !node.coordinator.is_empty() || !node.data.is_empty() { fail bad("Only islands take coordinator and data fields") }
+    } else {
+        let peers = parse_peers(node.coordinator)?
+        if peers.len() != 1 || peers[0].weight != 1 || node.data.is_empty() { fail bad("Expected one DiLoCo coordinator IP:PORT and a local data shard") }
+        address = peers[0].clone()
+    }
+    let token = cluster_token()?
+    let session = distill_session(e.root,args.opt("model","test/tiny-qwen3"))?
+    defer session.close()
+    if !session.weights.tuning.params.is_empty() { fail bad("Pin a standalone DiLoCo base checkpoint") }
+    let fingerprint = cluster_base(session.weights,session.shape,session.base_path)?
+    let (p,initial) = di_program(node.job,session.shape,fingerprint)?
+    let keys = di_keys(token,p.id,owner,n)?
+    let data = if owner == n { DiShard { rows: [],sha256: "" } } else { di_shard(expand_home(node.data),p,session.tok)? }
+    let dir = expand_home(node.state)
+    di_directory(dir)?
+    let lock = std.sys.Fs.lock_path_within("$dir/owner.lock",std.time.millis(250)) ?? fail bad("DiLoCo state directory is busy")
+    defer lock.release()
+    let store = DiStore { dir,owner,job: p.id.clone(),data: data.sha256.clone(),key: keys.disk }
+    let guard = std.sys.ignore_sigpipe_scoped() ?? fail bad("Cannot protect DiLoCo socket writes")
+    defer guard.restore()
+    let counters = di_counters(store,if owner == n { n } else { 1u64 })?
+    let state = di_load(store,p,move initial)?
+    let result = if owner == n {
+        let port = args.uint("port",18788)?
+        if port > 65535 { fail bad("Invalid DiLoCo port") }
+        let host = std.sys.Env.var("TEMPER_WORKER_HOST") ?? "127.0.0.1"
+        let addr = std.sys.SocketAddr.parse_ip(host,port.to_u16()) ?? fail bad("Expected numeric IP in TEMPER_WORKER_HOST")
+        let sync = di_restore(store,p,mut session.weights,move state,move counters)?
+        let receipt = di_listen(mut session.weights,p,store,keys,mut sync,addr,args)?
+        di_export_adapter(store,p,sync.state,session.model)?
+        move receipt
+    } else {
+        di_train_island(mut session.weights,p,data,store,keys.peers[0],address,mut state,mut counters,args)?
+    }
+    atom("${store.dir}/result.json",std.json.encode(result))?
+    if args.has("json") { json_out(result)? }
+    else if args.show_status() {
+        say("DiLoCo · ${result.version} outer steps · ${result.parameters} parameters · ${result.anchor}")?
+        if owner == n { say("TCP bytes · ${result.socket.received} received · ${result.socket.sent} sent")? }
+    }
+}

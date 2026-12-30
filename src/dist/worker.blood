@@ -143,8 +143,9 @@ priv struct WorkerInfo { address: str, model: str, device: str }
 priv fn worker_cli(e: Endpoint, args: Args)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.Stdio,
         std.sys.Fs, std.sys.Env, std.sys.Process, Apple, objc.BlockRuntime } fails { Problem } {
-    args.accept(1,"port model model-dir device verifier verifier-args verifier-timeout")?
     if !e.remote.is_empty() { fail bad("A worker must be started locally") }
+    if args.word(1) == "diloco" { return di_node_cli(e,args)? }
+    args.accept(1,"port model model-dir device verifier verifier-args verifier-timeout")?
     let token = cluster_token()?
     let timeout = cluster_timeout()?
     let port = args.uint("port",18788)?
@@ -206,5 +207,10 @@ priv fn worker_help() -> str {
 
   Serve one pinned checkpoint. Defaults to test/tiny-qwen3 on 127.0.0.1.
   Set TEMPER_CLUSTER_TOKEN on every Mac and use SSH tunnels between hosts.
-  Workers run the built-in answer verifier unless configured locally."#
+  Workers run the built-in answer verifier unless configured locally.
+
+  temper worker diloco NODE.json [--model NAME|PATH] [--port 18788]
+  Run one CPU DiLoCo fragment. The coordinator uses an ordered comma-separated
+  TEMPER_CLUSTER_TOKEN list, one private 32-byte hex key per island. Each
+  island receives only its own key. See src/dist/diloco.md."#
 }

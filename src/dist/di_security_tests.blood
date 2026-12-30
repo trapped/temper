@@ -1,0 +1,209 @@
+namespace temper
+
+priv fn di_expect_closed(fd: std.os.Fd, until: u64) needs { std.sys.Net,std.sys.Clock,std.sys.Poll } fails { Problem } {
+    let .Err(err) = try dist_read(fd,1,until) else { fail bad("DiLoCo answered an invalid frame") }
+    if !err.message.starts_with("Cluster connection ") { fail bad("DiLoCo failed to close an invalid frame promptly") }
+}
+
+@derive(Copy)
+priv enum DiDamage { Unauthenticated, WrongSession, Mac, Metadata, Payload, Oversize, ForeignIsland }
+
+// Send invalid bytes on real connections. A bad envelope closes the
+// socket before dispatch. A member signing the wrong identity receives
+// an authenticated rejection and consumes no nonce or contribution slot.
+priv fn di_bad_frame(peer: Peer, token: str, req: DiRequest, body: [u8], damage: DiDamage)
+    needs { std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Poll } fails { Problem } {
+    let fd = open_peer(peer)?
+    defer std.sys.Net.close_quiet(move fd)
+    let until = std.sys.Clock.now()+2_000_000_000
+    let key = di_client_key(fd,token,req.island,until)?
+    let message = req.clone()
+    if damage is .ForeignIsland { message.island += 1 }
+    let packet = di_packet(key,DI_REQUEST,std.json.encode(message),body)?
+    if damage is .WrongSession {
+        let other = open_peer(peer)?
+        defer std.sys.Net.close_quiet(move other)
+        let _ = di_client_key(other,token,req.island,until)?
+        dist_write(other,packet.view_range(0,DIST_HEADER),until)?
+        return di_expect_closed(other,until)?
+    }
+    if damage is .Unauthenticated {
+        for i in 84..DIST_HEADER { packet.set(i,0) }
+    }
+    if damage is .Mac { packet.set(84,packet.view_of()[84]^1) }
+    if damage is .Metadata { packet.set(DIST_HEADER,packet.view_of()[DIST_HEADER]^1) }
+    if damage is .Payload { packet.set(packet.len()-1,packet.view_of()[packet.len()-1]^1) }
+    if damage is .Oversize {
+        // A valid MAC must not let a member allocate an arbitrarily large
+        // frame. Send just the header, never the claimed bytes.
+        let extra = std.bytes.Bytes.new()
+        extra.push_bytes(body)
+        extra.push_byte(0)
+        packet = frame_header(key,DI_REQUEST,std.json.encode(message),extra.view_of())?
+    }
+    let end = if damage is .Mac || damage is .Unauthenticated { DIST_HEADER } else { packet.len() }
+    dist_write(fd,packet.view_range(0,end),until)?
+    if damage is .ForeignIsland {
+        let reply = read_frame(fd,key,DI_REPLY,until)?
+        if wire_json<DiReply>(reply.meta)?.op != "rejected" { fail bad("Wrong DiLoCo sender accepted") }
+        return
+    }
+    di_expect_closed(fd,until)?
+}
+
+priv fn di_wait_reconnect(store: DiStore, count: u64) needs { std.sys.Fs,std.sys.Clock } fails { Problem } {
+    let until = std.sys.Clock.now()+5_000_000_000
+    while std.sys.Clock.now() < until {
+        if di_counters(store,count)?[0] >= 4 { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail bad("DiLoCo island failed to retry or reconnect")
+}
+
+test "diloco transport TCP authentication and pending proof survive a coordinator SIGKILL and replayed nonces" {
+    provide { Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-di-auth")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let guard = std.sys.ignore_sigpipe_scoped()?
+        defer guard.restore()
+        let w = tiny_weights()?
+        defer w.close()
+        let job = di_test_job()
+        job.rounds = 1
+        job.lane.grace_ns = 0
+        let (p,base) = di_program(job,tiny_shape(),cluster_base(w,tiny_shape(),"")?)?
+        let a = di_test_secret()?
+        let b = di_test_secret()?
+        let c = di_test_secret()?
+        let all = "$a,$b,$c"
+        let keys = di_keys(all,p.id,3,3)?
+        let token = keys.peers[0]
+        let server = di_test_store(root,p,keys,3)?
+        let data = di_shard(di_test_data(root,0)?,p,Tokenizer { family: "tiny" })?
+        let store = di_test_store(root,p,di_keys(a,p.id,0,3)?,0,data.sha256)?
+        let counters = di_counters(store,1)?
+        let local = di_load(store,p,base.clone())?
+        let leader = di_spawn(root,job,all,3)?
+        defer di_stop(move leader)
+        let peer = di_bound(mut leader,p)?
+        let wait = 2_000_000_000u64
+        // A slow peer cannot block the other islands.
+        let silent = open_peer(peer)?
+        defer std.sys.Net.close_quiet(move silent)
+        dist_write(silent,b"TMP",std.sys.Clock.now()+wait)?
+        let poll = di_message(store,local,1)
+        let .Err(wrong) = try di_rpc(peer,keys.peers[1],poll,b"",p.payload,wait) else { fail bad("Wrong peer key accepted") }
+        assert wrong.message.contains("authentication failed") && di_counters(server,3)?[0] == 0
+        di_nonce(store,mut counters,0,1)?
+        let work = di_rpc(peer,token,poll,b"",p.payload,wait)?
+        assert work.reply.op == "work"
+        assert di_rpc(peer,token,poll,b"",p.payload,wait)?.reply.op == "rejected"
+        for _ in 0..job.lane.inner_steps { di_train_step(mut w,p,data,0,mut local.learner)? }
+        di_save(store,mut local)?
+        let req = di_message(store,local,2,work.reply.round)
+        let body = di_prove(mut w,p,local.learner)?
+        let checkpoint = di_text("${server.dir}/manifest.json")?
+        for damage in [DiDamage.Unauthenticated,.WrongSession,.Mac,.Metadata,.Payload,.Oversize,.ForeignIsland] {
+            di_bad_frame(peer,token,req,body.view_of(),damage)?
+        }
+        let tampered = body.clone()
+        tampered.set(tampered.len()-1,tampered.view_of()[tampered.len()-1]^1)
+        assert di_rpc(peer,token,req,tampered.view_of(),p.payload,wait)?.reply.op == "rejected"
+        // Correct transport MAC, inner checksum, token trace, candidate
+        // fingerprint and gradient. Only the activations are fabricated.
+        let delta = di_decode(body.view_range(0,p.payload),p.width,job.lane.block)?
+        let witness = di_witness(mut w,p,base,0,delta)?
+        let false_values = Vec.from_fn(witness.values.len(),{ i => -witness.values[i] })
+        let false_proof = toploc_digest(witness.trace,false_values)?
+        let forged = di_difference(local.learner)?
+        forged.push_bytes(false_proof.view_of())
+        assert di_rpc(peer,token,req,forged.view_of(),p.payload,wait)?.reply.op == "rejected"
+        for i in 0..5u64 {
+            let invalid = req.clone()
+            if i == 0 { invalid.version += 1 }
+            if i == 1 { invalid.round += 1 }
+            if i == 2 { invalid.fragment += 1 }
+            if i == 3 { invalid.anchor = digest("wrong base") }
+            if i == 4 { invalid.steps += 1 }
+            assert di_rpc(peer,token,invalid,body.view_of(),p.payload,wait)?.reply.op == "rejected"
+        }
+        assert di_text("${server.dir}/manifest.json")? == checkpoint && di_counters(server,3)? == [1,0,0]
+        assert !exists("${server.dir}/pending-0.bin")
+        di_nonce(store,mut counters,0,2)?
+        assert di_rpc(peer,token,req,body.view_of(),p.payload,wait)?.reply.op == "accepted"
+        di_kill(mut leader)?
+        assert di_manifest(server)?.version == 0
+        // Start the island while the coordinator is down. Its durable
+        // counter must advance through at least two failed polls.
+        let first = di_spawn(root,job,a,0,peer.address)?
+        defer di_stop(move first)
+        di_wait_reconnect(store,1)?
+        let restart = di_spawn(root,job,all,3,peer.address)?
+        defer di_stop(move restart)
+        let live = di_bound(mut restart,p)?
+        assert live.address == peer.address
+        // Even a freshly authenticated connection cannot re-use the old
+        // counter. The correct island's durable offer now waits for quorum.
+        assert di_rpc(live,token,poll,b"",p.payload,wait)?.reply.op == "rejected"
+        assert di_rpc(live,token,req,body.view_of(),p.payload,wait)?.reply.op == "rejected"
+        di_wait_reconnect(server,3)?
+        assert di_manifest(server)?.version == 0
+        let _ = di_test_data(root,1)?
+        let _ = di_test_data(root,2)?
+        let second = di_spawn(root,job,b,1,live.address)?
+        defer di_stop(move second)
+        di_wait_progress(server,1)?
+        let third = di_spawn(root,job,c,2,live.address)?
+        defer di_stop(move third)
+        di_exit(mut first)?
+        di_exit(mut second)?
+        di_exit(mut third)?
+        di_exit(mut restart)?
+        let result = di_result(server)?
+        assert result.restored == 1 && result.proofs == 1 && result.completed == 3 && result.socket.advances == 3
+        assert result.socket.rejected == 2 && result.progress == [2,2,0]
+        let resumed = di_load(store,p,base.clone())?
+        assert resumed.learner.base.anchor == result.anchor && resumed.head == result.head
+        say("DiLoCo TCP membership, MAC, SHA, TOPLOC, tags, nonces and coordinator restart passed")?
+    }
+}
+
+test "diloco transport rejects ambiguous node settings, file collisions and altered exports" {
+    provide { Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-di-files")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let node = DiNode { job: di_test_job(),state: "$root/state" }
+        let raw = std.json.encode(node)
+        assert di_node_config(raw)?.state == node.state
+        assert (try di_node_config(std.text.replace(raw,"\"job\":","\"islands\":1,\"job\":"))).is_err()
+        assert (try di_node_config(std.text.replace(raw,"\"name\":","\"unknown\":1,\"name\":"))).is_err()
+        assert (try di_node_config(std.text.replace(raw,"\"quorum\":","\"quorum\":1,\"quorum\":"))).is_err()
+        di_directory(node.state)?
+        let path = "${node.state}/result.json"
+        atom(path,"unrelated")?
+        assert (try di_directory(node.state)).is_err() && read_text(path)? == "unrelated"
+        let linked = "$root/linked"
+        make_dir(linked)?
+        std.sys.Fs.symlink(path,"$linked/owner.lock")?
+        assert (try di_directory(linked)).is_err()
+
+        let job = node.job.clone()
+        job.rank = 0
+        job.targets = "q"
+        let (p,base) = di_program(job,tiny_shape(),digest("dense decoder"))?
+        let a = di_test_secret()?
+        let b = di_test_secret()?
+        let c = di_test_secret()?
+        let store = di_test_store(root,p,di_keys("$a,$b,$c",p.id,3,3)?,3)?
+        let state = di_load(store,p,move base)?
+        let model = lookup("test/tiny-qwen3")?
+        di_export_adapter(store,p,state,model)?
+        di_export_adapter(store,p,state,model)?
+        let dest = "${store.dir}/adapter-0/delta.safetensors"
+        atom(dest,"corrupt")?
+        assert (try di_export_adapter(store,p,state,model)).is_err()
+        assert read_text(dest)? == "corrupt"
+    }
+}
