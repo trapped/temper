@@ -3,7 +3,7 @@
 # requires-python = ">=3.13,<3.14"
 # dependencies = ["pyarrow==27.0.0", "numpy==2.6.0", "mlx==0.33.0", "tokenizers==0.23.3"]
 # ///
-"""Pinned FineWeb-Edu LM benchmark. Run prepare once, then b0, b1 or b2."""
+"""Pinned FineWeb-Edu LM benchmark. Run prepare once, then b0, b1, b2 or b3."""
 import hashlib
 import json
 import math
@@ -157,7 +157,8 @@ def windows():
     return b"".join(ranked[key] for key in sorted(ranked)[:STEPS * BATCH])
 
 
-def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every=STEPS):
+def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every=STEPS,
+          model_options=None, learning_rate="0.0005", min_lr="0.00005"):
     import ctypes
 
     # Darwin rusage_info_v4 has a UUID followed by uint64 fields. Read the
@@ -167,6 +168,8 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
     config = directory / "model"
     config.mkdir()
     model = MODEL.copy()
+    if model_options:
+        model.update(model_options)
     if tokenizer is not None:
         vocab, path = tokenizer
         model["vocab_size"] = vocab
@@ -184,8 +187,8 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
     args = [binary, "train", corpus, "--model", config, "--device", "metal", "--name", "fineweb",
             "--recipe", "pretrain", "--batch-size", str(BATCH), "--iters", str(steps),
             "--max-length", str(CONTEXT + 1), "--accumulation", "1", "--seed", str(SEED),
-            "--schedule", "wsd", "--warmup-steps", "64", "--learning-rate", "0.0005",
-            "--min-lr", "0.00005", "--weight-decay", "0.01", "--max-grad-norm", "1",
+            "--schedule", "wsd", "--warmup-steps", "64", "--learning-rate", learning_rate,
+            "--min-lr", min_lr, "--weight-decay", "0.01", "--max-grad-norm", "1",
             "--save-every", str(save_every), "--timeout", "21600", "--json"]
     if steps != STEPS:
         args += ["--schedule-steps", str(STEPS)]
@@ -201,7 +204,9 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
             if pid is None:
                 marker = next((home / "runs").glob("*/pid"), None)
                 if marker:
-                    pid = int(marker.read_text())
+                    value = marker.read_text().strip()
+                    if value.isdecimal():
+                        pid = int(value)
             if pid and usage(pid, 4, ctypes.byref(info)) == 0:
                 peak = max(peak, info[30])
             if pid and save_every < steps and next_save <= steps:
@@ -224,7 +229,11 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
             "Token or split mismatch")
     params = json.loads((path / "plan.json").read_bytes())["trainable"]
     peak_flops = metrics[0]["peak_tflops"]
-    seen = positions = 0
+    # Untied input/output matrices and the final norm are shared by both
+    # depths. Only the repeated blocks and depth queries double.
+    shared = (2 * model["vocab_size"] + 1) * model["hidden_size"]
+    cut = 2 * STEPS // 5 if model.get("depth_stacking") else 0
+    seen = positions = flops = 0
     for i, m in enumerate(metrics, 1):
         labels = sum(lengths[(i - 1) * BATCH:i * BATCH])
         # A packed pair includes one masked boundary. For each document
@@ -232,8 +241,10 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
         used = labels + int(labels + BATCH <= CONTEXT + 1)
         seen += labels
         positions += used
+        active = shared + (params - shared) // 2 if i <= cut else params
+        flops += m["model_flops"]
         require(m["step"] == m["optimizer_step"] == i and m["tokens"] == seen
-                and m["model_flops"] == 6 * params * used and m["step_ms"] > 0
+                and m["model_flops"] == 6 * active * used and m["step_ms"] > 0
                 and m["metal_submissions"] > 0 and math.isfinite(m["loss"]) and 0 < m["grad_norm"] < math.inf
                 and m["peak_tflops"] == peak_flops > 0, "Invalid step counters")
     seconds = sum(m["step_ms"] for m in metrics) / 1000
@@ -243,21 +254,35 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
         step_s=seconds / steps, wall_s=elapsed, tok_s=tokens / seconds, wall_tok_s=tokens / elapsed,
         peak_mib=peak / 2**20, peak_fp32_tflops=peak_flops,
         positions=positions, checkpoint_wall_s=snapshots,
-        mfu_pct=6 * params * positions * 100 / (seconds * peak_flops * 1e12),
+        mfu_pct=flops * 100 / (seconds * peak_flops * 1e12),
         gpu_ms_step=sum(m["metal_gpu_ms"] for m in metrics) / steps,
         submissions_step=sum(subs) / steps, submissions_range=[min(subs), max(subs)],
         upload_step=sum(m["metal_upload"] for m in metrics) / steps,
         readback_step=sum(m["metal_readback"] for m in metrics) / steps)
 
 
-def logits(mx, weights, ids):
-    """Independent FP32 scorer for the fixed RMSNorm, QK-norm, SwiGLU decoder."""
+def logits(mx, weights, ids, *, block_attnres=False, layers=MODEL["num_hidden_layers"]):
+    """Independent FP32 scorer for the benchmark decoder."""
     def norm(x, name):
         return mx.fast.rms_norm(x, weights[name + ".weight"], 1e-6)
 
     batch, n = ids.shape
     x = weights["embed_tokens.weight"][ids]
-    for layer in range(MODEL["num_hidden_layers"]):
+    blocks = [x]
+
+    def residual(step, hidden, update):
+        if not block_attnres:
+            return hidden + update
+        if step % 4 == 1:
+            blocks.append(update)
+        else:
+            blocks[-1] = blocks[-1] + update
+        values = mx.stack(blocks)
+        keys = mx.fast.rms_norm(values, None, 1e-6)
+        scores = mx.sum(keys * weights[f"residual.{step}.weight"], axis=-1)
+        return mx.sum(mx.softmax(scores, axis=0)[..., None] * values, axis=0)
+
+    for layer in range(layers):
         prefix = f"layers.{layer}."
 
         def project(name, y):
@@ -275,18 +300,20 @@ def logits(mx, weights, ids):
         u = norm(x, prefix + "input_layernorm")
         attn = mx.fast.scaled_dot_product_attention(
             qkv("q"), qkv("k"), qkv("v"), scale=128**-0.5, mask="causal")
-        x = x + project("self_attn.o_proj", attn.transpose(0, 2, 1, 3).reshape(batch, n, 512))
+        out = project("self_attn.o_proj", attn.transpose(0, 2, 1, 3).reshape(batch, n, 512))
+        x = residual(2 * layer + 1, x, out)
         v = norm(x, prefix + "post_attention_layernorm")
         gate = project("mlp.gate_proj", v)
-        x = x + project("mlp.down_proj", gate * mx.sigmoid(gate) * project("mlp.up_proj", v))
+        down = project("mlp.down_proj", gate * mx.sigmoid(gate) * project("mlp.up_proj", v))
+        x = residual(2 * layer + 2, x, down)
     return norm(x, "norm") @ weights["lm_head.weight"].T
 
 
-def probe_logits(mx, weights, artifact, binary, ids):
+def probe_logits(mx, weights, artifact, binary, ids, forward=logits):
     import numpy as np
 
     require(all(w.dtype == mx.float32 for w in weights.values()), "Expected FP32 master weights")
-    scores = np.asarray(logits(mx, weights, mx.array([ids]))[0, -1])
+    scores = np.asarray(forward(mx, weights, mx.array([ids]))[0, -1])
     raw = subprocess.check_output([binary, "infer", artifact, "--device", "cpu", "--token-ids",
                                    ",".join(map(str, ids)), "--top-logits", "5", "--max-tokens", "1",
                                    "--temperature", "0", "--json"])
@@ -296,7 +323,7 @@ def probe_logits(mx, weights, artifact, binary, ids):
     return error
 
 
-def score_segments(mx, weights, segments, expected_tokens, expected_bytes):
+def score_segments(mx, weights, segments, expected_tokens, expected_bytes, forward=logits):
     """Each label contributes once. Drop padding, context and EOS before summing."""
     import numpy as np
 
@@ -306,7 +333,7 @@ def score_segments(mx, weights, segments, expected_tokens, expected_bytes):
         buf = np.zeros((len(batch), CONTEXT + 1), dtype=np.int32)
         for row, tokens in enumerate(batch):
             buf[row, :len(tokens)] = tokens
-        scores = logits(mx, weights, mx.array(buf[:, :-1]))
+        scores = forward(mx, weights, mx.array(buf[:, :-1]))
         target = mx.take_along_axis(scores, mx.array(buf[:, 1:, None]), axis=-1)[..., 0]
         losses = np.asarray(mx.logsumexp(scores, axis=-1) - target)
         for loss, tokens in zip(losses, batch):
@@ -361,10 +388,13 @@ def bench(name):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "b0", "b1", "b2"),
-            "Usage: uv run scripts/bench_nanogpt.py prepare|b0|b1|b2")
+    require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "b0", "b1", "b2", "b3"),
+            "Usage: uv run scripts/bench_nanogpt.py prepare|b0|b1|b2|b3")
     if sys.argv[1] == "prepare":
         prepare()
+    elif sys.argv[1] == "b3":
+        from bench_frontier import run
+        run()
     elif sys.argv[1] == "b2":
         from bench_superbpe import run
         run()
