@@ -57,6 +57,8 @@ The independent reference enumerated both dense distributions before F16 storage
 
 For 64 + tail, the median of steps 2–10 fell from **2,894.274 ms** to **130.710 ms** (22.14×), including 42.913 ms of GPU work, 120 submissions and 3,276,800 bytes of peak Metal scratch. The full ten-step CLI took 30.581 s on CPU and 1.502 s on Metal. Final first-batch KL was 0.122543192 and 0.122543211 respectively. The full-vocabulary cache used one update as a correctness control. These are replay losses on the training batch.
 
+**Quantized checkpoint check.** With the AOT binary, the MLX Q4 Qwen3.5-2B teacher cached the first training row at length 25 (24 targets, top 64) in 8.875 s on CPU. The matching Q4 Qwen3.5-0.8B student used 16 LoRA layers, 3,607,552 trainable parameters, rank 8 and LR 0.0001 for three steps. Forward KL fell from 0.711181 to 0.254011 on both devices. The final absolute gap was 8.98e−7. The two warmed step times averaged 7,702.154 ms on CPU and 442.355 ms on Metal (17.41×). This short run checks the quantized head with a 248,320-token vocabulary.
+
 ## Pretrained decisions
 
 [Native API](decision-models.md#frozen-causal-backbones) · [Benchmark](../scripts/bench_decision_metal.py)

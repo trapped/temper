@@ -96,15 +96,14 @@ priv fn kv_probe(m: Metal, name: str, dir: str, half: bool) needs { Apple,std.sy
 }
 
 test "KV sharing Metal probes preserve packed isolation and the unshared decoder" {
+    if !std.os.macos() { return }
     provide { Apple,std.sys.Host } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let dir = std.sys.Env.var("TEMPER_KV_PROBES") ?? ""
-            for name in ["baseline","cla2","cla4","yoco","last1","last2"] {
-                kv_probe(m,name,dir,false)?
-                if !dir.is_empty() { kv_probe(m,name,dir,true)? }
-            }
+        let m = open_metal()?
+        defer close_metal(m)
+        let dir = std.sys.Env.var("TEMPER_KV_PROBES") ?? ""
+        for name in ["baseline","cla2","cla4","yoco","last1","last2"] {
+            kv_probe(m,name,dir,false)?
+            if !dir.is_empty() { kv_probe(m,name,dir,true)? }
         }
     }
 }
@@ -144,7 +143,16 @@ priv struct KvTiming {
     train_tokens: u64, first_loss: f64, last_loss: f64, val_tokens: u64, nll: f64,
 }
 
-test "KV sharing matched compute FineWeb benchmark" {
+test "KV sharing matched compute FineWeb benchmark enforces window boundaries" {
+    let tail: [u8;10] = [3,0,1,0,2,0,3,0,2,0]
+    let at = 0u64
+    let doc = kv_windows(tail[0..8],mut at,false)?
+    assert doc.data.targets == [2,3] && at == 8
+    assert doc.data.local.len() == 2 && doc.data.local[0] == 0 && doc.data.local[1] == 1
+    at = 0
+    assert (try kv_windows(tail,mut at,false)).is_err()
+    at = 0
+    assert (try kv_windows(tail[0..8],mut at,true)).is_err()
     provide { Apple,std.sys.Host } {
         if std.sys.Env.var("TEMPER_KV_BENCH") is .Some(dir) {
             let spec = read_text("$dir/model.json")?

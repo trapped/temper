@@ -109,7 +109,7 @@ priv fn decision_timed(s: Session, state: [u64], questions: [DecisionQuestion], 
 }
 
 priv fn decision_benchmark(dir: str) needs {
-    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,
+    std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
 } fails { Problem } {
     let data = std.json.decode<DecisionFixture>(read_text("$dir/settings.json")?) ?? fail bad("Invalid decision benchmark settings")
     let s = distill_session(dir,data.model,"metal")?
@@ -209,6 +209,12 @@ priv fn decision_benchmark(dir: str) needs {
 }
 
 test "pretrained decision real held-out calibration and uneven branch benchmark" {
+    // Uneven output rows may have runs of adjacent IDs in a different
+    // order from the underlying vocabulary. Preserve the label ordering.
+    let support: [u64;5] = [25,26,4,8,9]
+    assert decision_run_end(support,0) == 2 && decision_run_end(support,2) == 3 && decision_run_end(support,3) == 5
+    let uniform = decision_answer([0.0,0.0,0.0,0.0,0.0],1.0)?
+    assert uniform.pick == 0 && uniform.expectation == 2.0
     provide { Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.sys.Host } {
         if std.sys.Env.var("TEMPER_DECISION_BENCH") is .Some(dir) {
             decision_benchmark(dir) catch { Problem { message } => { say(message)?; fail bad(message.clone()) } }

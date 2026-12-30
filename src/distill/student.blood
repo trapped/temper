@@ -9,7 +9,7 @@ priv struct DistillResult {
     probe_tokens: u64 = 0, initial_loss: Option<f64> = .None, final_loss: Option<f64> = .None,
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 priv struct DistillMetric {
     optimizer_step: u64, tokens: u64, sequences: u64, loss: f64, grad_norm: f32, lr: f32,
     step_ms: f64 = 0.0, metal_gpu_ms: f64 = 0.0, metal_submissions: u64 = 0, metal_scratch_bytes: u64 = 0,
@@ -110,7 +110,7 @@ priv fn replay_batch(sources: Vec<NvmeSource>, m: DistillCache, mut r: CacheRepl
         metric.metal_gpu_ms = stats[2].to_f64()/1e6
         metric.metal_scratch_bytes = stats[3]
     }
-    metric
+    move metric
 }
 
 // The first measured training batch and the final probe use precisely

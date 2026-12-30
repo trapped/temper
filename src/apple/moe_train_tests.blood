@@ -5,45 +5,48 @@ priv fn moe_pack_layer(mut buf: NvmeSlab, layer: RamMoeLayer) fails { Problem } 
     for i in 0..layer.params.len() { nvme_push_param(mut buf,layer.params[i],layer.state[i])? }
 }
 
+priv fn moe_check_expert(buf: NvmeSlab, spans: [NvmeTensor], j: u64, ref: SparseExpert) fails { Problem } {
+    let a = spans[1+3*j]
+    let b = spans[2+3*j]
+    let c = spans[3+3*j]
+    let (gate,_) = nvme_unpack(buf,a,0,a.n)?
+    let (up,_) = nvme_unpack(buf,b,0,b.n)?
+    let (down,_) = nvme_unpack(buf,c,0,c.n)?
+    assert max_difference(gate.opt.grad,ref.gate) < 0.00001
+    assert max_difference(up.opt.grad,ref.up) < 0.00001
+    assert max_difference(down.opt.grad,ref.down) < 0.00001
+}
+
 test "Metal sparse training checks top-k choices and every input and parameter adjoint against CPU" {
+    if !std.os.macos() { return }
     provide { Apple,NvmeMemory } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let layers = nvme_test_layers()?
-            let buf = nvme_buffer(3*NVME_PAGE)?
-            let rng = Generator { state: 111 }
-            let x = rng.init(35*8,0.5)
-            let dy = rng.init(35*8,0.7)
-            for k in [1u64,2,6] {
-                if k == 1 { layers[0].bias[3] = 2.0 }
-                else { layers[0].bias[3] = 0.015 }
-                let w = nvme_ram_layer(layers[0].params)
-                let pass = moe_forward(w,layers[0].bias,k,x)?
-                let g = sparse_gradients(w)
-                let dx = moe_backward(w,x,pass,dy,mut g)?
-                moe_pack_layer(mut buf,layers[0])?
-                let y = moe_apply(m,mut buf,k,x,[],.None)?
-                let grad = moe_apply(m,mut buf,k,x,dy,.None)?
-                assert y.counts == pass.counts && grad.counts == y.counts
-                if k == 1 { assert y.counts[3] == 35 }
-                assert max_difference(y.value,pass.output) < 0.00001
-                assert max_difference(grad.value,dx) < 0.00001
-                let spans = nvme_tensors(buf)?
-                let (p,_) = nvme_unpack(buf,spans[0],0,spans[0].n)?
-                assert max_difference(p.opt.grad,g.router) < 0.00001
-                for j in 0..7u64 {
-                    let ref = if j == 0 { g.shared.clone() } else { g.routed[j-1].clone() }
-                    let a = spans[1+3*j]
-                    let b = spans[2+3*j]
-                    let c = spans[3+3*j]
-                    let (gate,_) = nvme_unpack(buf,a,0,a.n)?
-                    let (up,_) = nvme_unpack(buf,b,0,b.n)?
-                    let (down,_) = nvme_unpack(buf,c,0,c.n)?
-                    assert max_difference(gate.opt.grad,ref.gate) < 0.00001
-                    assert max_difference(up.opt.grad,ref.up) < 0.00001
-                    assert max_difference(down.opt.grad,ref.down) < 0.00001
-                }
+        let m = open_metal()?
+        defer close_metal(m)
+        let layers = nvme_test_layers()?
+        let buf = nvme_buffer(3*NVME_PAGE)?
+        let rng = Generator { state: 111 }
+        let x = rng.init(35*8,0.5)
+        let dy = rng.init(35*8,0.7)
+        for k in [1u64,2,6] {
+            if k == 1 { layers[0].bias[3] = 2.0 }
+            else { layers[0].bias[3] = 0.015 }
+            let w = nvme_ram_layer(layers[0].params)
+            let pass = moe_forward(w,layers[0].bias,k,x)?
+            let g = sparse_gradients(w)
+            let dx = moe_backward(w,x,pass,dy,mut g)?
+            moe_pack_layer(mut buf,layers[0])?
+            let y = moe_apply(m,mut buf,k,x,[],.None)?
+            let grad = moe_apply(m,mut buf,k,x,dy,.None)?
+            assert y.counts == pass.counts && grad.counts == y.counts
+            if k == 1 { assert y.counts[3] == 35 }
+            assert max_difference(y.value,pass.output) < 0.00001
+            assert max_difference(grad.value,dx) < 0.00001
+            let spans = nvme_tensors(buf)?
+            let (p,_) = nvme_unpack(buf,spans[0],0,spans[0].n)?
+            assert max_difference(p.opt.grad,g.router) < 0.00001
+            for j in 0..7u64 {
+                if j == 0 { moe_check_expert(buf,spans,j,g.shared)? }
+                else { moe_check_expert(buf,spans,j,g.routed[j-1])? }
             }
         }
     }
@@ -93,7 +96,11 @@ priv struct MoeTiming {
     overlap_ns: u64, slab_bytes: u64, gradient_bytes: u64, input_gradient: str,
 }
 
-test "Metal sparse training two-slab benchmark and crash retry" {
+test "Metal sparse training two-slab benchmark objective and crash retry" {
+    let logits = zeros(512*128)
+    let .Ok(initial) = moe_stream_objective(mut logits) else { fail bad("Invalid sparse objective") }
+    assert (initial-128.0f64.ln()).abs() < 0.000001
+    assert logits[1] == 1.0/128.0-1.0 && logits[511*128] == logits[1]
     provide { std.sys.Host,std.os.Libc,std.tasks.PoolTasks,NvmeMemory,Apple } {
         if std.sys.Env.var("TEMPER_MOE_BENCH") is .Some(dir) {
             let path = "$dir/model"
@@ -135,59 +142,58 @@ test "Metal sparse training two-slab benchmark and crash retry" {
 }
 
 test "Metal sparse training updates AdamW8 and Muon8 slots against RAM and rejects duplicate publication" {
+    if !std.os.macos() { return }
     provide { std.sys.Host,std.os.Libc,std.tasks.PoolTasks,NvmeMemory,Apple } {
-        if std.os.macos() {
-            let tmp = std.r#test.TempDir.new_in("/tmp","temper-moe-metal")?
-            defer tmp.close_quiet()
-            let path = tmp.join("model")?
-            let m = open_metal()?
-            defer close_metal(m)
-            let layers = nvme_test_layers()?
-            for i in 0..layers.len() {
-                let p: Vec<PreParam> = []
-                for j in 0..layers[i].params.len() {
-                    let ref = layers[i].params[j]
-                    p.push(nvme_test_param(ref.value,ref.dims[0],j > 0))
-                }
-                layers[i].state = opt8_init(mut p,if i%2 == 0 { 64u64 } else { 256u64 },false)?
-                layers[i].params = move p
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-moe-metal")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model")?
+        let m = open_metal()?
+        defer close_metal(m)
+        let layers = nvme_test_layers()?
+        for i in 0..layers.len() {
+            let p: Vec<PreParam> = []
+            for j in 0..layers[i].params.len() {
+                let ref = layers[i].params[j]
+                p.push(nvme_test_param(ref.value,ref.dims[0],j > 0))
             }
-            nvme_seed_layers(path,layers)?
-            let x = zeros(64*8)
-            for i in 0..64u64 { x[i*8+i%8] = 1.0 }
-            for step in 1..4u64 {
-                let opt = NvmeStep { step,lr: 0.002,scale: 1.0/64.0,decay: 0.01 }
-                let tape = NvmeTape { k: 2,checkpoints: [x.clone()],step: opt,bias_rate: 0.001 }
-                let (loss,pass,_,_) = moe_metal_step(path,m,move tape,nvme_next_token,.Some(step))?
-                let (ref,dx) = nvme_ram_step(mut layers,x,opt)?
-                assert (loss-ref).abs() < 0.00001
-                assert max_difference(pass.tape.delta,dx) < 0.00001
-                let src = nvme_open(path,NVME_TRAIN)?
-                defer nvme_close(move src)
-                let s = nvme_buffer(src.index.stride)?
-                for i in 0..layers.len() {
-                    nvme_read(src,i,mut s)?
-                    assert le64(nvme_payload(s),0) == step
-                    assert nvme_bits(nvme_values(nvme_payload(s),16,6)?,layers[i].bias)
-                    let spans = nvme_tensors(s)?
-                    for j in 0..spans.len() {
-                        let (p,q) = nvme_unpack(s,spans[j],0,spans[j].n)?
-                        let err = max_difference(p.value,layers[i].params[j].value)
-                        if err > 0.00001 { fail bad("Step $step layer $i tensor $j error $err") }
-                        assert nvme_bits(p.opt.grad,layers[i].params[j].opt.grad)
-                        assert max_difference(q.m.scales,layers[i].state[j].m.scales) < 0.00001
-                        assert max_difference(q.v.scales,layers[i].state[j].v.scales) < 0.00001
-                    }
-                }
-            }
-            let opt = NvmeStep { step: 4,lr: 0.002,scale: 1.0/64.0,decay: 0.01 }
-            let again = NvmeTape { k: 2,checkpoints: [x.clone()],step: opt,bias_rate: 0.001 }
-            let .Err(e) = try moe_metal_step(path,m,move again,nvme_next_token,.Some(3))
-                else { fail bad("Duplicate sparse transaction committed") }
-            assert e.message.contains("already committed")
+            layers[i].state = opt8_init(mut p,if i%2 == 0 { 64u64 } else { 256u64 },false)?
+            layers[i].params = move p
+        }
+        nvme_seed_layers(path,layers)?
+        let x = zeros(64*8)
+        for i in 0..64u64 { x[i*8+i%8] = 1.0 }
+        for step in 1..4u64 {
+            let opt = NvmeStep { step,lr: 0.002,scale: 1.0/64.0,decay: 0.01 }
+            let tape = NvmeTape { k: 2,checkpoints: [x.clone()],step: opt,bias_rate: 0.001 }
+            let (loss,pass,_,_) = moe_metal_step(path,m,move tape,nvme_next_token,.Some(step))?
+            let (ref,dx) = nvme_ram_step(mut layers,x,opt)?
+            assert (loss-ref).abs() < 0.00001
+            assert max_difference(pass.tape.delta,dx) < 0.00001
             let src = nvme_open(path,NVME_TRAIN)?
             defer nvme_close(move src)
-            assert src.index.generation == 3
+            let s = nvme_buffer(src.index.stride)?
+            for i in 0..layers.len() {
+                nvme_read(src,i,mut s)?
+                assert le64(nvme_payload(s),0) == step
+                assert nvme_bits(nvme_values(nvme_payload(s),16,6)?,layers[i].bias)
+                let spans = nvme_tensors(s)?
+                for j in 0..spans.len() {
+                    let (p,q) = nvme_unpack(s,spans[j],0,spans[j].n)?
+                    let err = max_difference(p.value,layers[i].params[j].value)
+                    if err > 0.00001 { fail bad("Step $step layer $i tensor $j error $err") }
+                    assert nvme_bits(p.opt.grad,layers[i].params[j].opt.grad)
+                    assert max_difference(q.m.scales,layers[i].state[j].m.scales) < 0.00001
+                    assert max_difference(q.v.scales,layers[i].state[j].v.scales) < 0.00001
+                }
+            }
         }
+        let opt = NvmeStep { step: 4,lr: 0.002,scale: 1.0/64.0,decay: 0.01 }
+        let again = NvmeTape { k: 2,checkpoints: [x.clone()],step: opt,bias_rate: 0.001 }
+        let .Err(e) = try moe_metal_step(path,m,move again,nvme_next_token,.Some(3))
+            else { fail bad("Duplicate sparse transaction committed") }
+        assert e.message.contains("already committed")
+        let src = nvme_open(path,NVME_TRAIN)?
+        defer nvme_close(move src)
+        assert src.index.generation == 3
     }
 }
