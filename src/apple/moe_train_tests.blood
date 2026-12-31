@@ -251,18 +251,61 @@ test "sparse gradient spike leaves weights and packed moments unchanged" {
         let last = spans[spans.len()-1]
         nvme_floats(mut buf,last.start+4*last.n,[2000.0])?
         let saved = nvme_payload(buf).to_vec()
-        assert (try nvme_adam_step(mut buf,step)).is_err()
+        let .Err(issue) = try nvme_adam_step(mut buf,step) else { fail bad("Streamed gradient spike accepted") }
+        assert issue.message.contains("gradient spike after reduction")
         assert nvme_payload(buf).to_vec() == saved
+        // Uneven routing would change every balancing bias on an accepted step.
+        moe_pack_layer(mut buf,layers[0])?
+        let header = nvme_payload(buf)[0..spans[0].start].to_vec()
+        let x = Vec.filled(8,1.0f32)
+        let tape = NvmeTape { k: 2,checkpoints: [x.clone()],step,bias_rate: 0.001,delta: Vec.filled(8,1.0e8f32) }
+        let .Err(failed) = try nvme_backward_layer(mut tape,0,mut buf)
+            else { fail bad("Invalid sparse CPU update accepted") }
+        assert failed.message.contains("gradient spike after reduction")
+        assert nvme_payload(buf)[0..spans[0].start].to_vec() == header
         if std.os.target() == .MacOs && !headless_ci() {
             let m = open_metal()?
             defer close_metal(m)
             moe_pack_layer(mut buf,layers[0])?
             let before = nvme_payload(buf).to_vec()
-            let x = Vec.filled(8,1.0f32)
             for fault in [1.0e8f32,std.f32.NAN] {
-                assert (try moe_apply(m,mut buf,2,x,Vec.filled(8,fault),.Some(step))).is_err()
+                let .Err(e) = try moe_apply(m,mut buf,2,x,Vec.filled(8,fault),.Some(step))
+                    else { fail bad("Invalid sparse gradient accepted") }
+                assert e.message.contains("after reduction")
                 assert nvme_payload(buf).to_vec() == before
             }
+        }
+    }
+}
+
+priv fn moe_spike(mut logits: Vec<f32>) -> std.Result<f64,Problem> {
+    for i in 0..logits.len() { logits[i] = 100000000.0 }
+    .Ok(1.0)
+}
+
+test "a rejected sparse sweep preserves the whole bank including routing biases" {
+    provide { Apple,NvmeMemory,std.sys.Host,std.os.Libc,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","temper-moe-reject")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model")?
+        let layers = nvme_test_layers()?
+        nvme_seed_layers(path,layers)?
+        let x = zeros(64*8)
+        for i in 0..64u64 { x[i*8+i%8] = 1.0 }
+        let step = NvmeStep { step: 1,lr: 0.01,scale: 1.0/64.0,decay: 0.01 }
+        let tape = NvmeTape { k: 2,checkpoints: [x.clone()],step,bias_rate: 0.001 }
+        let .Err(cpu) = try nvme_moe_step(path,move tape,moe_spike)
+            else { fail bad("CPU published a spiking update") }
+        assert cpu.message.contains("gradient spike after reduction")
+        let _ = nvme_compare_layers(path,layers,0)?
+        if std.os.target() == .MacOs && !headless_ci() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let gpu = NvmeTape { k: 2,checkpoints: [move x],step,bias_rate: 0.001 }
+            let .Err(issue) = try moe_metal_step(path,m,move gpu,moe_spike)
+                else { fail bad("Metal published a spiking update") }
+            assert issue.message.contains("gradient spike after reduction")
+            let _ = nvme_compare_layers(path,layers,0)?
         }
     }
 }

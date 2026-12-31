@@ -763,11 +763,12 @@ priv fn nvme_backward_layer(mut tape: NvmeTape, i: u64, mut s: NvmeSlab) fails {
     residual(mut dx,tape.delta)
     let load = moe_balance(mut bias.slice_mut(0,bias.len()),pass.counts,x.len()/spans[0].cols,tape.k,tape.bias_rate)?
     if load.dropped_tokens > 0 { fail bad("Incomplete NVMe routing") }
-    nvme_floats(mut s,16,bias)?
     nvme_grad(mut s,spans[0],g.router)?
     nvme_expert_grad(mut s,spans,1,g.shared)?
     for j in 0..g.routed.len() { nvme_expert_grad(mut s,spans,4+3*j,g.routed[j])? }
     nvme_adam_step(mut s,tape.step)?
+    // The balancing bias belongs to the same accepted update as the weights.
+    nvme_floats(mut s,16,bias)?
     tape.delta = move dx
 }
 

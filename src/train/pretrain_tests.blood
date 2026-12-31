@@ -1274,3 +1274,33 @@ test "packed gradient guard checks the joint norm after normalization and before
         assert norm > 565.0 && norm < 566.0
     }
 }
+
+test "a reduced gradient spike fails pretraining before the first checkpoint or export" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime } {
+        for device in ["cpu","metal"] {
+            if device == "metal" && (std.os.target() != .MacOs || headless_ci()) { continue }
+            let tmp = std.r#test.TempDir.with_prefix("temper-spike")?
+            defer tmp.close() ?? ()
+            let root = tmp.path()
+            let source = "$root/model"
+            make_dir(source)?
+            let s = depth_fixture()
+            s.vocab = 259
+            s.softcap = 0.0
+            s.logit_scale = 10000.0
+            atom("$source/config.json",pre_config(s))?
+            let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",2)
+            let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: device.clone(),dataset: "train",
+                             batch_size: 1,accumulation: 2,iters: 1,max_length: 32,save_every: 1,clip: 1.0,
+                             schedule: "constant",warmup_steps: 0,learning_rate: 0.001,seed: 43 }
+            let p = plan_run(c,corpus,"",source)?
+            let run = create_run(root,p,corpus,"")?
+            assert (try train_worker(root,run.id)).is_err()
+            let dir = run_dir(root,run.id)?
+            let failed = read_run(dir)?
+            assert failed.status == "failed" && failed.error.contains("gradient spike after reduction")
+            assert failed.step == 0 && failed.artifact.is_empty()
+            assert get_checkpoints(dir)?.is_empty() && get_metrics(dir)?.is_empty()
+        }
+    }
+}
