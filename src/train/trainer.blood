@@ -221,7 +221,7 @@ priv fn training_health(mut g: HealthWindow, recipe: str, m: Metric, b: Batch) -
     }
     g.tied = 0
     let loss_limit = 100.0f32
-    let norm_limit = 1000.0f32
+    let norm_limit = PRE_GRAD_LIMIT
     if g.recent.len() >= 4 {
         let loss_sum: f32 = 0.0
         let norm_sum: f32 = 0.0

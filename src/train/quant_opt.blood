@@ -148,7 +148,7 @@ priv fn opt8_update(mut params: Vec<PreParam>, mut states: Vec<Opt8>, step: u64,
         sum += dot(p.opt.grad,p.opt.grad).to_f64()
     }
     let norm = sum.sqrt().to_f32()/divisor
-    if !norm.is_finite() { fail bad("Nonfinite packed optimizer gradient") }
+    pre_check_gradient(norm)?
     let scale = (if clip > 0.0 && norm > clip { clip/norm } else { 1.0f32 })/divisor
     for i in 0..params.len() {
         if params[i].muon { muon8(mut params[i],mut states[i],lr,scale,decay)? }

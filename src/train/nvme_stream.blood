@@ -660,8 +660,18 @@ priv fn nvme_adam_step(mut s: NvmeSlab, step: NvmeStep) fails { Problem } {
     if step.step == 0 || le64(nvme_payload(s),0) != step.step-1 ||
        !(step.lr > 0.0 && step.lr.is_finite()) || !(step.scale > 0.0 && step.scale.is_finite()) ||
        !(step.decay >= 0.0 && step.decay.is_finite()) { fail bad("Invalid or stale NVMe AdamW update") }
+    // Validate the entire slot before writing its first AdamW block.
+    let data = nvme_payload(s)
+    let square = 0.0f64
     for t in spans {
         if t.mode != 0 { fail bad("Streaming AdamW needs two packed moments") }
+        for j in 0..t.n {
+            let g = single(data,t.start+4*(t.n+j)).to_f64()
+            square += g*g
+        }
+    }
+    pre_check_gradient((square.sqrt()*step.scale.to_f64()).to_f32())?
+    for t in spans {
         let m = t.start+8*t.n
         let v = m+opt8_bytes(t.n,t.block)
         let first = 0u64

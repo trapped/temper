@@ -13480,8 +13480,17 @@ inline float b_map_pre_clip(device const float *v_square, device const uint *v_d
     float v_mass = as_type<float>(v_dims[0u]);
     float v_clip = as_type<float>(v_dims[1u]);
     float v_norm = (sqrt(v_square[0u]) / v_mass);
+    if ((v_dims[3u] != 0u)) {
+        v_norm = (sqrt(v_square[0u]) * as_type<float>(v_dims[3u]));
+    }
     if ((v_index == 0u)) {
         return v_norm;
+    }
+    if ((as_type<uint>(v_norm) >= v_dims[2u])) {
+        return 0.0f;
+    }
+    if ((v_dims[3u] != 0u)) {
+        return as_type<float>(v_dims[3u]);
     }
     if (((v_clip > 0.0f) && (v_norm > v_clip))) {
         return ((v_clip / v_norm) / v_mass);
@@ -13497,13 +13506,15 @@ kernel void blood_map_pre_clip(
     result[pos] = value;
 }
 inline void b_update_pre_moment(thread float &v_m, device const float *v_grad, device const float *v_clip, device const uint *v_dims, uint v_index) {
-    float v_g = (v_grad[v_index] * v_clip[1u]);
-    if ((v_dims[0u] == 0u)) {
-        v_m = ((0.95f * v_m) + (0.05f * v_g));
-    } else if ((v_dims[0u] == 1u)) {
-        v_m = ((0.9f * v_m) + ((1.0f - 0.9f) * v_g));
-    } else {
-        v_m = ((0.999f * v_m) + (((1.0f - 0.999f) * v_g) * v_g));
+    if ((v_clip[1u] > 0.0f)) {
+        float v_g = (v_grad[v_index] * v_clip[1u]);
+        if ((v_dims[0u] == 0u)) {
+            v_m = ((0.95f * v_m) + (0.05f * v_g));
+        } else if ((v_dims[0u] == 1u)) {
+            v_m = ((0.9f * v_m) + ((1.0f - 0.9f) * v_g));
+        } else {
+            v_m = ((0.999f * v_m) + (((1.0f - 0.999f) * v_g) * v_g));
+        }
     }
 }
 kernel void blood_update_pre_moment(
@@ -13516,21 +13527,27 @@ kernel void blood_update_pre_moment(
     b_update_pre_moment(current, v_grad, v_clip, v_dims, pos);
     target[pos] = current;
 }
-inline void b_update_pre_adam(thread float &v_w, device const float *v_m, device const float *v_v, device const uint *v_dims, uint v_index) {
-    float v_u = ((v_m[v_index] * as_type<float>(v_dims[2u])) / (sqrt((v_v[v_index] * as_type<float>(v_dims[3u]))) + 0.00000001f));
-    v_w = (v_w - (as_type<float>(v_dims[0u]) * (v_u + (as_type<float>(v_dims[1u]) * v_w))));
+inline void b_update_pre_adam(thread float &v_w, device const float *v_m, device const float *v_v, device const float *v_clip, device const uint *v_dims, uint v_index) {
+    if ((v_clip[1u] > 0.0f)) {
+        float v_u = ((v_m[v_index] * as_type<float>(v_dims[2u])) / (sqrt((v_v[v_index] * as_type<float>(v_dims[3u]))) + 0.00000001f));
+        v_w = (v_w - (as_type<float>(v_dims[0u]) * (v_u + (as_type<float>(v_dims[1u]) * v_w))));
+    }
 }
 kernel void blood_update_pre_adam(
     device float *target [[buffer(0)]],
     device const float *v_m [[buffer(1)]],
     device const float *v_v [[buffer(2)]],
-    device const uint *v_dims [[buffer(3)]],
+    device const float *v_clip [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
     uint pos [[thread_position_in_grid]]) {
     float current = target[pos];
-    b_update_pre_adam(current, v_m, v_v, v_dims, pos);
+    b_update_pre_adam(current, v_m, v_v, v_clip, v_dims, pos);
     target[pos] = current;
 }
 inline float b_map_pre_direction(device const float *v_m, device const float *v_grad, device const float *v_clip, uint v_index) {
+    if ((v_clip[1u] == 0.0f)) {
+        return 0.0f;
+    }
     return ((0.95f * v_m[v_index]) + (0.05f * (v_clip[1u] * v_grad[v_index])));
 }
 kernel void blood_map_pre_direction(
@@ -13578,16 +13595,19 @@ kernel void blood_map_pre_polynomial(
     float value = b_map_pre_polynomial(v_a, v_aa, v_square, v_dims, pos);
     result[pos] = value;
 }
-inline void b_update_pre_muon(thread float &v_w, device const float *v_polar, device const uint *v_dims, uint v_index) {
-    v_w = (v_w - (as_type<float>(v_dims[0u]) * ((as_type<float>(v_dims[2u]) * v_polar[v_index]) + (as_type<float>(v_dims[1u]) * v_w))));
+inline void b_update_pre_muon(thread float &v_w, device const float *v_polar, device const float *v_clip, device const uint *v_dims, uint v_index) {
+    if ((v_clip[1u] > 0.0f)) {
+        v_w = (v_w - (as_type<float>(v_dims[0u]) * ((as_type<float>(v_dims[2u]) * v_polar[v_index]) + (as_type<float>(v_dims[1u]) * v_w))));
+    }
 }
 kernel void blood_update_pre_muon(
     device float *target [[buffer(0)]],
     device const float *v_polar [[buffer(1)]],
-    device const uint *v_dims [[buffer(2)]],
+    device const float *v_clip [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
     uint pos [[thread_position_in_grid]]) {
     float current = target[pos];
-    b_update_pre_muon(current, v_polar, v_dims, pos);
+    b_update_pre_muon(current, v_polar, v_clip, v_dims, pos);
     target[pos] = current;
 }
 inline float4 b_matmul_train_f16_dense(device const float *v_w, device const uint *v_dims, uint v_k, uint v_row) {
@@ -15349,24 +15369,28 @@ kernel void blood_map_opt8_read(
     float value = b_map_opt8_read(v_codes, v_scales, v_dims, pos);
     result[pos] = value;
 }
-inline float b_map_opt8_scale(device const float *v_values, device const uint *v_dims, uint v_index) {
+inline void b_update_opt8_scale(thread float &v_scales, device const float *v_values, device const float *v_clip, device const uint *v_dims, uint v_index) {
     uint v_first = (v_index * v_dims[0u]);
     uint v_end = min((v_first + v_dims[0u]), v_dims[1u]);
     float v_peak = 0.0f;
     for (uint v_i = v_first, end_i = v_end; v_i < end_i; ++v_i) {
         v_peak = max(v_peak, fabs(v_values[v_i]));
     }
-    return v_peak;
+    if ((v_clip[1u] > 0.0f)) {
+        v_scales = v_peak;
+    }
 }
-kernel void blood_map_opt8_scale(
-    device const float *v_values [[buffer(0)]],
-    device const uint *v_dims [[buffer(1)]],
-    device float *result [[buffer(2)]],
+kernel void blood_update_opt8_scale(
+    device float *target [[buffer(0)]],
+    device const float *v_values [[buffer(1)]],
+    device const float *v_clip [[buffer(2)]],
+    device const uint *v_dims [[buffer(3)]],
     uint pos [[thread_position_in_grid]]) {
-    float value = b_map_opt8_scale(v_values, v_dims, pos);
-    result[pos] = value;
+    float current = target[pos];
+    b_update_opt8_scale(current, v_values, v_clip, v_dims, pos);
+    target[pos] = current;
 }
-inline float b_map_opt8_codes(device const float *v_values, device const float *v_scales, device const uint *v_dims, uint v_index) {
+inline float b_gpu_opt8_codes(device const float *v_values, device const float *v_scales, device const uint *v_dims, uint v_index) {
     float v_a = v_scales[((4u * v_index) / v_dims[0u])];
     if ((v_a == 0.0f)) {
         return 0.0f;
@@ -15394,14 +15418,21 @@ inline float b_map_opt8_codes(device const float *v_values, device const float *
     }
     return as_type<float>(v_word);
 }
-kernel void blood_map_opt8_codes(
-    device const float *v_values [[buffer(0)]],
-    device const float *v_scales [[buffer(1)]],
-    device const uint *v_dims [[buffer(2)]],
-    device float *result [[buffer(3)]],
+inline void b_update_opt8_codes(thread float &v_codes, device const float *v_values, device const float *v_scales, device const float *v_clip, device const uint *v_dims, uint v_index) {
+    if ((v_clip[1u] > 0.0f)) {
+        v_codes = b_gpu_opt8_codes(v_values, v_scales, v_dims, v_index);
+    }
+}
+kernel void blood_update_opt8_codes(
+    device float *target [[buffer(0)]],
+    device const float *v_values [[buffer(1)]],
+    device const float *v_scales [[buffer(2)]],
+    device const float *v_clip [[buffer(3)]],
+    device const uint *v_dims [[buffer(4)]],
     uint pos [[thread_position_in_grid]]) {
-    float value = b_map_opt8_codes(v_values, v_scales, v_dims, pos);
-    result[pos] = value;
+    float current = target[pos];
+    b_update_opt8_codes(current, v_values, v_scales, v_clip, v_dims, pos);
+    target[pos] = current;
 }
 inline uint b_gpu_kd_bin(device const uint *v_ids, device const uint *v_table, device const uint *v_dims, uint v_index) {
     uint v_row = (v_index / v_dims[0u]);

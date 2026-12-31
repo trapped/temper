@@ -2593,24 +2593,34 @@ pub fn map_pre_clip(square: [f32], dims: [u32], index: u32) -> f32 {
     let mass = float_bits(dims[0])
     let clip = float_bits(dims[1])
     let norm = square[0].sqrt()/mass
+    if dims[3] != 0 { norm = square[0].sqrt()*float_bits(dims[3]) }
     if index == 0 { return norm }
+    // Unsigned FP32 bits are ordered for nonnegative norms. This rejects
+    // both infinities and all NaN payloads, even with Metal fast math.
+    if norm.to_bits() >= dims[2] { return 0.0 }
+    if dims[3] != 0 { return float_bits(dims[3]) }
     if clip > 0.0 && norm > clip { return (clip/norm)/mass }
     return 1.0/mass
 }
 
 pub fn update_pre_moment(mut m: [f32], grad: [f32], clip: [f32], dims: [u32], index: u32) {
-    let g = grad[index]*clip[1]
-    if dims[0] == 0 { m[index] = 0.95*m[index]+0.05*g }
-    else if dims[0] == 1 { m[index] = 0.9*m[index]+(1.0-0.9)*g }
-    else { m[index] = 0.999*m[index]+(1.0-0.999)*g*g }
+    if clip[1] > 0.0 {
+        let g = grad[index]*clip[1]
+        if dims[0] == 0 { m[index] = 0.95*m[index]+0.05*g }
+        else if dims[0] == 1 { m[index] = 0.9*m[index]+(1.0-0.9)*g }
+        else { m[index] = 0.999*m[index]+(1.0-0.999)*g*g }
+    }
 }
 
-pub fn update_pre_adam(mut w: [f32], m: [f32], v: [f32], dims: [u32], index: u32) {
-    let u = (m[index]*float_bits(dims[2]))/((v[index]*float_bits(dims[3])).sqrt()+0.00000001)
-    w[index] -= float_bits(dims[0])*(u+float_bits(dims[1])*w[index])
+pub fn update_pre_adam(mut w: [f32], m: [f32], v: [f32], clip: [f32], dims: [u32], index: u32) {
+    if clip[1] > 0.0 {
+        let u = (m[index]*float_bits(dims[2]))/((v[index]*float_bits(dims[3])).sqrt()+0.00000001)
+        w[index] -= float_bits(dims[0])*(u+float_bits(dims[1])*w[index])
+    }
 }
 
 pub fn map_pre_direction(m: [f32], grad: [f32], clip: [f32], index: u32) -> f32 {
+    if clip[1] == 0.0 { return 0.0 }
     return 0.95*m[index]+0.05*(clip[1]*grad[index])
 }
 
@@ -2627,8 +2637,10 @@ pub fn map_pre_polynomial(a: [f32], aa: [f32], square: [f32], dims: [u32], index
     return (float_bits(dims[0])*a[index]+float_bits(dims[1])*aa[index]/b2)/b2
 }
 
-pub fn update_pre_muon(mut w: [f32], polar: [f32], dims: [u32], index: u32) {
-    w[index] -= float_bits(dims[0])*(float_bits(dims[2])*polar[index]+float_bits(dims[1])*w[index])
+pub fn update_pre_muon(mut w: [f32], polar: [f32], clip: [f32], dims: [u32], index: u32) {
+    if clip[1] > 0.0 {
+        w[index] -= float_bits(dims[0])*(float_bits(dims[2])*polar[index]+float_bits(dims[1])*w[index])
+    }
 }
 
 // Rounding is explicit in the training contraction. Master weights and
@@ -2994,16 +3006,16 @@ pub fn map_opt8_read(codes: [u8], scales: [f32], dims: [u32], index: u32) -> f32
     a*(m*m.abs())
 }
 
-pub fn map_opt8_scale(values: [f32], dims: [u32], index: u32) -> f32 {
+pub fn update_opt8_scale(mut scales: [f32], values: [f32], clip: [f32], dims: [u32], index: u32) {
     let first = index*dims[0]
     let end = std.num.min(first+dims[0],dims[1])
     let peak = 0.0
     for i in first..end { peak = std.num.max(peak,values[i].abs()) }
-    return peak
+    if clip[1] > 0.0 { scales[index] = peak }
 }
 
 // The disk format stores four consecutive byte codes per aligned word.
-pub fn map_opt8_codes(values: [f32], scales: [f32], dims: [u32], index: u32) -> f32 {
+priv fn gpu_opt8_codes(values: [f32], scales: [f32], dims: [u32], index: u32) -> f32 {
     let a = scales[4*index/dims[0]]
     if a == 0.0 { return 0.0 }
     let word = 0u32
@@ -3020,6 +3032,10 @@ pub fn map_opt8_codes(values: [f32], scales: [f32], dims: [u32], index: u32) -> 
         word = word | code << (8*i)
     }
     float_bits(word)
+}
+
+pub fn update_opt8_codes(mut codes: [f32], values: [f32], scales: [f32], clip: [f32], dims: [u32], index: u32) {
+    if clip[1] > 0.0 { codes[index] = gpu_opt8_codes(values,scales,dims,index) }
 }
 
 // A small, half-empty hash table maps teacher IDs to their compact

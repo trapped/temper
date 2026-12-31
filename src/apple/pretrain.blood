@@ -597,7 +597,10 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
     group.data.score.nll = result[0].to_f64()
     group.data.score.correct = result[1].to_u64()
     pre_add(mut group.total,group.data.score)
-    if norm is .Some(view) { group.norm = read_result(b,view)?[0] }
+    if norm is .Some(view) {
+        group.norm = read_result(b,view)?[0]
+        pre_check_gradient(group.norm)?
+    }
     group.data = PreTokens {}
 }
 

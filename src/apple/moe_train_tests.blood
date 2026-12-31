@@ -199,3 +199,70 @@ test "Metal sparse training updates AdamW8 and Muon8 slots against RAM and rejec
         assert src.index.generation == 3
     }
 }
+
+// A 32x32x32 contraction is large enough to hit the mixed-precision
+// fast path if the layer-zero router ever loses its explicit FP32 mode.
+// Half the rows need the low bits of x, the others need those of W.
+test "layer zero MoE router keeps FP32 near ties on CPU and Metal" {
+    provide { Apple,NvmeMemory,std.sys.Host } {
+        let x = zeros(32*32)
+        let router = zeros(32*32)
+        router[0] = 1.0
+        router[33] = 1.0
+        router[2] = 1.0
+        router[34] = 1.0002
+        for i in 0..16u64 {
+            x[32*i] = 1.0
+            x[32*i+1] = 1.0002
+            x[32*(16+i)+2] = 1.0
+        }
+        let p: Vec<PreParam> = [nvme_test_param(router,32)]
+        for _ in 0..33u64 {
+            p.push(nvme_test_param(zeros(4*32),4))
+            p.push(nvme_test_param(zeros(4*32),4))
+            p.push(nvme_test_param(zeros(4*32),32))
+        }
+        let w = SparseFfn { router: move router,shared: nvme_ram_expert(p,1),routed: [] }
+        for i in 0..32u64 { w.routed.push(nvme_ram_expert(p,4+3*i)) }
+        let expected = moe_forward(w,zeros(32),1,x)?
+        assert expected.counts[1] == 32
+        if std.os.target() == .MacOs && !headless_ci() {
+            let m = open_metal()?
+            defer close_metal(m)
+            let buf = nvme_buffer(32*NVME_PAGE)?
+            let state = opt8_init(mut p,64,false)?
+            moe_pack_layer(mut buf,RamMoeLayer { params: move p,state: move state,bias: zeros(32) })?
+            assert moe_apply(m,mut buf,1,x,[],.None)?.counts == expected.counts
+        }
+        // BF16 rounding erases both margins, so tie-breaking picks 0.
+        w.router[34] = 1.0
+        for i in 0..16u64 { x[32*i+1] = 1.0 }
+        assert moe_forward(w,zeros(32),1,x)?.counts[0] == 32
+    }
+}
+
+test "sparse gradient spike leaves weights and packed moments unchanged" {
+    provide { Apple,NvmeMemory,std.sys.Host } {
+        let buf = nvme_buffer(3*NVME_PAGE)?
+        let layers = nvme_test_layers()?
+        let step = NvmeStep { step: 1,lr: 0.1,scale: 1.0,decay: 0.1 }
+        moe_pack_layer(mut buf,layers[0])?
+        let spans = nvme_tensors(buf)?
+        let last = spans[spans.len()-1]
+        nvme_floats(mut buf,last.start+4*last.n,[2000.0])?
+        let saved = nvme_payload(buf).to_vec()
+        assert (try nvme_adam_step(mut buf,step)).is_err()
+        assert nvme_payload(buf).to_vec() == saved
+        if std.os.target() == .MacOs && !headless_ci() {
+            let m = open_metal()?
+            defer close_metal(m)
+            moe_pack_layer(mut buf,layers[0])?
+            let before = nvme_payload(buf).to_vec()
+            let x = Vec.filled(8,1.0f32)
+            for fault in [1.0e8f32,std.f32.NAN] {
+                assert (try moe_apply(m,mut buf,2,x,Vec.filled(8,fault),.Some(step))).is_err()
+                assert nvme_payload(buf).to_vec() == before
+            }
+        }
+    }
+}

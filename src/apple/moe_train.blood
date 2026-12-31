@@ -11,8 +11,8 @@ priv fn moe_pipelines(device: Obj, lib: Obj, cache: Obj) -> MoePipelines needs {
         input: session_kernel(device,lib,cache,"blood_matmul_transposed_grouped_moe_train")?,
         outer: session_kernel(device,lib,cache,"blood_map_moe_outer")?,
         read: session_kernel(device,lib,cache,"blood_map_opt8_read")?,
-        scale: session_kernel(device,lib,cache,"blood_map_opt8_scale")?,
-        codes: session_kernel(device,lib,cache,"blood_map_opt8_codes")?,
+        scale: session_kernel(device,lib,cache,"blood_update_opt8_scale")?,
+        codes: session_kernel(device,lib,cache,"blood_update_opt8_codes")?,
     }
 }
 
@@ -122,16 +122,18 @@ priv fn moe_moment(mut b: MetalBatch, layer: MoeSlot, t: NvmeTensor, grad: Bindi
     let v = dispatch_fields(mut b,b.m.moe.read,[codes,scales],dims,t.n,1,1,3,false)?
     pre_change(mut b,b.m.pre.moment,v,[grad,clip],[mode])?
     let sizes: [u32;2] = [t.block.to_u32(),t.n.to_u32()]
-    let _ = dispatch_fields(mut b,b.m.moe.scale,[v],sizes,blocks,1,1,2,false,.Some(scales))?
-    let _ = dispatch_fields(mut b,b.m.moe.codes,[v,scales],dims,t.n/4,1,1,3,false,.Some(codes))?
+    pre_change(mut b,b.m.moe.scale,scales,[v,clip],sizes)?
+    pre_change(mut b,b.m.moe.codes,codes,[v,scales,clip],dims)?
     v
 }
 
-priv fn moe_sweep(mut b: MetalBatch, layer: MoeSlot, step: NvmeStep) needs { Apple } fails { Problem } {
+priv fn moe_sweep(mut b: MetalBatch, layer: MoeSlot, step: NvmeStep) -> Binding needs { Apple } fails { Problem } {
     let c1: f32 = 1.0/(1.0-0.9f32.pow(step.step.to_f32()))
     let c2: f32 = 1.0/(1.0-0.999f32.pow(step.step.to_f32()))
     let adam: [u32;4] = [step.lr.to_bits(),step.decay.to_bits(),c1.to_bits(),c2.to_bits()]
-    let clip = b.upload([0.0,step.scale])?
+    let gradients: Vec<Binding> = []
+    for t in layer.tensors { gradients.push(moe_view(layer,t.start+4*t.n,4*t.n)?) }
+    let clip = pre_clip(mut b,gradients,1.0,0.0,step.scale)?
     b.recycle_layers = true
     b.end_replay_layer()
     for t in layer.tensors {
@@ -140,17 +142,18 @@ priv fn moe_sweep(mut b: MetalBatch, layer: MoeSlot, step: NvmeStep) needs { App
         if t.mode == 0 {
             let m = moe_moment(mut b,layer,t,g,clip,1)?
             let v = moe_moment(mut b,layer,t,g,clip,2)?
-            pre_change(mut b,b.m.pre.adam,w,[m,v],adam)?
+            pre_change(mut b,b.m.pre.adam,w,[m,v,clip],adam)?
         } else {
             let m = moe_moment(mut b,layer,t,g,clip,0)?
             let x = dispatch_fields(mut b,b.m.pre.direction,[m,g,clip],[],t.n,1,1,3,false)?
             let polar = pre_polar(mut b,x,t.rows,t.cols)?
             let gain = 0.2f32*std.num.max(t.rows,t.cols).to_f32().sqrt()
-            pre_change(mut b,b.m.pre.muon,w,[polar],[step.lr.to_bits(),step.decay.to_bits(),gain.to_bits()])?
+            pre_change(mut b,b.m.pre.muon,w,[polar,clip],[step.lr.to_bits(),step.decay.to_bits(),gain.to_bits()])?
         }
         pre_change(mut b,b.m.pre.clear,g,[],[])?
         b.end_replay_layer()
     }
+    float_slice(clip,0,1)?
 }
 
 priv struct MoeResult { value: Vec<f32>, counts: Vec<u64> }
@@ -183,6 +186,8 @@ priv fn moe_apply(m: Metal, mut slab: NvmeSlab, k: u64, x: [f32], dy: [f32], ste
         if !(single(nvme_payload(slab),16+4*i).abs() < 3.4e38) { fail bad("Invalid sparse routing bias") }
     }
     let router = moe_view(layer,layer.tensors[0].start,layer.tensors[0].n*4)?
+    // Keep the entire routing decision, including layer zero, in FP32.
+    // Narrowing the input or router can flip top-k at a near tie.
     let logits = pre_gemm(mut b,input,router,d,.Forward,.None,.Float)?
     let r = device_routes(mut b,s,logits,.Some(bias),.None,true)?
     let g: Option<Binding> = if backward { .Some(b.upload(dy)?) } else { .None }
@@ -198,8 +203,9 @@ priv fn moe_apply(m: Metal, mut slab: NvmeSlab, k: u64, x: [f32], dy: [f32], ste
         let sum = route_scatter(mut b,r,dx,false,.Some(ds))?
         metal_add(mut b,sum,gate,1.0)?
     } else { route_scatter(mut b,r,y,true,.Some(shared))? }
-    if step is .Some(opt) { moe_sweep(mut b,layer,opt)? }
+    let norm: Option<Binding> = if step is .Some(opt) { .Some(moe_sweep(mut b,layer,opt)?) } else { .None }
     b.finish()?
+    if norm is .Some(view) { pre_check_gradient(read_result(b,view)?[0])? }
     let bounds = read_result(b,r.bounds)?
     let counts: Vec<u64> = []
     let prev: u64 = 0
