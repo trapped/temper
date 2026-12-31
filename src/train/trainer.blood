@@ -208,6 +208,13 @@ priv fn check_signal(mut warnings: Vec<HealthWarning>, code: str, step: u64, val
 
 // Ignore isolated outliers in the rolling baseline. Absolute floors keep
 // small residuals near convergence from producing large relative spikes.
+priv fn gradient_limit(g: HealthWindow) -> f32 {
+    if g.recent.len() < 4 { return PRE_GRAD_LIMIT }
+    let sum = 0.0f32
+    for obs in g.recent { sum += obs.norm }
+    std.num.min(PRE_GRAD_LIMIT,std.num.max(10.0f32,10.0*sum/g.recent.len().to_f32()))
+}
+
 priv fn training_health(mut g: HealthWindow, recipe: str, m: Metric, b: Batch) -> Vec<HealthWarning> {
     let warnings: Vec<HealthWarning> = []
     if reinforcement(recipe) && m.skipped_tied > 0 && m.active == 0 {
@@ -221,14 +228,12 @@ priv fn training_health(mut g: HealthWindow, recipe: str, m: Metric, b: Batch) -
     }
     g.tied = 0
     let loss_limit = 100.0f32
-    let norm_limit = PRE_GRAD_LIMIT
+    let norm_limit = gradient_limit(g)
     if g.recent.len() >= 4 {
         let loss_sum: f32 = 0.0
-        let norm_sum: f32 = 0.0
-        for obs in g.recent { loss_sum += obs.loss; norm_sum += obs.norm }
+        for obs in g.recent { loss_sum += obs.loss }
         let count = g.recent.len().to_f32()
         loss_limit = std.num.min(loss_limit,std.num.max(1.0f32,4.0*loss_sum/count))
-        norm_limit = std.num.min(norm_limit,std.num.max(10.0f32,10.0*norm_sum/count))
     }
     let sample = HealthSample { loss: m.loss.abs(),norm: std.num.max(m.grad_norm,b.peak_norm) }
     check_signal(mut warnings,"loss_spike",m.step,sample.loss,loss_limit,mut g.loss,100000.0)

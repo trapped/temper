@@ -105,23 +105,23 @@ priv fn muon_polar(device: Backend, move direction: Vec<f32>, rows: u64, cols: u
     if flip { transpose(x,d) } else { move x }
 }
 
-// Apply the absolute gradient-explosion ceiling to the reduced, per-label
-// norm, before clipping can hide a corrupt contribution. Smaller outliers
-// still go through the rolling health window.
+// Apply the absolute gradient-explosion ceiling until the rolling window
+// is populated. Test the reduced per-label norm before clipping can hide it.
 priv const PRE_GRAD_LIMIT: f32 = 1000.0
 
-priv fn pre_check_gradient(norm: f32) fails { Problem } {
+priv fn pre_check_gradient(norm: f32, limit: f32 = PRE_GRAD_LIMIT) fails { Problem } {
     if !norm.is_finite() { fail bad("Nonfinite pretraining gradient after reduction") }
-    if norm >= PRE_GRAD_LIMIT { fail bad("Pretraining gradient spike after reduction (norm $norm)") }
+    if norm >= limit { fail bad("Pretraining gradient spike after reduction (norm $norm, limit $limit)") }
 }
 
 priv fn pretrain_update(device: Backend, mut params: Vec<PreParam>, step: u64, lr: f32, divisor: f32,
-                        decay: f32, clip: f32, express: bool = false) -> f32 needs { Apple } fails { Problem } {
+                        decay: f32, clip: f32, express: bool = false, limit: f32 = PRE_GRAD_LIMIT)
+    -> f32 needs { Apple } fails { Problem } {
     if step == 0 || divisor <= 0.0 || !divisor.is_finite() { fail bad("Invalid pretraining update") }
     let sum = 0.0f64
     for p in params { if p.stack_from is .None { sum += dot(p.opt.grad,p.opt.grad).to_f64() } }
     let norm = sum.sqrt().to_f32()/divisor
-    pre_check_gradient(norm)?
+    pre_check_gradient(norm,limit)?
     let scale = (if clip > 0.0 && norm > clip { clip/norm } else { 1.0f32 })/divisor
     for i in 0..params.len() {
         if params[i].stack_from is .Some(_) { continue }
@@ -169,7 +169,8 @@ priv fn pre_magnitude(mut b: MetalBatch, x: Binding) -> Binding needs { Apple } 
 
 // One persistent pair (norm, scale) gates every write in the same submission.
 // Streamed slots already have an explicit gradient multiplier.
-priv fn pre_clip(mut b: MetalBatch, gradients: [Binding], mass: f32, clip: f32, factor: f32 = 0.0)
+priv fn pre_clip(mut b: MetalBatch, gradients: [Binding], mass: f32, clip: f32, factor: f32 = 0.0,
+                 limit: f32 = PRE_GRAD_LIMIT)
     -> Binding needs { Apple } fails { Problem } {
     if mass <= 0.0 || !mass.is_finite() { fail bad("Invalid weighted training mass") }
     let total: u64 = 0
@@ -183,7 +184,7 @@ priv fn pre_clip(mut b: MetalBatch, gradients: [Binding], mass: f32, clip: f32, 
     }
     let sum = pre_reduce(mut b,blocks,total,false)?
     let out = b.reserve(8)?
-    let dims = [mass.to_bits(),clip.to_bits(),PRE_GRAD_LIMIT.to_bits(),factor.to_bits()]
+    let dims = [mass.to_bits(),clip.to_bits(),limit.to_bits(),factor.to_bits()]
     let _ = dispatch_fields(mut b,b.m.pre.clip,[sum],dims,2,1,1,2,false,.Some(out))?
     out
 }
@@ -239,11 +240,12 @@ priv fn pre_polar(mut b: MetalBatch, src: Binding, rows: u64, cols: u64, express
 }
 
 priv fn pre_encode_update(mut b: MetalBatch, tensors: [PreTensor], step: u64, lr: f32, mass: f32,
-                          decay: f32, clip: f32, express: bool) -> Binding needs { Apple } fails { Problem } {
+                          decay: f32, clip: f32, express: bool, limit: f32 = PRE_GRAD_LIMIT)
+    -> Binding needs { Apple } fails { Problem } {
     if step == 0 || tensors.len == 0 { fail bad("Invalid resident update") }
     let gradients: Vec<Binding> = []
     for t in tensors { gradients.push(t.grad) }
-    let scale = pre_clip(mut b,gradients,mass,clip)?
+    let scale = pre_clip(mut b,gradients,mass,clip,0.0,limit)?
     b.end_replay_layer()
     let c1: f32 = 1.0/(1.0-0.9f32.pow(step.to_f32()))
     let c2: f32 = 1.0/(1.0-0.999f32.pow(step.to_f32()))

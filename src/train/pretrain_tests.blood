@@ -1216,14 +1216,20 @@ test "CPU masked trailing suffix preserves first-token loss and all gradients" {
 // survive, including existing momentum and decoupled weight decay.
 test "pretrain rejects nonfinite and spiking reductions before any CPU or Metal optimizer write" {
     provide { Apple,std.sys.Host } {
-        for fault in [std.f32.NAN,std.f32.from_bits(0x7f800000),2000.0f32,1.0e30f32] {
+        let guard = HealthWindow {}
+        assert gradient_limit(guard) == 1000.0
+        for _ in 0..4 { guard.recent.push(HealthSample { loss: 1.0,norm: 2.0 }) }
+        assert gradient_limit(guard) == 20.0
+        assert (try pre_check_gradient(19.99,gradient_limit(guard))).is_ok()
+        for fault in [std.f32.NAN,std.f32.from_bits(0x7f800000),2000.0f32,1.0e30f32,40.0f32] {
+            let limit = if fault == 40.0 { gradient_limit(guard) } else { PRE_GRAD_LIMIT }
             let p: Vec<PreParam> = [nvme_test_param([1.0,2.0],1),nvme_test_param([2.0,3.0],1,true)]
             p[0].opt.grad = [0.25,0.5]
             p[0].opt.m = [0.5,0.25]
             p[0].opt.v = [0.1,0.2]
             p[1].opt.m = [0.1,0.2]
             p[1].opt.grad[1] = fault
-            assert (try pretrain_update(.Cpu,mut p,2,0.01,2.0,0.1,1.0)).is_err()
+            assert (try pretrain_update(.Cpu,mut p,2,0.01,2.0,0.1,1.0,true,limit)).is_err()
             assert p[0].value == [1.0,2.0] && p[0].opt.m == [0.5,0.25] && p[0].opt.v == [0.1,0.2]
             assert p[1].value == [2.0,3.0] && p[1].opt.m == [0.1,0.2]
             if std.os.target() == .MacOs && !headless_ci() {
@@ -1237,9 +1243,9 @@ test "pretrain rejects nonfinite and spiking reductions before any CPU or Metal 
                     tensors.push(PreTensor { value: b.upload(t.value)?,grad: b.upload(t.opt.grad)?,
                                              m: b.upload(t.opt.m)?,v,rows: 1,cols: 2 })
                 }
-                let view = pre_encode_update(mut b,tensors,2,0.01,2.0,0.1,1.0,true)?
+                let view = pre_encode_update(mut b,tensors,2,0.01,2.0,0.1,1.0,true,limit)?
                 b.finish()?
-                assert (try pre_check_gradient(read_result(b,view)?[0])).is_err()
+                assert (try pre_check_gradient(read_result(b,view)?[0],limit)).is_err()
                 for i in 0..tensors.len() {
                     assert read_result(b,tensors[i].value)? == p[i].value
                     assert read_result(b,tensors[i].m)? == p[i].opt.m
@@ -1247,5 +1253,24 @@ test "pretrain rejects nonfinite and spiking reductions before any CPU or Metal 
                 }
             }
         }
+    }
+}
+
+test "packed gradient guard checks the joint norm after normalization and before clipping" {
+    provide { Apple } {
+        let p: Vec<PreParam> = [nvme_test_param([1.0,2.0],1),nvme_test_param([2.0,3.0],1,true)]
+        p[0].opt.grad[0] = 800.0
+        p[1].opt.grad[1] = -800.0
+        let states = opt8_init(mut p,64,true)?
+        let initial = states.clone()
+        assert (try opt8_update(mut p,mut states,1,0.01,1.0,0.1,1.0)).is_err()
+        assert p[0].value == [1.0,2.0] && p[1].value == [2.0,3.0]
+        for i in 0..states.len() {
+            assert states[i].m.codes == initial[i].m.codes && states[i].m.scales == initial[i].m.scales
+            assert states[i].v.codes == initial[i].v.codes && states[i].v.scales == initial[i].v.scales
+            assert states[i].rows == initial[i].rows
+        }
+        let norm = opt8_update(mut p,mut states,1,0.01,2.0,0.1,1.0)?
+        assert norm > 565.0 && norm < 566.0
     }
 }

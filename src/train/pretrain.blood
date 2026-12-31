@@ -875,11 +875,12 @@ priv fn pre_batch(w: Weights, s: Shape, c: Config, t: Tokenizer, mut model: PreM
 }
 
 priv fn pre_device_step(m: Metal, s: Shape, t: Tokenizer, p: Plan, model: PreModel, raw: [u8],
-                        mut offset: u64, mut micro: u64, step: u64, lr: f32)
+                        mut offset: u64, mut micro: u64, step: u64, lr: f32,
+                        norm_limit: f32 = PRE_GRAD_LIMIT)
     -> (PreScore,f32) needs { Apple } fails { Problem } {
     let c = p.config
     let end_stack = pre_stack_end(model.math,c)
-    let group = PreGroup { backward: step != 0, grow: end_stack > 0 && step == end_stack+1 }
+    let group = PreGroup { backward: step != 0,limit: norm_limit,grow: end_stack > 0 && step == end_stack+1 }
     let end = std.num.min(micro+c.accumulation,p.microbatches)
     let left = if c.val_batches == 0 { p.eval_records } else { std.num.min(p.eval_records,c.val_batches*c.batch_size) }
     let limit = pre_extent(s,c)
@@ -1338,11 +1339,12 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
             if model.resident.is_empty() { pre_stack_cpu(mut model) }
         }
         let lr = learning_rate(p,run.step+1)
+        let limit = gradient_limit(guard)
         let (result,norm) = if std.os.target() == .MacOs && device is .Metal(m) && !model.resident.is_empty() {
-            pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr)?
+            pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr,limit)?
         } else {
             let score = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
-            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip,math.express)?
+            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip,math.express,limit)?
             (score,value)
         }
         let dt = std.num.max(1u64,std.sys.Clock.now()-tick)

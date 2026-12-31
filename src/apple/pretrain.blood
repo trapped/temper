@@ -556,7 +556,7 @@ priv fn pre_encode(mut b: MetalBatch, model: PreModel, s: Shape, ctx: PreContext
 
 priv struct PreGroup {
     data: PreTokens = PreTokens {}, total: PreScore = PreScore {},
-    backward: bool, norm: f32 = 0.0, grow: bool = false,
+    backward: bool, norm: f32 = 0.0, grow: bool = false, limit: f32 = PRE_GRAD_LIMIT,
 }
 
 priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: Config,
@@ -589,7 +589,7 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
         let mass = (group.total.mass+group.data.score.mass).to_f32()
         let active = if step <= pre_stack_end(model.math,c) { model.shallow.view_of() }
             else { model.resident.view_of() }
-        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip,model.math.express)?)
+        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip,model.math.express,group.limit)?)
     }
     b.finish()?
     let result = read_result(b,loss)?
@@ -599,7 +599,7 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
     pre_add(mut group.total,group.data.score)
     if norm is .Some(view) {
         group.norm = read_result(b,view)?[0]
-        pre_check_gradient(group.norm)?
+        pre_check_gradient(group.norm,group.limit)?
     }
     group.data = PreTokens {}
 }

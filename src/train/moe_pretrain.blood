@@ -63,6 +63,8 @@ priv fn moe_forward(w: SparseFfn, bias: [f32], k: u64, x: [f32]) -> SparsePass f
     for row in 0..x.len/d {
         let at = row*d
         let input = x[at..at+d]
+        // Preserve the FP32 router inputs and weights even in layer zero.
+        // Narrowing either side can turn distinct affinities into ties.
         let z = matmul(input,w.router,d,n)
         for i in 0..n {
             if !z[i].is_finite() || !(bias[i].abs() < 3.4e38) { fail bad("Nonfinite routing score") }
