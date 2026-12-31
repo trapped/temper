@@ -65,7 +65,7 @@ priv fn distill_cli(e: Endpoint, a: Args) -> u8 needs {
         }
         if !r.planned { say("Saved ${r.output} · SHA-256 ${r.manifest_sha256}")? }
     } else {
-        let r = distill_train(e.root,a)?
+        let r = distill_train(e.root,a,unified_memory_gib())?
         if a.has("json") { json_out(r)?; return 0 }
         if r.planned || a.show_status() {
             say("${r.model} · ${r.device} · ${r.mode} · ${r.num_layers} decoder layers · ${r.trainable} trainable parameters")?

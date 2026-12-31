@@ -24,7 +24,7 @@ priv fn distill_mix(name: str) -> KdMix fails { Problem } {
     }
 }
 
-priv fn distill_config(a: Args, s: Session, m: DistillCache) -> Config needs { std.sys.Process } fails { Problem } {
+priv fn distill_config(a: Args, s: Session, m: DistillCache, uma_gib: u64) -> Config fails { Problem } {
     if a.has("dense") && (a.has("lora") || a.has("rank")) { fail bad("Choose --dense or --lora [--rank N]") }
     let dense = a.has("dense")
     let rank = if dense { 0u64 } else { a.uint("rank",std.num.min(8u64,s.shape.hidden))? }
@@ -38,7 +38,7 @@ priv fn distill_config(a: Args, s: Session, m: DistillCache) -> Config needs { s
     let c = Config { recipe: "distill",model: s.model.id.clone(),teacher: m.teacher.clone(),device: device_name(s.weights.backend),
         max_length: m.longest,rank,alpha: if dense { 1.0f32 } else { 2.0*rank.to_f32() },
         iters,batch_size: batch,learning_rate: lr,decay: 0.0 }
-    let info = TrainingDefaults { uma_gib: unified_memory_gib(),checkpoint_mib: s.weights.mapped_bytes/1048576 }
+    let info = TrainingDefaults { uma_gib,checkpoint_mib: s.weights.mapped_bytes/1048576 }
     let room = memory_defaults(a,mut c,s.model,info,m.sequences)
     fit_layers(mut c,s.shape,room)?
     move c
@@ -156,7 +156,7 @@ priv fn export_student(s: Session, c: Config, id: str, dir: str, result: Distill
     atom("$dir/distill.json",std.json.encode(result))?
 }
 
-priv fn distill_train(root: str, a: Args) -> DistillResult needs {
+priv fn distill_train(root: str, a: Args, uma_gib: u64) -> DistillResult needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
 } fails { Problem } {
     a.accept(3,command_keys("distill","train"))?
@@ -174,7 +174,7 @@ priv fn distill_train(root: str, a: Args) -> DistillResult needs {
         fail bad("Student tokenizer fingerprint or vocabulary differs from the teacher cache")
     }
     if m.longest-1 > s.shape.context { fail bad("Cached input exceeds the student context") }
-    let c = distill_config(a,s,m)?
+    let c = distill_config(a,s,m,uma_gib)?
     let params = parameter_count(decoder_targets(s.shape,c)?,c.rank)?
     let plan = a.has("plan")
     let id = if plan { "" } else { new_id("run")? }
