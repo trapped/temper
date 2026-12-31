@@ -74,12 +74,17 @@ priv fn training_epilogue(call: str, transposed: bool, outer: bool, checked: boo
         else { "w+(r0+i*8)*depth+k, depth, ulong2(0), true" }
     let x = if outer { "k*samples+u" } else { "u*depth+k" }
     let w = if transposed { "k*rows+c" } else { "c*depth+k" }
-    let out = r#"    const uint t0 = 32*tile.y, r0 = 32*tile.x;
+    // FP32 training uses the third grid axis for independent matrices.
+    // The epilogue keeps a global index into the skip and output planes.
+    let out = r#"    const uint first = tile.z * samples;
+    lhs += first * depth;
+    w += tile.z * rows * depth;
+    const uint t0 = 32*tile.y, r0 = 32*tile.x;
     if (t0+32 > samples || r0+32 > rows || depth%8) {
         for (uint u=t0; u<min(samples,t0+32); ++u) {
             uint c = r0+lane;
             if (c >= rows) continue;
-            uint index = u*rows+c;
+            uint index = (first+u)*rows+c;
             float v = 0.f;
 "#
     out.push("            for (uint k=0; k<depth; ++k) v = fma(lhs[$x],w[$w],v);\n")
@@ -116,7 +121,7 @@ priv fn training_epilogue(call: str, transposed: bool, outer: bool, checked: boo
         for (uint j=0; j<4; ++j) {
             #pragma clang loop unroll(full)
             for (uint f=0; f<2; ++f) {
-                uint index = (t0+8*i+row)*rows+base+8*j+f;
+                uint index = (first+t0+8*i+row)*rows+base+8*j+f;
 "#)
     if checked { out.push("                bool fault = false;\n") }
     let apply = std.text.replace(call,"acc[j]","sums[i][j]")
@@ -131,6 +136,8 @@ test "dense training epilogues preserve direct and transposed layouts on full an
     let lib = compile(f)?
     assert lib.kernels[0].tile_samples == 32 && lib.kernels[0].lanes == 32
     let msl = lib.msl()
+    assert msl.contains("first = tile.z * samples") && msl.contains("w += tile.z * rows * depth")
+    assert msl.contains("(first+u)*rows+c") && msl.contains("(first+t0+8*i+row)*rows")
     assert msl.contains("k*samples+t0+i*8") && msl.contains("k*rows+r0+i*8")
     assert msl.contains("fma(lhs[k*samples+u],w[k*rows+c],v)") && msl.contains("if (fault) y")
 }

@@ -42,9 +42,11 @@ priv fn emit_epilogue(mut p: Parser, sig: Signature) -> str fails { Error } {
         call.push(", fault, fuel")
     }
     call.push(")")
-    out.push(r#"    constant uint *extent [[buffer(29)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    let train = name.starts_with("matmul_epilogue_train_") || name.starts_with("matmul_transposed_epilogue_train_") ||
+                name.starts_with("matmul_outer_epilogue_train_")
+    let grid = if train { "uint3" } else { "uint2" }
+    out.push("    constant uint *extent [[buffer(29)]],\n    $grid tile [[threadgroup_position_in_grid]],\n")
+    out.push(r#"    uint lane [[thread_index_in_simdgroup]]) {
     using Frag = simdgroup_matrix<float,8,8>;
     const uint rows = extent[0], samples = extent[1], depth = extent[2];
     const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
@@ -52,15 +54,23 @@ priv fn emit_epilogue(mut p: Parser, sig: Signature) -> str fails { Error } {
     const uint t = 8 * tile.y + row, base = 32 * tile.x + col;
 "#)
     if p.checked {
-        out.push(r#"    uint fuel = 1048576u;
-    if (depth == 0 || samples > limits[0] / depth || rows > limits[1] / depth) {
+        out.push("    uint fuel = 1048576u;\n")
+        if train {
+            out.push(r#"    if (!depth || !samples || !rows || tile.z >= limits[0] / depth / samples ||
+        tile.z >= limits[1] / depth / rows) {
+        if (lane == 0) result[(tile.z*samples + 32*tile.y)*rows + 32*tile.x] = as_type<float>(0x7fc00000u);
+        return;
+    }
+"#)
+        } else {
+            out.push(r#"    if (depth == 0 || samples > limits[0] / depth || rows > limits[1] / depth) {
         if (lane == 0) result[8*tile.y*rows + 32*tile.x] = as_type<float>(0x7fc00000u);
         return;
     }
 "#)
+        }
     }
-    if name.starts_with("matmul_epilogue_train_") || name.starts_with("matmul_transposed_epilogue_train_") ||
-       name.starts_with("matmul_outer_epilogue_train_") {
+    if train {
         kernel.tile_samples = 32
         out.push(training_epilogue(call,!name.starts_with("matmul_epilogue_"),name.starts_with("matmul_outer_"),p.checked))
         p.kernels.push(move kernel)

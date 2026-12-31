@@ -15,7 +15,7 @@ priv struct PreModel {
 @derive(Copy)
 priv struct PreMath {
     z_loss: f32 = 0.0, precision: PrePrecision = .Half,
-    stack: bool = false, express: bool = false,
+    stack: bool = false, express: bool = false, head_steps: u64 = 0,
 }
 
 priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
@@ -485,7 +485,9 @@ priv fn pre_math(c: std.json.Cursor) -> PreMath fails { Problem } {
     }
     let stack = c.bool_or("depth_stacking",false) ?? fail bad("Invalid depth_stacking")
     let express = c.bool_or("polar_express",false) ?? fail bad("Invalid polar_express")
-    PreMath { z_loss,precision,stack,express }
+    let head_steps = c.u64_or("head_polar_steps",0) ?? fail bad("Invalid head_polar_steps")
+    if head_steps != 0 && head_steps != 3 && head_steps != 6 { fail bad("Expected 3 or 6 head polar steps") }
+    PreMath { z_loss,precision,stack,express,head_steps }
 }
 
 priv fn pre_math_source(dir: str) -> PreMath needs { std.sys.Fs } fails { Problem } {
@@ -537,6 +539,7 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
         kernel: if lfm { number(c,"conv_L_cache",7) } else { number(c,"linear_conv_kernel_dim",4) },
         tied: c.bool_or("tie_word_embeddings",root.bool_or("tie_word_embeddings",lfm) ?? lfm) ?? fail bad("Invalid embedding tying"),
     }
+    if math.head_steps > 0 && family != "tiny" { fail bad("Per-head Muon requires a plain transformer") }
     if s.block_attnres && family != "tiny" { fail bad("block_attnres requires a plain transformer") }
     if lfm {
         s.post_eps = s.eps
@@ -707,6 +710,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     if s.logit_scale != 1.0 { extra.push(",\"output_multiplier\":${std.json.encode(s.logit_scale)}") }
     if math.stack { extra.push(",\"depth_stacking\":true") }
     if math.express { extra.push(",\"polar_express\":true") }
+    if math.head_steps != 0 { extra.push(",\"head_polar_steps\":${math.head_steps}") }
     if math.z_loss > 0.0 { extra.push(",\"z_loss\":${std.json.encode(math.z_loss)}") }
     if math.precision is .BFloat { extra.push(",\"torch_dtype\":\"bfloat16\"") }
     if math.precision is .Float { extra.push(",\"torch_dtype\":\"float32\"") }
@@ -1305,6 +1309,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
     let guard = HealthWindow {}
     let (model,offset) = pre_start(root,dir,p,mut run,s,mut guard,fingerprint,raw)?
     model.math = math
+    pre_head_layout(mut model,s)?
     let held = if validation.len == 0 { raw } else { validation }
     let from: u64 = 0
     if validation.len == 0 && p.eval_records > 0 {

@@ -38,18 +38,22 @@ test "pretrain Polar Express bounds the singular value ripple and agrees across 
     provide { Apple, std.sys.Host } {
         let math = PreMath { express: true }
         assert pre_math(std.json.Cursor.new(pre_config(pre_fixture("tiny"),math)))?.express
-        for i in 0..1001u64 {
-            let v: f32 = 0.02+(1.0-0.02)*i.to_f32()/1000.0
-            for j in 0..polar_steps(true) {
-                let (a,b,c) = polar_coefficients(j,true)
-                v *= a+v*v*(b+c*v*v)
+        for method in [PolarMethod.Express3,PolarMethod.Express6] {
+            let lo: f32 = if method is .Express3 { 0.02 } else { 0.001 }
+            let bound: f32 = if method is .Express3 { 0.098 } else { 0.00136 }
+            for i in 0..1001u64 {
+                let v = lo+(1.0-lo)*i.to_f32()/1000.0
+                for j in 0..polar_steps(method) {
+                    let (a,b,c) = polar_coefficients(j,method)
+                    v *= a+v*v*(b+c*v*v)
+                }
+                assert (v-1.0).abs() <= bound
             }
-            assert (v-1.0).abs() <= 0.098
         }
         let rng = Generator { state: 82 }
         let x = rng.init(128*64,0.2)
-        let ref = muon_polar(.Cpu,x.clone(),128,64,true)?
-        assert max_difference(ref,transpose(muon_polar(.Cpu,transpose(x,64),64,128,true)?,128)) < 0.00001
+        let ref = muon_polar(.Cpu,x.clone(),128,64,.Express3)?
+        assert max_difference(ref,transpose(muon_polar(.Cpu,transpose(x,64),64,128,.Express3)?,128)) < 0.00001
         if std.os.target() == .MacOs && !headless_ci() {
             let m = open_metal()?
             defer close_metal(m)
@@ -57,8 +61,8 @@ test "pretrain Polar Express bounds the singular value ripple and agrees across 
             defer b.close()
             let src = b.upload(x)?
             let empty = b.upload(zeros(128*64))?
-            let y = pre_polar(mut b,src,128,64,true)?
-            let z = pre_polar(mut b,empty,128,64,true)?
+            let y = pre_polar(mut b,src,128,64,.Express3)?
+            let z = pre_polar(mut b,empty,128,64,.Express3)?
             b.finish()?
             assert max_difference(ref,read_result(b,y)?) < 0.0001
             assert read_result(b,z)? == zeros(128*64)

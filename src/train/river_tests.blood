@@ -1,0 +1,160 @@
+namespace temper
+
+// Use differently scaled heads and a zero head. Sharing a Frobenius
+// norm or spectral bound across the concatenation changes this result.
+test "per-head Polar Express slices QKV rows and output columns independently" {
+    provide { Apple,std.sys.Host } {
+        let s = depth_fixture()
+        let model = pre_init(s,731)?
+        assert (try pre_math(std.json.Cursor.new("{\"head_polar_steps\":4}"))).is_err()
+        assert pre_math(std.json.Cursor.new(pre_config(s)))?.head_steps == 0
+        for family in ["qwen3.5","lfm3"] {
+            let other = pre_config(pre_fixture(family),PreMath { head_steps: 6 })
+            assert (try pre_shape(other)).is_err()
+        }
+        for steps in [3u64,6] {
+            let method: PolarMethod = if steps == 6 { .Express6 } else { .Express3 }
+            let raw = pre_config(s,PreMath { head_steps: steps })
+            model.math = pre_math(std.json.Cursor.new(raw))?
+            assert model.math.head_steps == steps
+            pre_head_layout(mut model,s)?
+            for k in ["q","k","v","o"] {
+                let t = model.params[pre_id(model,"layers.0.self_attn.${k}_proj.weight")?]
+                assert t.heads.width == s.hd && t.heads.output == (k == "o") && polar_steps(t.heads.method) == steps
+            }
+            assert model.params[pre_id(model,"layers.0.mlp.up_proj.weight")?].heads.width == 0
+            let rng = Generator { state: 913 }
+            for h in [14u64,32,70] {
+                let d = 64u64
+                let rows = 3*h
+                let x = rng.init(h*d,0.2)
+                x.append_copy(zeros(h*d))
+                x.append_copy(rng.init(h*d,0.00001))
+                let ref: Vec<f32> = []
+                for i in 0..3 {
+                    ref.append_copy(muon_polar(.Cpu,x.slice(i*h*d,(i+1)*h*d),h,d,method)?)
+                }
+                let q = PolarHeads { width: h,method }
+                let o = PolarHeads { width: h,method,output: true }
+                let xt = transpose(x,d)
+                let expected = transpose(ref,d)
+                assert muon_direction(.Cpu,x.clone(),rows,d,false,q)? == ref
+                assert muon_direction(.Cpu,xt.clone(),d,rows,false,o)? == expected
+                if std.os.target() == .MacOs && !headless_ci() {
+                    let m = open_metal()?
+                    defer close_metal(m)
+                    let b = begin_metal(m)?
+                    defer b.close()
+                    let left = b.upload(x)?
+                    let right = b.upload(xt)?
+                    let a = pre_direction(mut b,left,rows,d,false,q)?
+                    let z = pre_direction(mut b,right,d,rows,false,o)?
+                    b.finish()?
+                    assert max_difference(ref,read_result(b,a)?) < 0.0001
+                    assert max_difference(expected,read_result(b,z)?) < 0.0001
+                }
+            }
+        }
+    }
+}
+
+priv fn hybrid_fixture() -> Shape fails { Problem } {
+    let config = r#"{"model_type":"transformer","hidden_size":32,"intermediate_size":64,
+        "vocab_size":320,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,
+        "max_position_embeddings":96,"sliding_window":2,
+        "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"block_attnres":true}"#
+    let result = pre_shape(config)?
+    assert result.kinds == ["sliding_attention","sliding_attention","sliding_attention","full_attention"]
+    assert pre_shape(pre_config(result))?.kinds == result.kinds
+    assert (try pre_shape(std.text.replace(config,"\"sliding_window\":2","\"sliding_window\":0"))).is_err()
+    move result
+}
+
+test "hybrid RoPE preserves cached and packed positions" {
+    provide { Apple } {
+        let s = hybrid_fixture()?
+        let w = pre_weights(depth_fixture_weights(s)?,.Cpu)?
+        defer w.close()
+        let ids: Vec<u64> = [8,2,6,15,51,177,49,81,3]
+        let all = decoder(w,s,ids)?
+        let h = History.create(s,true)
+        let cached = forward_chunk(w,s,ids.view_of()[0..4],mut h)?
+        cached.append_copy(forward_chunk(w,s,ids.view_of()[4..ids.len()],mut h)?)
+        assert max_difference(all,cached) < 0.00001
+        let report = verify_derivatives(mut w,s,Config { num_layers: 4,rank: 4,alpha: 8.0 },ids)?
+        assert report.checks.len() == 56 && report.passed
+        let bins = pack_sequences(pre_examples(),s.context)?
+        let model = depth_fixture_weights(s)?
+        let weights = pre_weights(model,.Cpu)?
+        defer weights.close()
+        let ref = pre_objective(weights,s,bins[0],mut model,true)?
+        let fd = pre_probes(s,.Cpu,bins[0],mut model)?
+        assert ref.labels == 17 && fd.checked == 2*model.params.len()
+        assert fd.first <= 0.01 && fd.fit <= 0.01
+    }
+}
+
+@target(os: "macos")
+@tag("gpu")
+test "hybrid RoPE Metal packed adjoints match finite differences" {
+    provide { Apple } {
+        let s = hybrid_fixture()?
+        let m = open_metal()?
+        defer close_metal(m)
+        let model = depth_fixture_weights(s)?
+        model.math.precision = .Float
+        let owners: Vec<Obj> = []
+        defer release_buffers(owners)
+        pre_resident(m,mut model,mut owners)?
+        let (all,_,_) = pre_replay_test(m,s,model,s.layers)?
+        let (none,_,_) = pre_replay_test(m,s,model,0)?
+        assert all == none
+        let cpu = depth_fixture_weights(s)?
+        let bins = pack_sequences(pre_examples(),s.context)?
+        for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
+        let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
+        assert fd.checked == 2*cpu.params.len() && fd.first <= 0.01 && fd.fit <= 0.01
+        pre_resident_isolation(m,s,model)?
+    }
+}
+
+test "hybrid pretraining restores per-head Muon at the depth transition and exports only inference settings" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime } {
+        for device in ["cpu","metal"] {
+            if device == "metal" && (std.os.target() != .MacOs || headless_ci()) { continue }
+            let tmp = std.r#test.TempDir.with_prefix("temper-hybrid")?
+            defer tmp.close() ?? ()
+            let root = tmp.path()
+            let source = "$root/model"
+            make_dir(source)?
+            let s = hybrid_fixture()?
+            s.vocab = 259
+            s.layers = 8
+            for i in 0..4 {
+                let kind = s.kinds[i].clone()
+                s.kinds.push(move kind)
+            }
+            let math = PreMath { stack: true,express: true,head_steps: 3 }
+            atom("$source/config.json",pre_config(s,math))?
+            let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",5)
+            let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: device.clone(),dataset: "train",
+                             batch_size: 1,iters: 5,max_length: 32,save_every: 1,schedule: "wsd",warmup_steps: 1,
+                             min_lr: 0.0001,learning_rate: 0.001,seed: 43 }
+            let plan = plan_run(c,corpus,"",source)?
+            let first = create_run(root,plan,corpus,"")?
+            train_worker(root,first.id)?
+            let dir = run_dir(root,first.id)?
+            assert pre_math_source("$dir/decoder")?.head_steps == 3
+            assert pre_math_source("$dir/artifact")?.head_steps == 0
+            let decoder = pre_shape(read_text("$dir/artifact/config.json")?)?
+            assert decoder.kinds == s.kinds && decoder.window == s.window
+            for step in [2u64,3] {
+                let clone = resume_run(root,first.id,Resume { step })?
+                train_worker(root,clone.id)?
+                let resumed = run_dir(root,clone.id)?
+                assert read_checkpoint(dir,5)?.sha256 == read_checkpoint(resumed,5)?.sha256
+                assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
+            }
+        }
+    }
+}

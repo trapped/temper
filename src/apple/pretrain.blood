@@ -19,6 +19,7 @@ pub struct PrePipelines {
     direction: Obj,
     unit: Obj,
     polynomial: Obj,
+    transpose: Obj,
     muon: Obj,
     f16_forward: Obj,
     bf16_forward: Obj,
@@ -75,6 +76,7 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         adam: session_kernel(device,lib,cache,"blood_update_pre_adam")?,
         direction: session_kernel(device,lib,cache,"blood_map_pre_direction")?,
         unit: session_kernel(device,lib,cache,"blood_map_pre_unit")?,
+        transpose: session_kernel(device,lib,cache,"blood_map_pre_transpose")?,
         polynomial: session_kernel(device,lib,cache,"blood_map_pre_polynomial")?,
         muon: session_kernel(device,lib,cache,"blood_update_pre_muon")?,
         f16_forward: session_kernel(device,lib,cache,"blood_matmul_train_f16_dense")?,
@@ -121,7 +123,7 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
 @derive(Copy)
 priv struct PreTensor {
     value: Binding, grad: Binding, m: Binding, v: Option<Binding> = .None,
-    rows: u64, cols: u64, precision: PrePrecision = .Half,
+    rows: u64, cols: u64, precision: PrePrecision = .Half, heads: PolarHeads = PolarHeads {},
 }
 
 priv fn pre_resident(m: Metal, mut model: PreModel, mut owners: Vec<Obj>) needs { Apple } fails { Problem } {
@@ -139,7 +141,7 @@ priv fn pre_resident(m: Metal, mut model: PreModel, mut owners: Vec<Obj>) needs 
         let all = Binding { buffer: buf,bytes }
         let t = PreTensor {
             value: float_slice(all,0,n)?,grad: float_slice(all,n,n)?,m: float_slice(all,2*n,n)?,
-            rows,cols: n/rows,precision: model.math.precision,
+            rows,cols: n/rows,precision: model.math.precision,heads: model.params[i].heads,
         }
         write_plane(t.value,model.params[i].value)?
         write_plane(t.m,model.params[i].opt.m)?
@@ -185,20 +187,22 @@ priv fn pre_mma_kernel(p: PrePipelines, pipe: Obj) -> bool {
 // Four consecutive coefficients must fit along the decoded axis.
 priv fn pre_gemm(mut b: MetalBatch, left: Binding, right: Binding, depth: u64, op: PreProduct,
                  dest: Option<Binding> = .None, precision: PrePrecision = .Half,
-                 skip: Option<Binding> = .None, alpha: f32 = 0.0, beta: f32 = 1.0)
+                 skip: Option<Binding> = .None, alpha: f32 = 0.0, beta: f32 = 1.0, matrices: u64 = 1)
     -> Binding needs { Apple } fails { Problem } {
-    if depth == 0 || right.bytes%(4*depth) != 0 { fail bad("Invalid training matrix") }
-    let rows = right.bytes/(4*depth)
+    if depth == 0 || matrices == 0 || matrices > 256 || right.bytes%(4*depth*matrices) != 0 {
+        fail bad("Invalid training matrix")
+    }
+    let rows = right.bytes/(4*depth*matrices)
     let n = left.bytes/(4*depth)
     let span = if op is .Forward { depth } else { rows }
     let p = b.m.pre
     if skip is .Some(base) {
         if base.bytes != 4*rows*n || alpha == 0.0 { fail bad("Invalid training epilogue") }
     }
-    if skip is .Some(_) || (precision is .Float && n%32 == 0 && rows%32 == 0 && depth%8 == 0) {
+    if matrices > 1 || skip is .Some(_) || (precision is .Float && n%32 == 0 && rows%32 == 0 && depth%8 == 0) {
         let pipe = match op { .Forward => p.f32_forward, .Input => p.f32_dx, .Weight => p.f32_dw }
         let coeffs: [u32;4] = [depth.to_u32(),rows.to_u32(),alpha.to_bits(),beta.to_bits()]
-        return b.encode(pipe,left,right,coeffs,skip ?? left,right,true,dest)?
+        return b.encode(pipe,left,right,coeffs,skip ?? left,right,true,dest,matrices)?
     }
     let pipe = if precision is .Float || span%4 != 0 || depth < 32 || n < 32 || rows < 32 {
         match op { .Forward => b.m.dense_tile, .Input => b.m.transpose_tile, .Weight => b.m.outer }

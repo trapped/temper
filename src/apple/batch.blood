@@ -301,13 +301,20 @@ priv fn offset_kernel(m: Metal, kernel: Obj) -> Obj {
 }
 
 pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Binding, dims: [u32],
-                          scales: Binding, offsets: Binding, tile: bool, dest: Option<Binding> = .None) -> Binding needs { Apple } fails { Problem } {
+                          scales: Binding, offsets: Binding, tile: bool, dest: Option<Binding> = .None,
+                          matrices: u64 = 1) -> Binding needs { Apple } fails { Problem } {
     let d = dims[0].to_u64()
     let rows = dims[1].to_u64()
     if batch.closed || d == 0 || rows == 0 || x.bytes%(4*d) != 0 { fail bad("Invalid Metal product") }
     let n = x.bytes/(4*d)
-    if x.bytes/4 > 0xffffffffu64 || n*rows > 0xffffffffu64 || rows*d > 0xffffffffu64 {
+    let train = batch.m.pre
+    let fp32 = pipeline == train.f32_forward || pipeline == train.f32_dx || pipeline == train.f32_dw
+    if matrices == 0 || matrices > 256 || n%matrices != 0 { fail bad("Invalid Metal batch size") }
+    if x.bytes/4 > 0xffffffffu64 || n*rows > 0xffffffffu64 || rows*d > 0xffffffffu64/matrices {
         fail bad("Output shape exceeds Metal kernel limits")
+    }
+    if matrices > 1 && (!fp32 || !tile || w.bytes != rows*d*4*matrices) {
+        fail bad("Expected one FP32 weight matrix per batched product")
     }
     let output = if dest is .Some(target) { target } else { batch.scratch(4*n*rows)? }
     if output.bytes != 4*n*rows { fail bad("Invalid Metal product destination") }
@@ -327,11 +334,11 @@ pub fn MetalBatch.encode(mut batch: MetalBatch, pipeline: Obj, x: Binding, w: Bi
         Apple.bind_buffer(enc,offsets.buffer,offsets.offset,5)
     }
     if tile {
-        let extent: [u32;3] = [rows.to_u32(),n.to_u32(),d.to_u32()]
+        let samples = n/matrices
+        let extent: [u32;3] = [rows.to_u32(),samples.to_u32(),d.to_u32()]
         Apple.bind_bytes(enc,extent,12,29)
-        let train = batch.m.pre
-        if pipeline == train.f32_forward || pipeline == train.f32_dx || pipeline == train.f32_dw {
-            Apple.dispatch(enc,Grid { x: (rows+31)/32, y: (n+31)/32, z: 1 },Grid { x: 32, y: 1, z: 1 })
+        if fp32 {
+            Apple.dispatch(enc,Grid { x: (rows+31)/32, y: (samples+31)/32, z: matrices },Grid { x: 32, y: 1, z: 1 })
             batch.dispatches += 1
             return output
         }

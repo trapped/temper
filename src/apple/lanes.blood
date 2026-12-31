@@ -2624,16 +2624,21 @@ pub fn map_pre_direction(m: [f32], grad: [f32], clip: [f32], index: u32) -> f32 
     return 0.95*m[index]+0.05*(clip[1]*grad[index])
 }
 
+pub fn map_pre_transpose(x: [f32], dims: [u32], index: u32) -> f32 {
+    x[index%dims[0]*dims[1]+index/dims[0]]
+}
+
 pub fn map_pre_unit(x: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
-    let norm = square[0].sqrt()
+    let norm = square[index/dims[1]].sqrt()
     if norm == 0.0 { return 0.0 }
     if dims[0] == 1 { norm = norm.sqrt().sqrt() }
     return x[index]/norm
 }
 
 pub fn map_pre_polynomial(a: [f32], aa: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
-    if square[0] == 0.0 { return 0.0 }
-    let b2 = square[0].sqrt().sqrt()
+    let bound = square[index/dims[2]]
+    if bound == 0.0 { return 0.0 }
+    let b2 = bound.sqrt().sqrt()
     return (float_bits(dims[0])*a[index]+float_bits(dims[1])*aa[index]/b2)/b2
 }
 
