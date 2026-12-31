@@ -33,36 +33,59 @@ priv fn edit_separate(model: Session, dest: str, control: str) needs { std.sys.F
     }
 }
 
-priv fn edit_publish(stage: str, dest: str, replace: bool) needs { std.sys.Fs,Apple } fails { Problem } {
-    if replace { quant_swap(stage,dest)? } else { publish_directory(stage,dest)? }
+// Keep the evidence and both destinations together through the final
+// rename. No path-only edit publisher can skip the measured checks.
+priv struct VerifiedEdit {
+    stage: str, ctrl: str, replace: bool, replace_ctrl: bool,
+    report: EditReport,
 }
 
-// Publish only after every check. Each rename is atomic. If the second
-// rename loses a race, restore the first directory before returning.
-priv fn edit_commit(stage: str, ctrl: str, replace: bool, replace_ctrl: bool, mut r: EditReport, mut discard_ctrl: bool)
-    needs { std.sys.Fs,Apple } fails { Problem } {
+priv fn edit_authorize(stage: str, ctrl: str, replace: bool, replace_ctrl: bool, move r: EditReport)
+    -> VerifiedEdit fails { Problem } {
+    edit_check_publication(r)?
+    VerifiedEdit { stage: stage.clone(),ctrl: ctrl.clone(),replace,replace_ctrl,report: move r }
+}
+
+priv fn edit_check_publication(r: EditReport) fails { Problem } {
+    if r.planned { fail bad("Cannot publish an edit plan") }
     if r.mode == "lobotomize" {
         let gate = r.gate ?? fail bad("Missing forget gate")
         let canary = r.canary ?? fail bad("Missing retain canary")
-        if r.planned || !r.verified || !gate.target_pass || !gate.retain_pass ||
+        if !r.verified || !gate.target_pass || !gate.retain_pass ||
            canary.rows == 0 || canary.rows != r.retain_rows {
             fail bad("Cannot publish an unchecked forget edit")
         }
         // Check the measured values at the rename boundary as well. A
         // present but stale gate must not authorize replacing an output.
-        let _ = edit_gate(gate.before,gate.after,gate.control,canary.max_abs_delta,
+        let checked = edit_gate(gate.before,gate.after,gate.control,canary.max_abs_delta,
                           r.min_drop ?? fail bad("Missing target threshold"),
                           r.max_retain_delta ?? fail bad("Missing retain threshold"))?
+        if checked.target_drop != gate.target_drop || checked.control_drop != gate.control_drop ||
+           checked.min_drop != gate.min_drop || checked.max_retain_delta != gate.max_retain_delta {
+            fail bad("Stale edit evidence")
+        }
+    } else if (r.mode != "abliterate" && r.mode != "thinkingless") || r.gate.is_some() ||
+              r.min_drop.is_some() || r.max_retain_delta.is_some() {
+        fail bad("Inconsistent edit mode")
     }
+}
+
+// Each rename is atomic. If the second loses a race, restore the first.
+priv fn edit_commit(move edit: VerifiedEdit, mut discard_ctrl: bool)
+    -> EditReport needs { std.sys.Fs,LinuxFiles, Apple } fails { Problem } {
+    let VerifiedEdit { stage,ctrl,replace,replace_ctrl,report: r } = move edit
+    // Blood privacy is namespace-wide. Even a hand-built or mutated
+    // VerifiedEdit must pass the same checks before either rename.
+    edit_check_publication(r)?
     if !r.control_output.is_empty() {
-        edit_publish(ctrl,r.control_output,replace_ctrl)?
+        publish_checkpoint(ctrl,r.control_output,replace_ctrl)?
         // After a swap ctrl is the user's backup until rollback succeeds.
         discard_ctrl = false
     }
-    edit_publish(stage,r.output,replace) catch {
+    publish_checkpoint(stage,r.output,replace) catch {
         Problem { message } => {
             if !r.control_output.is_empty() {
-                edit_publish(r.control_output,ctrl,replace_ctrl) ?? fail bad("Publication and rollback failed. Inspect ${r.control_output} and $ctrl.")
+                publish_checkpoint(r.control_output,ctrl,replace_ctrl) ?? fail bad("Publication and rollback failed. Inspect ${r.control_output} and $ctrl.")
                 discard_ctrl = true
             }
             fail bad(message.clone())
@@ -70,4 +93,5 @@ priv fn edit_commit(stage: str, ctrl: str, replace: bool, replace_ctrl: bool, mu
     }
     if replace { r.previous_output = stage.clone() }
     if replace_ctrl { r.previous_control = ctrl.clone() }
+    move r
 }

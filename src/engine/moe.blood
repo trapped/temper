@@ -69,7 +69,7 @@ pub fn ink_moe(w: Weights, s: Shape, index: u64, x: [f32]) -> Vec<f32> needs { A
     let logits = project_rows(w,gate,x,d,s.experts,0)?
     let bias = ink_bias(w,s,index)?
     let banks = route(logits,bias,s.experts,s.top,8.0,true)
-    if w.backend is .Metal(m) && can_route(w,s,x.len/d,false) {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && can_route(w,s,x.len/d,false) {
         return metal_routed(m,w,s,index,x,banks)?
     }
     let y = zeros(x.len)

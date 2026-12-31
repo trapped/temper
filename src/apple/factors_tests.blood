@@ -1,7 +1,8 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "Muse rollouts pin one adapter per version across groups, replay and frozen reference scoring" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -68,8 +69,9 @@ test "Muse rollouts pin one adapter per version across groups, replay and frozen
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "the Metal accumulator reads one gradient per factor in answer order and resets between updates" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -130,8 +132,9 @@ test "the Metal accumulator reads one gradient per factor in answer order and re
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "partial Metal microbatches flush before checkpoint and preserve the resumed AdamW update" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -187,8 +190,9 @@ test "partial Metal microbatches flush before checkpoint and preserve the resume
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "one command replays six Muse layers with dropout and disjoint gradient sums" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         s.layers = 7

@@ -111,11 +111,12 @@ test "draft windows never reveal future target states or labels" {
     }
 }
 
+@tag("gpu")
 test "draft Metal and CPU agree on every training gradient including the tied table" {
     provide { Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.sys.Host } {
         let b = open_backend("auto","")?
         defer close_backend(b)
-        assert device_name(b) == if std.os.macos() { "metal" } else { "cpu" }
+        assert device_name(b) == if std.os.target() == .MacOs { "metal" } else { "cpu" }
         for arch in ["eagle","dflash","standalone"] {
             let (s,rows,_) = draft_fixture(arch)?
             let cpu = draft_init(s)?
@@ -124,7 +125,7 @@ test "draft Metal and CPU agree on every training gradient including the tied ta
             let ref = draft_objective(.Cpu,mut cpu,s,rows,KdMix {},1.25,true)?
             let got = draft_objective(b,mut gpu,s,rows,KdMix {},1.25,true)?
             assert (got.loss-ref.loss).abs() < 1e-5
-            if b is .Metal(device) { assert load_stats(device)[0] > 0 }
+            if std.os.target() == .MacOs && b is .Metal(device) { assert load_stats(device)[0] > 0 }
             for i in 0..cpu.params.len() {
                 let x = cpu.params[i].opt.grad
                 let y = gpu.params[i].opt.grad

@@ -519,7 +519,7 @@ priv fn decision_pretrained(w: Weights, s: Shape, state: [u64], questions: [Deci
         layout.local_pos.push(if first == 0 { i } else { pack.prefix+i-first })
     }
     let x = dense_embeddings(w,s,pack.ids)?
-    if w.backend is .Metal(m) && decision_resident(w,s,pack.ids.len()) {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && decision_resident(w,s,pack.ids.len()) {
         return decision_metal(m,w,s,pack,layout.local_pos,heads,x)?
     }
     for layer in 0..s.layers {

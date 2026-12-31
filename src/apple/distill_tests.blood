@@ -1,7 +1,8 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal cached distillation matches independent dense marginalization and every vocabulary adjoint" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -54,8 +55,9 @@ test "Metal cached distillation matches independent dense marginalization and ev
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal cached distillation preserves masked targets and optional hidden supervision" {
-    if !std.os.macos() { return }
     provide { Apple,std.sys.Host,std.os.Libc,NvmeMemory } {
         let tmp = std.r#test.TempDir.with_prefix("temper-kd-gpu")?
         defer tmp.close_quiet()
@@ -104,7 +106,7 @@ test "Metal cached distillation real dense teacher benchmark separates marginal 
     assert post_dense(p,q,[0],1.0)[0].abs() < 1e-12
     assert post_dense(p,q,[0,1,2],1.0)[0] > 0.1
     provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime } {
-        if std.sys.Env.var("TEMPER_KD_BENCH") is .Some(dir) {
+        if std.os.target() == .MacOs && std.sys.Env.var("TEMPER_KD_BENCH") is .Some(dir) {
             let cfg = read_text("$dir/settings.json")?
             let c = std.json.Cursor.new(cfg)
             let teacher = distill_session(dir,get_text(c,"teacher"))?

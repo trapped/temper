@@ -122,7 +122,7 @@ priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin:
     let kv = s.kv*s.hd
     let global = layer%6 == 5
     let sink_name = ink_key(w,"$a.attn_sink_proj","$b.sink_proj","$b.sink_proj")
-    let inputs = if w.backend is .Metal(m) {
+    let inputs = if std.os.target() == .MacOs && w.backend is .Metal(m) {
         metal_ink_inputs(m,w,s,layer,qin,kin,vin,sink_name)?
     } else {
         let items: Vec<Vec<f32>> = []
@@ -193,7 +193,7 @@ priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin:
     if !global { trim_kv(mut mem,1024,kv) }
     let gate = take_projection(mut inputs)?
     for i in 0..y.len() { y[i] *= sigmoid(gate[i]) }
-    let out = if w.backend is .Metal(m) { metal_ink_out(m,w,layer,y,qd,d)? } else { ink_proj(w,layer,"o",y,qd,d)? }
+    let out = if std.os.target() == .MacOs && w.backend is .Metal(m) { metal_ink_out(m,w,layer,y,qd,d)? } else { ink_proj(w,layer,"o",y,qd,d)? }
     if trace.record { trace.t.output = move y; trace.t.gate = move gate }
     move out
 }

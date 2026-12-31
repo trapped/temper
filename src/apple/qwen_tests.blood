@@ -62,18 +62,21 @@ priv fn check_delta_gate(family: str) needs { Apple } fails { Problem } {
     assert load_stats(m)[0] == 1
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen4 grouped DeltaNet replays both state axes and all five adapter pullbacks on the GPU" {
-    if !std.os.macos() { return }
     provide { Apple } { check_delta_gate("qwen4")? }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen3.5 DeltaNet differentiates the SiLU gate and refuses a serial pullback on forked state" {
-    if !std.os.macos() { return }
     provide { Apple } { check_delta_gate("qwen3.5")? }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen4 full attention splits gates by head and differentiates the rotary prefix and FlashAttention" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "qwen4"; s.layers = 1; s.kinds = ["full_attention"]
@@ -115,8 +118,9 @@ test "Qwen4 full attention splits gates by head and differentiates the rotary pr
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen4 lexical gates differentiate the query through four dilated causal taps" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "qwen4"; s.hc = 4
@@ -196,8 +200,9 @@ priv fn qwen_tape_fixture(s: Shape, mut r: Generator) -> Weights fails { Problem
     move w
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen4 resident tape replays grouped affine experts, sparse labels and accumulated dropout factors" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "qwen4"; s.layers = 1; s.kinds = ["full_attention"]

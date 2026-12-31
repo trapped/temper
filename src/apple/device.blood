@@ -9,13 +9,13 @@ pub fn device_name(b: Backend) -> str {
 
 pub fn resolve_device(name: str) -> str fails { Problem } {
     if name == "cpu" { return "cpu" }
-    if name == "auto" { return if std.os.macos() { "metal" } else { "cpu" } }
+    if name == "auto" { return if std.os.target() == .MacOs { "metal" } else { "cpu" } }
     if name == "cuda" || name == "tpu" {
         if !std.os.linux() { fail bad(accelerator_hint(name)) }
         return name.clone()
     }
     if name != "ane" && name != "mlx" && name != "metal" && name != "mps" { fail bad("Expected --device auto, cpu, metal, mlx, ane, cuda or tpu") }
-    if !std.os.macos() { fail bad("$name requires Apple hardware on macOS") }
+    if std.os.target() != .MacOs { fail bad("$name requires Apple hardware on macOS") }
     if name == "mps" { "metal" } else { name.clone() }
 }
 
@@ -26,7 +26,7 @@ pub fn open_backend(name: str, scratch: str) -> Backend needs { Apple, objc.Bloc
     if requested == "cuda" || requested == "tpu" {
         fail bad("Native $requested training is not wired yet. ${accelerator_hint(requested)}")
     }
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         if requested == "metal" { return .Metal(open_metal()?) }
         if requested == "mlx" { return .Mlx(open_mlx()?) }
         if requested == "ane" {
@@ -42,7 +42,7 @@ pub fn open_backend(name: str, scratch: str) -> Backend needs { Apple, objc.Bloc
 }
 
 pub fn close_backend(b: Backend) needs { Apple } {
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         match b {
             .Metal(m) => close_metal(m)
             .Mlx(s) => close_mlx(s)
@@ -94,7 +94,7 @@ pub fn multiply(b: Backend, x: [f32], weights: [f32], d: u64, mut y: [f32]) need
     if d == 0 || x.len == 0 || weights.len == 0 || x.len%d != 0 || weights.len%d != 0 || y.len != (x.len/d)*(weights.len/d) {
         fail bad("Invalid matrix multiplication dimensions")
     }
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         match b {
             .Metal(m) => { metal_mm(m,x,weights,d,mut y)?; return }
             .Mlx(s) => { mlx_mm(s,x,weights,d,mut y)?; return }
@@ -158,7 +158,7 @@ pub fn device_check(b: Backend) -> f32 needs { Apple } fails { Problem } {
     let expected = matmul(x,w,535,520)
     let y = zeros(17*520)
     multiply(b,x,w,535,mut y.slice_mut(0,17*520))?
-    let worst = if b is .Metal(m) { metal_projection_check(m)? } else { 0.0f32 }
+    let worst = if std.os.target() == .MacOs && b is .Metal(m) { metal_projection_check(m)? } else { 0.0f32 }
     for i in 0..y.len() {
         if !y[i].is_finite() { fail bad("Nonfinite accelerator result") }
         worst = std.num.max(worst,(y[i]-expected[i]).abs())
@@ -167,8 +167,9 @@ pub fn device_check(b: Backend) -> f32 needs { Apple } fails { Problem } {
     worst
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "all available Apple matrix backends handle multi-tile tails" {
-    if !std.os.macos() { return }
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("temper-backends")?
         defer dir.close() ?? ()
@@ -179,4 +180,11 @@ test "all available Apple matrix backends handle multi-tile tails" {
             assert device_check(b)? < 0.02
         }
     }
+}
+
+// Mixed tests still exercise the CPU half on hosted macOS. Only the
+// workflow opts into this mode, and make test always clears the opt-in.
+priv fn headless_ci() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true" &&
+        (std.sys.Env.var("TEMPER_HEADLESS_CI") ?? "") == "1"
 }

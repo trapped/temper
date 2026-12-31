@@ -1,7 +1,8 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "cooperative Metal attention matches CPU for GQA, causal prefixes, window edges and all three adjoints" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -36,8 +37,9 @@ test "cooperative Metal attention matches CPU for GQA, causal prefixes, window e
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "tiled replay reuses row normalizers across partial tiles and a nonaligned causal window" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -77,8 +79,9 @@ test "tiled replay reuses row normalizers across partial tiles and a nonaligned 
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "checked tiled attention applies a custom segment mask and rejects a short table or grid" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let source = "fn flash_128_segments(dims:[u32],query:u32,key:u32)->bool { key<=query && dims[7+query]==dims[7+key] }"
         let lib = metal.compile(source)?

@@ -10,6 +10,7 @@ priv struct InkTape {
 
 priv fn reserve_ink(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, record: bool)
     -> Option<InkTape> needs { Apple } fails { Problem } {
+    if std.os.target() != .MacOs { return .None }
     let .Metal(m) = w.backend else { return .None }
     let first = w.tuning.first
     let n = ids.len

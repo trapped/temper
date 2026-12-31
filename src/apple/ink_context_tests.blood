@@ -26,8 +26,9 @@ priv fn ink_attention_fixture(s: Shape, layer: u64, mut rng: Generator) -> Weigh
     move w
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Inkling local and global attention run in one submission with relative bias, sinks, clipping and dropout" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "inkling"
@@ -65,8 +66,9 @@ test "Inkling local and global attention run in one submission with relative bia
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "relative attention drops distant bias after 1024 positions and retains the global keys" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.heads = 2
@@ -100,8 +102,9 @@ test "relative attention drops distant bias after 1024 positions and retains the
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "completed residuals and all four previous-pass controllers match CPU replay" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let d: u64 = 128
         let n: u64 = 27
@@ -169,8 +172,9 @@ test "completed residuals and all four previous-pass controllers match CPU repla
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "one command replays Inkling attention and differentiates all QKV inputs, convolution taps and adapter factors" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "inkling"
@@ -226,8 +230,9 @@ test "one command replays Inkling attention and differentiates all QKV inputs, c
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "repeated loop edges add into disjoint resident planes across serial submissions" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -268,8 +273,9 @@ test "repeated loop edges add into disjoint resident planes across serial submis
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "three visits to one adapter sum on Metal before adding to pending host gradients" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)

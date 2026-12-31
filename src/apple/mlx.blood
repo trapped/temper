@@ -2,14 +2,14 @@ namespace temper
 
 pub fn copy_floats(ptr: u64, mut y: [f32]) needs { Apple } fails { Problem } {
     if ptr == 0 { fail bad("Accelerator returned a null result") }
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         let n = y.len*4
         let _ = Apple.copy(mut y,ptr,n)
     }
 }
 
 pub fn open_mlx() -> u64 needs { Apple } fails { Problem } {
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         let ok = false
         if Apple.available(mut ok) != 0 || !ok { fail bad("MLX Metal GPU is unavailable") }
         let stream = Apple.gpu()
@@ -19,11 +19,11 @@ pub fn open_mlx() -> u64 needs { Apple } fails { Problem } {
 }
 
 pub fn close_mlx(s: u64) needs { Apple } {
-    if std.os.macos() { let _ = Apple.release_stream(s) }
+    if std.os.target() == .MacOs { let _ = Apple.release_stream(s) }
 }
 
 pub fn mlx_mm(stream: u64, x: [f32], weights: [f32], d: u64, mut out: [f32]) needs { Apple } fails { Problem } {
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         let n = x.len/d
         let rows = weights.len/d
         let shape_x: [i32;2] = [n.to_i32(),d.to_i32()]
@@ -37,7 +37,7 @@ pub fn mlx_mm(stream: u64, x: [f32], weights: [f32], d: u64, mut out: [f32]) nee
 }
 
 priv fn mlx_product(stream: u64, inputs: u64, matrix: u64, mut out: [f32], backward: bool = false) needs { Apple } fails { Problem } {
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         let wt = Apple.empty()
         defer { let _ = Apple.release(wt) }
         let y = Apple.empty()
@@ -63,7 +63,7 @@ priv fn mlx_native(m: Matrix) -> bool {
 
 priv fn mlx_packed(stream: u64, m: Matrix, x: [f32], data: [u8], rows: u64, scales: [u8], offsets: [u8],
                    mut out: [f32], backward: bool = false) needs { Apple } fails { Problem } {
-    if !std.os.macos() { fail bad("MLX requires macOS") }
+    if std.os.target() != .MacOs { fail bad("MLX requires macOS") }
     let d = m.cols
     let cols = if backward { rows } else { d }
     let shape: [i32;2] = [(x.len/cols).to_i32(),cols.to_i32()]
@@ -95,8 +95,9 @@ priv fn mlx_packed(stream: u64, m: Matrix, x: [f32], data: [u8], rows: u64, scal
     copy_floats(Apple.data(f),mut out)?
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "MLX GPU multiplies non-square matrices" {
-    if !std.os.macos() { return }
     provide { Apple } {
     let stream = open_mlx()?
     defer close_mlx(stream)

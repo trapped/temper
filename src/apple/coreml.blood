@@ -111,8 +111,9 @@ pub fn ane_tile(a: Ane, x: [f32], weights: [f32], mut y: [f32]) needs { Apple } 
     copy_floats(Apple.ptr(out),mut y)?
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Core ML reports placement and evaluates a dynamic product" {
-    if !std.os.macos() { return }
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("temper-device")?
         defer temp.close() ?? ()

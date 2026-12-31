@@ -54,6 +54,7 @@ priv fn muse_storage(w: Weights, s: Shape, n: u64, record: bool, prefill: bool =
 
 priv fn reserve_tape(w: Weights, s: Shape, n: u64, record: bool, prefill: bool = false, local: [u64] = [])
     -> Option<DecoderTape> needs { Apple } fails { Problem } {
+    if std.os.target() != .MacOs { return .None }
     let .Metal(m) = w.backend else { return .None }
     if local.len > 0 && (local.len != n || prefill || !muse_eligible(s) || !flash_extent(s,n) ||
                          separate_documents(w,s)) { return .None }

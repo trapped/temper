@@ -3,9 +3,10 @@ namespace temper
 // Shard offsets are relative to the payload, including every scale plane.
 // Write disjoint portions with pwrite so no scale table needs to be held
 // for the full matrix or for a whole bank of experts.
-priv fn quant_write_at(fd: std.os.Fd, header: u64, area: Span, first: u64, bytes: [u8])
+priv fn write_checked_tensor(fd: std.os.Fd, header: u64, area: Span, first: u64, bytes: [u8], dtype: str, name: str)
     needs { std.sys.Fs } fails { Problem } {
     if first > area.size || bytes.len > area.size-first { fail bad("Quantization tile exceeds its planned extent") }
+    quant_check_copy(bytes,dtype,name)?
     let pos = 0u64
     while pos < bytes.len {
         let n = std.sys.Fs.write_at(fd,header+area.start+first+pos,bytes[pos..std.num.min(pos+16777216,bytes.len)])
@@ -50,10 +51,11 @@ priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first:
     move tile
 }
 
-priv fn quant_write_part(fd: std.os.Fd, header: u64, area: Span, rows: u64, first: u64, n: u64, data: [u8])
+priv fn quant_write_part(fd: std.os.Fd, header: u64, area: Span, rows: u64, first: u64, n: u64,
+                         data: [u8], dtype: str, name: str)
     needs { std.sys.Fs } fails { Problem } {
     if area.size%rows != 0 || data.len != n*(area.size/rows) { fail bad("Quantized tile size disagrees with plan") }
-    quant_write_at(fd,header,area,first*(area.size/rows),data)?
+    write_checked_tensor(fd,header,area,first*(area.size/rows),data,dtype,name)?
 }
 
 // A byte-for-byte copy can still carry NaNs into the published model.
@@ -67,7 +69,10 @@ priv fn quant_check_copy(data: [u8], dtype: str, name: str) fails { Problem } {
         "F8_E4M3" => 0x7f
         "F8_E5M2" => 0x7c
         "F8_E8M0" => 0xff
-        _ => return
+        _ => {
+            if elem_size(dtype) == 0 { fail bad("Unknown storage type for $name") }
+            return
+        }
     }
     let width = elem_size(dtype)
     if data.len%width != 0 { fail bad("Invalid storage for $name") }
@@ -96,15 +101,14 @@ priv fn quant_write_shard(w: Weights, q: QuantOptions, shard: QuantShard, stage:
             while first < m.rows {
                 let n = std.num.min(rows,m.rows-first)
                 let tile = quant_tile(w,m,q,f.quantize,first,first+n)?
-                quant_write_part(fd,header,f.weight,m.rows,first,n,tile.data.view_of())?
-                quant_write_part(fd,header,f.scales,m.rows,first,n,tile.scales.view_of())?
-                quant_write_part(fd,header,f.biases,m.rows,first,n,tile.biases.view_of())?
+                quant_write_part(fd,header,f.weight,m.rows,first,n,tile.data.view_of(),f.dtype,f.name)?
+                quant_write_part(fd,header,f.scales,m.rows,first,n,tile.scales.view_of(),q.dtype,f.name)?
+                quant_write_part(fd,header,f.biases,m.rows,first,n,tile.biases.view_of(),q.dtype,f.name)?
                 first += n
             }
         } else {
             let data = parts(w,f.source)
-            quant_check_copy(data,f.dtype,f.name)?
-            quant_write_at(fd,header,f.weight,0,data)?
+            write_checked_tensor(fd,header,f.weight,0,data,f.dtype,f.name)?
         }
     }
     let stat = std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat $path")

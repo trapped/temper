@@ -787,7 +787,7 @@ pub fn map_scaled_sum(x: [f32], delta: [f32], gain: [f32], index: u32) -> f32 {
 // dims = heads, kv heads, head width, window (0 = full), scale, keys, queries.
 // A zero query count selects parallel single-token decoding. The two
 // extra fields then name the shared prompt length and branch count.
-pub fn attention_start(visible: u32, window: u32) -> u32 {
+priv fn attention_start(visible: u32, window: u32) -> u32 {
     if window > 0 && visible > window { return visible-window }
     return 0
 }
@@ -795,14 +795,15 @@ pub fn attention_start(visible: u32, window: u32) -> u32 {
 // All three tiled passes share this predicate. Positions are absolute,
 // including a cached prefix. Only FlashAttention appends a packing flag
 // and, for packed training, the number of preceding keys in this document.
-pub fn flash_128_causal(dims: [u32], query: u32, key: u32) -> bool {
+priv fn flash_128_causal(dims: [u32], query: u32, key: u32) -> bool {
     // Mode 2 excludes the diagonal. A document's empty first row has
     // zero mass and therefore zero output and adjoint in all three passes.
     key <= query && (dims[7] != 2 || key < query) && key >= attention_start(query+1,dims[3]) &&
         (dims[7] == 0 || query-key <= dims[8+query] || key+2 < dims[7])
 }
 
-pub fn flash_256_causal(dims: [u32], query: u32, key: u32) -> bool {
+// Device entry point emitted by metal.compile_sources and loaded by session_kernel.
+priv fn flash_256_causal(dims: [u32], query: u32, key: u32) -> bool {
     flash_128_causal(dims,query,key)
 }
 

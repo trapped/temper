@@ -104,7 +104,7 @@ priv fn replay_batch(sources: Vec<NvmeSource>, m: DistillCache, mut r: CacheRepl
         optimizer_step: u.step,tokens: report.tokens,sequences: count,loss: report.logits/report.tokens.to_f64(),
         grad_norm: report.grad_norm,lr,step_ms: (std.perf.now_ns()-start).to_f64()/1e6,
     }
-    if s.weights.backend is .Metal(device) {
+    if std.os.target() == .MacOs && s.weights.backend is .Metal(device) {
         let stats = load_stats(device)
         metric.metal_submissions = stats[0]
         metric.metal_gpu_ms = stats[2].to_f64()/1e6

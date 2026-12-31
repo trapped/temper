@@ -124,7 +124,7 @@ priv fn packed_forward(w: Weights, s: Shape, seq: Sequence, mut tape: Checkpoint
     let ids = seq.ids.view_of()
     // A cross-example prefix cache is never valid for a newly packed bin.
     let prefix = Prefix {}
-    if resident is .Some(store) {
+    if std.os.target() == .MacOs && resident is .Some(store) {
         return resident_forward(store,w,s,ids[0..n],mut prefix,mut tape,rows)?
     }
     if separate_documents(w,s) {

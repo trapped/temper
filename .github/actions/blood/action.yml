@@ -1,0 +1,42 @@
+name: Set up Blood
+description: Verify the release archive and restore the frozen workspace
+inputs:
+  platform:
+    required: true
+    description: Release platform
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ~/.cache/temper-tools/blood
+        key: blood-0.0.25-${{ inputs.platform }}
+    - shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        archive="blood-0.0.25-$PLATFORM.tar.gz"
+        release=https://github.com/anomalyco/blood/releases/download/v0.0.25
+        mkdir -p ~/.cache/temper-tools/blood "$RUNNER_TEMP/blood"
+        cd ~/.cache/temper-tools/blood
+        for file in "$archive" SHA256SUMS.txt; do
+          test -s "$file" || curl -fsSL --retry 3 "$release/$file" -o "$file"
+        done
+        case "$PLATFORM" in
+          linux-x86_64) sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+          macos-arm64) sha=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+          *) exit 1 ;;
+        esac
+        grep -Fx "$sha  $archive" SHA256SUMS.txt | shasum -a 256 -c -
+        tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cache/blood/v1/pkgs
+          .blood/build
+        key: build-0.0.25-${{ inputs.platform }}-${{ hashFiles('package.lock') }}-${{ github.sha }}
+        restore-keys: build-0.0.25-${{ inputs.platform }}-${{ hashFiles('package.lock') }}-
+    - shell: bash
+      run: blood --frozen pkg fetch

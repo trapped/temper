@@ -65,7 +65,7 @@ priv fn routed_group(w: Weights, s: Shape, layer: u64, x: [f32], banks: Vec<Bank
         calls.push(Routed { index: i,x: gather_rows(x,banks[i],s.hidden),tape: ExpertTrace { record } })
     }
     if calls.is_empty() { return move calls }
-    if w.backend is .Metal(m) && rows <= limit {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && rows <= limit {
         let e = layout(w,s,layer)
         if e.packed && (s.hidden != 2304 || s.inter != 1152) { fail bad("Invalid FV51 expert dimensions") }
         metal_expert_up(m,w,s,layer,e,mut calls)?
@@ -180,13 +180,13 @@ priv fn experts_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], m
     let bias = if ink { ink_bias(w,s,layer)? } else { [] }
     let gain: f32 = if ink { 8.0 } else { 1.0 }
     let banks = route(logits,bias,s.experts,s.top,gain,ink)
-    if !ink && w.backend is .Metal(m) && can_route(w,s,x.len/d,true) {
+    if std.os.target() == .MacOs && !ink && w.backend is .Metal(m) && can_route(w,s,x.len/d,true) {
         return qwen_expert_pull(m,w,s,layer,x,dy,logits,banks,mut u)?
     }
     let dx = if ink { zeros(x.len) } else { shared_adjoint(w,s,p,x,dy,mut u)? }
     let avg = zeros(x.len/d)
     let dl = zeros(logits.len())
-    if ink && w.backend is .Metal(m) && can_route(w,s,x.len/d,true) {
+    if std.os.target() == .MacOs && ink && w.backend is .Metal(m) && can_route(w,s,x.len/d,true) {
         let (result,scores) = metal_routed_grad(m,w,s,layer,x,dy,banks,mut u)?
         dx = move result
         let j: u64 = 0

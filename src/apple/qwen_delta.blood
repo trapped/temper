@@ -17,9 +17,29 @@ priv fn qwen_silu(mut b: MetalBatch, x: Binding, divisor: f32, dy: Option<Bindin
 // Keep only per-token activations. The three recurrent sweeps run with
 // a single 128-element column or row of FP32 state per SIMD group.
 priv struct QwenDelta {
+    gate: DeltaGate,
     a: Binding, z: Binding, conv: Binding, norms: Binding, mixed: Binding,
     rates: Binding, output: Binding, normed: Binding, gated: Binding, value: Binding,
     forked: bool,
+}
+
+priv fn metal_delta_gate(mut b: MetalBatch, gate: DeltaGate, normed: Binding, z: Binding)
+    -> Binding needs { Apple } fails { Problem } {
+    match gate {
+        .SiLU => dispatch_fields(mut b,b.m.swiglu,[z,normed],[],z.bytes/4,1,1,2,false)?
+        .Sigmoid => dispatch_fields(mut b,b.m.gate,[normed,z],[],z.bytes/4,1,1,2,false)?
+    }
+}
+
+priv fn metal_delta_pull(mut b: MetalBatch, gate: DeltaGate, normed: Binding, z: Binding, g: Binding)
+    -> (Binding,Binding) needs { Apple } fails { Problem } {
+    match gate {
+        .SiLU => {
+            let (dz,dn) = paired_grad(mut b,b.m.swiglu_dx,z,normed,g)?
+            (dn,dz)
+        }
+        .Sigmoid => paired_grad(mut b,b.m.gate_dx,normed,z,g)?
+    }
 }
 
 priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding,
@@ -58,11 +78,10 @@ priv fn qwen_delta(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Bindi
     let (y,_) = attention_split(output,n*vv*4)
     let scale = metal_vector(mut b,w,"$p.norm.weight",128)?
     let normed = encode_ink_norm(mut b,y,128,s.eps,.Some(scale))?
-    let gated = if s.family == "qwen3.5" {
-        dispatch_fields(mut b,b.m.swiglu,[z,normed],[],vv*n,1,1,2,false)?
-    } else { dispatch_fields(mut b,b.m.gate,[normed,z],[],vv*n,1,1,2,false)? }
+    let gate = delta_gate(s)?
+    let gated = metal_delta_gate(mut b,gate,normed,z)?
     let value = encode_projection(mut b,w,"$p.out_proj",gated,vv,d,0)?
-    QwenDelta { a,z,conv,norms,mixed,rates,output,normed,gated,value,forked: branch.is_some() }
+    QwenDelta { gate,a,z,conv,norms,mixed,rates,output,normed,gated,value,forked: branch.is_some() }
 }
 
 priv fn qwen_delta_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Binding, t: QwenDelta,
@@ -78,10 +97,7 @@ priv fn qwen_delta_dx(mut b: MetalBatch, w: Weights, s: Shape, layer: u64, x: Bi
     let m = 2*kh*128+vv
     let dims: [u32;3] = [kh.to_u32(),vh.to_u32(),n.to_u32()]
     let g = encode_muse_pull(mut b,w,"$p.out_proj",t.gated,dy,vv,d,mut factors)?
-    let (dn,dz) = if s.family == "qwen3.5" {
-        let (gate,up) = paired_grad(mut b,b.m.swiglu_dx,t.z,t.normed,g)?
-        (up,gate)
-    } else { paired_grad(mut b,b.m.gate_dx,t.normed,t.z,g)? }
+    let (dn,dz) = metal_delta_pull(mut b,t.gate,t.normed,t.z,g)?
     b.retire(g)
     let (y,err) = attention_split(t.output,n*vv*4)
     let scale = metal_vector(mut b,w,"$p.norm.weight",128)?

@@ -106,7 +106,7 @@ priv fn full_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], t: AttentionTra
         else if lfm { lfm3_gate_adjoint(t,mut dc,h) }
         else { split_output_gate(t,mut dc) }
     let n = dc.len()/qd
-    let g = if w.backend is .Metal(device) && gpu_attention_shape(s,n,n,!t.index.is_empty()) &&
+    let g = if std.os.target() == .MacOs && w.backend is .Metal(device) && gpu_attention_shape(s,n,n,!t.index.is_empty()) &&
        (t.local_pos.is_empty() || flash_extent(s,n)) {
         metal_attention_grad(device,s,t,dc,window)?
     } else { attention_adjoint(s,t,dc,window,BiasTerms {}) }

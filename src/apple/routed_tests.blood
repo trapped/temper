@@ -1,7 +1,8 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "all FV51 Walsh-Hadamard widths and their adjoints match the original CPU rotation" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -69,8 +70,9 @@ priv fn routed_fixture(s: Shape, mut rng: Generator) -> Weights fails { Problem 
     move w
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "packed routed forward, router gradient and all expert factors agree with independent expert replay" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "neutrino"
@@ -147,8 +149,9 @@ test "compact group selection accounts for empty and highly skewed expert routes
     assert compact_groups([0,1,3,7,15,32])
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "device routing preserves expert order, local dropout indices, ties and normalized weights" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -188,8 +191,9 @@ test "device routing preserves expert order, local dropout indices, ties and nor
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "short device-selected Trellis products preserve sparse reduction order in both directions" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "neutrino"

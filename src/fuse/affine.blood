@@ -15,7 +15,7 @@ priv fn affine_widths(cols: u64, bits: u64, group: u64) -> (u64,u64) fails { Pro
 }
 
 priv fn mlx_mergeable(m: Matrix, p: Patch, t: Tuning) -> bool {
-    std.os.macos() && (m.kind == 4 || m.kind == 8) && mlx_native(m) &&
+    std.os.target() == .MacOs && (m.kind == 4 || m.kind == 8) && mlx_native(m) &&
         !p.combined && p.a < t.params.len() && t.params[p.a].rank > 0
 }
 

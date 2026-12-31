@@ -362,7 +362,7 @@ priv fn kd_sequence(w: Weights, s: Shape, seq: Sequence, cache: KdShard, sources
                     mut cursors: Vec<NvmeCursor>, mut student: KdStudent, mut u: Updates,
                     train: bool, mut report: KdReport)
     needs { Apple, std.os.Libc, NvmeMemory } fails { Problem } {
-    if w.backend is .Metal(m) && vocab_matrix(w,s)? is .Some(head) {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && vocab_matrix(w,s)? is .Some(head) {
         return kd_metal_sequence(m,w,s,head,seq,cache,sources,mut cursors,mut student,mut u,train,mut report)?
     }
     let n = seq.ids.len()-1

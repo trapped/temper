@@ -28,14 +28,14 @@ priv fn record_batch(batch: MetalBatch) needs { Apple } {
 }
 
 priv fn clear_stats(b: Backend) needs { Apple } {
-    if b is .Metal(m) {
+    if std.os.target() == .MacOs && b is .Metal(m) {
         let persistent = load_stats(m)
         save_stats(m,[0,0,0,0,0,0,0,0,persistent[8],0,0,0,0,persistent[13]])
     }
 }
 
 priv fn step_stats(b: Backend, mut metric: Metric) needs { Apple } {
-    if b is .Metal(m) {
+    if std.os.target() == .MacOs && b is .Metal(m) {
         let v = load_stats(m)
         metric.metal_submissions = v[0]
         metric.metal_dispatches = v[1]

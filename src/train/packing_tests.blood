@@ -48,7 +48,7 @@ priv fn verify_packing(mut w: Weights, s: Shape, length: u64, frozen: u64 = 0, d
     }
     clear_stats(w.backend)
     let z = decoder_objective(w,s,bin,mut cache,mut got,1.0)?
-    if w.backend is .Metal(m) && muse_eligible(s) { assert load_stats(m)[10] > 0 }
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && muse_eligible(s) { assert load_stats(m)[10] > 0 }
     let err = packing_grad_error(ref,got)
     if err > 0.00001 || (z.total_nll-x.total_nll-y.total_nll).abs() > 0.00001 || (z.loss-(x.loss+y.loss)).abs() > 0.00001 ||
        z.tokens != x.tokens+y.tokens || z.correct != x.correct+y.correct {
@@ -106,8 +106,9 @@ test "sequence packing isolates Muse sliding and full attention with sandwich no
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "sequence packing isolates resident Metal Muse checkpoints and replay in both directions" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -120,8 +121,9 @@ test "sequence packing isolates resident Metal Muse checkpoints and replay in bo
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "automatic packing preserves SFT and CPT microbatches and falls back for incompatible examples" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?

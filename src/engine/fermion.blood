@@ -198,7 +198,7 @@ priv fn nf_row(data: [u8], scales: [u8], bits: u64, row: u64, mut out: [f32]) {
 
 priv fn nf_product(w: Weights, tag: str, sep: str, bits: u64, x: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
     let layout = nf_layout(w,"$tag$sep",bits,d,out)?
-    if w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,x,false)? }
+    if std.os.target() == .MacOs && w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,x,false)? }
     let data = code_data(w,layout)
     let scales = code_scales(w,layout)
     let n = x.len/d

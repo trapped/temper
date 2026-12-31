@@ -208,6 +208,7 @@ priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantP
                     let (width,groups) = if mlx { affine_widths(m.cols,q.bits,q.group_size)? }
                         else { (m.cols/(8/q.bits),m.cols/q.group_size) }
                     shape[last] = width
+                    item.dtype = dtype.clone()
                     item.weight = quant_place(mut p,file,f.name,dtype,shape.clone())?
                     let base = f.name[0..f.name.len()-7]
                     shape[last] = groups
@@ -216,6 +217,7 @@ priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantP
                     p.report.quantized_tensors += 1
                 } else {
                     shape[last] = m.cols
+                    item.dtype = q.dtype.clone()
                     item.weight = quant_place(mut p,file,f.name,q.dtype,move shape)?
                     p.report.restored_tensors += 1
                 }

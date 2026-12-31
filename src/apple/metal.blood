@@ -315,8 +315,9 @@ pub fn close_metal(m: Metal) needs { Apple } {
     Apple.drop_obj(m.device)
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal compiles and executes the row reduction on the GPU" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)

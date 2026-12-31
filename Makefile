@@ -75,25 +75,25 @@ lint:
 	$(B) lint src pkg/metal/src examples/metal
 
 test:
-	$(B) test --engine native
+	unset TEMPER_HEADLESS_CI && $(B) test --engine native
 
 smoke: $(TEMPER)
 	@sh tests/cli.sh "$(TEMPER)"
 	@set -eu; export TEMPER_HOME="$$(mktemp -d "$$PWD/.build/smoke.XXXXXX")"; \
 	  trap 'rm -rf "$$TEMPER_HOME"' EXIT; \
 	  $(TEMPER) --version | grep -Eq '^temper [0-9]'; \
-	  mkdir "$$TEMPER_HOME/defaults"; \
+	  mkdir -m 700 "$$TEMPER_HOME/defaults"; \
 	  (cd "$$TEMPER_HOME/defaults" && unset TEMPER_HOME TEMPER_PROJECT && \
 	    "$(abspath $(TEMPER))" projects create sandbox --link && \
 	    test -d .temper/projects && test -f temper.toml && \
 	    "$(abspath $(TEMPER))" projects current | grep -q '^sandbox '); \
 	  $(TEMPER) train -f examples/quickstart.yaml --device cpu --plain --timeout 120; \
 	  $(TEMPER) runs view support-sft --width 88 --height 24; \
-	  $(TEMPER) infer support-sft "Hello" --max-tokens 2 --json; \
+	  $(TEMPER) infer support-sft "Hello" --device cpu --max-tokens 2 --json; \
 	  $(TEMPER) fuse support-sft --plan -o "$$TEMPER_HOME/fused"; \
 	  test ! -e "$$TEMPER_HOME/fused"; \
 	  $(TEMPER) fuse support-sft -o "$$TEMPER_HOME/fused"; \
-	  $(TEMPER) infer "$$TEMPER_HOME/fused" "Hello" --max-tokens 2 --json; \
+	  $(TEMPER) infer "$$TEMPER_HOME/fused" "Hello" --device cpu --max-tokens 2 --json; \
 	  if $(TEMPER) fuse support-sft -o "$$TEMPER_HOME/fused" 2>/dev/null; then exit 1; fi; \
 	  $(TEMPER) fuse support-sft --verify-against "$$TEMPER_HOME/fused" -o "$$TEMPER_HOME/verified"; \
 	  if $(TEMPER) fuse support-sft --dtype f16 --verify-against "$$TEMPER_HOME/fused" -o "$$TEMPER_HOME/mismatch" 2>/dev/null; then exit 1; fi; \
@@ -164,3 +164,16 @@ prune: clean
 	@$(CLEAN_CMD) $(DB)
 
 include tests/verify.mk tests/audit.mk
+
+.PHONY: hooks ci-local invariants
+hooks:
+	git config core.hooksPath .githooks
+
+invariants:
+	sh tests/invariants.sh
+
+ci-local:
+	$(MAKE) check
+	$(MAKE) lint
+	$(MAKE) smoke
+	$(MAKE) invariants audit

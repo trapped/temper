@@ -76,7 +76,7 @@ priv fn policy_responses(w: Weights, s: Shape, t: Tokenizer, p: Policy, base: Hi
     while responses.len() < p.group_size {
         let start = responses.len()
         let n = std.num.min(width,p.group_size-start)
-        if w.backend is .Metal(m) && n > 1 {
+        if std.os.target() == .MacOs && w.backend is .Metal(m) && n > 1 {
             let local = DecodeStorage {}
             defer local.close()
             let kv = if prompt is .Some(cached) {

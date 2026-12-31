@@ -25,7 +25,7 @@ priv fn decision_hybrid(device: Backend) needs { Apple } fails { Problem } {
         for i in 0..n { state.push(i+2) }
         clear_stats(w.backend)
         let packed = decision_pretrained(w,s,state,questions,heads)?
-        if device is .Metal(m) { assert load_stats(m)[0] == 1 }
+        if std.os.target() == .MacOs && device is .Metal(m) { assert load_stats(m)[0] == 1 }
         for i in 0..questions.len() {
             let ids = state.clone()
             ids.append_copy(questions[i].ids)
@@ -58,9 +58,9 @@ priv fn decision_hybrid(device: Backend) needs { Apple } fails { Problem } {
 }
 
 test "pretrained decision branches match independent causal logits through convolution DeltaNet and full attention" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         decision_hybrid(.Cpu)?
-        if std.os.macos() {
+        if std.os.target() == .MacOs && !headless_ci() {
             let m = open_metal()?
             defer close_metal(m)
             decision_hybrid(.Metal(m))?
@@ -216,7 +216,7 @@ test "pretrained decision real held-out calibration and uneven branch benchmark"
     let uniform = decision_answer([0.0,0.0,0.0,0.0,0.0],1.0)?
     assert uniform.pick == 0 && uniform.expectation == 2.0
     provide { Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.sys.Host } {
-        if std.sys.Env.var("TEMPER_DECISION_BENCH") is .Some(dir) {
+        if std.os.target() == .MacOs && std.sys.Env.var("TEMPER_DECISION_BENCH") is .Some(dir) {
             decision_benchmark(dir) catch { Problem { message } => { say(message)?; fail bad(message.clone()) } }
         }
     }

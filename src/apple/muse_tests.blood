@@ -6,8 +6,9 @@ priv fn muse_fixture_shape() -> Shape {
         theta: 500000.0, eps: 0.00001, qscale: 3.87, logit_scale: 0.196116, softcap: 20.0 }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Muse command encoder chains eight projections, centered norms, RoPE, attention and residuals" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -52,8 +53,9 @@ test "Muse command encoder chains eight projections, centered norms, RoPE, atten
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "split Muse replay preserves dropout, causal history and every recorded intermediate" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -97,8 +99,9 @@ test "split Muse replay preserves dropout, causal history and every recorded int
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "one Metal submission replays a Muse checkpoint and returns only dX and adapter derivatives" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -156,8 +159,9 @@ test "working-set sizes bound Metal replay and large gated gradients agree when 
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "parallel Muse tokens share prompt KV on Metal and attend only to their own continuation" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -197,8 +201,9 @@ test "parallel Muse tokens share prompt KV on Metal and attend only to their own
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "parallel policy sampling preserves per-answer draws after stop and with a short last batch" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-rollout")?
         defer tmp.close() ?? ()
@@ -237,8 +242,9 @@ priv fn check_policy_width(width: u64, dir: str) needs { Apple, std.sys.Fs } fai
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "one-shot and streaming Muse keep independent positions and reuse one KV allocation for every token" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let s = muse_fixture_shape()
         let model = lookup("Muse-Glimmer-1.5-30B")?
@@ -270,8 +276,9 @@ test "one-shot and streaming Muse keep independent positions and reuse one KV al
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "policy checkpoint from Metal sampling matches full causal replay and every trainable layer gradient" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-replay")?
         defer tmp.close() ?? ()
@@ -327,8 +334,9 @@ test "policy checkpoint from Metal sampling matches full causal replay and every
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "resident checkpoints and descending adjoints match host replay with no inter-layer readback" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         s.layers = 6
@@ -384,8 +392,9 @@ test "resident checkpoints and descending adjoints match host replay with no int
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "the replay profile checks all factor derivatives and fingerprints dX after scratch reuse" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?
@@ -409,8 +418,9 @@ test "the replay profile checks all factor derivatives and fingerprints dX after
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "masked Muse labels keep prompt attention but transfer only the selected final states and gradients" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         let w = derivative_fixture(s)?

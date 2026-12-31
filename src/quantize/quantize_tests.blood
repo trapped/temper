@@ -34,7 +34,7 @@ test "quantize L2 refits improve stored grids and signed block encodings preserv
 }
 
 test "quantize plan matches written Q4 Q8 FP8 and Int4 and each decoder reloads on CPU" {
-    provide { Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { LinuxFiles, Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
         let tmp = std.r#test.TempDir.with_prefix("temper-quant")?
         defer tmp.close_quiet()
         let root = tmp.join("models")?
@@ -88,7 +88,7 @@ test "quantize plan matches written Q4 Q8 FP8 and Int4 and each decoder reloads 
 }
 
 test "quantize preserves sharded metadata and routers across affine and block conversion" {
-    provide { Apple, std.sys.Host } {
+    provide { LinuxFiles, Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-shards")?
         defer tmp.close_quiet()
         let input = tmp.join("source")?
@@ -166,7 +166,7 @@ test "quantize rejects nonfinite copied floats without misreading integer codes"
 }
 
 test "quantize cannot publish a poisoned norm or unaligned matrix even without verification" {
-    provide { Apple,std.sys.Host } {
+    provide { LinuxFiles, Apple,std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-nonfinite")?
         defer tmp.close_quiet()
         let input = tmp.join("input")?
@@ -175,16 +175,33 @@ test "quantize cannot publish a poisoned norm or unaligned matrix even without v
         atom("$input/config.json",r#"{"model_type":"fixture"}"#)?
         atom("$input/tokenizer.json","{}")?
         for name in ["model.norm.weight","model.layers.0.mlp.down_proj.weight"] {
-            let f = TensorFile {}
-            f.put("model.layers.0.mlp.up_proj.weight",[1,32],zeros(32))
-            let row = zeros(33)
-            row[32] = std.f32.from_bits(0x7fc00000)
-            f.put(name,if name == "model.norm.weight" { [33u64] } else { [1u64,33] },row)
-            atom("$input/model.safetensors",f.finish().view_of())?
-            let a = parse_args(["quantize",input.clone(),"-o",dest.clone()])?
-            let result = try quantize_model(tmp.join("models")?,a)
-            assert result.is_err() && !exists(dest)
+            for bits in [0x7fc00000u32,0x7f800000,0xff800000] {
+                let f = TensorFile {}
+                f.put("model.layers.0.mlp.up_proj.weight",[1,32],zeros(32))
+                let row = zeros(33)
+                row[32] = std.f32.from_bits(bits)
+                f.put(name,if name == "model.norm.weight" { [33u64] } else { [1u64,33] },row)
+                atom("$input/model.safetensors",f.finish().view_of())?
+                let a = parse_args(["quantize",input.clone(),"-o",dest.clone()])?
+                let result = try quantize_model(tmp.join("models")?,a)
+                assert result.is_err() && !exists(dest)
+            }
         }
+        let row = Vec.from_fn(127,{ i => i.to_f32()-63.0 })
+        let file = TensorFile {}
+        file.put("model.layers.0.mlp.down_proj.weight",[1,127],row)
+        let a = parse_args(["quantize",input.clone(),"-o",dest.clone()])?
+        atom("$input/model.safetensors",file.finish().view_of())?
+        assert (try quantize_model(tmp.join("models")?,a)).is_err() && !exists(dest)
+        let mixed = TensorFile {}
+        mixed.put("model.layers.0.mlp.down_proj.weight",[1,127],row)
+        mixed.put("model.layers.0.mlp.up_proj.weight",[1,32],zeros(32))
+        atom("$input/model.safetensors",mixed.finish().view_of())?
+        let report = quantize_model(tmp.join("models")?,a)?
+        assert report.unaligned_tensors == 1 && report.quantized_tensors == 1
+        let w = load_weights(dest)?
+        defer w.close()
+        assert w.vector("layers.0.mlp.down_proj.weight",127)? == row
     }
 }
 
@@ -197,5 +214,21 @@ test "quantize keeps small Q8 ranges distinct and rejects overflowing BF16 recon
     for c in [0.0f32,-2.25f32] {
         let constant = fit_affine([c,c],15,3)?
         assert constant.offset == c && constant.scale == 0.0
+    }
+}
+
+test "CPU quantize preserves finite extrema and rejects nonfinite and overflowing grids" {
+    for bits in [0x7fc00000u32,0x7f800000,0xff800000] {
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(bits)
+        assert (try quant_check_copy(data.view_of(),"F32","weight")).is_err()
+    }
+    let max_bf16 = std.f32.from_bits(0x7f7f0000)
+    assert fit_affine([max_bf16,max_bf16],15,2)?.offset == max_bf16
+    assert (try fit_affine([-max_bf16,max_bf16],15,2)).is_err()
+    for scale in [1e-6f32,1e4f32] {
+        let grid = fit_affine([-scale,scale],255,3)?
+        let hi = code(scale,grid,255)
+        assert hi > code(-scale,grid,255) && (hi.to_f32()*grid.scale+grid.offset-scale).abs() < 0.05*scale
     }
 }

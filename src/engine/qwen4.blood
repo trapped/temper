@@ -148,7 +148,7 @@ priv fn qwen4_moe(w: Weights, s: Shape, layer: u64, x: [f32]) -> Vec<f32> needs 
     let p = "layers.$layer.mlp"
     let logits = project(w,"$p.gate",x,d,s.experts)?
     let banks = route(logits,[],s.experts,s.top,1.0,false)
-    if w.backend is .Metal(m) && can_route(w,s,x.len/d,false) {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && can_route(w,s,x.len/d,false) {
         return metal_routed(m,w,s,layer,x,banks)?
     }
     let projs = siblings(w,["$p.shared_expert.gate_proj","$p.shared_expert.up_proj","$p.shared_expert_gate"],x,d,[s.shared,s.shared,1])?

@@ -64,7 +64,9 @@ priv fn merge_projection(w: Weights, p: Patch, paths: Vec<str>, dest: Matrix) ->
     let m = matrix(w,p.key,p.input)?
     let rows = p.output*p.experts*(if p.combined { 2u64 } else { 1u64 })
     if rows != m.rows { fail bad("Cannot merge ${p.key} with ${m.rows} rows, expected $rows") }
-    if mlx_mergeable(m,p,w.tuning) { return merge_affine(w,p,m,paths,dest)? }
+    if std.os.target() == .MacOs {
+        if mlx_mergeable(m,p,w.tuning) { return merge_affine(w,p,m,paths,dest)? }
+    }
     let row = zeros(p.input)
     let start: u64 = 0
     let changed: u64 = 0

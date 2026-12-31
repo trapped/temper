@@ -73,7 +73,7 @@ priv fn dense_block(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, keep: 
     -> Vec<f32> needs { Apple } fails { Problem } {
     let d = s.hidden
     let names = dense_layout(s)
-    if w.backend is .Metal(device) && layout.seq_idx.is_empty() && muse_eligible(s) {
+    if std.os.target() == .MacOs && w.backend is .Metal(device) && layout.seq_idx.is_empty() && muse_eligible(s) {
         let tile = muse_tile(w,s,layer,x.len/d,state.keys.len()/(s.kv*s.hd))
         if tile > 0 { return metal_muse(device,w,s,layer,x,pos,keep,mut state,mut t,tile)? }
     }
@@ -100,7 +100,7 @@ priv fn dense_mlp(w: Weights, s: Shape, p: str, v: [f32], mut t: DenseTrace)
     -> Vec<f32> needs { Apple } fails { Problem } {
     let names = dense_layout(s)
     let d = s.hidden
-    if w.backend is .Metal(m) && s.family != "lfm3" {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && s.family != "lfm3" {
         metal_mlp(m,w,"$p.mlp",v,d,s.inter,mut t,0,s.relu2)?
     } else {
         let projs = siblings(w,["$p.${names.gate}","$p.${names.up}"],v,d,[s.inter,s.inter])?
@@ -117,7 +117,7 @@ priv fn dense_mlp(w: Weights, s: Shape, p: str, v: [f32], mut t: DenseTrace)
 priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates,
                        layout: PackedLayout = PackedLayout {})
     -> Vec<f32> needs { Apple } fails { Problem } {
-    if w.backend is .Metal(device) && layout.seq_idx.is_empty() && muse_grad_fits(w,s,x.len/s.hidden) {
+    if std.os.target() == .MacOs && w.backend is .Metal(device) && layout.seq_idx.is_empty() && muse_grad_fits(w,s,x.len/s.hidden) {
         return metal_muse_grad(device,w,s,layer,x,dy,mut u)?
     }
     let t = DenseTrace { record: true }
@@ -162,7 +162,7 @@ priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut t
     let first = w.tuning.first
     if prefix.x.is_empty() {
         let x = dense_embeddings(w,s,ids)?
-        if w.backend is .Metal(m) && tape.layout.seq_idx.is_empty() && muse_eligible(s) && first > 0 {
+        if std.os.target() == .MacOs && w.backend is .Metal(m) && tape.layout.seq_idx.is_empty() && muse_eligible(s) && first > 0 {
             let history = History.create(s,false)
             x = muse_chain(m,w,s,move x,mut history,first)?
         } else {

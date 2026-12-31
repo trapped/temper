@@ -148,10 +148,10 @@ priv fn correct_projection(w: Weights, key: str, x: [f32], mut y: Vec<f32>, expe
     if w.tuning.training && l.dropout > 0.0 {
         let rng = Generator { state: mask_seed(w.tuning,i,expert) }
         let input = dropped(l,x,mut rng)
-        if w.backend is .Metal(device) { metal_correct(device,l,input,mut y)? }
+        if std.os.target() == .MacOs && w.backend is .Metal(device) { metal_correct(device,l,input,mut y)? }
         else { let _ = adapter_forward(w.backend,l,input,mut y)? }
     } else {
-        if w.backend is .Metal(device) { metal_correct(device,l,x,mut y)? }
+        if std.os.target() == .MacOs && w.backend is .Metal(device) { metal_correct(device,l,x,mut y)? }
         else { let _ = adapter_forward(w.backend,l,x,mut y)? }
     }
 }
@@ -165,7 +165,7 @@ priv fn correct_adjoint(w: Weights, key: str, x: [f32], dy: [f32], mut dx: Vec<f
     let rng = Generator { state: seed }
     let drop = w.tuning.training && l.dropout > 0.0
     let input = if drop { dropped(l,x,mut rng) } else { x.to_vec() }
-    let delta = if w.backend is .Metal(device) {
+    let delta = if std.os.target() == .MacOs && w.backend is .Metal(device) {
         metal_reverse(device,l,mut u.states[i],input,dy)?
     } else {
         let r = if l.rank == 0 { l.input } else { l.rank }

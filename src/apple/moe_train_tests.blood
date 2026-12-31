@@ -17,8 +17,9 @@ priv fn moe_check_expert(buf: NvmeSlab, spans: [NvmeTensor], j: u64, ref: Sparse
     assert max_difference(down.opt.grad,ref.down) < 0.00001
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal sparse training checks top-k choices and every input and parameter adjoint against CPU" {
-    if !std.os.macos() { return }
     provide { Apple,NvmeMemory } {
         let m = open_metal()?
         defer close_metal(m)
@@ -102,7 +103,7 @@ test "Metal sparse training two-slab benchmark objective and crash retry" {
     assert (initial-128.0f64.ln()).abs() < 0.000001
     assert logits[1] == 1.0/128.0-1.0 && logits[511*128] == logits[1]
     provide { std.sys.Host,std.os.Libc,std.tasks.PoolTasks,NvmeMemory,Apple } {
-        if std.sys.Env.var("TEMPER_MOE_BENCH") is .Some(dir) {
+        if std.os.target() == .MacOs && std.sys.Env.var("TEMPER_MOE_BENCH") is .Some(dir) {
             let path = "$dir/model"
             if !exists(path) { moe_stream_seed(path)? }
             let raw = read_text("$dir/batch.json")?
@@ -141,8 +142,9 @@ test "Metal sparse training two-slab benchmark objective and crash retry" {
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal sparse training updates AdamW8 and Muon8 slots against RAM and rejects duplicate publication" {
-    if !std.os.macos() { return }
     provide { std.sys.Host,std.os.Libc,std.tasks.PoolTasks,NvmeMemory,Apple } {
         let tmp = std.r#test.TempDir.new_in("/tmp","temper-moe-metal")?
         defer tmp.close_quiet()

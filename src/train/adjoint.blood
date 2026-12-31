@@ -17,7 +17,7 @@ priv fn row_adjoint(w: Weights, name: str, dy: [f32], d: u64, out: u64, first: u
         }
         return dx
     }
-    if w.backend is .Metal(dev) {
+    if std.os.target() == .MacOs && w.backend is .Metal(dev) {
         if n == 0 { return dx }
         if metal_extent(m,first,out) {
             metal_rows(dev,w,m,dy,first,out,true,mut dx)?
@@ -36,7 +36,7 @@ priv fn row_adjoint(w: Weights, name: str, dy: [f32], d: u64, out: u64, first: u
         if m.expert_rows > 0 { count = std.num.min(count,m.expert_rows-start%m.expert_rows) }
         let g = zeros(n*count)
         for t in 0..n { for k in 0..count { g[t*count+k] = dy[t*out+at+k] } }
-        if native {
+        if std.os.target() == .MacOs && native {
             let data = row_span(m.data,start,count,m.rows)
             let scales = row_span(m.scales,start,count,m.rows)
             let biases = row_span(m.biases,start,count,m.rows)
@@ -60,7 +60,7 @@ priv fn row_adjoint(w: Weights, name: str, dy: [f32], d: u64, out: u64, first: u
 
 priv fn project_adjoint(w: Weights, key: str, x: [f32], dy: [f32], d: u64, out: u64, mut u: Updates)
     -> Vec<f32> needs { Apple } fails { Problem } {
-    if w.backend is .Metal(device) && w.tuning.enabled {
+    if std.os.target() == .MacOs && w.backend is .Metal(device) && w.tuning.enabled {
         if (try w.tuning.index.get(key)) is .Ok { value: i } {
             let m = matrix(w,"$key.weight",d)?
             if metal_extent(m,0,out) { return metal_projection_grad(device,w,m,i,out,x,dy,mut u)? }
@@ -135,7 +135,7 @@ test "packed and floating matrix adjoints satisfy the inner product identity" {
         let x = r.init(3*s.hidden,0.2)
         let dy = r.init(3*23,0.5)
         for name in ["cpu","metal","mlx","ane"] {
-            if name != "cpu" && !std.os.macos() { continue }
+            if name != "cpu" && (std.os.target() != .MacOs || headless_ci()) { continue }
             let dev = open_backend(name,tmp.path())?
             defer close_backend(dev)
             w.backend = dev

@@ -3,6 +3,7 @@ namespace temper
 // Reuse the native three-sweep recurrence. Only innovations and token
 // vectors survive the forward sweep, never a state matrix per token.
 priv struct PreDelta {
+    gate: DeltaGate,
     a: Binding, z: Binding, filter: PreFilter, norms: Binding, mixed: Binding,
     rates: Binding, output: Binding, norm: PreNorm, gated: Binding,
 }
@@ -53,9 +54,10 @@ priv fn pre_recurrent(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreCont
     let (y,_) = attention_split(output,n*vh*128*4)
     let cropped = pre_width(mut b,y,128,s.vd)?
     let norm = pre_rms(mut b,pre_delta_scale(mut b,s,cropped)?,pre_tensor(model,"$p.norm")?,s.eps,0.0)?
-    let gated = dispatch_fields(mut b,b.m.swiglu,[z,norm.y],[],z.bytes/4,1,1,2,false)?
+    let gate = delta_gate(s)?
+    let gated = metal_delta_gate(mut b,gate,norm.y,z)?
     let proj = pre_project(mut b,pre_tensor(model,"$p.out_proj")?,gated)?
-    let trace = PreDelta { a,z,filter,norms,mixed,rates,output,norm,gated }
+    let trace = PreDelta { gate,a,z,filter,norms,mixed,rates,output,norm,gated }
     (proj,PreOperator.Delta(move trace))
 }
 
@@ -68,7 +70,7 @@ priv fn pre_recurrent_back(mut b: MetalBatch, s: Shape, model: PreModel, ctx: Pr
     let n = ctx.n
     let dims: [u32;3] = [kh.to_u32(),vh.to_u32(),n.to_u32()]
     let g = pre_pullback(mut b,pre_tensor(model,"$p.out_proj")?,t.gated,dy,add)?
-    let (dz,dn) = paired_grad(mut b,b.m.swiglu_dx,t.z,t.norm.y,g)?
+    let (dn,dz) = metal_delta_pull(mut b,t.gate,t.norm.y,t.z,g)?
     b.retire(g)
     let dnorm = pre_rms_back(mut b,t.norm,dn,s.eps,0.0,add)?
     let dc = pre_width(mut b,pre_delta_scale(mut b,s,dnorm)?,s.vd,128)?

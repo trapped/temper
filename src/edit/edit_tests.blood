@@ -50,7 +50,7 @@ priv fn edit_fixture(root: str) needs { std.sys.Fs } fails { Problem } {
 }
 
 test "edit paired SVD projects both writers, preserves norms and untouched weights after reload" {
-    provide { Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { LinuxFiles, Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
         let tmp = std.r#test.TempDir.with_prefix("temper-edit")?
         defer tmp.close_quiet()
         let root = tmp.join("data")?
@@ -103,7 +103,7 @@ test "edit paired SVD projects both writers, preserves norms and untouched weigh
 }
 
 test "edit thinkingless control matches the stored update energy and stays orthogonal on a Q4 source" {
-    provide { Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { LinuxFiles, Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
         let tmp = std.r#test.TempDir.with_prefix("temper-control")?
         defer tmp.close_quiet()
         let root = tmp.join("data")?
@@ -162,7 +162,8 @@ test "edit thinkingless control matches the stored update energy and stays ortho
         atom("$twin/new","control")?
         report.control_output = publish.clone()
         let discard = true
-        assert (try edit_commit(stage,twin,false,false,mut report,mut discard)).is_err()
+        let edit = edit_authorize(stage,twin,false,false,move report)?
+        assert (try edit_commit(move edit,mut discard)).is_err()
         assert discard && !exists(publish) && read_text("$twin/new")? == "control"
         assert exists("$out/model.safetensors")
     }
@@ -174,7 +175,7 @@ test "edit forget gate checks target versus base and control and worst canary be
     assert (try edit_gate(2.0,2.1,2.0,0.06,0.01,0.05)).is_err()
     let canary = edit_canary(EditScores { nll: 1.0, rows: [1.0,1.0] },EditScores { nll: 1.0, rows: [1.5,0.5] })?
     assert canary.max_abs_delta == 0.5
-    provide { Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { LinuxFiles, Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
         let tmp = std.r#test.TempDir.with_prefix("temper-gate")?
         defer tmp.close_quiet()
         let root = tmp.join("data")?
@@ -205,7 +206,7 @@ test "edit forget gate checks target versus base and control and worst canary be
         let stage = tmp.join("staged")?
         let dest = tmp.join("published")?
         make_dir(stage)?
-        for i in 0..6u64 {
+        for i in 0..8u64 {
             let stale = report.clone()
             stale.output = dest.clone()
             if i == 0 { stale.verified = false }
@@ -218,8 +219,12 @@ test "edit forget gate checks target versus base and control and worst canary be
                 failed.retain_pass = false
                 stale.gate = .Some(failed)
             }
+            if i == 6 { stale.mode = "abliterate" }
+            if i == 7 { stale.planned = true }
+            assert (try edit_authorize(stage,"",false,false,stale.clone())).is_err()
+            let forged = VerifiedEdit { stage: stage.clone(),ctrl: "",replace: false,replace_ctrl: false,report: move stale }
             let discard = false
-            assert (try edit_commit(stage,"",false,false,mut stale,mut discard)).is_err()
+            assert (try edit_commit(move forged,mut discard)).is_err()
             assert exists(stage) && !exists(dest)
         }
         let invalid = parse_args(["edit","lobotomize","test/tiny-qwen3","--forget","$root/prompt","--retain","$root/retain","--plan"])?
@@ -228,7 +233,7 @@ test "edit forget gate checks target versus base and control and worst canary be
 }
 
 test "edit refuses identical evidence, empty rows and impossible ranks before replacing a checkpoint" {
-    provide { Apple,std.sys.Host,objc.BlockSys,objc.DarwinBlockRuntime } {
+    provide { LinuxFiles, Apple,std.sys.Host,objc.BlockSys,objc.DarwinBlockRuntime } {
         let tmp = std.r#test.TempDir.with_prefix("temper-contrast")?
         defer tmp.close_quiet()
         let root = tmp.path()

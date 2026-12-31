@@ -24,7 +24,7 @@ test "distill CLI keeps offline options local and delegates the online shortcut 
 }
 
 test "distill cache sizes match both aligned files and preserve masks, temperature and omitted mass" {
-    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+    provide { std.sys.Host,LinuxFiles, Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
         let tmp = std.r#test.TempDir.with_prefix("temper-kd")?
         defer tmp.close_quiet()
         let data = tmp.join("rows.jsonl")?
@@ -91,7 +91,7 @@ test "distill cache sizes match both aligned files and preserve masks, temperatu
 }
 
 test "distill train reduces all three losses without teacher or data and reloads LoRA and dense students" {
-    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+    provide { std.sys.Host,LinuxFiles, Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
         let tmp = std.r#test.TempDir.with_prefix("temper-kd-fit")?
         defer tmp.close_quiet()
         let data = tmp.join("rows.jsonl")?
@@ -162,7 +162,7 @@ test "distill train reduces all three losses without teacher or data and reloads
 }
 
 test "distill train rejects manifest, temperature, tokenizer and late target corruption before publication" {
-    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+    provide { std.sys.Host,LinuxFiles, Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
         let tmp = std.r#test.TempDir.with_prefix("temper-kd-integrity")?
         defer tmp.close_quiet()
         let root = tmp.join("root")?
@@ -232,9 +232,10 @@ test "distill train rejects manifest, temperature, tokenizer and late target cor
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "distill train selects Metal only for student replay and preserves CPU defaults" {
-    if !std.os.macos() { return }
-    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+    provide { std.sys.Host,LinuxFiles, Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
         let tmp = std.r#test.TempDir.with_prefix("temper-kd-device")?
         defer tmp.close_quiet()
         let data = tmp.join("rows.jsonl")?
@@ -269,9 +270,10 @@ test "distill train selects Metal only for student replay and preserves CPU defa
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "cached Metal losses agree with CPU for a single input, masked prompts and a vocabulary batch tail" {
-    if !std.os.macos() { return }
-    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+    provide { std.sys.Host,LinuxFiles, Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
         let tmp = std.r#test.TempDir.with_prefix("temper-kd-tail")?
         defer tmp.close_quiet()
         let root = tmp.join("root")?

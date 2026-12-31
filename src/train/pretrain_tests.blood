@@ -13,7 +13,7 @@ priv fn polar_error(x: [f32], rows: u64, cols: u64) -> f64 {
 }
 
 test "pretrain Muon takes five polar steps on tall, wide and zero momentum" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         let r = Generator { state: 321 }
         let x = r.init(64*16,0.2)
         let a = muon_polar(.Cpu,x.clone(),64,16)?
@@ -22,7 +22,7 @@ test "pretrain Muon takes five polar steps on tall, wide and zero momentum" {
         if err > 0.001 { fail bad("Muon orthogonality error $err") }
         assert max_difference(a,transpose(b,64)) < 0.00001
         assert muon_polar(.Cpu,zeros(8),2,4)? == zeros(8)
-        if std.os.macos() {
+        if std.os.target() == .MacOs && !headless_ci() {
             let m = open_metal()?
             defer close_metal(m)
             let tall = muon_polar(.Metal(m),x.clone(),64,16)?
@@ -35,7 +35,7 @@ test "pretrain Muon takes five polar steps on tall, wide and zero momentum" {
 }
 
 test "pretrain Polar Express bounds the singular value ripple and agrees across Muon paths" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         let math = PreMath { express: true }
         assert pre_math(std.json.Cursor.new(pre_config(pre_fixture("tiny"),math)))?.express
         for i in 0..1001u64 {
@@ -50,7 +50,7 @@ test "pretrain Polar Express bounds the singular value ripple and agrees across 
         let x = rng.init(128*64,0.2)
         let ref = muon_polar(.Cpu,x.clone(),128,64,true)?
         assert max_difference(ref,transpose(muon_polar(.Cpu,transpose(x,64),64,128,true)?,128)) < 0.00001
-        if std.os.macos() {
+        if std.os.target() == .MacOs && !headless_ci() {
             let m = open_metal()?
             defer close_metal(m)
             let b = begin_metal(m)?
@@ -181,12 +181,12 @@ priv fn pre_probes(s: Shape, device: Backend, seq: Sequence, mut model: PreModel
 }
 
 test "pretrain finite differences cover every transformer, LFM3 and Qwen3.5 parameter" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         for family in ["tiny","lfm3","qwen3.5"] {
             let s = pre_fixture(family)
             let fd = pre_differences(s,.Cpu)?
             assert fd.checked == 2*pre_specs(s)?.len() && fd.first <= 0.01 && fd.fit <= 0.01
-            if std.os.macos() {
+            if std.os.target() == .MacOs && !headless_ci() {
                 let m = open_metal()?
                 defer close_metal(m)
                 let gpu = pre_differences(s,.Metal(m))?
@@ -232,11 +232,11 @@ priv fn pre_isolation(s: Shape, device: Backend) needs { Apple } fails { Problem
 }
 
 test "pretrain packed loss and gradients respect weights, RoPE, conv and DeltaNet document boundaries" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         for family in ["tiny","lfm3","qwen3.5"] {
             let s = pre_fixture(family)
             pre_isolation(s,.Cpu)?
-            if std.os.macos() {
+            if std.os.target() == .MacOs && !headless_ci() {
                 let m = open_metal()?
                 defer close_metal(m)
                 pre_isolation(s,.Metal(m))?
@@ -515,31 +515,31 @@ test "pretrain block attention residuals pass independent packed finite differen
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain block attention residuals retain the same Metal gradients through rematerialization" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let s = depth_fixture()
-            let model = depth_fixture_weights(s)?
-            let owners: Vec<Obj> = []
-            defer release_buffers(owners)
-            pre_resident(m,mut model,mut owners)?
-            let (all,fast,_) = pre_replay_test(m,s,model,s.layers)?
-            let (part,mid,_) = pre_replay_test(m,s,model,1)?
-            let (none,slow,_) = pre_replay_test(m,s,model,0)?
-            assert all == part && part == none && fast < mid && mid < slow
-            let cpu = depth_fixture_weights(s)?
-            let bins = pack_sequences(pre_examples(),s.context)?
-            for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
-            let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
-            assert fd.first <= 0.01 && fd.fit <= 0.01
-            pre_resident_isolation(m,s,model)?
-            s.tied = true
-            s.layers = 3
-            s.kinds = ["full_attention","sliding_attention","full_attention"]
-            pre_compare_tape(m,s)?
-        }
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = depth_fixture()
+        let model = depth_fixture_weights(s)?
+        let owners: Vec<Obj> = []
+        defer release_buffers(owners)
+        pre_resident(m,mut model,mut owners)?
+        let (all,fast,_) = pre_replay_test(m,s,model,s.layers)?
+        let (part,mid,_) = pre_replay_test(m,s,model,1)?
+        let (none,slow,_) = pre_replay_test(m,s,model,0)?
+        assert all == part && part == none && fast < mid && mid < slow
+        let cpu = depth_fixture_weights(s)?
+        let bins = pack_sequences(pre_examples(),s.context)?
+        for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
+        let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
+        assert fd.first <= 0.01 && fd.fit <= 0.01
+        pre_resident_isolation(m,s,model)?
+        s.tied = true
+        s.layers = 3
+        s.kinds = ["full_attention","sliding_attention","full_attention"]
+        pre_compare_tape(m,s)?
     }
 }
 
@@ -570,154 +570,154 @@ test "pretrain depth stacking copies independent master weights and both moment 
     assert model.params[pre_id(model,"residual.8.weight")?].opt.v[0] == 3.0
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain depth stacking resumes before and after the Metal transition with exact active FLOPs" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        if std.os.macos() {
-            let tmp = std.r#test.TempDir.with_prefix("temper-stack")?
-            defer tmp.close() ?? ()
-            let root = tmp.path()
-            let source = "$root/model"
-            make_dir(source)?
-            let s = depth_fixture()
-            atom("$source/config.json",pre_config(s,PreMath { stack: true,express: true }))?
-            let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",5)
-            let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",
-                             batch_size: 1,iters: 5,max_length: 32,save_every: 1,schedule: "wsd",warmup_steps: 1,
-                             min_lr: 0.0001,learning_rate: 0.001,seed: 43 }
-            let p = plan_run(c,corpus,"",source)?
-            let first = create_run(root,p,corpus,"")?
-            train_worker(root,first.id)?
-            let dir = run_dir(root,first.id)?
-            let metrics = get_metrics(dir)?
-            assert metrics.len() == 5
-            for metric in metrics {
-                let active = if metric.step <= 2 { pre_count(pre_shallow(s))? } else { pre_count(s)? }
-                assert metric.metal_submissions == 1 && metric.model_flops == 6*active*metrics[0].tokens
-            }
-            for step in [2u64,3] {
-                let clone = resume_run(root,first.id,Resume { step })?
-                train_worker(root,clone.id)?
-                let resumed = run_dir(root,clone.id)?
-                assert read_checkpoint(dir,5)?.sha256 == read_checkpoint(resumed,5)?.sha256
-                assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
-            }
-            let published = pre_math_source("$dir/artifact")?
-            assert !published.stack && !published.express
+        let tmp = std.r#test.TempDir.with_prefix("temper-stack")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let source = "$root/model"
+        make_dir(source)?
+        let s = depth_fixture()
+        atom("$source/config.json",pre_config(s,PreMath { stack: true,express: true }))?
+        let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",5)
+        let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",
+                         batch_size: 1,iters: 5,max_length: 32,save_every: 1,schedule: "wsd",warmup_steps: 1,
+                         min_lr: 0.0001,learning_rate: 0.001,seed: 43 }
+        let p = plan_run(c,corpus,"",source)?
+        let first = create_run(root,p,corpus,"")?
+        train_worker(root,first.id)?
+        let dir = run_dir(root,first.id)?
+        let metrics = get_metrics(dir)?
+        assert metrics.len() == 5
+        for metric in metrics {
+            let active = if metric.step <= 2 { pre_count(pre_shallow(s))? } else { pre_count(s)? }
+            assert metric.metal_submissions == 1 && metric.model_flops == 6*active*metrics[0].tokens
         }
+        for step in [2u64,3] {
+            let clone = resume_run(root,first.id,Resume { step })?
+            train_worker(root,clone.id)?
+            let resumed = run_dir(root,clone.id)?
+            assert read_checkpoint(dir,5)?.sha256 == read_checkpoint(resumed,5)?.sha256
+            assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
+        }
+        let published = pre_math_source("$dir/artifact")?
+        assert !published.stack && !published.express
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain resident gradients pass independent FP32 finite differences on every tensor" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let fd = pre_resident_differences(m)?
-            assert fd.checked == 2*pre_specs(pre_flash_fixture("tiny"))?.len()
-            assert fd.first <= 0.01 && fd.fit <= 0.01
-            let mixed = pre_resident_differences(m,true)?
-            assert mixed.checked == 28 && mixed.first <= 0.01 && mixed.fit <= 0.01
-        }
+        let m = open_metal()?
+        defer close_metal(m)
+        let fd = pre_resident_differences(m)?
+        assert fd.checked == 2*pre_specs(pre_flash_fixture("tiny"))?.len()
+        assert fd.first <= 0.01 && fd.fit <= 0.01
+        let mixed = pre_resident_differences(m,true)?
+        assert mixed.checked == 28 && mixed.first <= 0.01 && mixed.fit <= 0.01
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain resident tape preserves masks, tied weights, accumulation, clipping and optimizer moments" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            for tied in [false,true] {
-                let s = pre_flash_fixture("tiny")
-                s.tied = tied
-                let model = pre_init(s,93)?
-                let cpu = pre_init(s,93)?
-                let owners: Vec<Obj> = []
-                defer release_buffers(owners)
-                pre_resident(m,mut model,mut owners)?
-                let rows = pre_examples()
-                let bins = pack_sequences(rows,s.context)?
-                let c = Config { clip: 0.1,decay: 0.01 }
-                let group = PreGroup { backward: true }
-                let ref = PreScore {}
-                let w = pre_weights(cpu,.Cpu)?
-                defer w.close()
-                for step in 0..2u64 {
-                    pre_add(mut ref,pre_objective(w,s,bins[0],mut cpu,true,[0.25,1.5])?)
-                    pre_append(mut group.data,s,bins[0],[0.25,1.5])?
-                    clear_stats(.Metal(m))
-                    pre_submit(m,model,s,mut group,c,step,0.001)?
-                    let stats = load_stats(m)
-                    assert stats[0] == 1 && stats[5] == 8+step*4
-                    assert (ref.nll-group.total.nll).abs() < 0.0001 && ref.correct == group.total.correct
-                    assert group.total.mass == ref.mass && group.total.labels == ref.labels
-                    for i in 0..model.params.len() {
-                        let grad = pre_read_view(model.resident[i].grad)?
-                        let err = max_difference(grad,cpu.params[i].opt.grad)
-                        if err > 0.0001 { fail bad("Resident gradient ${cpu.params[i].name} $err") }
-                    }
-                }
-                let norm = pretrain_update(.Cpu,mut cpu.params,1,0.001,ref.mass.to_f32(),c.decay,c.clip)?
-                assert (group.norm-norm).abs() < 0.0001 && norm > c.clip
+        let m = open_metal()?
+        defer close_metal(m)
+        for tied in [false,true] {
+            let s = pre_flash_fixture("tiny")
+            s.tied = tied
+            let model = pre_init(s,93)?
+            let cpu = pre_init(s,93)?
+            let owners: Vec<Obj> = []
+            defer release_buffers(owners)
+            pre_resident(m,mut model,mut owners)?
+            let rows = pre_examples()
+            let bins = pack_sequences(rows,s.context)?
+            let c = Config { clip: 0.1,decay: 0.01 }
+            let group = PreGroup { backward: true }
+            let ref = PreScore {}
+            let w = pre_weights(cpu,.Cpu)?
+            defer w.close()
+            for step in 0..2u64 {
+                pre_add(mut ref,pre_objective(w,s,bins[0],mut cpu,true,[0.25,1.5])?)
+                pre_append(mut group.data,s,bins[0],[0.25,1.5])?
+                clear_stats(.Metal(m))
+                pre_submit(m,model,s,mut group,c,step,0.001)?
+                let stats = load_stats(m)
+                assert stats[0] == 1 && stats[5] == 8+step*4
+                assert (ref.nll-group.total.nll).abs() < 0.0001 && ref.correct == group.total.correct
+                assert group.total.mass == ref.mass && group.total.labels == ref.labels
                 for i in 0..model.params.len() {
-                    let p = cpu.params[i]
-                    let t = model.resident[i]
-                    assert max_difference(pre_read_view(t.m)?,p.opt.m) < 0.00001
-                    if t.v is .Some(v) { assert max_difference(pre_read_view(v)?,p.opt.v) < 0.00001 }
-                    let err = max_difference(pre_read_view(t.value)?,p.value)
-                    if err > 0.0001 { fail bad("Resident optimizer ${p.name} $err") }
+                    let grad = pre_read_view(model.resident[i].grad)?
+                    let err = max_difference(grad,cpu.params[i].opt.grad)
+                    if err > 0.0001 { fail bad("Resident gradient ${cpu.params[i].name} $err") }
                 }
-                pre_resident_isolation(m,s,model)?
             }
+            let norm = pretrain_update(.Cpu,mut cpu.params,1,0.001,ref.mass.to_f32(),c.decay,c.clip)?
+            assert (group.norm-norm).abs() < 0.0001 && norm > c.clip
+            for i in 0..model.params.len() {
+                let p = cpu.params[i]
+                let t = model.resident[i]
+                assert max_difference(pre_read_view(t.m)?,p.opt.m) < 0.00001
+                if t.v is .Some(v) { assert max_difference(pre_read_view(v)?,p.opt.v) < 0.00001 }
+                let err = max_difference(pre_read_view(t.value)?,p.value)
+                if err > 0.0001 { fail bad("Resident optimizer ${p.name} $err") }
+            }
+            pre_resident_isolation(m,s,model)?
         }
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain resident Metal checkpoint restores every slot and resumes with identical validation" {
     provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
-        if std.os.macos() {
-            let tmp = std.r#test.TempDir.with_prefix("temper-resident")?
-            defer tmp.close() ?? ()
-            let root = tmp.path()
-            let input = "$root/config"
-            make_dir(input)?
-            let s = pre_flash_fixture("tiny")
-            s.hidden = 128
-            s.inter = 256
-            s.relu2 = true
-            s.softcap = 3.0
-            atom("$input/config.json",pre_config(s,PreMath { z_loss: 0.0001 }))?
-            let raw = std.text.repeat("{\"text\":\"abc def ghi jklm\"}\n",8)
-            let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",seed: 43,
-                             batch_size: 2,accumulation: 2,iters: 4,max_length: 32,save_every: 2,eval_every: 2,
-                             schedule: "wsd",warmup_steps: 1,min_lr: 0.0001,learning_rate: 0.001 }
-            let p = plan_run(c,raw,raw,input)?
-            let first = create_run(root,p,raw,raw)?
-            train_worker(root,first.id)?
-            let dir = run_dir(root,first.id)?
-            let child = resume_run(root,first.id,Resume { step: 2 })?
-            train_worker(root,child.id)?
-            let resumed = run_dir(root,child.id)?
-            let metrics = get_metrics(dir)?
-            assert metrics.len() == 4 && metrics[3].loss < metrics[0].loss
-            for metric in metrics { assert metric.metal_submissions == 1 && metric.metal_readback == 12 }
-            assert metrics[3].eval_tokens == 128 && metrics[3].eval_loss > 0.0
-            assert read_checkpoint(dir,4)?.sha256 == read_checkpoint(resumed,4)?.sha256
-            assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
-            let exported = "$dir/artifact"
-            let saved = read_shape(local_model(exported)?,exported)?
-            assert saved.relu2 && saved.softcap == s.softcap
-            let w = load_verified("$exported/model.safetensors",read_artifact(dir)?.sha256)?
-            defer w.close()
-            let ids: [u64;4] = [3,20,7,9]
-            let a = History.create(saved,false)
-            let cpu = dense_decoder(w,saved,ids,mut a)?
-            let device = open_metal()?
-            defer close_metal(device)
-            w.backend = .Metal(device)
-            let b = History.create(saved,false)
-            let gpu = dense_decoder(w,saved,ids,mut b)?
-            assert max_difference(cpu,gpu) < 0.0001
-        }
+        let tmp = std.r#test.TempDir.with_prefix("temper-resident")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let input = "$root/config"
+        make_dir(input)?
+        let s = pre_flash_fixture("tiny")
+        s.hidden = 128
+        s.inter = 256
+        s.relu2 = true
+        s.softcap = 3.0
+        atom("$input/config.json",pre_config(s,PreMath { z_loss: 0.0001 }))?
+        let raw = std.text.repeat("{\"text\":\"abc def ghi jklm\"}\n",8)
+        let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "metal",dataset: "train",seed: 43,
+                         batch_size: 2,accumulation: 2,iters: 4,max_length: 32,save_every: 2,eval_every: 2,
+                         schedule: "wsd",warmup_steps: 1,min_lr: 0.0001,learning_rate: 0.001 }
+        let p = plan_run(c,raw,raw,input)?
+        let first = create_run(root,p,raw,raw)?
+        train_worker(root,first.id)?
+        let dir = run_dir(root,first.id)?
+        let child = resume_run(root,first.id,Resume { step: 2 })?
+        train_worker(root,child.id)?
+        let resumed = run_dir(root,child.id)?
+        let metrics = get_metrics(dir)?
+        assert metrics.len() == 4 && metrics[3].loss < metrics[0].loss
+        for metric in metrics { assert metric.metal_submissions == 1 && metric.metal_readback == 12 }
+        assert metrics[3].eval_tokens == 128 && metrics[3].eval_loss > 0.0
+        assert read_checkpoint(dir,4)?.sha256 == read_checkpoint(resumed,4)?.sha256
+        assert read_artifact(dir)?.sha256 == read_artifact(resumed)?.sha256
+        let exported = "$dir/artifact"
+        let saved = read_shape(local_model(exported)?,exported)?
+        assert saved.relu2 && saved.softcap == s.softcap
+        let w = load_verified("$exported/model.safetensors",read_artifact(dir)?.sha256)?
+        defer w.close()
+        let ids: [u64;4] = [3,20,7,9]
+        let a = History.create(saved,false)
+        let cpu = dense_decoder(w,saved,ids,mut a)?
+        let device = open_metal()?
+        defer close_metal(device)
+        w.backend = .Metal(device)
+        let b = History.create(saved,false)
+        let gpu = dense_decoder(w,saved,ids,mut b)?
+        assert max_difference(cpu,gpu) < 0.0001
     }
 }
 
@@ -752,44 +752,44 @@ priv fn pre_matrix_error(m: Metal, precision: PrePrecision, op: PreProduct, n: u
     pre_relative(got,expected)
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain native Half and BFloat training contractions support outer products and ragged tiles" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            for op in [PreProduct.Forward,PreProduct.Input,PreProduct.Weight] {
-                for precision in [PrePrecision.Half,PrePrecision.BFloat] {
-                    let tol = if precision is .Half { 0.0005f64 } else { 0.004f64 }
-                    let square = pre_matrix_error(m,precision,op,128,64,128)?
-                    let edge = pre_matrix_error(m,precision,op,73,100,92)?
-                    if !(square < tol && edge < tol) { fail bad("Training contraction errors $square $edge") }
-                }
+        let m = open_metal()?
+        defer close_metal(m)
+        for op in [PreProduct.Forward,PreProduct.Input,PreProduct.Weight] {
+            for precision in [PrePrecision.Half,PrePrecision.BFloat] {
+                let tol = if precision is .Half { 0.0005f64 } else { 0.004f64 }
+                let square = pre_matrix_error(m,precision,op,128,64,128)?
+                let edge = pre_matrix_error(m,precision,op,73,100,92)?
+                if !(square < tol && edge < tol) { fail bad("Training contraction errors $square $edge") }
             }
         }
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain FP32 resident polar iteration stays orthogonal on native tall and wide products" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let r = Generator { state: 321 }
-            let x = r.init(512*128,0.2)
-            let b = begin_metal(m)?
-            defer b.close()
-            let a = b.upload(x)?
-            let z = b.upload(transpose(x,128))?
-            let u = b.upload(zeros(128*512))?
-            let tall = pre_polar(mut b,a,512,128)?
-            let wide = pre_polar(mut b,z,128,512)?
-            let zero = pre_polar(mut b,u,128,512)?
-            b.finish()?
-            let y = read_result(b,tall)?
-            assert polar_error(y,512,128) < 0.0001
-            assert max_difference(y,transpose(read_result(b,wide)?,512)) < 0.00001
-            assert read_result(b,zero)? == zeros(128*512)
-        }
+        let m = open_metal()?
+        defer close_metal(m)
+        let r = Generator { state: 321 }
+        let x = r.init(512*128,0.2)
+        let b = begin_metal(m)?
+        defer b.close()
+        let a = b.upload(x)?
+        let z = b.upload(transpose(x,128))?
+        let u = b.upload(zeros(128*512))?
+        let tall = pre_polar(mut b,a,512,128)?
+        let wide = pre_polar(mut b,z,128,512)?
+        let zero = pre_polar(mut b,u,128,512)?
+        b.finish()?
+        let y = read_result(b,tall)?
+        assert polar_error(y,512,128) < 0.0001
+        assert max_difference(y,transpose(read_result(b,wide)?,512)) < 0.00001
+        assert read_result(b,zero)? == zeros(128*512)
     }
 }
 
@@ -851,22 +851,22 @@ priv fn pre_cut_errors(m: Metal, vocab: u64, cap: f32, penalty: f32)
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain cut cross-entropy matches dense FP32 derivatives and bounds vocabulary activation memory" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            for e in [pre_cut_errors(m,32768,0.0,0.0)?,pre_cut_errors(m,32771,1.5,0.001)?] {
-                if !(e.loss <= 0.0001 && e.dx <= 0.0001 && e.dw <= 0.0001 && e.dense_bytes >= 5*e.scratch_bytes) {
-                    fail bad("Cut cross-entropy error ${std.json.encode(e)}")
-                }
+        let m = open_metal()?
+        defer close_metal(m)
+        for e in [pre_cut_errors(m,32768,0.0,0.0)?,pre_cut_errors(m,32771,1.5,0.001)?] {
+            if !(e.loss <= 0.0001 && e.dx <= 0.0001 && e.dw <= 0.0001 && e.dense_bytes >= 5*e.scratch_bytes) {
+                fail bad("Cut cross-entropy error ${std.json.encode(e)}")
             }
         }
     }
 }
 
 test "pretrain logit settings survive snapshots and capped z-loss differentiates the whole network" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         let s = pre_flash_fixture("tiny")
         s.softcap = 1.5
         s.logit_scale = 1.25
@@ -876,7 +876,7 @@ test "pretrain logit settings survive snapshots and capped z-loss differentiates
         assert opts.z_loss == math.z_loss && opts.precision is .BFloat
         assert pre_config(pre_shape(raw)?,opts) == raw
         assert (try pre_shape(std.text.replace(raw,"\"z_loss\":0.001","\"z_loss\":-1"))).is_err()
-        if std.os.macos() {
+        if std.os.target() == .MacOs && !headless_ci() {
             let m = open_metal()?
             defer close_metal(m)
             let bins = pack_sequences(pre_examples(),s.context)?
@@ -912,27 +912,27 @@ priv fn pre_replay_test(m: Metal, s: Shape, model: PreModel, keep: u64)
     (move values,b.dispatches,b.cursor+b.overflow_bytes)
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain squared ReLU gate and selective rematerialization preserve all parameter gradients" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let s = pre_flash_fixture("tiny")
-            s.relu2 = true
-            let model = pre_init(s,731)?
-            let owners: Vec<Obj> = []
-            defer release_buffers(owners)
-            pre_resident(m,mut model,mut owners)?
-            let (all,fast,peak) = pre_replay_test(m,s,model,2)?
-            let (part,mid,_) = pre_replay_test(m,s,model,1)?
-            let (none,slow,small) = pre_replay_test(m,s,model,0)?
-            assert all == part && part == none && fast < mid && mid < slow && small < peak
-            let cpu = pre_init(s,731)?
-            let bins = pack_sequences(pre_examples(),s.context)?
-            for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
-            let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
-            assert fd.first <= 0.01 && fd.fit <= 0.01
-        }
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = pre_flash_fixture("tiny")
+        s.relu2 = true
+        let model = pre_init(s,731)?
+        let owners: Vec<Obj> = []
+        defer release_buffers(owners)
+        pre_resident(m,mut model,mut owners)?
+        let (all,fast,peak) = pre_replay_test(m,s,model,2)?
+        let (part,mid,_) = pre_replay_test(m,s,model,1)?
+        let (none,slow,small) = pre_replay_test(m,s,model,0)?
+        assert all == part && part == none && fast < mid && mid < slow && small < peak
+        let cpu = pre_init(s,731)?
+        let bins = pack_sequences(pre_examples(),s.context)?
+        for i in 0..cpu.params.len() { cpu.params[i].opt.grad = pre_read_view(model.resident[i].grad)? }
+        let fd = pre_probes(s,.Cpu,bins[0],mut cpu)?
+        assert fd.first <= 0.01 && fd.fit <= 0.01
     }
 }
 
@@ -981,53 +981,53 @@ priv fn pre_resident_isolation(m: Metal, s: Shape, model: PreModel) needs { Appl
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain resident attention keeps the true scale and document boundaries at custom head widths" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            for width in [8u64,64,96,128,160,256,300,512] {
-                let s = pre_fixture("tiny")
-                s.hd = width
-                s.rotary = width/2
-                pre_compare_tape(m,s)?
-            }
+        let m = open_metal()?
+        defer close_metal(m)
+        for width in [8u64,64,96,128,160,256,300,512] {
+            let s = pre_fixture("tiny")
+            s.hd = width
+            s.rotary = width/2
+            pre_compare_tape(m,s)?
         }
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain LFM3 retains both rotary schedules and resets the resident short convolution" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            // A mean of the per-document losses gives both examples equal weight.
-            let weights: [f32;2] = [0.5/9.0,0.5/8.0]
-            pre_compare_tape(m,pre_fixture("lfm3"),weights)?
-            pre_compare_tape(m,pre_flash_fixture("lfm3"),weights)?
-            let fd = pre_resident_differences(m,false,"lfm3")?
-            assert fd.first <= 0.01 && fd.fit <= 0.01 && fd.checked == 2*pre_specs(pre_flash_fixture("lfm3"))?.len()
-        }
+        let m = open_metal()?
+        defer close_metal(m)
+        // A mean of the per-document losses gives both examples equal weight.
+        let weights: [f32;2] = [0.5/9.0,0.5/8.0]
+        pre_compare_tape(m,pre_fixture("lfm3"),weights)?
+        pre_compare_tape(m,pre_flash_fixture("lfm3"),weights)?
+        let fd = pre_resident_differences(m,false,"lfm3")?
+        assert fd.first <= 0.01 && fd.fit <= 0.01 && fd.checked == 2*pre_specs(pre_flash_fixture("lfm3"))?.len()
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "pretrain Qwen3.5 resets resident DeltaNet and its adjoint across packed documents" {
     provide { Apple } {
-        if std.os.macos() {
-            let m = open_metal()?
-            defer close_metal(m)
-            let weights: [f32;2] = [0.5/9.0,0.5/8.0]
-            pre_compare_tape(m,pre_fixture("qwen3.5"),weights)?
-            let s = pre_flash_fixture("qwen3.5")
-            s.kd = 64
-            s.vd = 32
-            pre_compare_tape(m,s,weights)?
-            s.kd = 128
-            s.vd = 128
-            pre_compare_tape(m,s,weights)?
-            let fd = pre_resident_differences(m,false,"qwen3.5")?
-            assert fd.first <= 0.01 && fd.fit <= 0.01 && fd.checked == 2*pre_specs(s)?.len()
-        }
+        let m = open_metal()?
+        defer close_metal(m)
+        let weights: [f32;2] = [0.5/9.0,0.5/8.0]
+        pre_compare_tape(m,pre_fixture("qwen3.5"),weights)?
+        let s = pre_flash_fixture("qwen3.5")
+        s.kd = 64
+        s.vd = 32
+        pre_compare_tape(m,s,weights)?
+        s.kd = 128
+        s.vd = 128
+        pre_compare_tape(m,s,weights)?
+        let fd = pre_resident_differences(m,false,"qwen3.5")?
+        assert fd.first <= 0.01 && fd.fit <= 0.01 && fd.checked == 2*pre_specs(s)?.len()
     }
 }
 
@@ -1072,8 +1072,9 @@ test "pretrain uses fitted SuperBPE IDs and reloads the same tokenizer from an i
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "resident Block AttnRes and cut loss isolate the first and last labels of partial tiles" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -1130,8 +1131,9 @@ test "resident Block AttnRes and cut loss isolate the first and last labels of p
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "masked suffix length cannot change a first-token mixed precision update" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -1164,6 +1166,48 @@ test "masked suffix length cannot change a first-token mixed precision update" {
                     for v in pre_read_view(t.m)? { assert v == 0.0 }
                 }
             }
+        }
+    }
+}
+
+test "CPU single visible key gives exact V and zero query and key gradients" {
+    let rng = Generator { state: 65715 }
+    let s = tiny_shape()
+    s.heads = 1; s.kv = 1
+    for width in [128u64,256] {
+        s.hd = width
+        for n in [1u64,17] {
+            let window = if n == 1 { 0u64 } else { 1u64 }
+            let t = AttentionTrace { q: rng.init(n*width,1.0),k: rng.init(n*width,1.0),v: rng.init(n*width,1.0) }
+            let dy = rng.init(n*width,0.15)
+            t.context = attend(s,t.q,t.k,t.v,window)
+            assert t.context == t.v
+            let g = attention_adjoint(s,t,dy,window,BiasTerms {})
+            assert g.q == zeros(n*width) && g.k == zeros(n*width) && g.v == dy
+        }
+    }
+}
+
+test "CPU masked trailing suffix preserves first-token loss and all gradients" {
+    provide { Apple } {
+        let s = pre_fixture("tiny")
+        s.context = 130
+        s.block_attnres = true
+        let base = pre_init(s,777)?
+        let w = pre_weights(base,.Cpu)?
+        defer w.close()
+        let short = pre_init(s,777)?
+        let padded = pre_init(s,777)?
+        let seq = Sequence { ids: [3,40],mask: [false,true],seq_idx: [0,0],local_pos: [0,1] }
+        let a = pre_objective(w,s,seq,mut short,true)?
+        for i in 2..130u64 {
+            seq.ids.push((3+37*i)%s.vocab)
+            seq.mask.push(false); seq.seq_idx.push(0); seq.local_pos.push(i)
+        }
+        let b = pre_objective(w,s,seq,mut padded,true)?
+        assert a.positions == 1 && b.positions == 129 && a.labels == 1 && b.labels == 1 && a.nll == b.nll
+        for i in 0..short.params.len() {
+            assert short.params[i].opt.grad == padded.params[i].opt.grad
         }
     }
 }

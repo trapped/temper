@@ -1,7 +1,8 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "bounded sampling checks full-vocabulary draws, ties, the last partial tile and nonfinite scores" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         s.vocab = 200256
@@ -65,8 +66,9 @@ test "bounded sampling checks full-vocabulary draws, ties, the last partial tile
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "bounded sampling matches the full head for every group width, inactive lanes and fallback temperatures" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = muse_fixture_shape()
         s.vocab = 4099
@@ -98,8 +100,9 @@ test "bounded sampling matches the full head for every group width, inactive lan
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "resident group prefill keeps KV on Metal across sliding windows and preserves every rollout checkpoint" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-group-cache")?
         defer tmp.close() ?? ()
@@ -158,8 +161,9 @@ test "resident group prefill keeps KV on Metal across sliding windows and preser
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "chunked Muse prompts retain exact logits, frozen boundaries and continuations on either side of 512" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-muse-chunks")?
         defer tmp.close() ?? ()

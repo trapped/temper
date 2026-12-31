@@ -31,7 +31,7 @@ priv fn muon_gram(mut b: MetalBatch, x: Binding, rows: u64, cols: u64)
 // First normalize the magnitude so the fourth power is safe in FP32.
 priv fn muon_bound(device: Backend, x: [f32], rows: u64, cols: u64) -> f32 needs { Apple } fails { Problem } {
     let r = std.num.min(rows,cols)
-    let square = if device is .Metal(m) {
+    let square = if std.os.target() == .MacOs && device is .Metal(m) {
         let b = begin_metal(m)?
         defer b.close()
         let input = b.upload(x)?
@@ -92,7 +92,7 @@ priv fn muon_polar(device: Backend, move direction: Vec<f32>, rows: u64, cols: u
     for i in 0..x.len() { x[i] /= size }
     let bound = muon_bound(device,x,r,d)?
     for i in 0..x.len() { x[i] /= bound }
-    if device is .Metal(m) { return metal_polar(m,x,r,d,express)? }
+    if std.os.target() == .MacOs && device is .Metal(m) { return metal_polar(m,x,r,d,express)? }
     for step in 0..polar_steps(express) {
         let (alpha,beta,gamma) = polar_coefficients(step,express)
         let a = mm(device,x,x,d)?

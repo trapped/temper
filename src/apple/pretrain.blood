@@ -422,7 +422,6 @@ priv fn pre_backward(mut b: MetalBatch, s: Shape, model: PreModel, ctx: PreConte
                      t: PreBlock, dy: Binding, dest: Binding, add: bool, bank_grad: Option<PreKV> = .None)
     needs { Apple } fails { Problem } {
     let p = "layers.$layer"
-    let names = dense_layout(s)
     let bias = pre_bias(s)
     let df = if t.ffn is .Some(norm) { pre_rms_back(mut b,norm,dy,s.post_eps,bias,add)? } else { dy }
     let branch = pre_mlp_back(mut b,s,model,p,t,df,add,.Some(dy))?

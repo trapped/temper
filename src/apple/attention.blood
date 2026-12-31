@@ -226,8 +226,9 @@ test "packed FlashAttention predicate matches the exact block diagonal window at
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal packed FlashAttention matches CPU across nonaligned documents and partial tiles" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)

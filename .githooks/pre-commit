@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Never validate a different version of a partially staged source file.
+git diff --quiet -- src pkg examples/metal package.blood package.lock workspace.blood || {
+    echo 'Stage or stash remaining source changes before linting the index.' >&2
+    exit 1
+}
+make -j3 audit-index check-kernels lint

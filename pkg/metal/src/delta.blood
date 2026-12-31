@@ -14,8 +14,9 @@ priv fn emit_delta(mut p: Parser, sig: Signature) -> str fails { Error } {
     // A shared-prefix prefill snapshots each column once. It has no
     // reverse sweep. Its extended dimensions carry [prefix, positions...].
     let shared = name.starts_with("delta_128_prefix_")
+    let entries = [name.clone(),"dv_$name","dqk_$name"]
     for mode in 0..(if shared { 1u64 } else { 3u64 }) {
-        let entry = if mode == 0 { name.clone() } else if mode == 1 { "dv_$name" } else { "dqk_$name" }
+        let entry = entries[mode]
         let kind = if mode == 0 { "delta" } else if mode == 1 { "delta_v" } else { "delta_qk" }
         let args: Vec<str> = ["qkv","rates"]
         if mode > 0 { args.push("dy") }

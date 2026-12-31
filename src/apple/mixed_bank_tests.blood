@@ -69,8 +69,9 @@ priv fn mixed_reference(w: Weights, expert: u64, down: bool) -> Vec<f32> fails {
     move weights
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Inkling NVFP4 and MXFP8 expert stacks preserve both channel layouts, scales and input gradients" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -125,8 +126,9 @@ test "Inkling NVFP4 and MXFP8 expert stacks preserve both channel layouts, scale
 
 // End the file in the middle of a VM page, as in the original checkpoint.
 // Make the very last expert active so both grouped dispatches are required.
+@target(os: "macos")
+@tag("gpu")
 test "Inkling maps the aligned prefix of a bank and stages only the final expert" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-ink-tail")?
         defer tmp.close() ?? ()
@@ -210,6 +212,8 @@ priv fn offset_stack(dir: str, bits: u64, skip: u64) -> Weights needs { std.sys.
     load_weights(dir)?
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Inkling byte-addressed kernels map unaligned U32 banks and scales for grouped and single-token replay" {
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-byte-banks")?

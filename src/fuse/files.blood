@@ -4,7 +4,7 @@ namespace temper
 // hard link, even when every tensor in a shard is frozen.
 priv fn copy_checkpoint_file(source: str, dest: str) needs { Apple, std.sys.Fs } fails { Problem } {
     let path = std.sys.Fs.resolve(source) ?? fail bad("Cannot resolve $source")
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         provide { std.mem.Arena } {
             let from = std.ffi.CStr.from_str(path) ?? fail bad("Malformed checkpoint filename")
             let to = std.ffi.CStr.from_str(dest) ?? fail bad("Malformed destination filename")
@@ -37,7 +37,7 @@ priv fn export_stage(dest: str, prefix: str) -> str needs { std.sys.Random, std.
 }
 
 priv fn publish_directory(stage: str, dest: str) needs { Apple, std.sys.Fs } fails { Problem } {
-    if std.os.macos() {
+    if std.os.target() == .MacOs {
         provide { std.mem.Arena } {
             let from = std.ffi.CStr.from_str(stage) ?? fail bad("Malformed staging path")
             let to = std.ffi.CStr.from_str(dest) ?? fail bad("Malformed output path")

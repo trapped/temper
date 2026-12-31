@@ -68,7 +68,7 @@ pub fn metal_cli(a: Args) needs { Apple, std.sys.Fs, std.sys.Env, std.sys.Stdio,
         else { std.sys.Stdio.write_out(out) ?? fail bad("Cannot write Metal source") }
         return
     }
-    if !std.os.macos() { fail bad("Compiling MSL pipelines requires an Apple device") }
+    if std.os.target() != .MacOs { fail bad("Compiling MSL pipelines requires an Apple device") }
     let pool = Apple.push_pool()
     defer Apple.pop_pool(pool)
     let device = Apple.default_device() ?? fail bad("No Metal device")
@@ -187,7 +187,7 @@ priv fn input_bytes(c: std.json.Cursor, b: metal.Binding, limit: u64) -> std.byt
 }
 
 priv fn release_buffers(buffers: [Obj]) needs { Apple } {
-    for b in buffers { Apple.drop_obj(b) }
+    if std.os.target() == .MacOs { for b in buffers { Apple.drop_obj(b) } }
 }
 
 priv fn run_kernel(device: Obj, module: Obj, k: metal.Kernel, grid: Grid, inputs: str)

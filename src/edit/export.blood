@@ -61,7 +61,7 @@ priv fn edit_apply(model: Session, stage: str, ctrl: str, list: Vec<Patch>, dirs
 }
 
 priv fn edit_export(root: str, model: Session, data: EditInputs, list: Vec<Patch>, mut plan: Repack, force: bool, verify: bool,
-                    mut r: EditReport) needs { std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime } fails { Problem } {
+                    mut r: EditReport) needs { std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,LinuxFiles, Apple,objc.BlockRuntime } fails { Problem } {
     let replace = quant_destination(model.base_path,r.output,force)?
     let replace_ctrl = !r.control_output.is_empty() && quant_destination(model.base_path,r.control_output,force)?
     let gate = r.mode == "lobotomize"
@@ -97,5 +97,6 @@ priv fn edit_export(root: str, model: Session, data: EditInputs, list: Vec<Patch
     if control && r.control_output.is_empty() {
         std.sys.Fs.remove_tree(ctrl) ?? fail bad("Cannot remove temporary control checkpoint")
     }
-    edit_commit(stage,ctrl,replace,replace_ctrl,mut r,mut discard_ctrl)?
+    let edit = edit_authorize(stage,ctrl,replace,replace_ctrl,r.clone())?
+    r = edit_commit(move edit,mut discard_ctrl)?
 }

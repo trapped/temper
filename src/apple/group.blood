@@ -161,6 +161,7 @@ priv fn group_hidden(m: Metal, w: Weights, s: Shape, storage: GroupKV, step: u64
 // leave the GPU. The caller owns storage even on cancellation or failure.
 priv fn prefill_muse(w: Weights, s: Shape, ids: [u64], lanes: u64, budget: u64, mut h: History,
                      mut storage: DecodeStorage) -> Option<Vec<f32>> needs { Apple } fails { Problem } {
+    if std.os.target() != .MacOs { return .None }
     let .Metal(m) = w.backend else { return .None }
     if !muse_eligible(s) || ids.len == 0 || ids.len > s.context || budget == 0 || lanes == 0 ||
        group_memory(s,ids.len,budget,lanes) > activation_budget(w) { return .None }

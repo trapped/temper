@@ -126,7 +126,7 @@ priv fn pre_linear(device: Backend, mut model: PreModel, key: str, x: [f32], dy:
     let cols = model.params[id].dims[1]
     let n = x.len/cols
     if n == 0 || x.len != n*cols || dy.len != n*rows { fail bad("Bad training projection $key") }
-    if device is .Metal(m) {
+    if std.os.target() == .MacOs && device is .Metal(m) {
         let b = begin_metal(m)?
         defer b.close()
         let input = b.upload(x)?
@@ -169,7 +169,7 @@ priv fn pre_attention(device: Backend, mut model: PreModel, s: Shape, layer: u64
     let dc = pre_linear(device,mut model,"$p.o_proj",t.output,dy)?
     let dg: Vec<f32> = if lfm { lfm3_gate_adjoint(t,mut dc,h) }
         else if qwen { split_output_gate(t,mut dc) } else { [] }
-    let g = if device is .Metal(m) && gpu_attention_shape(s,n,n,false) && flash_extent(s,n) {
+    let g = if std.os.target() == .MacOs && device is .Metal(m) && gpu_attention_shape(s,n,n,false) && flash_extent(s,n) {
         metal_attention_grad(m,s,t,dc,window)?
     } else { attention_adjoint(s,t,dc,window,BiasTerms {}) }
     if lfm {
@@ -259,8 +259,9 @@ priv fn pre_delta(w: Weights, mut model: PreModel, s: Shape, layer: u64,
     for i in 0..y.len()/d {
         rms(mut y.slice_mut(i*d,i*d+d),model.params[norm_id].value,s.eps,0.0)
         for j in i*d..i*d+d {
-            dz[j] = g[j]*y[j]*silu_prime(t.z[j])
-            g[j] *= silu(t.z[j])
+            let (dn,delta) = delta_pull(t.gate,t.z[j],y[j],g[j])
+            g[j] = dn
+            dz[j] = delta
         }
     }
     let dc = pre_norm(mut model,"$p.norm.weight",t.unscaled,g,d,s.eps,0.0)?
@@ -1014,6 +1015,7 @@ priv fn pre_write_floats(fd: std.os.Fd, mut sha: std.crypto.Sha256, data: [f32])
 // order as CPU checkpoints, without rebuilding a second model on the host.
 priv fn pre_write_resident(fd: std.os.Fd, mut sha: std.crypto.Sha256, view: Binding)
     needs { Apple, std.sys.Fs } fails { Problem } {
+    if std.os.target() != .MacOs { fail bad("Resident weights require Metal") }
     let offset: u64 = 0
     let data = zeros(std.num.min(262144u64,view.bytes/4))
     while offset < view.bytes {
@@ -1311,7 +1313,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
     defer close_backend(device)
     let owners: Vec<Obj> = []
     defer release_buffers(owners)
-    if device is .Metal(m) && pre_extent(s,c) > 0 { pre_resident(m,mut model,mut owners)? }
+    if std.os.target() == .MacOs && device is .Metal(m) && pre_extent(s,c) > 0 { pre_resident(m,mut model,mut owners)? }
     let cut = pre_stack_end(math,c)
     let full = s.clone()
     let count = p.trainable
@@ -1336,7 +1338,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
             if model.resident.is_empty() { pre_stack_cpu(mut model) }
         }
         let lr = learning_rate(p,run.step+1)
-        let (result,norm) = if device is .Metal(m) && !model.resident.is_empty() {
+        let (result,norm) = if std.os.target() == .MacOs && device is .Metal(m) && !model.resident.is_empty() {
             pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr)?
         } else {
             let score = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
@@ -1361,7 +1363,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
         let last = run.step == p.steps
         if p.eval_records > 0 && (last || run.step%c.eval_every == 0) && !exists("$dir/cancel") {
             phase(dir,mut run,"Evaluating")?
-            let eval = if device is .Metal(m) && !model.resident.is_empty() {
+            let eval = if std.os.target() == .MacOs && device is .Metal(m) && !model.resident.is_empty() {
                 let at = from
                 let ignored: u64 = 0
                 let (score,_) = pre_device_step(m,s,t,p,model,held,mut at,mut ignored,0,0.0)?

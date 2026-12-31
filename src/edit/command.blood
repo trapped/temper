@@ -80,7 +80,7 @@ priv fn edit_number(a: Args, key: str, fallback: str) -> f64 fails { Problem } {
 }
 
 priv fn edit_cli(e: Endpoint, a: Args) needs {
-    std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime,
+    std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,std.sys.Clock,LinuxFiles, Apple,objc.BlockRuntime,
 } fails { Problem } {
     if !e.remote.is_empty() { fail bad("Editing requires a local checkpoint") }
     let r = edit_model(e.root,a)?

@@ -134,7 +134,7 @@ priv fn full_attention(w: Weights, s: Shape, layer: u64, x: [f32], pos: u64, kee
     } else { [] }
     if mem.keys.is_empty() { mem.keys = move k; mem.values = move v }
     else { mem.keys.append_copy(k); mem.values.append_copy(v) }
-    let out = if w.backend is .Metal(device) && gpu_attention_shape(s,n,pos+n,!index.is_empty()) &&
+    let out = if std.os.target() == .MacOs && w.backend is .Metal(device) && gpu_attention_shape(s,n,pos+n,!index.is_empty()) &&
        (local.len == 0 || flash_extent(s,n)) {
         metal_attention(device,s,q,mem.keys,mem.values,window,local,trace.shared_prefix)?
     } else { attend_cached(s,q,mem.keys,mem.values,window,index,mem.compressed.keys,local,trace.shared_prefix) }
@@ -179,7 +179,25 @@ pub fn delta_net(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: LayerState
     delta_forward(w,s,layer,x,mut mem,mut trace)?
 }
 
+// Record the forward choice on every tape. Reverse passes never infer
+// the activation from the model name or the shapes of the projections.
+@derive(Copy)
+priv enum DeltaGate { Sigmoid, SiLU }
+
+priv fn delta_gate(s: Shape) -> DeltaGate fails { Problem } {
+    match s.family {
+        "qwen4" => .Sigmoid
+        "qwen3.5" => .SiLU
+        _ => fail bad("Unknown DeltaNet gate for ${s.family}")
+    }
+}
+
+priv fn delta_activation(gate: DeltaGate, z: f32) -> f32 {
+    match gate { .Sigmoid => sigmoid(z), .SiLU => silu(z) }
+}
+
 priv struct DeltaTrace {
+    gate: DeltaGate = .SiLU,
     shared_prefix: u64 = 0, local_pos: Vec<u64> = [],
     record: bool = false,
     a: Vec<f32> = [], b: Vec<f32> = [], z: Vec<f32> = [],
@@ -241,7 +259,7 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     }
     let out = zeros(n*vv)
     if mem.recurrent.is_empty() { mem.recurrent = zeros(vh*kd*vd) }
-    let sigmoid_gate = s.family == "qwen4"
+    trace.gate = delta_gate(s)?
     for h in 0..vh {
         let key = h/(vh/kh)
         let prefix: Vec<f32> = []
@@ -264,7 +282,7 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
                        mixed.view_of()[vi..vi+vd],sigmoid(b[t*vh+h]),decay,mut out.slice_mut(oi,oi+vd))
             if trace.record { for j in oi..oi+vd { trace.unscaled[j] = out[j] } }
             rms(mut out.slice_mut(oi,oi+vd),weights,s.eps,0.0)
-            for j in oi..oi+vd { out[j] *= if sigmoid_gate { sigmoid(z[j]) } else { silu(z[j]) } }
+            for j in oi..oi+vd { out[j] *= delta_activation(trace.gate,z[j]) }
         }
     }
     let y = project(w,"$p.out_proj",out,vv,d)?
@@ -295,7 +313,7 @@ pub fn dense_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f3
     }
     let d = s.hidden
     let x = dense_embeddings(w,s,ids)?
-    if w.backend is .Metal(m) && muse_eligible(s) && h.taps.layers.is_empty() {
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && muse_eligible(s) && h.taps.layers.is_empty() {
         let y = muse_chain(m,w,s,move x,mut h,s.layers)?
         return norm(w,"norm.weight",y,d,s.eps,0.0)?
     }

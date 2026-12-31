@@ -8,6 +8,7 @@ pub struct GradientSums {
 }
 
 priv fn begin_gradient_sums(w: Weights, s: Shape, mut u: Updates) needs { Apple } fails { Problem } {
+    if std.os.target() != .MacOs { return }
     let .Metal(m) = w.backend else { return }
     if (!muse_eligible(s) && s.family != "qwen4") || !w.tuning.enabled || w.tuning.params.is_empty() || w.tuning.params[0].rank == 0 { return }
     if !u.sums.active.is_empty() { fail bad("Unfinished Metal gradient accumulation") }
@@ -80,6 +81,7 @@ priv fn sum_factors(mut b: MetalBatch, t: Tuning, factors: FactorBatch, mut sums
 // active loss. A transition to split replay flushes pending sums first.
 priv fn finish_gradient_sums(w: Weights, mut u: Updates) needs { Apple } fails { Problem } {
     if u.sums.active.is_empty() { return }
+    if std.os.target() != .MacOs { fail bad("Missing Metal device for accumulated gradients") }
     let .Metal(m) = w.backend else { fail bad("Missing Metal device for accumulated gradients") }
     let sums = std.mem.replace(mut u.sums,GradientSums {})
     read_gradient_sums(m,sums,mut u,false)?

@@ -9,6 +9,7 @@ namespace objc;
 @derive(Copy)
 priv struct BlockRuntimeSeal {}
 
+@target(os: "macos")
 pub extern service BlockSys {
     fn copy_raw(blk: BlockRaw) -> Option<BlockRaw> = "_Block_copy";
     fn release_raw(blk: BlockRaw) = "_Block_release";

@@ -50,6 +50,8 @@ priv fn check_affine(stream: u64, bits: u64, group: u64, kind: u64, expected: st
     assert (try affine_tile(stream,m,q.view_of()[0..width],s.view_of(),b.view_of(),at,l,0,m.rows)).is_err()
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "MLX affine fusion matches packed words, scales and biases across tile boundaries" {
     provide { Apple } {
         let stream = open_mlx()?

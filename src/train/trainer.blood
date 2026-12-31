@@ -164,7 +164,7 @@ priv fn teacher_location(root: str, p: Plan) -> (Model,str) needs { std.sys.Fs }
 }
 
 priv fn teacher_stats(device: Backend, mut metric: Metric) needs { Apple } {
-    if device is .Metal(m) {
+    if std.os.target() == .MacOs && device is .Metal(m) {
         let v = load_stats(m)
         metric.metal_submissions += v[0]
         metric.metal_dispatches += v[1]

@@ -13,7 +13,7 @@ priv fn ink_prefix(w: Weights, s: Shape, ids: [u64], stop: u64, queries: [f32]) 
     let d = s.hidden
     let emb = if w.pack.is_empty() { embeddings(w,ink_key(w,"embed.weight","embed_tokens.weight",""),ids,d)? } else { fv_embed(w,ids)? }
     let x = norm(w,ink_key(w,"embed_norm.weight","embed_norm.weight","embed_tokens.embed_norm.weight"),emb,d,s.eps,0.0)?
-    if stop > 0 && w.backend is .Metal(m) && ink_storage(m,w,s,x,queries)? is .Some(store) {
+    if std.os.target() == .MacOs && stop > 0 && w.backend is .Metal(m) && ink_storage(m,w,s,x,queries)? is .Some(store) {
         return ink_frozen(m,w,s,store,stop)?
     }
     let blocks: Vec<Vec<f32>> = []

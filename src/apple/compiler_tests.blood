@@ -1,5 +1,7 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "linked device functions find helpers across Blood files and execute on Metal" {
     provide { Apple, std.sys.Host } {
         let src = [read_text("examples/metal/filters.blood")?,read_text("examples/metal/statistics.blood")?]
@@ -38,6 +40,8 @@ priv fn execute_example(device: Obj, module: Obj, lib: metal.Library, name: str,
     run_kernel(device,module,k,kernel_grid(k,size)?,inputs)?
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "checked integer operations reject overflow and bad shifts while wrapping functions stay defined" {
     provide { Apple } {
         let source = r#"
@@ -93,6 +97,8 @@ fn map_masks(x: [u32], index: u32) -> f32 { (x[index]<<x[1]).to_f32() }
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "fixed arrays, packed vector stores and scratch bounds execute on the GPU" {
     provide { Apple, std.sys.Host } {
         let extras = r#"
@@ -170,6 +176,8 @@ test "the Metal runner bounds decoded arrays and rejects ambiguous input objects
     assert (try input_fields(r#"{"x":[1e99]}"#,[float])).is_err()
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Metal accepts half and bfloat data with exact IEEE rounding, bounds and float accumulation" {
     provide { Apple, std.sys.Host } {
         let extra = r#"namespace kernels
@@ -208,6 +216,8 @@ fn map_binary(bits: [u16], index: u32) -> f32 {
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "checked matrix epilogues handle a partial tile, either weight layout and insufficient input" {
     provide { Apple } {
         let source = r#"

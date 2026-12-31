@@ -39,7 +39,7 @@ priv fn draft_fit(b: Backend, mut model: PreModel, s: DraftSpec, c: DraftCache, 
         train.trained_tokens += score.tokens
     }
     train.train_seconds = (std.perf.now_ns()-start).to_f64()/1e9
-    if b is .Metal(device) {
+    if std.os.target() == .MacOs && b is .Metal(device) {
         let stats = load_stats(device)
         train.metal_submissions = stats[0]
         train.metal_gpu_ms = stats[2].to_f64()/1e6

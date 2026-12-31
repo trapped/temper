@@ -233,13 +233,13 @@ pub fn project_rows(w: Weights, name: str, x: [f32], d: u64, out: u64, first: u6
     let n = x.len/d
     let y = zeros(n*out)
     if n == 0 || out == 0 { return y }
-    if w.backend is .Metal(device) {
+    if std.os.target() == .MacOs && w.backend is .Metal(device) {
         if !block_format(m.kind) && metal_extent(m,first,out) {
             metal_rows(device,w,m,x,first,out,false,mut y)?
             return y
         }
     }
-    if ((w.backend is .Metal(_)) && !block_format(m.kind)) || ((w.backend is .Mlx(_)) && mlx_native(m)) {
+    if std.os.target() == .MacOs && (((w.backend is .Metal(_)) && !block_format(m.kind)) || ((w.backend is .Mlx(_)) && mlx_native(m))) {
         gpu_project(w,m,x,first,out,mut y)?
         return y
     }
@@ -276,7 +276,7 @@ priv fn metal_extent(m: Matrix, first: u64, count: u64) -> bool {
 
 priv fn siblings(w: Weights, keys: [str], x: [f32], d: u64, widths: [u64]) -> Vec<Vec<f32>> needs { Apple } fails { Problem } {
     if keys.len != widths.len { fail bad("Invalid sibling projections") }
-    if w.backend is .Metal(device) { return metal_siblings(device,w,keys,x,d,widths)? }
+    if std.os.target() == .MacOs && w.backend is .Metal(device) { return metal_siblings(device,w,keys,x,d,widths)? }
     let y: Vec<Vec<f32>> = []
     for i in 0..keys.len { y.push(project(w,keys[i],x,d,widths[i])?) }
     move y
@@ -287,7 +287,7 @@ priv fn take_projection(mut outputs: Vec<Vec<f32>>) -> Vec<f32> fails { Problem 
 }
 
 pub fn project(w: Weights, name: str, x: [f32], d: u64, out: u64) -> Vec<f32> needs { Apple } fails { Problem } {
-    if w.backend is .Metal(device) {
+    if std.os.target() == .MacOs && w.backend is .Metal(device) {
         if w.tuning.enabled && w.tuning.index.contains(name) {
             let results = metal_siblings(device,w,[name.clone()],x,d,[out])?
             return take_projection(mut results)?
@@ -309,7 +309,7 @@ pub fn embeddings(w: Weights, name: str, tokens: [u64], d: u64) -> Vec<f32> fail
 }
 
 test "packed affine projection decodes little-endian nibbles per group" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         let h = r#"{"p.weight":{"dtype":"U32","shape":[1,1],"data_offsets":[0,4]},"p.scales":{"dtype":"F32","shape":[1,2],"data_offsets":[4,12]},"p.biases":{"dtype":"F32","shape":[1,2],"data_offsets":[12,20]}}"#
         let b = std.bytes.Bytes.new()
         b.push_u64_le(h.len())
@@ -321,7 +321,7 @@ test "packed affine projection decodes little-endian nibbles per group" {
         w.add(std.ReadMap.from_bytes(move b))?
         let y = project(w,"p",Vec.filled<f32>(8,1.0),8,1)?
         assert y[0] == 46.0
-        if std.os.macos() {
+        if std.os.target() == .MacOs && !headless_ci() {
             let device = open_metal()?
             defer close_metal(device)
             w.backend = .Metal(device)

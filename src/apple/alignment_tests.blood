@@ -71,8 +71,9 @@ priv fn check_planes(w: Weights, m: Metal, kind: u32, group: u32, scale: u32, sk
     assert last.start%4 == 1 && fallback.start == last.start && fallback.size == last.size && pad == 0
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "unaligned affine and scalar mappings preserve every Metal product without staging" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-affine-offsets")?
         defer tmp.close() ?? ()
@@ -102,8 +103,9 @@ test "unaligned affine and scalar mappings preserve every Metal product without 
 // Test both compact and regular tiles with an empty middle expert.
 // In the second layout the final bias plane touches an incomplete VM
 // page. Only the last expert should stage that one plane.
+@target(os: "macos")
+@tag("gpu")
 test "grouped Q4 expert banks map independent offsets in both directions and split the partial tail" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("temper-grouped-affine")?
         defer tmp.close() ?? ()

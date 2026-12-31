@@ -4,7 +4,6 @@ namespace temper
 // of the size of the allocator's prefix, including for short final slabs.
 priv const NVME_PAGE: u64 = 16384
 
-@target(os: "macos")
 priv shareable extern service NvmeMemory {
     // A zero-length memmove returns dst. Both pointers refer to live
     // storage. No pointer is retained across a resize or an I/O call.
@@ -31,7 +30,18 @@ priv fn nvme_data(s: NvmeSlab) -> [u8] from { s } {
 // Check the kernel's fileglob flag after the F_NOCACHE request. A
 // silently cached descriptor would invalidate the resident-memory bound.
 priv fn nvme_nocache(fd: std.os.BorrowedFd) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
-    if !std.os.macos() { fail bad("NVMe streaming requires macOS F_NOCACHE") }
+    if std.os.target() == .Linux {
+        // Linux O_DIRECT differs between x86_64 and arm64. The format and
+        // all reads and writes already use aligned 16 KiB slabs.
+        let direct: i32 = if std.os.host_arch_raw() is .Some(.Aarch64) { 0x10000 } else { 0x4000 }
+        let raw = fd.raw_fd()
+        let flags = std.os.Libc.fcntl(raw,std.os.F_GETFL,0) ?? fail bad("Cannot read shard flags")
+        let _ = std.os.Libc.fcntl(raw,std.os.F_SETFL,flags|direct) ?? fail bad("Cannot enable direct IO")
+        let current = std.os.Libc.fcntl(raw,std.os.F_GETFL,0) ?? fail bad("Cannot verify direct IO")
+        if current&direct == 0 { fail bad("Direct IO unavailable") }
+        return
+    }
+    if std.os.target() != .MacOs { fail bad("Direct IO unavailable") }
     std.sys.set_file_nocache(fd,true) ?? fail bad("fcntl(F_NOCACHE) failed")
     let flags = std.os.Libc.fcntl(fd.raw_fd(),std.os.F_GETFL,0) ?? fail bad("fcntl(F_GETFL) failed")
     if (flags&0x40000) == 0 { fail bad("Kernel did not enable F_NOCACHE ($flags)") }

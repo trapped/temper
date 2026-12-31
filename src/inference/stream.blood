@@ -121,7 +121,7 @@ pub linear struct DecodeStorage {
 
 pub fn DecodeStorage.close(move store: DecodeStorage) needs { Apple } {
     let DecodeStorage { group } = move store
-    if group is .Some(kv) { Apple.drop_obj(kv.buffer) }
+    if std.os.target() == .MacOs && group is .Some(kv) { Apple.drop_obj(kv.buffer) }
 }
 
 priv fn continuation(session: Session, ids: [u64], mut h: History, mut store: DecodeStorage, limit: u64)
@@ -131,7 +131,7 @@ priv fn continuation(session: Session, ids: [u64], mut h: History, mut store: De
         let budget = std.num.min(limit-1,sub(std.num.min(8192u64,s.context),ids.len))
         if prefill_muse(session.weights,s,ids,1,budget,mut h,mut store)? is .Some(scores) { return move scores }
     }
-    if session.weights.backend is .Metal(m) && ids.len == 1 && h.pos > 0 && muse_eligible(s) {
+    if std.os.target() == .MacOs && session.weights.backend is .Metal(m) && ids.len == 1 && h.pos > 0 && muse_eligible(s) {
         if store.group is .None {
             let budget = std.num.min(sub(limit,1),sub(std.num.min(8192u64,s.context),h.pos))
             if budget > 0 && group_memory(s,h.pos,budget,1) <= activation_budget(session.weights) {

@@ -1,7 +1,8 @@
 namespace temper
 
+@target(os: "macos")
+@tag("gpu")
 test "packed weights agree between CPU and generated Metal at all seven precisions" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let dev = open_metal()?
         defer close_metal(dev)
@@ -56,8 +57,9 @@ test "packed weights agree between CPU and generated Metal at all seven precisio
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "MLX affine matmul consumes uint32 groups of four and eight bit weights" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let stream = open_mlx()?
         defer close_mlx(stream)
@@ -97,8 +99,9 @@ priv fn example_kernel(program: metal.Library, name: str) -> metal.Kernel fails 
     fail bad("Missing example kernel $name")
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "checked kernels execute map, grid and reduction dispatches and reject invalid reads" {
-    if !std.os.macos() { return }
     provide { Apple, std.sys.Host } {
         let program = metal.compile(read_text("examples/metal/kernels.blood")?)?
         let pool = Apple.push_pool()
@@ -197,8 +200,9 @@ test "checked kernels execute map, grid and reduction dispatches and reject inva
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "normal-float Metal kernels recover both planes in the FV51 layout" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let dev = open_metal()?
         defer close_metal(dev)
@@ -243,8 +247,9 @@ priv fn verify_codebook_tiles(m: Metal, trellis: bool, data: [u8], dims: [u32],
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "parallel trellis state lookup matches serial decoding at every bit rate" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let dev = open_metal()?
         defer close_metal(dev)
@@ -268,8 +273,9 @@ test "parallel trellis state lookup matches serial decoding at every bit rate" {
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "word-addressed affine contractions match the scalar decoder in both directions for every scale format" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let dev = open_metal()?
         defer close_metal(dev)
@@ -371,7 +377,7 @@ priv fn expert_scales(w: Weights) needs { Apple } fails { Problem } {
 }
 
 test "stacked MLX NVFP4 experts use independent outer scales in products, gradients and fused rows" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         for suffix in ["weight_scale_2","global_scale"] {
             let f = TensorFile {}
             f.header = r#"{"stack.weight":{"dtype":"U32","shape":[2,2,2],"data_offsets":[0,32]},"stack.scales":{"dtype":"U8","shape":[2,2,1],"data_offsets":[32,36]}"#
@@ -383,7 +389,7 @@ test "stacked MLX NVFP4 experts use independent outer scales in products, gradie
             defer w.close()
             w.add(std.ReadMap.from_bytes(f.finish()))?
             expert_scales(w)?
-            if std.os.macos() {
+            if std.os.target() == .MacOs && !headless_ci() {
                 let dev = open_metal()?
                 defer close_metal(dev)
                 w.backend = .Metal(dev)
@@ -417,8 +423,9 @@ test "the parallel trellis decoder matches serial state at every label, plane an
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "native FP16 and BF16 streams reproduce byte decoders at every boundary in both directions" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
@@ -461,8 +468,9 @@ test "native FP16 and BF16 streams reproduce byte decoders at every boundary in 
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "guarded half and bfloat MMA preserve every partial, grouped and transposed result across a precision escape" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let src = ""
         let variants = ["matmul_","matmul_transposed_","matmul_wide_","matmul_transposed_wide_",
@@ -509,8 +517,9 @@ test "guarded half and bfloat MMA preserve every partial, grouped and transposed
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "grouped word tiles match scalar outputs on empty experts and partial panels in both directions" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let src = ""
         for dir in ["matmul_grouped_","matmul_transposed_grouped_"] {

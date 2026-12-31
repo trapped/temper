@@ -7,7 +7,7 @@ priv fn coded_grad(w: Weights, layout: CodeMatrix, dy: [f32]) -> Vec<f32> needs 
     let d = layout.d
     let n = dy.len/out
     if dy.len%out != 0 { fail bad("Invalid coded adjoint shape") }
-    if w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,dy,true)? }
+    if std.os.target() == .MacOs && w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,dy,true)? }
     let data = code_data(w,layout)
     let side = code_scales(w,layout)
     let dx = zeros(n*d)
@@ -65,7 +65,7 @@ priv fn fv_expert_grad(w: Weights, layer: u64, i: u64, down: bool, dy: [f32]) ->
 priv fn fv_head_grad(w: Weights, dy: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
     let d: u64 = 2304
     let n = dy.len/200058
-    if w.backend is .Metal(m) && n <= 32 { return metal_fermion_head(m,w,dy,true)? }
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && n <= 32 { return metal_fermion_head(m,w,dy,true)? }
     let inv = parts(w,pack_span(w,"head.inv_perm",200058*4)?)
     let a = zeros(n*32768)
     let b = zeros(n*65536)

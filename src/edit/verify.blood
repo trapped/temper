@@ -13,6 +13,9 @@ priv fn edit_canary(before: EditScores, after: EditScores) -> EditCanary fails {
 
 priv fn edit_gate(before: f64, after: f64, control: f64, drift: f64, minimum: f64, maximum: f64)
     -> EditGate fails { Problem } {
+    if !minimum.is_finite() || !maximum.is_finite() || minimum < 0.0 || maximum < 0.0 || drift < 0.0 {
+        fail bad("Invalid edit thresholds or drift")
+    }
     let drop = after-before
     let other = control-before
     let target_pass = drop > 0.0 && drop >= minimum && drop > other && drop.is_finite() && other.is_finite()

@@ -203,14 +203,14 @@ test "small expected loss changes use both symmetric pairs with a fixed slope fi
 }
 
 test "directional finite differences measure all decoder LoRA matrices on CPU and Metal" {
-    provide { Apple } {
+    provide { Apple, std.sys.Host } {
         let w = tiny_weights()?
         defer w.close()
         let c = Config { model: "test/tiny-qwen3", rank: 4, alpha: 8.0, num_layers: 2 }
         let ids: Vec<u64> = [8,2,6,15,51]
         let cpu = verify_derivatives(mut w,tiny_shape(),c,ids)?
         assert cpu.checks.len() == 28 && cpu.passed
-        if std.os.macos() {
+        if std.os.target() == .MacOs && !headless_ci() {
             let dev = open_metal()?
             defer close_metal(dev)
             w.backend = .Metal(dev)

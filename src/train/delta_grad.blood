@@ -144,6 +144,15 @@ priv fn conv_gradient(w: Weights, s: Shape, p: str, trace: DeltaTrace, move grad
     move raw
 }
 
+priv fn delta_pull(gate: DeltaGate, z: f32, y: f32, g: f32) -> (f32,f32) {
+    let a = delta_activation(gate,z)
+    let dz = match gate {
+        .Sigmoid => g*y*a*(1.0-a)
+        .SiLU => g*y*silu_prime(z)
+    }
+    (g*a,dz)
+}
+
 priv fn delta_backward(w: Weights, s: Shape, layer: u64, x: [f32], t: DeltaTrace, dy: [f32], mut u: Updates)
     -> Vec<f32> needs { Apple } fails { Problem } {
     let p = "layers.$layer.linear_attn"
@@ -159,15 +168,9 @@ priv fn delta_backward(w: Weights, s: Shape, layer: u64, x: [f32], t: DeltaTrace
     for i in 0..y.len()/vd {
         rms(mut y.slice_mut(i*vd,i*vd+vd),wnorm,s.eps,0.0)
         for j in i*vd..i*vd+vd {
-            let z = t.z[j]
-            let gate = sigmoid(z)
-            if s.family == "qwen4" {
-                dz[j] = g[j]*y[j]*gate*(1.0-gate)
-                g[j] *= gate
-            } else {
-                dz[j] = g[j]*y[j]*silu_prime(z)
-                g[j] *= silu(z)
-            }
+            let (dn,delta) = delta_pull(t.gate,t.z[j],y[j],g[j])
+            g[j] = dn
+            dz[j] = delta
         }
     }
     let dc = norm_gradient(t.unscaled,g,vd,wnorm,s.eps,0.0)

@@ -49,7 +49,7 @@ priv fn edit_writers(model: Session, layers: Vec<u64>) -> Vec<Patch> fails { Pro
 }
 
 priv fn edit_model(root: str, a: Args) -> EditReport needs {
-    std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime,
+    std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,LinuxFiles, Apple,objc.BlockRuntime,
 } fails { Problem } {
     let mode = a.word(1)
     if !std.text.split_whitespace(command_actions("edit")).contains(mode) { fail bad("Choose abliterate, thinkingless or lobotomize. See temper edit --help.") }

@@ -47,7 +47,7 @@ priv fn trellis_row(data: [u8], lut: [f32], rate: u64, base: u64, row: u64, scal
 }
 
 priv fn trellis_product(w: Weights, layout: CodeMatrix, lut: [f32], x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
-    if w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,x,false)? }
+    if std.os.target() == .MacOs && w.backend is .Metal(dev) { return metal_codebook(dev,w,layout,x,false)? }
     let data = code_data(w,layout)
     let alpha = code_scales(w,layout)
     let d = layout.d
@@ -94,7 +94,7 @@ priv fn vocab_permutation(inv: [u8]) -> std.bytes.Bytes fails { Problem } {
 pub fn fv_scores(w: Weights, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
     let d: u64 = 2304
     let n = x.len/d
-    if w.backend is .Metal(m) && n <= 32 { return metal_fermion_head(m,w,x,false)? }
+    if std.os.target() == .MacOs && w.backend is .Metal(m) && n <= 32 { return metal_fermion_head(m,w,x,false)? }
     let sign = w.vector("head.sg",d)?
     let q = w.vector("head.Q",81)?
     let rotated = rotation(x,sign,q,9,false)

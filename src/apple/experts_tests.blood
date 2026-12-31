@@ -23,8 +23,9 @@ priv fn expert_fixture(s: Shape, separate: bool) -> Weights fails { Problem } {
     move w
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "all routed experts share two submissions with interleaved or stacked weights, dropout and adapter replay" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let device = open_metal()?
         defer close_metal(device)
@@ -76,8 +77,9 @@ test "all routed experts share two submissions with interleaved or stacked weigh
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "the Inkling input group keeps distinct recurrent inputs, dropout and output gate" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "inkling"
@@ -121,8 +123,9 @@ test "the Inkling input group keeps distinct recurrent inputs, dropout and outpu
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen4 combines the shared sigmoid gate and top-k softmax experts with all factor adjoints on Metal" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let s = tiny_shape()
         s.family = "qwen4"
@@ -211,8 +214,9 @@ test "wide Qwen4 banks switch from sparse groups to a joint encoder when a batch
     }
 }
 
+@target(os: "macos")
+@tag("gpu")
 test "Qwen4 input mixing and injection share one upload of the normalized streams" {
-    if !std.os.macos() { return }
     provide { Apple } {
         let w = Weights.empty()
         defer w.close()
