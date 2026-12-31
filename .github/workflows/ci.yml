@@ -53,6 +53,10 @@ jobs:
       - run: blood --db .blood/build --frozen check
       - run: blood --db .blood/build --frozen test --engine native
       - run: make smoke
+      - name: Check CPU boundaries with UBSan
+        run: |
+          blood --db .blood/build --frozen test --engine native --ubsan \
+            -k "CPU single visible" -k "CPU quantize" -k "CPU masked trailing"
 
   macos-arm64-verify:
     runs-on: macos-15

@@ -150,14 +150,14 @@ priv fn draft_rows(path: str, target: Session, allow_truncation: bool, mut c: Dr
     c.cache_bytes = c.storage()
 }
 
-priv fn draft_cache(root: str, a: Args) -> DraftCacheResult needs {
+priv fn draft_cache(root: str, a: Args, target_device: str = "auto") -> DraftCacheResult needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
 } fails { Problem } {
     a.accept(3,command_keys("draft","cache"))?
     let path = expand_home(a.required(2,"a JSONL dataset")?)
     let dest = draft_output(a)?
     let plan = a.has("plan")
-    let target = draft_session(root,a)?
+    let target = draft_session(root,a,target_device)?
     defer target.close()
     let device = device_name(target.weights.backend)
     let tok = draft_tokenizer_text(target)?

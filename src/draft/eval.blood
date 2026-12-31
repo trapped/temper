@@ -76,7 +76,7 @@ priv fn draft_lookahead(a: Args) -> u64 fails { Problem } {
     k
 }
 
-priv fn draft_eval(root: str, a: Args) -> DraftEval needs {
+priv fn draft_eval(root: str, a: Args, target_device: str = "auto") -> DraftEval needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
 } fails { Problem } {
     a.accept(3,command_keys("draft","eval"))?
@@ -86,7 +86,7 @@ priv fn draft_eval(root: str, a: Args) -> DraftEval needs {
     let limit = a.uint("max-tokens",64)?
     if limit == 0 || limit > 4096 { fail bad("Expected --max-tokens between 1 and 4096") }
     let m = draft_read_manifest(dir)?
-    let target = draft_session(root,a)?
+    let target = draft_session(root,a,target_device)?
     defer target.close()
     let t = m.spec.target
     let current = draft_identity(target,t.tap_layers,draft_tokenizer_text(target)?,draft_tokenizer_config(target)?)

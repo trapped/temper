@@ -13,6 +13,7 @@ priv fn draft_flip(path: str) needs { std.sys.Fs } fails { Problem } {
 
 test "draft cache integrity and atomic publication reject malformed rows, changed tokenizer and corrupt NVMe data" {
     provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let device = if headless_ci() { "cpu" } else { "auto" }
         let tmp = std.r#test.TempDir.with_prefix("temper-draft-integrity")?
         defer tmp.close_quiet()
         let dir = tmp.join("cache")?
@@ -21,12 +22,12 @@ test "draft cache integrity and atomic publication reject malformed rows, change
         let args = parse_args(["draft","cache",data.clone(),"--target","test/tiny-qwen3","-o",dir.clone(),
                                "--top-k","259","--max-length","24"])?
         atom(data,"{\"text\":\"abc\"}\n{bad input}")?
-        assert (try draft_cache("",args)).is_err() && !exists(dir)
+        assert (try draft_cache("",args,device)).is_err() && !exists(dir)
         atom(data,DRAFT_ROWS)?
-        let result = draft_cache("",args)?
+        let result = draft_cache("",args,device)?
         assert result.cache.truncated == 1
         let invalid_k = parse_args(["draft","cache",data,"--target","test/tiny-qwen3","--top-k","260","--plan"])?
-        assert (try draft_cache("",invalid_k)).is_err()
+        assert (try draft_cache("",invalid_k,device)).is_err()
         let plan = parse_args(["draft","train",dir.clone(),"--plan","-o",out.clone()])?
         assert draft_train(plan)?.planned && !exists(out)
         for size in [0u64,1,128,1000] {
@@ -64,6 +65,7 @@ test "draft cache integrity and atomic publication reject malformed rows, change
 
 test "draft end to end on all three architectures lowers loss, verifies greedy IDs and rejects swapped artifacts" {
     provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let device = if headless_ci() { "cpu" } else { "auto" }
         let tmp = std.r#test.TempDir.with_prefix("temper-draft-roundtrip")?
         defer tmp.close_quiet()
         let cache = tmp.join("cache")?
@@ -71,7 +73,7 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
         atom(data,DRAFT_ROWS)?
         let args = parse_args(["draft","cache",data.clone(),"--target","test/tiny-qwen3","-o",cache.clone(),
                                "--top-k","16","--temperature","1.37"])?
-        let cached = draft_cache("",args)?
+        let cached = draft_cache("",args,device)?
         let expected = ""
         for arch in ["eagle","dflash","standalone"] {
             let dir = tmp.join(arch)?
@@ -87,7 +89,7 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
             assert read_text("$dir/tokenizer.json")? == read_text("$cache/tokenizer.json")?
             let eval = parse_args(["draft","eval",dir.clone(),"--target","test/tiny-qwen3","-d",data.clone(),
                                    "--lookahead","8","--max-tokens","12"])?
-            let result = draft_eval("",eval)?
+            let result = draft_eval("",eval,device)?
             assert result.exact && result.parity == 1.0 && result.tokens == 36 && result.matched_tokens == result.tokens
             assert result.token_sha256 == result.reference_sha256 && result.verify_steps == result.attempts[0]
             assert result.prompts == 3 && result.tau == result.accepted.to_f64()/result.verify_steps.to_f64()
@@ -99,20 +101,20 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
                 let second = tmp.join("second")?
                 let target_cache = tmp.join("second-cache")?
                 let a = parse_args(["draft","cache",data.clone(),"--target",dir.clone(),"-o",target_cache.clone()])?
-                let _ = draft_cache("",a)?
+                let _ = draft_cache("",a,device)?
                 let b = parse_args(["draft","train",target_cache,"--iters","0","--device","cpu","-o",second.clone()])?
                 let _ = draft_train(b)?
                 let check = parse_args(["draft","eval",second,"--target",dir.clone(),"-d",data.clone(),"--lookahead","1","--max-tokens","1"])?
-                assert draft_eval("",check)?.exact
+                assert draft_eval("",check,device)?.exact
                 draft_flip("$dir/model.safetensors")?
-                let .Err(err) = try draft_eval("",check) else { fail bad("Accepted changed target weights") }
+                let .Err(err) = try draft_eval("",check,device) else { fail bad("Accepted changed target weights") }
                 assert err.message.contains("different frozen target")
                 draft_flip("$dir/model.safetensors")?
             }
             for file in ["config.json","model.safetensors","draft_manifest.json","draft_manifest.sha256",
                          "tokenizer.json","tokenizer_config.json"] {
                 draft_flip("$dir/$file")?
-                assert (try draft_eval("",eval)).is_err()
+                assert (try draft_eval("",eval,device)).is_err()
                 draft_flip("$dir/$file")?
             }
             // Internally consistent files from a different tokenizer still
@@ -124,7 +126,7 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
             let meta = std.json.encode(swapped)
             atom("$dir/draft_manifest.json",meta)?
             atom("$dir/draft_manifest.sha256",digest(meta))?
-            let .Err(error) = try draft_eval("",eval) else { fail bad("Accepted a different tokenizer") }
+            let .Err(error) = try draft_eval("",eval,device) else { fail bad("Accepted a different tokenizer") }
             assert error.message.contains("tokenizers differ")
         }
     }

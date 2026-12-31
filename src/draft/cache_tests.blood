@@ -22,6 +22,7 @@ test "draft controls stay scoped to the three subcommands" {
 
 test "draft cache matches unobserved decoder logits, FP32 taps, labels and direct tail sums across slabs" {
     provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let device = if headless_ci() { "cpu" } else { "auto" }
         let tmp = std.r#test.TempDir.with_prefix("temper-taps")?
         defer tmp.close_quiet()
         let dir = tmp.join("cache")?
@@ -34,9 +35,9 @@ test "draft cache matches unobserved decoder logits, FP32 taps, labels and direc
                                "--tap-layers","0,last","--top-k","239","--temperature","1.37"])?
         let dry = args.clone()
         dry.put("plan","true")?
-        let plan = draft_cache("",dry)?
+        let plan = draft_cache("",dry,device)?
         assert plan.planned && !exists(dir)
-        let actual = draft_cache("",args)?
+        let actual = draft_cache("",args,device)?
         let (c,sha) = draft_read_cache(dir)?
         assert sha == actual.manifest_sha256 && c.cache_bytes == plan.cache.cache_bytes
         assert c.cache_bytes == std.sys.Fs.stat("$dir/data.nvme")?.len
@@ -44,7 +45,7 @@ test "draft cache matches unobserved decoder logits, FP32 taps, labels and direc
         defer nvme_close(move src)
         assert src.index.slots > 1 && draft_verify_stream(src,c)? == c.data_sha256
         let r = draft_replay(src)?
-        let session = draft_session("",args)?
+        let session = draft_session("",args,device)?
         defer session.close()
         let s = session.shape
         let w = session.weights
@@ -75,6 +76,6 @@ test "draft cache matches unobserved decoder logits, FP32 taps, labels and direc
         }
         assert r.tokens == 129 && r.sequences == 2 && r.positions == c.positions
         assert draft_next(src,c,mut r)?.len() == 128
-        assert (try draft_cache("",args)).is_err()
+        assert (try draft_cache("",args,device)).is_err()
     }
 }

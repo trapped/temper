@@ -53,13 +53,13 @@ priv struct DraftTarget {
     architecture_sha256: str, weights_sha256: str, bytes: u64, tap_layers: Vec<u64>,
 }
 
-priv fn draft_session(root: str, a: Args) -> Session needs {
+priv fn draft_session(root: str, a: Args, target_device: str = "auto") -> Session needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
 } fails { Problem } {
     if !a.has("target") { fail bad("Select a frozen checkpoint with --target MODEL. ${example_hint(a)}") }
     let options = Args {}
     options.put("current-date","none")?
-    if a.has("plan") { options.put("device","cpu")? }
+    options.put("device",if a.has("plan") { "cpu" } else { target_device })?
     let s = model_session(root,a.opt("target"),options,"")?
     errdefer s.close()
     if s.weights.tuning.training || !s.weights.tuning.targets.is_empty() {
