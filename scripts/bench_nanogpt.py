@@ -158,7 +158,8 @@ def windows():
 
 
 def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every=STEPS,
-          model_options=None, learning_rate="0.0005", min_lr="0.00005"):
+          model_options=None, learning_rate="0.0005", min_lr="0.00005",
+          seed=SEED, schedule_steps=STEPS):
     import ctypes
 
     # Darwin rusage_info_v4 has a UUID followed by uint64 fields. Read the
@@ -175,7 +176,7 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
         model["vocab_size"] = vocab
         (config / "tokenizer.json").write_bytes(path.read_bytes())
     if lengths is None:
-        lengths = [CONTEXT] * (STEPS * BATCH)
+        lengths = [CONTEXT] * (schedule_steps * BATCH)
     require(len(lengths) == source.count(b"\n") > 0 and len(lengths) % BATCH == 0
             and BATCH == 2 and all(0 < n <= CONTEXT for n in lengths),
             "Expected complete pairs of bounded examples")
@@ -186,12 +187,12 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
     home = directory / "home"
     args = [binary, "train", corpus, "--model", config, "--device", "metal", "--name", "fineweb",
             "--recipe", "pretrain", "--batch-size", str(BATCH), "--iters", str(steps),
-            "--max-length", str(CONTEXT + 1), "--accumulation", "1", "--seed", str(SEED),
+            "--max-length", str(CONTEXT + 1), "--accumulation", "1", "--seed", str(seed),
             "--schedule", "wsd", "--warmup-steps", "64", "--learning-rate", learning_rate,
             "--min-lr", min_lr, "--weight-decay", "0.01", "--max-grad-norm", "1",
             "--save-every", str(save_every), "--timeout", "21600", "--json"]
-    if steps != STEPS:
-        args += ["--schedule-steps", str(STEPS)]
+    if steps != schedule_steps:
+        args += ["--schedule-steps", str(schedule_steps)]
     result = directory / "run.json"
     peak = 0
     pid = None
@@ -232,7 +233,7 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
     # Untied input/output matrices and the final norm are shared by both
     # depths. Only the repeated blocks and depth queries double.
     shared = (2 * model["vocab_size"] + 1) * model["hidden_size"]
-    cut = 2 * STEPS // 5 if model.get("depth_stacking") else 0
+    cut = 2 * schedule_steps // 5 if model.get("depth_stacking") else 0
     seen = positions = flops = 0
     for i, m in enumerate(metrics, 1):
         labels = sum(lengths[(i - 1) * BATCH:i * BATCH])
@@ -261,7 +262,8 @@ def train(binary, directory, source, *, tokenizer=None, lengths=None, save_every
         readback_step=sum(m["metal_readback"] for m in metrics) / steps)
 
 
-def logits(mx, weights, ids, *, block_attnres=False, layers=MODEL["num_hidden_layers"]):
+def logits(mx, weights, ids, *, block_attnres=False, layers=MODEL["num_hidden_layers"],
+           hybrid_window=0, activity=None):
     """Independent FP32 scorer for the benchmark decoder."""
     def norm(x, name):
         return mx.fast.rms_norm(x, weights[name + ".weight"], 1e-6)
@@ -284,6 +286,7 @@ def logits(mx, weights, ids, *, block_attnres=False, layers=MODEL["num_hidden_la
 
     for layer in range(layers):
         prefix = f"layers.{layer}."
+        local = hybrid_window and (layer + 1) % 4 and layer + 1 != layers
 
         def project(name, y):
             return y @ weights[prefix + name + ".weight"].T
@@ -298,13 +301,20 @@ def logits(mx, weights, ids, *, block_attnres=False, layers=MODEL["num_hidden_la
             return mx.fast.rope(out, 128, traditional=False, base=1e6, scale=1.0, offset=0)
 
         u = norm(x, prefix + "input_layernorm")
+        mask = "causal"
+        if local and n > hybrid_window:
+            pos = mx.arange(n)
+            mask = (pos[:, None] >= pos) & (pos[:, None] - pos < hybrid_window)
         attn = mx.fast.scaled_dot_product_attention(
-            qkv("q"), qkv("k"), qkv("v"), scale=128**-0.5, mask="causal")
+            qkv("q"), qkv("k"), qkv("v"), scale=128**-0.5, mask=mask)
         out = project("self_attn.o_proj", attn.transpose(0, 2, 1, 3).reshape(batch, n, 512))
         x = residual(2 * layer + 1, x, out)
         v = norm(x, prefix + "post_attention_layernorm")
         gate = project("mlp.gate_proj", v)
-        down = project("mlp.down_proj", gate * mx.sigmoid(gate) * project("mlp.up_proj", v))
+        product = gate * mx.sigmoid(gate) * project("mlp.up_proj", v)
+        if activity is not None:
+            activity.append(mx.mean(mx.abs(product), axis=(0, 1)))
+        down = project("mlp.down_proj", product)
         x = residual(2 * layer + 2, x, down)
     return norm(x, "norm") @ weights["lm_head.weight"].T
 
@@ -323,7 +333,7 @@ def probe_logits(mx, weights, artifact, binary, ids, forward=logits):
     return error
 
 
-def score_segments(mx, weights, segments, expected_tokens, expected_bytes, forward=logits):
+def score_segments(mx, weights, segments, expected_tokens, expected_bytes, forward=logits, *, per_segment=None):
     """Each label contributes once. Drop padding, context and EOS before summing."""
     import numpy as np
 
@@ -338,7 +348,10 @@ def score_segments(mx, weights, segments, expected_tokens, expected_bytes, forwa
         losses = np.asarray(mx.logsumexp(scores, axis=-1) - target)
         for loss, tokens in zip(losses, batch):
             count += len(tokens) - 1
-            nll += float(loss[:len(tokens) - 1].sum(dtype=np.float64))
+            value = float(loss[:len(tokens) - 1].sum(dtype=np.float64))
+            nll += value
+            if per_segment is not None:
+                per_segment.append(value)
     require(count == expected_tokens and math.isfinite(nll), "Incomplete validation")
     return dict(val_nll_nats=nll, val_tokens=count, val_utf8_bytes=expected_bytes,
                 bpb=nll / (expected_bytes * math.log(2)))
