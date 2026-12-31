@@ -2,6 +2,7 @@ SHELL := /bin/sh
 .DEFAULT_GOAL := build
 PREFIX ?= $(HOME)/.local
 BLOOD ?= blood
+BUILD_PROFILE ?= --release
 TEMPER := .build/temper
 AOT := .build/temper-aot
 PROGRAM ?= $(TEMPER)
@@ -38,7 +39,7 @@ build: $(TEMPER)
 
 $(TEMPER): $(SOURCES)
 	@mkdir -p $(@D)
-	$(B) build --release -o $@
+	$(B) build $(BUILD_PROFILE) -o $@
 
 # Embed only the compiled, host-validated training library. Build from a
 # temporary source tree so no generated IR can leak into the repository.

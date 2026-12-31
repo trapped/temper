@@ -157,7 +157,7 @@ priv fn export_student(s: Session, c: Config, id: str, dir: str, result: Distill
 }
 
 priv fn distill_train(root: str, a: Args, uma_gib: u64) -> DistillResult needs {
-    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,Apple,objc.BlockRuntime,std.os.Libc,NvmeMemory,
 } fails { Problem } {
     a.accept(3,command_keys("distill","train"))?
     if !a.has("model") { fail bad("Use --model STUDENT to select a student checkpoint. ${example_hint(a)}") }
