@@ -534,9 +534,10 @@ test "parse training file and flags without accepting ignored parameters" {
     assert c.name == "news" && c.rank == 5 && c.dataset == "test" && !c.thinking
     assert c.learning_rate == 0.00002
     assert !(try training_file("learng_rate: 3")).is_ok()
-    let opts = parse_args(["train","my.jsonl","--device=mlx","--adapter-rank","3","--wait"])?
+    let device = if std.os.macos() { "mlx" } else { "cpu" }
+    let opts = parse_args(["train","my.jsonl","--device=$device","--adapter-rank","3","--wait"])?
     let other = training_config(opts)?
-    assert other.rank == 3 && other.device == "mlx" && other.dataset == "my.jsonl"
+    assert other.rank == 3 && other.device == device && other.dataset == "my.jsonl"
     assert !(try parse_args(["train","--local","--remote","http://localhost:8000"])).is_ok()
 }
 

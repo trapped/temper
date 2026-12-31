@@ -39,4 +39,8 @@ runs:
         key: build-0.0.25-${{ inputs.platform }}-${{ hashFiles('package.lock') }}-${{ github.sha }}
         restore-keys: build-0.0.25-${{ inputs.platform }}-${{ hashFiles('package.lock') }}-
     - shell: bash
-      run: blood --frozen pkg fetch
+      # Blood 0.0.25 requires existing provenance receipts in frozen mode.
+      run: |
+        blood pkg fetch
+        git diff --exit-code -- package.lock
+        blood --frozen pkg fetch
