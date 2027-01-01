@@ -131,7 +131,7 @@ def evaluate(mx, binary, work, train, rows, sizes, bos, sample, long, reserved):
     require(cfg["block_attnres"] and window == train["config"].get("sliding_window", 0)
             and cfg["sliding_window"] == window and cfg["layer_types"] == kinds
             and cfg["max_position_embeddings"] > max(CONTEXTS)
-            and not {"head_polar_steps", "polar_express", "depth_stacking"}.intersection(cfg),
+            and not {"head_polar_steps", "polar_express", "depth_stacking", "muon_eq_columns"}.intersection(cfg),
             "Wrong inference configuration")
     error = base.probe_logits(mx, w, artifact, binary, sample[0], forward)
     long_error = base.probe_logits(mx, w, artifact, binary, long[0][0, :-1].tolist(), forward)
@@ -228,12 +228,12 @@ def train_trials(binary, directory, tokenizer, source, seeds, arms, repeats):
     return jobs
 
 
-def run(stage):
+def run(stage, muoneq=False):
     import mlx.core as mx
 
     confirm = stage == "confirm"
     binary = Path(os.environ.get("TEMPER", ROOT / ".build/temper-aot")).resolve()
-    directory = ROOT / ".build/river-1" / stage
+    directory = ROOT / ".build/river-1" / (f"muoneq-{stage}" if muoneq else stage)
     directory.mkdir(mode=0o700, parents=True)
     tokenizer, source, keys = training_set(binary, directory)
     if stage == "screen":
@@ -247,6 +247,9 @@ def run(stage):
     if stage == "screen":
         arms = {"b3": {}, "head3": {"head_polar_steps": 3}, "head6": {"head_polar_steps": 6},
                 "hybrid": HYBRID, "river": WINNER}
+    if muoneq:
+        arms = {"river": WINNER, "muoneq": WINNER | {"muon_eq_columns": True}}
+    control, candidate = ("river", "muoneq") if muoneq else ("b3", "river")
     repeats = 3 if confirm else 1
     lock = dict(seeds=seeds, arms=arms, repeats=repeats, windows_sha256=sha(source), tokenizer_sha256=b3.BPE_SHA256,
                 binary_sha256=sha(binary.read_bytes()), scripts={Path(f).name: sha(Path(f).read_bytes())
@@ -277,13 +280,14 @@ def run(stage):
         bpe.save(work / "score.json", score)
         print(work.name, score["bpb"], [s["bpb"] for s in score["long"]["scores"].values()], flush=True)
     for seed in seeds:
-        deltas = {arm: compare(scores[f"{seed}-b3"], scores[f"{seed}-{arm}"]) for arm in arms if arm != "b3"}
+        deltas = {arm: compare(scores[f"{seed}-{control}"], scores[f"{seed}-{arm}"]) for arm in arms if arm != control}
         bpe.save(directory / f"{seed}-deltas.json", deltas)
-        print(seed, deltas["river"]["short"], flush=True)
+        print(seed, deltas[candidate]["short"], flush=True)
     require(sha(binary.read_bytes()) == lock["binary_sha256"], "Executable changed during scoring")
     require(sha(short.read_bytes()) == (HASHES["val"] if confirm else SELECTION), "Scoring shard changed")
 
 
 if __name__ == "__main__":
-    require(len(sys.argv) == 2 and sys.argv[1] in ("screen", "full", "confirm"), "Use screen, full or confirm")
-    run(sys.argv[1])
+    require(len(sys.argv) >= 2 and sys.argv[1] in ("screen", "full", "confirm")
+            and sys.argv[2:] in ([], ["--muoneq"]), "Use screen, full or confirm with optional --muoneq")
+    run(sys.argv[1], muoneq=bool(sys.argv[2:]))

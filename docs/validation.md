@@ -20,7 +20,7 @@ make verify-aot
 make audit
 ```
 
-The generated Metal library currently has **236 kernels**. Check `temper metal info --json` for the count in your executable. Older benchmark receipts identify the binary used for that measurement.
+The generated Metal library currently has **238 kernels**. Check `temper metal info --json` for the count in your executable. Older benchmark receipts identify the binary used for that measurement.
 
 Run `make lint` separately from `make check`. Blood 0.0.25 should exit successfully with zero warnings. Advisory diagnostics may still appear.
 

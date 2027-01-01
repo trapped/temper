@@ -17,6 +17,8 @@ pub struct PrePipelines {
     moment: Obj,
     adam: Obj,
     direction: Obj,
+    eq_col: Obj,
+    eq: Obj,
     unit: Obj,
     polynomial: Obj,
     transpose: Obj,
@@ -74,6 +76,8 @@ priv fn pre_pipelines(device: Obj, lib: Obj, cache: Obj) -> PrePipelines needs {
         clip: session_kernel(device,lib,cache,"blood_map_pre_clip")?,
         moment: session_kernel(device,lib,cache,"blood_update_pre_moment")?,
         adam: session_kernel(device,lib,cache,"blood_update_pre_adam")?,
+        eq_col: session_kernel(device,lib,cache,"blood_reduce_pre_eq_col")?,
+        eq: session_kernel(device,lib,cache,"blood_map_pre_eq")?,
         direction: session_kernel(device,lib,cache,"blood_map_pre_direction")?,
         unit: session_kernel(device,lib,cache,"blood_map_pre_unit")?,
         transpose: session_kernel(device,lib,cache,"blood_map_pre_transpose")?,
@@ -593,7 +597,7 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
         let mass = (group.total.mass+group.data.score.mass).to_f32()
         let active = if step <= pre_stack_end(model.math,c) { model.shallow.view_of() }
             else { model.resident.view_of() }
-        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip,model.math.express,group.limit)?)
+        norm = .Some(pre_encode_update(mut b,active,step,lr,mass,c.decay,c.clip,model.math,group.limit)?)
     }
     b.finish()?
     let result = read_result(b,loss)?

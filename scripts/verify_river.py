@@ -103,21 +103,27 @@ def polar(x, coefficients=POLY):
     return (u * s) @ v
 
 
-def update(key, w, grad, moment, steps):
+def update(key, w, grad, moment, steps, eq_columns):
     m = 0.95 * moment + 0.05 * grad
     x = 0.95 * m + 0.05 * grad
+
+    def project(block, chain):
+        if eq_columns:
+            block = block / (block.square().sum(dim=0, keepdim=True) + 1e-8).sqrt()
+        return polar(block, chain)
+
     if ".self_attn." in key:
         output = key.endswith(".o_proj.weight")
         chain = SIX if steps == 6 else POLY
-        direction = T.cat([polar(h, chain) for h in (x.T if output else x).split(16)])
-        if output:
-            direction = direction.T
+        # Split O on stored input columns. Keep [out, in] for the SVD.
+        axis = 1 if output else 0
+        direction = T.cat([project(h, chain) for h in x.split(16, dim=axis)], dim=axis)
     else:
-        direction = polar(x)
+        direction = project(x, POLY)
     return w - LR * (0.2 * math.sqrt(max(w.shape)) * direction + DECAY * w)
 
 
-def verify(directory, docs, device, steps):
+def verify(directory, docs, device, steps, eq_columns):
     paths = [directory / "checkpoints" / f"step-{step}.safetensors" for step in (1, 2)]
     before, after = [load_file(path) for path in paths]
     metrics = [json.loads(row) for row in (directory / "metrics.jsonl").read_bytes().splitlines()]
@@ -156,22 +162,22 @@ def verify(directory, docs, device, steps):
                 first.append(abs(slopes[0] - 1))
                 fit.append(abs((slopes[0] + 4 * slopes[1]) / 5 - 1))
             if muon:
-                expected = update(key, x, grad, m, steps)
+                expected = update(key, x, grad, m, steps, eq_columns)
                 updates.append(float((after[key] - expected).abs().max()))
     error = abs(metrics[1]["loss"] - value.item())
     report = dict(loss_error=error, probes=len(first), first=max(first), fit=max(fit), relative=max(relative),
                   matrices=len(updates), update_error=max(updates),
                   checkpoints=[hashlib.sha256(p.read_bytes()).hexdigest() for p in paths])
     if (len(first) != 110 or len(updates) != 28 or not error < 1e-4 or
-            not all(e < 1e-4 for e in first + fit + relative) or not all(e < 2e-6 for e in updates)):
+            not all(e < 1e-4 for e in first + fit + relative) or not all(e < 1e-6 for e in updates)):
         raise ValueError(report)
     return report
 
 
-def run(binary, device, tmp, steps):
+def run(binary, device, tmp, steps, eq_columns):
     model = tmp / "model"
     model.mkdir()
-    (model / "config.json").write_text(json.dumps(MODEL | {"head_polar_steps": steps}))
+    (model / "config.json").write_text(json.dumps(MODEL | {"head_polar_steps": steps, "muon_eq_columns": eq_columns}))
     corpus = tmp / "examples.jsonl"
     corpus.write_text("".join(json.dumps({"text": s}) + "\n" for s in TEXT))
     home = tmp / "home"
@@ -182,14 +188,14 @@ def run(binary, device, tmp, steps):
     result = json.loads(subprocess.check_output(command, env=dict(os.environ, TEMPER_HOME=str(home))))["data"]
     if result["status"] != "succeeded":
         raise ValueError(result["status"])
-    return verify(home / "runs" / result["id"], [[*s.encode(), 257] for s in TEXT], device, steps)
+    return verify(home / "runs" / result["id"], [[*s.encode(), 257] for s in TEXT], device, steps, eq_columns)
 
 
 if __name__ == "__main__":
     T.set_num_threads(1)
     binary = Path(os.environ.get("TEMPER", ROOT / ".build/temper-aot")).resolve()
     for device in (("cpu", "metal") if sys.platform == "darwin" else ("cpu",)):
-        for steps in (3, 6):
+        for steps, eq_columns in ((3, False), (6, False), (3, True)):
             with tempfile.TemporaryDirectory() as tmp:
-                result = run(binary, device, Path(tmp), steps)
-                print(device, steps, json.dumps(result, allow_nan=False))
+                result = run(binary, device, Path(tmp), steps, eq_columns)
+                print(device, steps, json.dumps(dict(result, muon_eq_columns=eq_columns), allow_nan=False))

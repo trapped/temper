@@ -1495,3 +1495,245 @@ files share a receipt even when the configuration or binary differs.
 | E90 | `e6f8169618fd1de74078beb683fd6cd5673622daa341eb8d85a94f218634d893` |
 
 </details>
+
+## MuonEq on M4 Max
+
+**Keep MuonEq-C for hybrid PE3 as an opt-in quality improvement.**
+At 1,024 updates it saved 0.007056 BPB on seed 42 and 0.008121 on
+seed 1337 against the `0e0d52e` hybrid. Median wall time rose 2.30%
+and 1.17% respectively. Both runs ended with zero dormant channels.
+The all-global PE3 configuration still spiked with C.
+
+### Held-out comparison
+
+Seed 42 determined eligibility. Three hybrid variants beat 1.976533436117
+BPB on selection. No all-global variant eliminated both dormancy and
+spikes while matching PE3 on quality and speed. We locked the three
+qualifiers and the hybrid control before confirmation. On seed 42 the
+first pass ran champion, FFN R, C, RC. Seed 1337 used the reverse order.
+The second pass reversed these orders and the third restored them.
+
+All 24 runs completed without warnings. Repeats reproduced all 1,024
+losses, gradient norms, learning rates, token counts and the exported
+weights exactly. We then scored all 224 validation documents (218,130
+labels, 961,928 bytes). Intervals use 10,000 paired document resamples
+at a fixed seed. The two seeds give limited evidence about variation
+across training runs.
+
+| Seed | Hybrid PE3 | Validation BPB | Δ vs champion | Paired 95% interval | Dormant | Median s | Δ time |
+| ---: | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| 42 | Champion | 1.990469699809 | +0.000000000000 | — | 1 | 67.269165 | +0.00% |
+| 42 | FFN R | 1.985413064461 | -0.005056635348 | [-0.006292, -0.003950] | 28 | 67.690251 | +0.63% |
+| 42 | C | 1.983413822587 | -0.007055877221 | [-0.008303, -0.005910] | 0 | 68.814275 | +2.30% |
+| 42 | RC | 1.986528117374 | -0.003941582434 | [-0.004977, -0.002922] | 0 | 69.321416 | +3.05% |
+| 1337 | Champion | 1.999413575186 | +0.000000000000 | — | 0 | 67.674003 | +0.00% |
+| 1337 | FFN R | 1.992820564747 | -0.006593010439 | [-0.007626, -0.005507] | 0 | 67.931206 | +0.38% |
+| 1337 | C | 1.991292252418 | -0.008121322767 | [-0.009274, -0.007016] | 0 | 68.467477 | +1.17% |
+| 1337 | RC | 1.991584431307 | -0.007829143879 | [-0.008786, -0.006817] | 64 | 68.774112 | +1.63% |
+
+C had the lowest validation BPB on both seeds and beat RC on median
+time. FFN R was slightly faster than C but had higher BPB on both seeds
+and 28 dormant channels on seed 42. We dropped R, RC and FFN R to keep
+one new option. Lower dormancy alone did not predict better BPB.
+
+### Extrapolation to 4,096 tokens
+
+Each pair of columns scores the same 512-token suffix with different
+amounts of context. Only **two** validation documents were long enough.
+The [108 reserved documents](#zero-shot-extrapolation-after-selection)
+provide a larger check on the training shard outside training and
+selection. The tokenizer had seen their text.
+
+| Seed | Hybrid PE3 | Val 512 | Val 4,096 | Reserved 512 | Reserved 4,096 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 42 | Champion | 2.241802354215 | 2.237618627935 | 2.064193153374 | 2.062933001551 |
+| 42 | FFN R | 2.233109336431 | 2.225109436811 | 2.060515036499 | 2.058877289055 |
+| 42 | C | 2.235441936408 | 2.226275171226 | 2.057409658614 | 2.056250873970 |
+| 42 | RC | 2.235922434938 | 2.230848064182 | 2.061763048613 | 2.060098274360 |
+| 1337 | Champion | 2.244841164624 | 2.238392004444 | 2.072785848353 | 2.070520715256 |
+| 1337 | FFN R | 2.240615620293 | 2.235525530686 | 2.065980455713 | 2.063743529761 |
+| 1337 | C | 2.239107733920 | 2.230676679908 | 2.065566095100 | 2.063012427203 |
+| 1337 | RC | 2.239673803663 | 2.232838591805 | 2.066422709473 | 2.064158896981 |
+
+C beat the champion at 4,096 on both sets and both seeds. The two
+validation documents are too few to establish a general long-context
+advantage.
+
+<details>
+<summary>Confirmation times and unseen-seed exports</summary>
+
+| Seed | Hybrid PE3 | Run 1 s | Run 2 s | Run 3 s |
+| ---: | --- | ---: | ---: | ---: |
+| 42 | Champion | 63.448490 | 67.269165 | 67.356718 |
+| 42 | FFN R | 66.595461 | 67.690251 | 67.809698 |
+| 42 | C | 69.107733 | 68.814275 | 68.482028 |
+| 42 | RC | 70.183211 | 69.321416 | 68.789468 |
+| 1337 | Champion | 74.793073 | 67.260128 | 67.674003 |
+| 1337 | FFN R | 67.465506 | 68.004812 | 67.931206 |
+| 1337 | C | 68.687750 | 68.377482 | 68.467477 |
+| 1337 | RC | 69.948120 | 68.398288 | 68.774112 |
+
+| Hybrid PE3 | Seed-1337 export SHA-256 |
+| --- | --- |
+| Champion | `b3b26e4700e675d989f28df2c27063b959f507443b6afc650b5d5a0ff93de4ac` |
+| FFN R | `f60107c8072a059ee5ccad8a5c38821a230d6c72fe3741a2c724b4aba0c92f46` |
+| C | `268c60b1ad09df72bc45f5fdbc5a472d72d6c31131d6175988cff5eb20d2a76a` |
+| RC | `7deb85c0f766856e70823bdc45fc68d37b092cd395e1d69af4dcb31d4e91d38f` |
+
+</details>
+
+### Seed-42 selection
+
+We repeated the [River-1 selection protocol](#selection-and-measurements)
+at `0e0d52e` on the M4 Max. Each seed-42 run used the same 2,048 windows,
+1,024 updates, 1,048,576 labels and one Metal submission per update.
+Global layers attend to the full causal prefix. The hybrid uses three
+32-token local layers per global layer with RoPE throughout. All runs
+use matrix PE3 on the FFN. PE3 and PE6 in the table refer to attention.
+Δ compares each row with plain PE3 in its own attention layout. Short
+scores cover the 512 training-shard selection documents. The 4,096
+column uses the 64 long selection documents and their fixed 512-token
+suffixes. Wall seconds include training, checkpointing and export.
+Each time is a single run and excludes scoring.
+
+We tested [Chang et al., Algorithms 1–2 and Appendix J.3](https://arxiv.org/abs/2603.28254)
+on the Nesterov direction just before Polar Express. R divides each output
+row by `sqrt(sum(x²) + 1e-8)`. C does the same for each input column.
+RC computes both divisors from the original direction. The paper specifies
+a positive ε. We used the [authors’ GPU default](https://github.com/MaeChd/muon-eq/blob/99b6c8b8f6d8b7d3424e85606d76302a71a8ea79/llm-opt-baseline-gpu/llm-baselines/src/optim/muoneq.py#L128).
+Only temporary storage changed. Persistent momentum, AdamW parameters,
+the polar polynomial, gain, decay and schedule stayed fixed.
+
+In stored `[out, in]` order, gate and up are 1,408 × 512 and down is
+512 × 1,408. Each Q/K/V head owns 128 × 512 and each O head owns
+512 × 128. The screening build swapped R and C when transposing O. The
+retained C implementation scales O before transposition. Heads never
+share reductions. FFN R leaves all attention updates unchanged.
+
+| Recipe | Selection BPB | Δ BPB | 4,096 BPB | Wall s | Dormant | Norm at 793 | Peak (step) | Spikes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Global PE3 | 1.988610416775 | +0.000000000000 | 2.154251746793 | 68.003550 | 596 | 19.667458 | 19.667458 (793) | 1 |
+| Global PE6 | 1.985952126170 | -0.002658290605 | 2.120369209222 | 76.627176 | 0 | 10.78634 | 10.78634 (793) | 0 |
+| Global PE3 + R | 1.991748727685 | +0.003138310910 | 2.126684870320 | 70.024395 | 0 | 4.592339 | 10.654202 (16) | 0 |
+| Global PE3 + RC | 1.988750274187 | +0.000139857412 | 2.126447956190 | 70.635348 | 0 | 9.244113 | 10.654883 (16) | 0 |
+| Global PE3 + C | 1.982400439177 | -0.006209977598 | 2.121846533735 | 69.296922 | 17 | 15.687811 | 15.687811 (793) | 1 |
+| Hybrid PE3 | 1.976533436117 | +0.000000000000 | 2.089302871069 | 65.863684 | 1 | 3.7633324 | 8.347106 (1) | 0 |
+| Hybrid PE3 + R | 1.976985208437 | +0.000451772319 | 2.087793481142 | 68.911400 | 52 | 3.6931136 | 8.347106 (1) | 0 |
+| Hybrid PE3 + RC | 1.974625908429 | -0.001907527688 | 2.085736313503 | 64.979756 | 0 | 3.614083 | 8.347106 (1) | 0 |
+| Hybrid PE3 + C | 1.971644475629 | -0.004888960488 | 2.083452352499 | 64.567354 | 0 | 4.0063143 | 8.347106 (1) | 0 |
+| Hybrid PE3 + FFN R | 1.971575655452 | -0.004957780665 | 2.083212039118 | 64.253427 | 28 | 3.0344357 | 8.347106 (1) | 0 |
+
+Spikes count breaches of the rolling pre-clip gradient limit. Global
+PE3 and global PE3 + C both failed at step 793 under the current guard.
+The respective norms and limits were 19.667458 vs 11.0139265 and
+15.687811 vs 11.058287. Their full-budget rows use the earlier screening
+rule, which logged those spikes and retained the absolute ceiling of
+1,000. The C replay matched every loss and gradient norm through step
+792. The PE3 replay matched all 1,024 steps and the E52 export above.
+All other trials kept the production guard.
+
+R and RC removed both the spike and dormancy in global PE3. Both
+took longer and neither improved short BPB. C improved global PE3 by
+0.006210 BPB but still spiked. With hybrid attention, FFN R, C and RC
+beat the champion and advanced to confirmation. FFN R led C by only
+0.000069 BPB. Full R increased dormancy and missed the BPB target.
+
+### Was global PE3 losing neurons?
+
+On the [same 16,384-token probe](#dormancy-and-recovery), 391 channels
+were already below 10% of their layer’s mean activity at the end of
+[step 792](#numerical-checks-and-failure-handling). Of those, 180 were
+still dormant at step 1,024 and 211 had recovered. Another 416 fell
+below the threshold, giving 596 in total. The final counts in layers
+5, 6 and 8 were 254, 245 and 97 respectively, with zero elsewhere.
+No channel had exactly zero activity at either checkpoint. Dormancy
+preceded the spike and changed membership over time. These two samples
+cannot establish whether it caused the spike.
+
+For each of 11,264 channels we inspected the gate row, up row and down
+column. A channel counts as dead by weights if any of these three vectors
+is identically zero. We also tested the smallest of their L2 norms and
+the smallest of their maximum absolute weights against each cutoff.
+All ten runs had **zero** dead channels and zero below each norm cutoff.
+All had zero channels with activity below 1e-8, 1e-6 or 1e-4, measured
+either directly or relative to the layer mean.
+
+The first five counts below are individual absolute weights out of
+17,301,504 across the three FFN projections. The final two are counts
+of channels out of 11,264. All thresholds are strict and cumulative.
+
+| Recipe | Zero | < 1e-8 | < 1e-6 | < 1e-4 | < 1e-2 | Min L2 | Activity < 1e-2 | Relative < 1e-2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Global PE3 | 0 | 4 | 451 | 42,648 | 4,167,999 | 0.221521 | 173 | 0 |
+| Global PE6 | 0 | 2 | 414 | 41,400 | 4,076,343 | 0.234104 | 0 | 0 |
+| Global PE3 + R | 0 | 3 | 365 | 38,701 | 3,801,294 | 0.285016 | 0 | 0 |
+| Global PE3 + RC | 0 | 1 | 341 | 36,364 | 3,588,724 | 0.442867 | 0 | 0 |
+| Global PE3 + C | 0 | 6 | 353 | 36,903 | 3,647,500 | 0.401661 | 0 | 0 |
+| Hybrid PE3 | 0 | 3 | 426 | 41,634 | 4,064,936 | 0.219828 | 0 | 0 |
+| Hybrid PE3 + R | 0 | 2 | 393 | 38,828 | 3,812,461 | 0.260785 | 1 | 0 |
+| Hybrid PE3 + RC | 0 | 2 | 387 | 36,292 | 3,597,846 | 0.459720 | 0 | 0 |
+| Hybrid PE3 + C | 0 | 5 | 405 | 36,137 | 3,600,964 | 0.422360 | 0 | 0 |
+| Hybrid PE3 + FFN R | 0 | 6 | 382 | 38,694 | 3,793,595 | 0.265697 | 0 | 0 |
+
+<details>
+<summary>Numerical checks and SHA-256 receipts</summary>
+
+A direct FP64 reference checked the raw preconditioned matrices on both
+FFN shapes and four heads per attention layout. Inputs included a zero
+head, zero rows and columns, and unequal head scales. Across R, RC and C
+the largest absolute errors were 1.688e-7 on CPU and 4.544e-8 on Metal.
+
+We also adapted the [packed two-step check](../scripts/verify_river.py).
+For each mode and FFN-only R, the reference recovered gradients from
+successive moments and applied the PE3 polynomial to FP64 singular
+values. It split O on input columns before scaling. Across all 28
+hidden matrices in each case, the largest absolute difference in
+updated weights was 7.866e-9 on CPU and 8.391e-9 on Metal.
+
+| Recipe | SHA-256 of exported weights |
+| --- | --- |
+| Global PE3 | `b7080470c2178ad0cbf8a177f2b29fafe1c494b87950425cb1ba2cc00589dd6d` |
+| Global PE6 | `748a6cb435f07face2150458dc192b0fbe95cc334fdd0163b7321ea7cd9372f0` |
+| Global PE3 + R | `57e5926c75820e703393748655f39dabe000a50be8773d6de5ecf7e8d4e47664` |
+| Global PE3 + RC | `3e986395c4c4836d1db4784ffbf77d2af055a832955793e623f8f670ed87806b` |
+| Global PE3 + C | `2ddeea322a9f63432f22753b23ad8aaa51d474f2977a7ee5c7d40162f83f71d8` |
+| Hybrid PE3 | `205094a97db9cfe2480d4e3dd9e6976c0e05a970928bce742bdc0b849c04ade4` |
+| Hybrid PE3 + R | `6d079b55947e34648ad308d0a1a2b1cdea51d64b397f8d2ce564f5a0a381317c` |
+| Hybrid PE3 + RC | `42abbf2ecee5a93dcf571f1443e5bbb83f04eff1e3ecf3fef31cf136fcfd282d` |
+| Hybrid PE3 + C | `a3afe6f7eb041b6f3c9de323e21c0ed3f5c9871197b946a68f1687a172f748a4` |
+| Hybrid PE3 + FFN R | `2888d7a3edc8aa635318bb73fee7d4904e6dee3f53d6c1e2e4de1e6b44ca8fd9` |
+
+The [River-1 hashes](#run-ledger-and-sha-256-receipts) for the tokenizer,
+training windows, evaluation documents and targets were unchanged.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Global PE3 screening control | `043fa9ba295a4ed683706555a95370184e776a3cf8bab566cdda1cf25911d3e6` |
+| Production control | `528d04035146471429c77784eee9d3f7e8f5c6130257305be70949756f0fcd2d` |
+| MuonEq AOT | `6a02c9edd2f12be90a271c9afa1c37e35501ab0798b3feae8b74c1fa3e75f1bb` |
+| Global C warning replay | `b9d390b8481fb355af4979806321aa0d3cdbca3f8b7142ce6da34ffe3c79213f` |
+| Confirmation lock | `4f6de51725850e69c763624950d56daf8ea01d0f1dcb6ea04ea060d922b2ac70` |
+
+</details>
+
+### Reproduce the retained comparison
+
+Add `"muon_eq_columns": true` to the [hybrid decoder](training.md#pretrain-a-hybrid-decoder)
+to enable C. The default stays off. The retained build reproduced the
+C confirmation exports and all step metrics used for replay on both
+seeds. With C disabled it reproduced the seed-42 champion. The
+confirmation timings above are for the screening implementations.
+A separate attempt to reuse the existing unit-normalization kernel
+for FFN R diverged at step 2 and hit the guard at step 793 (34.25315
+vs 11.473121). Its results are excluded from the FFN R rows.
+
+Using the [same shards and dependencies](#reproduce-the-retained-recipe),
+the following commands compare the champion and C. Only the last scores
+validation. Output goes to fresh `.build/river-1/muoneq-*` directories.
+
+```sh
+make aot
+uv run scripts/verify_river.py
+uv run scripts/bench_river.py full --muoneq
+uv run scripts/bench_river.py confirm --muoneq
+```

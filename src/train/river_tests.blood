@@ -58,6 +58,56 @@ test "per-head Polar Express slices QKV rows and output columns independently" {
     }
 }
 
+test "MuonEq C matches FP64 on FFN matrices, QKV row blocks and O columns" {
+    provide { Apple,std.sys.Host } {
+        assert !pre_math(std.json.Cursor.new("{}"))?.eq_columns
+        assert (try pre_math(std.json.Cursor.new("{\"muon_eq_columns\":1}"))).is_err()
+        let rng = Generator { state: 913 }
+        for kind in 0..4 {
+            let heads = PolarHeads { width: if kind >= 2 { 16 } else { 0 },output: kind == 3 }
+            let rows = if kind == 0 { 64u64 } else if kind == 2 { 48u64 } else { 32u64 }
+            let cols = if kind == 1 { 64u64 } else if kind == 3 { 48u64 } else { 32u64 }
+            let x = rng.init(rows*cols,0.2)
+            for i in 0..rows {
+                x[i*cols] = 0.0
+                x[i*cols+1] *= 0.00001
+                if kind == 2 && i >= 16 && i < 32 {
+                    for j in 0..cols { x[i*cols+j] = 0.0 }
+                }
+            }
+            // Only Q/K/V split the reduction. An O head uses every output row.
+            let expected = zeros(x.len())
+            let height = if kind == 2 { 16u64 } else { rows }
+            for h in 0..rows/height {
+                for j in 0..cols {
+                    let sum = 0.00000001f64
+                    for i in 0..height {
+                        let v = x[(h*height+i)*cols+j].to_f64()
+                        sum += v*v
+                    }
+                    for i in 0..height {
+                        let at = (h*height+i)*cols+j
+                        expected[at] = (x[at].to_f64()/sum.sqrt()).to_f32()
+                    }
+                }
+            }
+            let cpu = x.clone()
+            muon_eq_columns(mut cpu,muon_eq_height(rows,heads),cols)
+            assert max_difference(expected,cpu) < 0.000001
+            if std.os.target() == .MacOs && !headless_ci() {
+                let m = open_metal()?
+                defer close_metal(m)
+                let b = begin_metal(m)?
+                defer b.close()
+                let input = b.upload(x)?
+                let out = pre_eq_columns(mut b,input,muon_eq_height(rows,heads),cols)?
+                b.finish()?
+                assert max_difference(expected,read_result(b,out)?) < 0.000001
+            }
+        }
+    }
+}
+
 priv fn hybrid_fixture() -> Shape fails { Problem } {
     let config = r#"{"model_type":"transformer","hidden_size":32,"intermediate_size":64,
         "vocab_size":320,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,
@@ -134,7 +184,7 @@ test "hybrid pretraining restores per-head Muon at the depth transition and expo
                 let kind = s.kinds[i].clone()
                 s.kinds.push(move kind)
             }
-            let math = PreMath { stack: true,express: true,head_steps: 3 }
+            let math = PreMath { stack: true,express: true,head_steps: 3,eq_columns: true }
             atom("$source/config.json",pre_config(s,math))?
             let corpus = std.text.repeat("{\"text\":\"abcdefgh\"}\n",5)
             let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: device.clone(),dataset: "train",
@@ -144,8 +194,10 @@ test "hybrid pretraining restores per-head Muon at the depth transition and expo
             let first = create_run(root,plan,corpus,"")?
             train_worker(root,first.id)?
             let dir = run_dir(root,first.id)?
-            assert pre_math_source("$dir/decoder")?.head_steps == 3
-            assert pre_math_source("$dir/artifact")?.head_steps == 0
+            let saved = pre_math_source("$dir/decoder")?
+            let exported = pre_math_source("$dir/artifact")?
+            assert saved.head_steps == 3 && saved.eq_columns
+            assert exported.head_steps == 0 && !exported.eq_columns
             let decoder = pre_shape(read_text("$dir/artifact/config.json")?)?
             assert decoder.kinds == s.kinds && decoder.window == s.window
             for step in [2u64,3] {

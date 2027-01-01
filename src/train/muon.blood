@@ -138,6 +138,30 @@ priv fn muon_polar(device: Backend, move direction: Vec<f32>, rows: u64, cols: u
     if flip { transpose(x,d) } else { move x }
 }
 
+// MuonEq-C uses one divisor per stored input column. Split Q/K/V on
+// output rows. Each O column already belongs to one head, so normalize
+// it across all output rows before the transpose used by Polar Express.
+priv fn muon_eq_height(rows: u64, heads: PolarHeads) -> u64 {
+    if heads.width == 0 || heads.output { rows } else { heads.width }
+}
+
+priv fn muon_eq_columns(mut x: Vec<f32>, height: u64, cols: u64) {
+    for h in 0..x.len()/(height*cols) {
+        let start = h*height*cols
+        let square = zeros(cols)
+        for i in 0..height {
+            for j in 0..cols {
+                let v = x[start+i*cols+j]
+                square[j] += v*v
+            }
+        }
+        for j in 0..cols { square[j] = 1.0/(square[j]+0.00000001).sqrt() }
+        for i in 0..height {
+            for j in 0..cols { x[start+i*cols+j] *= square[j] }
+        }
+    }
+}
+
 priv fn muon_direction(device: Backend, move x: Vec<f32>, rows: u64, cols: u64, express: bool, heads: PolarHeads)
     -> Vec<f32> needs { Apple } fails { Problem } {
     if heads.width == 0 { return muon_polar(device,move x,rows,cols,matrix_polar(express))? }
@@ -163,7 +187,7 @@ priv fn pre_check_gradient(norm: f32, limit: f32 = PRE_GRAD_LIMIT) fails { Probl
 }
 
 priv fn pretrain_update(device: Backend, mut params: Vec<PreParam>, step: u64, lr: f32, divisor: f32,
-                        decay: f32, clip: f32, express: bool = false, limit: f32 = PRE_GRAD_LIMIT)
+                        decay: f32, clip: f32, math: PreMath = PreMath {}, limit: f32 = PRE_GRAD_LIMIT)
     -> f32 needs { Apple } fails { Problem } {
     if step == 0 || divisor <= 0.0 || !divisor.is_finite() { fail bad("Invalid pretraining update") }
     let sum = 0.0f64
@@ -187,7 +211,9 @@ priv fn pretrain_update(device: Backend, mut params: Vec<PreParam>, step: u64, l
             params[i].opt.grad[j] = 0.0
             x[j] = 0.95*m+0.05*g
         }
-        let polar = muon_direction(device,move x,rows,cols,express,params[i].heads)?
+        let heads = params[i].heads
+        if math.eq_columns { muon_eq_columns(mut x,muon_eq_height(rows,heads),cols) }
+        let polar = muon_direction(device,move x,rows,cols,math.express,heads)?
         // Match an update RMS of 0.2 across rectangular matrix shapes.
         let gain = 0.2f32*std.num.max(rows,cols).to_f32().sqrt()
         for j in 0..polar.len() {
@@ -298,6 +324,16 @@ priv fn pre_transpose(mut b: MetalBatch, x: Binding, rows: u64, cols: u64)
     dispatch_fields(mut b,b.m.pre.transpose,[x],[rows.to_u32(),cols.to_u32()],rows*cols,1,1,2,false)?
 }
 
+priv fn pre_eq_columns(mut b: MetalBatch, x: Binding, height: u64, cols: u64)
+    -> Binding needs { Apple } fails { Problem } {
+    let dims = [height.to_u32(),cols.to_u32()]
+    let square = dispatch_fields(mut b,b.m.pre.eq_col,[x],dims,cols,x.bytes/(4*height*cols),1,2,true)?
+    let y = dispatch_fields(mut b,b.m.pre.eq,[x,square],dims,x.bytes/4,1,1,3,false)?
+    b.retire(square)
+    b.retire(x)
+    y
+}
+
 priv fn pre_direction(mut b: MetalBatch, src: Binding, rows: u64, cols: u64, express: bool, heads: PolarHeads)
     -> Binding needs { Apple } fails { Problem } {
     if heads.width == 0 { return pre_polar(mut b,src,rows,cols,matrix_polar(express))? }
@@ -310,7 +346,7 @@ priv fn pre_direction(mut b: MetalBatch, src: Binding, rows: u64, cols: u64, exp
 }
 
 priv fn pre_encode_update(mut b: MetalBatch, tensors: [PreTensor], step: u64, lr: f32, mass: f32,
-                          decay: f32, clip: f32, express: bool, limit: f32 = PRE_GRAD_LIMIT)
+                          decay: f32, clip: f32, math: PreMath, limit: f32 = PRE_GRAD_LIMIT)
     -> Binding needs { Apple } fails { Problem } {
     if step == 0 || tensors.len == 0 { fail bad("Invalid resident update") }
     let gradients: Vec<Binding> = []
@@ -328,7 +364,8 @@ priv fn pre_encode_update(mut b: MetalBatch, tensors: [PreTensor], step: u64, lr
         } else {
             pre_change(mut b,b.m.pre.moment,t.m,[t.grad,scale],[0])?
             let src = dispatch_fields(mut b,b.m.pre.direction,[t.m,t.grad,scale],[],t.grad.bytes/4,1,1,3,false)?
-            let polar = pre_direction(mut b,src,t.rows,t.cols,express,t.heads)?
+            if math.eq_columns { src = pre_eq_columns(mut b,src,muon_eq_height(t.rows,t.heads),t.cols)? }
+            let polar = pre_direction(mut b,src,t.rows,t.cols,math.express,t.heads)?
             let gain = 0.2f32*std.num.max(t.rows,t.cols).to_f32().sqrt()
             pre_change(mut b,b.m.pre.muon,t.value,[polar,scale],[lr.to_bits(),decay.to_bits(),gain.to_bits()])?
             b.end_replay_layer()

@@ -2628,6 +2628,24 @@ pub fn map_pre_transpose(x: [f32], dims: [u32], index: u32) -> f32 {
     x[index%dims[0]*dims[1]+index/dims[0]]
 }
 
+// One SIMD group per input column and independent matrix.
+pub fn reduce_pre_eq_col(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> f32 {
+    let base = sample*dims[0]*dims[1]+row
+    let i = lane
+    let sum = 0.0
+    while i < dims[0] {
+        let v = x[base+i*dims[1]]
+        sum = mul_add(v,v,sum)
+        i += 32
+    }
+    return sum
+}
+
+pub fn map_pre_eq(x: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
+    let col = index/(dims[0]*dims[1])*dims[1]+index%dims[1]
+    return x[index]/(square[col]+0.00000001).sqrt()
+}
+
 pub fn map_pre_unit(x: [f32], square: [f32], dims: [u32], index: u32) -> f32 {
     let norm = square[index/dims[1]].sqrt()
     if norm == 0.0 { return 0.0 }

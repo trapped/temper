@@ -15,7 +15,7 @@ priv struct PreModel {
 @derive(Copy)
 priv struct PreMath {
     z_loss: f32 = 0.0, precision: PrePrecision = .Half,
-    stack: bool = false, express: bool = false, head_steps: u64 = 0,
+    stack: bool = false, express: bool = false, head_steps: u64 = 0, eq_columns: bool = false,
 }
 
 priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
@@ -487,7 +487,8 @@ priv fn pre_math(c: std.json.Cursor) -> PreMath fails { Problem } {
     let express = c.bool_or("polar_express",false) ?? fail bad("Invalid polar_express")
     let head_steps = c.u64_or("head_polar_steps",0) ?? fail bad("Invalid head_polar_steps")
     if head_steps != 0 && head_steps != 3 && head_steps != 6 { fail bad("Expected 3 or 6 head polar steps") }
-    PreMath { z_loss,precision,stack,express,head_steps }
+    let eq_columns = c.bool_or("muon_eq_columns",false) ?? fail bad("Invalid muon_eq_columns")
+    PreMath { z_loss,precision,stack,express,head_steps,eq_columns }
 }
 
 priv fn pre_math_source(dir: str) -> PreMath needs { std.sys.Fs } fails { Problem } {
@@ -710,6 +711,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     if s.logit_scale != 1.0 { extra.push(",\"output_multiplier\":${std.json.encode(s.logit_scale)}") }
     if math.stack { extra.push(",\"depth_stacking\":true") }
     if math.express { extra.push(",\"polar_express\":true") }
+    if math.eq_columns { extra.push(",\"muon_eq_columns\":true") }
     if math.head_steps != 0 { extra.push(",\"head_polar_steps\":${math.head_steps}") }
     if math.z_loss > 0.0 { extra.push(",\"z_loss\":${std.json.encode(math.z_loss)}") }
     if math.precision is .BFloat { extra.push(",\"torch_dtype\":\"bfloat16\"") }
@@ -1349,7 +1351,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
             pre_device_step(m,s,t,p,model,raw,mut offset,mut run.microbatch,run.step+1,lr,limit)?
         } else {
             let score = pre_gradient(device,s,t,p,mut model,raw,mut offset,mut run.microbatch)?
-            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip,math.express,limit)?
+            let value = pretrain_update(device,mut model.params,run.step+1,lr,score.mass.to_f32(),c.decay,c.clip,math,limit)?
             (score,value)
         }
         let dt = std.num.max(1u64,std.sys.Clock.now()-tick)

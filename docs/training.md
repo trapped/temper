@@ -191,6 +191,14 @@ settings are saved for resume and omitted from the inference export.
 The attention layout stays in the export. For depth stacking, both
 halves of the decoder must have the same layer types.
 
+To use [MuonEq-C](compute-multipliers.md#muoneq-on-m4-max), add
+`"muon_eq_columns": true` to this training configuration. The default is
+false. This normalizes each input column of the Nesterov direction
+before Muon orthogonalization, independently per attention head.
+The setting persists for resume and is omitted from inference exports.
+It improved validation BPB on both seeds with the hybrid layout.
+With all-global PE3 it still triggered the spike guard.
+
 Training used `--max-length 513` for 512 predicted tokens. The larger
 serving limit permits testing 4,096 positions with the same weights.
 With global attention in all eight layers, the three-step per-head option

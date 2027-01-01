@@ -13570,6 +13570,40 @@ kernel void blood_map_pre_transpose(
     float value = b_map_pre_transpose(v_x, v_dims, pos);
     result[pos] = value;
 }
+inline float b_reduce_pre_eq_col(device const float *v_x, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_base = (((v_sample * v_dims[0u]) * v_dims[1u]) + v_row);
+    uint v_i = v_lane;
+    float v_sum = 0.0f;
+    while ((v_i < v_dims[0u])) {
+        float v_v = v_x[(v_base + (v_i * v_dims[1u]))];
+        v_sum = fma(v_v, v_v, v_sum);
+        v_i = (v_i + 32u);
+    }
+    return v_sum;
+}
+kernel void blood_reduce_pre_eq_col(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float value = b_reduce_pre_eq_col(v_x, v_dims, pos.x, pos.y, lane);
+    float sum = simd_sum(value);
+    if (lane == 0) result[pos.y * size.x + pos.x] = sum;
+}
+inline float b_map_pre_eq(device const float *v_x, device const float *v_square, device const uint *v_dims, uint v_index) {
+    uint v_col = (((v_index / (v_dims[0u] * v_dims[1u])) * v_dims[1u]) + (v_index % v_dims[1u]));
+    return (v_x[v_index] / sqrt((v_square[v_col] + 0.00000001f)));
+}
+kernel void blood_map_pre_eq(
+    device const float *v_x [[buffer(0)]],
+    device const float *v_square [[buffer(1)]],
+    device const uint *v_dims [[buffer(2)]],
+    device float *result [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float value = b_map_pre_eq(v_x, v_square, v_dims, pos);
+    result[pos] = value;
+}
 inline float b_map_pre_unit(device const float *v_x, device const float *v_square, device const uint *v_dims, uint v_index) {
     float v_norm = sqrt(v_square[(v_index / v_dims[1u])]);
     if ((v_norm == 0.0f)) {
@@ -15592,4 +15626,4 @@ kernel void blood_update_kd_gradient(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 236
+pub const METAL_KERNEL_COUNT: u64 = 238
