@@ -579,3 +579,919 @@ resume fixture used the same three options on CPU and Metal. On each
 backend, resumes from steps 1, 2 and 3 matched uninterrupted training
 through step 5 byte for byte for both the checkpoint and export.
 Both standalone exports generated tokens and ran two steps of LoRA SFT.
+
+## River-1 ablations on M4 Max
+
+**Three-step per-head Polar Express with a 32-token local window won on
+both seeds.** Every fourth layer attends to the full causal prefix. All
+layers keep RoPE. The [decoder configuration](training.md#pretrain-a-hybrid-decoder)
+uses B3's Block AttnRes, depth stacking and matrix-level Polar Express
+for the feed-forward projections.
+
+On held-out FineWeb-Edu, the change saved 0.023261 bits per byte on
+seed 42 and 0.016756 on unseen seed 1337. Median training time fell
+13.45% and 12.97% respectively at the same 1,024-update budget.
+The recipe is opt-in. The default B3 configuration is unchanged.
+
+### Held-out validation
+
+Each score covers all 224 validation documents, 218,130 labels and
+961,928 text bytes. Lower BPB is better. Δ is selected minus B3, computed
+before rounding. Times are medians of three complete training runs on
+the same M4 Max.
+
+| Seed | B3 BPB | Selected BPB | Δ BPB | Paired 95% interval | B3 s | Selected s | Δ time |
+| ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 42 | 2.013731122090 | 1.990469699809 | -0.023261422281 | [-0.024773, -0.021779] | 79.882931 | 69.141089 | -13.45% |
+| 1337 | 2.016169145322 | 1.999413575186 | -0.016755570137 | [-0.018702, -0.014820] | 83.516142 | 72.684168 | -12.97% |
+
+| Seed | Recipe | Dormant | Below 25% | Mean ‖logits‖₂ | Three runs in seconds |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 42 | B3 | 0 | 29 | 212.216507 | 72.871532, 79.937049, 79.882931 |
+| 42 | Selected | 1 | 141 | 208.946854 | 68.889109, 69.141089, 69.327920 |
+| 1337 | B3 | 0 | 18 | 216.738586 | 85.061627, 83.516142, 80.128757 |
+| 1337 | Selected | 0 | 83 | 212.032150 | 77.395417, 71.694734, 72.684168 |
+
+The selected models had one and zero dormant channels, respectively,
+out of 11,264. More channels fell below a quarter of their layer’s
+mean activation on both seeds. BPB improved even as this count rose.
+
+The initial order was B3 then selected for seed 42, reversed for 1337.
+We reversed the order for the second pair and restored it for the third.
+Every repeated trajectory matched all 1,024 loss, gradient norm, LR and
+token-count records and reproduced its first export byte for byte. Training
+and scoring were separate. These wall times reflect one machine and include
+checkpointing. Small timing differences can reflect system load.
+
+### Zero-shot extrapolation after selection
+
+Just two validation documents reached 4,096 tokens. Their aligned
+targets cover 4,079 bytes. With two observations these bootstrap
+intervals show only the range between documents.
+
+| Seed | Recipe | 512 | 2,048 | 4,096 | 4,096 − 512 | Paired 95% interval for length change |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 42 | B3 | 2.258652494709 | 2.258378402683 | 2.267514438162 | +0.008861943452 | [+0.004635, +0.013591] |
+| 42 | Selected | 2.241802354215 | 2.237780047419 | 2.237618627935 | -0.004183726280 | [-0.006907, -0.001136] |
+| 42 | Δ vs B3 | -0.016850140494 | -0.020598355263 | -0.029895810227 | — | — |
+| 1337 | B3 | 2.257801771122 | 2.253806044184 | 2.269495366294 | +0.011693595172 | [+0.008806, +0.014924] |
+| 1337 | Selected | 2.244841164624 | 2.237875098718 | 2.238392004444 | -0.006449160180 | [-0.010101, -0.003186] |
+| 1337 | Δ vs B3 | -0.012960606498 | -0.015930945465 | -0.031103361850 | — | — |
+
+At 4,096 tokens the paired 95% intervals for selected minus B3 are
+[-0.030726, -0.028966] for seed 42 and [-0.047712, -0.016260] for seed 1337.
+
+We also reserved every remaining eligible long training-shard document
+outside both the model training and selection sets. These 108 documents
+provide 55,296 targets over 237,629 bytes. The B2 tokenizer had seen this text.
+
+| Seed | Recipe | 512 | 2,048 | 4,096 | 4,096 − 512 | Paired 95% interval for length change |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 42 | B3 | 2.087081287108 | 2.095634634422 | 2.106490672651 | +0.019409385543 | [+0.015242, +0.024209] |
+| 42 | Selected | 2.064193153374 | 2.061902658775 | 2.062933001551 | -0.001260151823 | [-0.002372, -0.000128] |
+| 42 | Δ vs B3 | -0.022888133734 | -0.033731975647 | -0.043557671100 | — | — |
+| 1337 | B3 | 2.088975448941 | 2.097954264230 | 2.108277881744 | +0.019302432803 | [+0.015365, +0.023982] |
+| 1337 | Selected | 2.072785848353 | 2.069940439022 | 2.070520715256 | -0.002265133097 | [-0.003151, -0.001380] |
+| 1337 | Δ vs B3 | -0.016189600588 | -0.028013825208 | -0.037757166488 | — | — |
+
+At 4,096 tokens the paired 95% intervals for selected minus B3 are
+[-0.048470, -0.039349] for seed 42 and [-0.043756, -0.032603] for seed 1337.
+
+On the 108 reserved documents, the selected model used fewer bits for
+the same targets at 4,096 positions than at 512 on both seeds. The gain
+was small, 0.001260 BPB on seed 42 and 0.002265 on 1337. For both seeds,
+the lowest BPB came at 2,048. Extending to 4,096 gave back part of that
+gain. The test measures next-token prediction on long documents. It
+does not establish retrieval accuracy at a particular distance.
+
+### What stayed
+
+The selection baseline is B3 rebuilt at `5410396`. The two 1,024-step
+controls at the start and end of the grid produced identical weights,
+losses, gradient norms, learning rates, token counts and model FLOPs.
+We also trained B3 on **both seeds** using a separate build of the base
+revision with the original 513-position limit. For each seed, all 1,024
+steps matched the confirmation control on the quantities above, as did
+the final weight digest. The older [published B3 run](#b3-on-m4-max) at
+`dbd08fb` has a different digest. All deltas here use the fresh controls.
+
+| Technique | Decision | Evidence on the seed-42 selection set |
+| --- | --- | --- |
+| Per-head Polar Express | **KEEP** | Three steps with hybrid attention won. Removing the per-head update cost 0.009377 BPB. Six steps with the original B3 attention improved BPB by 0.014913. Three steps with all-global attention spiked at update 793. |
+| 3:1 local and global attention | **KEEP** | With global RoPE and W = 32, the layout alone improved short BPB by 0.014955. It uses Temper's existing layer types. |
+| Global NoPE and clipped SSMax | DROP | At the selected window and step count, NoPE cost 0.002837 BPB and NoPE plus scaling cost 0.003583. RoPE also won on the 4,096-token targets. |
+| Exclusive self-attention | DROP | BPB increased by 0.019226 alone and 0.004051 when added to the chosen combination. |
+| MuonH | DROP | At 512 updates the projection reduced the mean logit norm from 205.113 to 195.947 and increased BPB by 0.024353. Adding PE3 did not recover it. |
+| SwiGLU revival | DROP | B3 had no eligible slots. Exact splits on deliberately damaged models restored activity without a sustained BPB benefit. |
+| Four-stream DS-mHC | DROP | At 512 updates it cost 0.016755 BPB and took 48.638 s versus 40.438 s for the paired Block AttnRes control. |
+| Layer-zero router and reduction guards | **KEEP** | Near ties require FP32. Rejected gradients leave weights and optimizer state intact. The guard blocked an observed spike both before and after checkpoint restore. |
+
+### Independent scoring checks
+
+An independent CPU PyTorch FP64 decoder rescored all validation labels and
+both sets of aligned suffixes at all three context lengths for all four
+exports. The largest of 28 absolute BPB differences from the MLX FP32
+scorer was 2.330e-07. For each checkpoint and length we also passed
+one validation prefix through the real inference CLI. The CPU and Metal
+top choices matched PyTorch on all 24 calls. The maximum absolute errors
+over the five returned logits were 8.897e-05 on CPU and 8.987e-05 on Metal.
+
+### Reproduce the retained recipe
+
+Use Apple Silicon with Metal, the build dependencies and uv. Start with
+the [read-only FineWeb-Edu shards](#reproduction-on-apple-silicon) used
+above. The scripts use the AOT executable in the checkout. The FP64
+check also supports CPU-only hosts with the required Python wheels.
+
+```sh
+make aot
+uv run scripts/verify_river.py
+uv run scripts/bench_river.py screen
+uv run scripts/bench_river.py full
+uv run scripts/bench_river.py confirm
+```
+
+Each benchmark stage refits both B2 vocabularies from training data and
+requires the original 8,192-entry tokenizer and window hashes. It creates
+a fresh directory under `.build/river-1/` and refuses to overwrite an
+earlier run. `screen` replays the retained factors at 512 updates. `full`
+compares B3 and the chosen combination on the training-only selection
+sets at 1,024 updates. Only `confirm` opens validation, after all 12
+training runs finish. Each stage records its revision, source and binary
+hashes, effective configuration, per-step metrics, export hashes, timing,
+per-document losses and paired differences.
+
+The supplementary tables include experiments that were removed after
+screening. Their receipts refer to the exact binaries used in each trial.
+The released scripts reproduce the retained implementation.
+
+### Selection and measurements
+
+We adapted [River-1-Base](https://river.ai/river-1-base) to B3's dense
+34,097,664-parameter decoder. All controlled comparisons used the same
+M4 Max, tokenizer, 512-position training context, batch of two, WSD peak
+0.001, floor 0.0001, 64 warmup steps, decay 0.01 and gradient clip 1.
+The architecture still has four heads of width 128, eight layers and
+1,408 SwiGLU channels per layer. DS-mHC is the one parameter-count
+exception. Each run used one Metal submission per update. Wall time
+includes startup, checkpointing and export. It excludes scoring.
+
+The seed-42 screen used the training-only [selection protocol](#selection-protocol)
+above. Each 512-update run finished its own WSD decay on the first
+1,024 windows. Each 1,024-update run restarted from scratch, trained on
+all 2,048 windows and doubled depth at update 410. Reseeding changed
+initialization while keeping the examples and their order fixed. We scored
+the same 512 selection documents, 156,291 text tokens and 692,226 bytes.
+No training step used evaluation labels.
+
+For zero-shot testing, we took the first 64 ranked training-shard documents
+with at least 4,096 tokens outside both training budgets and the short
+selection set. Within each document, the target was the same byte-aligned
+512-token suffix at all three lengths. These 32,768 labels cover 139,336
+bytes. We changed the available prefix, reset positions at the start of
+each context and used no YaRN, retuning or further updates. Extending
+the serving limit to 4,097 permits a 4,096-token probe plus a prediction.
+We score documents separately. Whole-document BPB uses every text
+token once, splits at 512, supplies one preceding token or BOS and excludes
+padding, BOS and EOS from the loss. BPB is total NLL divided by
+`ln(2) × UTF-8 bytes`.
+
+Seed 42 determined the shortlist. At full budget we required improvements
+over B3 on short documents and both extended contexts. We preferred a
+lower 4,096 score than the same model's 512 suffix score. We ranked by
+the mean of short-document and 4,096 BPB, preferring fewer changes and
+cheaper updates within 0.001 BPB. Only B3 and the chosen combination
+advanced to validation. Each 95% interval resamples paired documents
+10,000 times and recomputes the ratio of sums. It measures text sampling
+variation at a fixed seed. Two seeds cannot establish the distribution
+over training runs.
+
+### What the experiments changed
+
+* **PE3 and PE6** apply Polar Express to each Q, K and V row group and to
+  each O column group, transposing O around the operation. Each head
+  gets its own Schatten-8 normalization. The outer learning-rate gain
+  still uses the original matrix shape. PE3 uses B3's three minimax
+  quintics on the initial interval [0.02, 1]. PE6 uses six on [0.001, 1].
+  Both chains use a 1% inter-step margin. The batched Metal kernels reuse
+  the third grid axis for heads and reproduce the separate-head exports.
+* **MuonH** projects each hidden matrix after the Muon and decay update
+  by multiplying by `‖W₀‖F / ‖Wnew‖F`. The radii travel with optimizer
+  state through checkpoint restore and depth doubling. The largest relative
+  radius errors across 56 matrices were 8.81e-8 alone and 7.71e-8 with
+  PE3. This tests the hidden-matrix projection at fixed width. It does
+  not establish μP transfer across widths.
+* **XSA** removes the component along the current token's value before O.
+  For `D = v·v + 1e-6`, `a = (o·v)/D` and upstream `g`, set
+  `b = (g·v)/D`. Backpropagate `g − bv` through ordinary attention and
+  add `−ag − bo + 2abv` directly to dV, summing over shared query heads.
+* **R, N and S** use three local RoPE layers and one global layer,
+  repeated twice. The number gives window W, including the current token.
+  R keeps global RoPE, N removes it and S also multiplies global Q and its
+  adjoint by `max(1, ((1 + (p + 1)/W)/3)^0.1)`. The zero-based position p
+  resets for packed documents and continues across cached prefixes. At
+  W = 2,048 the scale stays 1 through 4,096 positions. W = 512 and
+  W = 2,048 therefore train identical weights here, but use different
+  windows and scale factors at inference. “Scale off at test” holds the
+  S weights fixed and removes only the inference multiplier.
+* **DS-mHC** replaces Block AttnRes with four copies of the input and
+  a mean readout. Following [mHC](https://arxiv.org/abs/2512.24880),
+  each sublayer maps the RMS-normalized flattened streams to 24 values
+  with learned gains initialized to 0.01. Pre-mixing uses sigmoid with
+  bias −ln(3), post-mixing twice sigmoid with zero bias. Residual mixing
+  exponentiates the scores with diagonal bias 2 and runs 20 FP32
+  row-column Sinkhorn pairs. The pullback differentiates through all
+  40 normalizations. This variant has 34,876,336 parameters.
+
+### Dormancy and recovery
+
+The diagnostic uses the first 32 training windows, 16,384 tokens, fixed
+across runs. A channel is dormant when its mean absolute
+`SiLU(Gx) × Ux` is below 10% of its layer mean. The tables count dormant
+channels out of 11,264 and also report the count below 25%. The logit
+statistic is the mean per-token L2 norm over the same examples. These
+are diagnostics chosen for this comparison.
+
+A quiet channel can still contribute to the output. Only a channel whose
+gate row, up row or down column was exactly zero could be overwritten.
+The undamaged control had no eligible slots at step 256. For the recovery
+test, we zeroed every eighth gate and up row and corresponding down column
+at initialization, trained to step 256 and ranked donors by activity on
+the first 64 positions of a fixed training example. Both arms saved an
+extra checkpoint there and continued for the remaining 256 updates.
+
+For donor vectors `(G, U, D)` the split uses `(G, U, D/2)` and
+`(G, 2U, D/4)`. Each copy contributes half the old function. The Muon
+first moments scale by `(1/2, 1/2, 1)` and `(1/2, 1/4, 2)` respectively.
+The projection matrices have no second moment. We checked every changed
+coordinate and all untouched weights and optimizer slots in the paired
+checkpoints. A 32-split unit case on CPU and Metal-backed storage changed
+the FP32 reference logits by at most 3.5762787e-7 and mean loss by
+1.80e-8. In the 1,408-split stress case, PyTorch FP64 reproduced the
+same loss of 7.169831538755787 with maximum logit difference 8.89e-15.
+The FP32 check changed loss from 7.169831552381345 to 7.169831541442930,
+but its maximum logit difference was **1.9073486e-6**, above the 1e-6
+limit. Dormancy fell from 1,410 to zero at the end of training and
+selection BPB worsened. We dropped the intervention.
+
+We also tried one donor in the final layer, a guarded search and earlier
+interventions on four active layers. The guard tries the nearest
+zero slot for each of the 16 most active donors, from the last layer
+back to the first. It accepts at most one split per layer. It restores
+both weights and moments if cumulative drift reaches 1e-6, mean loss
+changes by at least 1e-7 or the two FP32 losses differ.
+
+| Trial | Step | Splits | Max ∣Δ∣ FP64 | Max ∣Δ∣ FP32 | Loss before | Loss after | Next batch control | Next batch trial | Δ BPB vs damaged |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All slots | 256 | 1,408 | 8.8818e-15 | 1.907349e-06 | 7.169831552381 | 7.169831541443 | 7.0624065 | 7.0624065 | +0.003005984398 |
+| One slot | 256 | 1 | 6.2172e-15 | 1.430511e-06 | 7.169831552381 | 7.169831572207 | 7.0624065 | 7.0624065 | +0.000094735730 |
+| Guarded | 256 | 0 | 0.0000e+00 | 0 | 7.169831552381 | 7.169831552381 | 7.0624065 | 7.0624065 | +0.000000000000 |
+| At warmup | 64 | 704 | 7.9936e-15 | 1.192093e-06 | 7.888939024580 | 7.888939027201 | 8.149744 | 8.149744 | +0.002857662825 |
+| Guard at warmup | 64 | 3 | 3.5527e-15 | 9.536743e-07 | 7.888939024580 | 7.888939020620 | 8.149744 | 8.149744 | +0.000269636714 |
+| During warmup | 32 | 704 | 5.3291e-15 | 9.536743e-07 | 7.587086016866 | 7.587086024632 | 8.38784 | 8.387846 | +0.002873055592 |
+| During warmup | 16 | 704 | 5.3291e-15 | 8.34465e-07 | 8.203039574125 | 8.203039575248 | 9.004295 | 9.004295 | +0.002254918875 |
+
+Both maximum differences are over all logits on the fixed 64-position
+probe. Loss before and after uses FP32 logits accumulated in FP64. Next
+batch loss uses the actual Metal training kernels on fresh data before
+another update. Dormant channels and recovered function are distinct
+measurements. The guard can reject every proposed edit.
+
+At step 16, all 704 splits passed the FP32 logit bound, the rounded
+probe losses matched and the next training loss was identical. This
+cut the final dormant count from 1,410 to 11, yet cost 0.002255 BPB
+against the damaged control. Step 32 passed the same logit bound but
+the next Metal loss changed by 0.000006. The guard accepted three
+splits at step 64 and rolled back every candidate at step 256.
+
+<details>
+<summary>SHA-256 of paired optimizer checkpoints at the intervention</summary>
+
+| Trial | Step | Control checkpoint | Split checkpoint |
+| --- | --- | --- | --- |
+| All slots | 256 | `703212eb2f8b93a6cc8a8f267efb7a1cf9293f9d2a70bf212be137064c77803a` | `5d1d73b00291348887b493e246d710e41e0a701d41430c4cb2810fafbadd365b` |
+| One slot | 256 | `703212eb2f8b93a6cc8a8f267efb7a1cf9293f9d2a70bf212be137064c77803a` | `a4ca506df49a91c9252038024685da793af62744211b3f46f9c591020854ba89` |
+| Guarded | 256 | `703212eb2f8b93a6cc8a8f267efb7a1cf9293f9d2a70bf212be137064c77803a` | `8f0438e3bfccc37cce3412ce476397df1ba41d3bd9c7a6bcea50318d46f1f4fb` |
+| At warmup | 64 | `abfff9276f23ad69045bd543796ad49608aad974aec145b081aa6ee7e02c938e` | `321799bd56147a6c61ec29ac6c2deb923fdbeab15954bffb3186c0f2c36e0d9e` |
+| Guard at warmup | 64 | `abfff9276f23ad69045bd543796ad49608aad974aec145b081aa6ee7e02c938e` | `93ebbf69d4532e6f9f18d37f88c7df272a579f9626273663b8b99333fc580fca` |
+| During warmup | 32 | `ac6b749598899ab94e98a5c1375dcafb3cc2e9c56da49c8ca3f98707ecad31c6` | `8f1c6c981064ec957f8893d3189ccaca3fab0e75327bdb1c52031260d375536e` |
+| During warmup | 16 | `762ad944b18f418b01421475bf61387ed6d98bc0206e5f01ca403199c3cc4729` | `ff6121a8fa165daca4da8f3e36563024cd886f47d0a31d4181099be51411b97a` |
+
+</details>
+
+### Full-budget selection on seed 42
+
+These scores use the training-only selection documents. Each arm saw
+1,048,576 training labels. The last three scores in each row use the
+same 32,768 target tokens across prefix lengths.
+
+| Recipe | Short BPB | Δ B3 | Wall s | Dormant | 512 | 2,048 | 4,096 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B3 | 2.000864878336 | +0.000000000000 | 79.657260 | 0 | 2.113277616111 | 2.119318223554 | 2.129254879412 |
+| PE6 | 1.985952126170 | -0.014912752166 | 82.652178 | 0 | 2.099320144128 | 2.108197789125 | 2.120369209222 |
+| PE3 | 1.988610416775 | -0.012254461561 | 80.042647 | 596 | 2.103639615468 | 2.143094075869 | 2.154251746793 |
+| XSA | 2.020090592902 | +0.019225714566 | 77.955433 | 0 | 2.134133433996 | 2.140065133626 | 2.148105395609 |
+| R32 | 1.985910028886 | -0.014954849450 | 77.127883 | 0 | 2.098677091531 | 2.095742274681 | 2.096801947636 |
+| PE3 + R32 | 1.976533436117 | -0.024331442218 | 72.020606 | 1 | 2.091361281087 | 2.088072797724 | 2.089302871069 |
+| PE6 + R32 | 1.977142126579 | -0.023722751756 | 75.092868 | 21 | 2.091580179888 | 2.088775853939 | 2.090156063758 |
+| PE3 + N32 | 1.979370015989 | -0.021494862346 | 68.707912 | 47 | 2.093002567606 | 2.089166083008 | 2.089780260046 |
+| PE3 + S32 | 1.980116892793 | -0.020747985542 | 68.472508 | 44 | 2.093086684240 | 2.089576381022 | 2.090417121395 |
+| PE3 + R32 + XSA | 1.980584233571 | -0.020280644764 | 75.053110 | 0 | 2.095406055402 | 2.093397155261 | 2.094774661486 |
+
+The next table subtracts **PE3 + R32** from each alternative. Positive Δ
+means more bits for the same text. These intervals are descriptive after
+selection. No correction for multiple comparisons was applied.
+
+| Alternative | Δ short BPB | Paired 95% interval | Δ 4,096 BPB | Paired 95% interval |
+| --- | ---: | --- | ---: | --- |
+| B3 | +0.024331442218 | [+0.022999, +0.025651] | +0.039952008343 | [+0.035089, +0.045407] |
+| PE6 | +0.009418690052 | [+0.008243, +0.010588] | +0.031066338153 | [+0.025895, +0.036746] |
+| XSA | +0.043557156784 | [+0.042005, +0.045148] | +0.058802524541 | [+0.053415, +0.064873] |
+| R32 | +0.009376592768 | [+0.008239, +0.010540] | +0.007499076567 | [+0.004752, +0.010187] |
+| PE6 + R32 | +0.000608690462 | [-0.000172, +0.001422] | +0.000853192689 | [-0.000787, +0.002504] |
+| PE3 + N32 | +0.002836579872 | [+0.001911, +0.003733] | +0.000477388977 | [-0.001634, +0.002632] |
+| PE3 + S32 | +0.003583456676 | [+0.002678, +0.004502] | +0.001114250326 | [-0.001436, +0.003656] |
+| PE3 + R32 + XSA | +0.004050797454 | [+0.002776, +0.005345] | +0.005471790417 | [+0.002425, +0.008628] |
+
+The selected recipe averaged 2.032918153593 BPB across the short and
+4,096-token measures. Its change from 512 to 4,096 was -0.002058410018
+BPB with a paired interval of [-0.003230, -0.000719].
+
+### Separating global position, scaling and local window size
+
+Each comparison holds PE steps, the local window, the token stream and
+the seed fixed. N − R removes global RoPE. S − N adds SSMax for both
+training and inference. The last column changes only inference with
+the same S weights, subtracting unscaled BPB from scaled BPB. Negative
+values favor the change. All columns show Δ BPB.
+
+| PE steps | W | N − R short | N − R 4,096 | S − N short | S − N 4,096 | Scale on − off at 4,096 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 8 | +0.004789340775 | +0.001648671889 | +0.001493255245 | +0.003636999189 | +0.000679748186 |
+| 3 | 16 | +0.002752149064 | +0.001118392766 | +0.000771713052 | +0.002405793131 | +0.001073721391 |
+| 3 | 32 | +0.002836579872 | +0.000477388977 | +0.000746876804 | +0.000636861349 | +0.000313695062 |
+| 3 | 64 | +0.002743929978 | +0.001442493390 | -0.000504368921 | +0.000496701482 | +0.000918603477 |
+| 6 | 8 | +0.004216069556 | +0.002600395998 | +0.000942401220 | +0.001211464273 | -0.000037579049 |
+| 6 | 16 | +0.001970752932 | -0.000087233912 | +0.000711534323 | +0.001605761116 | +0.001053185668 |
+| 6 | 32 | +0.000606740437 | +0.001101716028 | +0.002055302771 | -0.000356606140 | +0.000809927011 |
+| 6 | 64 | +0.002336769782 | +0.000932652668 | +0.001288301797 | +0.001574838701 | +0.000748828908 |
+
+Across the four windows and both polynomial lengths, global RoPE beat
+NoPE plus SSMax on short documents in all eight matched comparisons
+and on 4,096-token prefixes in all eight. NoPE without scaling beat
+global RoPE once at 4,096, by 0.000087 BPB. Adding the clipped scale
+increased BPB in seven out of eight comparisons at each length. These
+are correlated tests on one training seed.
+
+The initial 512-update grid included windows from 8 through 2,048.
+The first 1,024-update grid used the lowest short-screen scores for
+each combination of per-head step count and XSA with the scaled hybrid.
+We completed the position comparisons at W = 8, 16, 32 and 64 and
+tested the leading layout with and without per-head updates and XSA.
+The recipe was frozen after these checks, before scoring validation
+or training seed 1337.
+
+Across all 13 full-budget S checkpoints, disabling just the global query
+scale at inference improved 4,096-token BPB in 11. All 13 measurements
+are included below. The largest gain from leaving it on was 0.000082
+BPB. This isolates the inference effect from the changed training path.
+
+### Numerical checks and failure handling
+
+We captured CPU and Metal gradients on packed pairs with 17 predicted
+labels. A separate PyTorch FP64 model rebuilt the causal and document
+masks, rotations, normalization, attention, SwiGLU, depth reads and
+loss. For each trainable tensor we checked the full gradient and its
+largest-magnitude coordinate against symmetric loss differences at
+1e-5 and 2e-5. The FD columns show the larger relative error from the
+first pair and a slope fit weighted by squared radius. L2 measures the
+relative norm of the full tensor error against autograd. The update
+column is the larger absolute error across devices for all 28 Muon
+matrices, including momentum, clipping, decay and scaling. We applied
+the scalar quintics to FP64 singular values independently of the
+production Gram products. Optimizer variants change the update rule,
+so an unchanged loss derivative alone would give incomplete coverage.
+
+The smaller fixture has four layers of width 32. The wider fixture has
+width 256 and the same 128-channel head size as B3. The tests include
+ordinary and shared KV heads. The native tests also cover a zero head,
+unequal head norms, output columns, partial tiles and heads wider than
+the model dimension. The end-to-end replay checks the shallow-to-deep
+transition and export separately from finite differences.
+
+The layer-zero MoE regression uses 32 rows, inputs and experts to exercise
+the accelerated projection. A margin of 0.0002 in the input for half the
+rows and in the router weights for the rest makes expert 1 win all 32
+decisions in FP32. Rounding those operands to BF16 or FP16 produces a tie
+and selects expert 0. The test locks the existing precision on CPU and
+Metal without changing model weights.
+
+The safety gate uses the joint gradient norm after accumulation and
+normalization, before clipping. It rejects nonfinite norms and values at
+or above 1,000. After four observations, dense pretraining uses the
+smaller of 1,000 and `max(10, 10 × recent mean)`, using the health window
+saved in the checkpoint. Packed and streamed optimizers check the joint
+norm of their update or slot against the absolute ceiling. On Metal the
+reduction returns both the measured norm and a zero scale on rejection.
+The same submission guards writes to weights, moments and packed codes
+and scales. Tests inject NaN, infinity, overflow and finite spikes. A
+worker test also checks that a rejected first step publishes no metric,
+checkpoint or exported model.
+
+A sparse test also injects a finite spike into the loss callback on a
+four-layer bank. After rejection it reopens every layer and checks the
+step, routing bias, weights, gradients, packed codes and scales against
+the original RAM model. The CPU path stages its balancing bias only after
+the optimizer accepts the slot.
+
+The full-budget standalone PE3 run hit the previous gradient warning
+on update 793. The screening binary had an absolute cap and recorded
+a warning at the adaptive threshold. The guard used for confirmation
+enforces that threshold before updating. In a separate replay, the first
+792 losses and gradient norms matched and both the original run and
+resume from the step-792 checkpoint rejected step 793. Neither exported
+a model or recorded a metric for the rejected step.
+
+The reported error was `Pretraining gradient spike after reduction (norm 19.667458, limit 11.0139265)`.
+
+Step-792 checkpoint SHA-256 was
+`113049decae1fe9a20d27aec5d18998bbc1ab777c5cb33748a38f32f0e522fbc`.
+
+An additional packed two-step check crossed all three global position
+settings, XSA on and off, PE3 and PE6, and CPU and Metal. It recovered
+the gradients from consecutive first moments. Across these
+2,640 probes the maximum FD error was 1.881e-06, maximum tensor L2 error
+was 1.698e-06 and maximum update error was 2.350e-08.
+
+<details>
+<summary>FP64 checks on ablations, including discarded candidates</summary>
+
+| Recipe | Head width | KV heads | Probes/device | CPU FD | Metal FD | CPU L2 | Metal L2 | Max update error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B3 | 16 | 2 | 110 | 9.807e-07 | 6.251e-07 | 1.016e-06 | 9.972e-07 | 1.224e-08 |
+| PE3 | 16 | 2 | 110 | 9.807e-07 | 6.251e-07 | 1.016e-06 | 9.972e-07 | 1.224e-08 |
+| PE6 | 16 | 2 | 110 | 9.807e-07 | 6.251e-07 | 1.016e-06 | 9.972e-07 | 5.414e-08 |
+| MuonH | 16 | 2 | 110 | 9.807e-07 | 6.251e-07 | 1.016e-06 | 9.972e-07 | 3.262e-08 |
+| PE3 + MuonH | 16 | 2 | 110 | 9.807e-07 | 6.251e-07 | 1.016e-06 | 9.972e-07 | 2.685e-08 |
+| XSA | 16 | 2 | 110 | 7.185e-07 | 9.908e-07 | 8.612e-07 | 1.335e-06 | 1.455e-08 |
+| S2 | 16 | 2 | 110 | 4.703e-07 | 7.897e-07 | 6.691e-07 | 9.894e-07 | 1.145e-08 |
+| S2 + XSA | 16 | 2 | 110 | 7.574e-07 | 1.174e-06 | 9.545e-07 | 1.418e-06 | 2.620e-08 |
+| After split | 16 | 2 | 110 | 4.893e-07 | 1.627e-06 | 8.466e-07 | 1.224e-06 | 1.595e-08 |
+| DS-mHC | 16 | 2 | 142 | 1.047e-05 | 1.460e-05 | 1.122e-05 | 1.463e-05 | 1.454e-08 |
+| XSA | 16 | 1 | 110 | 9.736e-07 | 9.707e-07 | 1.886e-06 | 1.569e-06 | 1.238e-08 |
+| S2 | 16 | 1 | 110 | 8.943e-07 | 1.067e-06 | 6.862e-07 | 1.395e-06 | 1.184e-08 |
+| S2 + XSA | 16 | 1 | 110 | 1.418e-06 | 1.349e-06 | 1.064e-06 | 1.523e-06 | 1.223e-08 |
+| S2 + PE3 | 16 | 2 | 110 | 4.703e-07 | 7.897e-07 | 6.691e-07 | 9.894e-07 | 1.125e-08 |
+| S2 + PE3 | 16 | 1 | 110 | 8.943e-07 | 1.067e-06 | 6.862e-07 | 1.395e-06 | 1.266e-08 |
+| S2 + PE6 | 16 | 2 | 110 | 4.703e-07 | 7.897e-07 | 6.691e-07 | 9.894e-07 | 1.110e-07 |
+| S2 + PE6 | 16 | 1 | 110 | 8.943e-07 | 1.067e-06 | 6.862e-07 | 1.395e-06 | 8.993e-08 |
+| S2 + PE3 | 128 | 1 | 110 | 5.486e-07 | 1.760e-06 | 8.768e-07 | 2.086e-06 | 2.807e-08 |
+| S2 + PE6 | 128 | 2 | 110 | 4.981e-07 | 1.465e-06 | 9.875e-07 | 2.351e-06 | 1.065e-07 |
+| S2 + PE3 + XSA | 128 | 1 | 110 | 1.192e-06 | 2.457e-06 | 1.250e-06 | 2.898e-06 | 2.492e-08 |
+| S2 + PE6 + XSA | 128 | 2 | 110 | 8.867e-07 | 2.399e-06 | 2.072e-06 | 3.494e-06 | 1.108e-07 |
+
+</details>
+
+The released `scripts/verify_river.py` checks the retained implementation
+through the training CLI. It requires two healthy updates, two packed
+documents, 110 gradient probes and all 28 Muon matrices per case.
+
+| Device | Steps per head | Loss error | Max FD | Max L2 | Max update |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cpu | 3 | 1.573e-07 | 6.689e-07 | 6.437e-07 | 7.992e-09 |
+| cpu | 6 | 1.733e-07 | 5.236e-07 | 6.789e-07 | 1.851e-08 |
+| metal | 3 | 1.611e-07 | 7.098e-07 | 8.751e-07 | 8.185e-09 |
+| metal | 6 | 1.359e-07 | 6.077e-07 | 1.051e-06 | 1.857e-08 |
+
+### Run ledger and SHA-256 receipts
+
+The ledger covers 118 seed-42 selection runs and 91 distinct weight
+files. Δ B3 always uses the same update budget. All clocks are wall
+seconds. Repeated controls show timing variation. The damaged controls
+include the same extra checkpoints as their corresponding interventions.
+Ablation denotes a component of the chosen recipe tested in isolation.
+KEEP for PE6 alone is based on selection data with unchanged B3 attention.
+Only B3 and the chosen combination received held-out confirmation.
+The suffix table includes all hybrid runs and every distinct full-budget
+recipe. A repeated weight digest can have more than one score when
+the inference configuration changes.
+
+<details>
+<summary>SHA-256 receipts for the locked confirmation</summary>
+
+The benchmark used code revision `e870238e5087ac9531df0081a3c849823e99fc22`. The selection lock
+records the winning configuration, its seed-42 export digest and the
+ranking of eligible recipes before the two-seed confirmation.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| SuperBPE 8,192 | `8db188e2dbb6cf99e7394e2d47ddc1fd7ebb4b6b328c7c4dcd9b040e493178e9` |
+| Full training windows | `1309c9c63479119c7f3ac91242551388595f5b77553b9fb16022bf4b09ffb417` |
+| Short training windows | `be1038c129e757031d522281a0201325f9e0cf1549213d5064f905443db839ac` |
+| Short selection docs | `fb8ac8741f961f864dd49115a67ed15c3a57eef165f8e42592c359c704599687` |
+| Training shard | `9a2b9869b565fc5beb132e0479e2b30d6ea993797476c38ebaa26fe003c6beb4` |
+| Validation shard | `ea12ba760ec85c00899c27f0532f1117cead9e2b6f438fb7f46b59a1be676f34` |
+| Validation token IDs | `18225260213319ac48ff6df6d95e24b83af60b0e464de57621e2ee3a67e27ae4` |
+| Validation suffix IDs | `e439d3b9025940e39a96a88647cdf1c0dbd10a7d20057124b803e680b914dbfe` |
+| Long selection JSONL | `95f8be8296d430867c13138686160d0adfe41ed5992ca493ba40b4ff9d8fa9a5` |
+| Long selection suffix IDs | `55e2a4e4b6b5b83a31579baadb98c32a0918fe274adc22cdaffc372bccc27331` |
+| Reserved JSONL | `9903a49d5c44098cf1d496ae0cba0dda6feb3fd97215d1cdceda0a5ab83b52e8` |
+| Reserved suffix IDs | `100019a2b9d374a5ff7fc710f3713f08092f28f5bc6cb7a49cb3dced7ec61988` |
+| Selection rule | `1957c250a9b121bb9c74ff4d0ed396291862de09b9b93aeffe433a6a89d4f956` |
+| Initial full-budget plan | `08aab70e932027635fe350615e2404e003c4b48a0399484daf46afad04966753` |
+| Selection run ledger | `5587e372b4802405ced3c8513673b1321dd66c7492bc8f63866c670a3a20795d` |
+| Selection lock | `99a9fb0ff87420ffeb3f73eea70dfc5616205992fea879dcec0249aadccad200` |
+| Training and scoring lock | `a38f0f9a6eb4de278d23b9d7dc00c1182aa01c227a48cdb499b3ae7d2d563f73` |
+| AOT executable | `6e664bd7743b2c751d3fd14e4f316586eb30b59298af4444bc53a186fb8f3bea` |
+| Base replay executable | `c46949a1ad6d8b2c6462cea5f037e7f8eae8ed9a6f653a15da91b3cddf105d91` |
+| FP64 check script | `d94773638404ca7332085271dbda888dad6668b5c29fe37ce5f9d8a68502d439` |
+| bench_frontier.py | `cccdc6370789971a560226373011982c07cb2dedb1970534b703cd754c56f382` |
+| bench_nanogpt.py | `7b9d6a24bab8cb6364d56a595a31d7bc0534103474a8dcac27e9b0048ca4c401` |
+| bench_river.py | `b58eb1d8988c824ede46077b70d74c738d5ca0e9b45686495f4abfba5f7d1a5b` |
+| bench_superbpe.py | `e231c4d16ee2ae7bf151ac5c98fba8d46f49d25ffeaf74f518c4f40a3983791b` |
+
+| Seed | Recipe | FP32 weights SHA-256 |
+| --- | --- | --- |
+| 42 | B3 | `2573298bf610536ff56ac4f8002fa0546fed31acf130f347df97a9fb325d9b21` |
+| 42 | Selected | `205094a97db9cfe2480d4e3dd9e6976c0e05a970928bce742bdc0b849c04ade4` |
+| 1337 | B3 | `bc6ada373b92664cfb4ec7227d0a5a05da2fd8242f82d1b377cb5b8e445f435b` |
+| 1337 | Selected | `b3b26e4700e675d989f28df2c27063b959f507443b6afc650b5d5a0ff93de4ac` |
+
+| Run | Scoring receipt SHA-256 |
+| --- | --- |
+| 42 B3 | `f5a93d8c266b62cede7067db46dd4fbe542c6eab221e9491c134ac8e8f387617` |
+| 42 selected | `3456ba09c49530bbd8cca3d232315838a817032dca0af69c6539da71dfd869e9` |
+| 1337 B3 | `24cdd9711aaf708931d12aa474c9eee60f8945a5bb5a9b5db2be4a664bcb57ed` |
+| 1337 selected | `7bd32bab6f66b285530d6bc2d64c6129d6a0ca8189e75addfbebf9d612e31278` |
+
+</details>
+
+<details>
+<summary>Replays of the retained code on the training-only selection splits</summary>
+
+| Steps | Recipe | BPB | Δ B3 | Dormant | Below 25% | Mean ‖logits‖₂ | Wall s | FP32 weights SHA-256 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 512 | b3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 36.271038 | `d535b854710e4ace34adf526d57a177c6b54ab70783f4b6ee2f1fab04d5f79e5` |
+| 512 | head3 | 2.155467929098 | -0.010275396085 | 0 | 13 | 201.945663 | 34.430390 | `0be80a6867b382a3e422742b6e3e503eb53cfcb9e5f0c9c3fd8f33365b409db4` |
+| 512 | head6 | 2.154893334234 | -0.010849990949 | 0 | 45 | 202.132507 | 38.422164 | `8004c9824a2be62450fde6b99d69aeab1dd40f4c187d8b29f5314a7bda38d404` |
+| 512 | hybrid | 2.146503560249 | -0.019239764934 | 0 | 36 | 200.833267 | 41.100830 | `2023a0e28f44934793cc28f7ca2c0ad184385326ce58819858716b99129a0f37` |
+| 512 | river | 2.140220173413 | -0.025523151770 | 0 | 55 | 199.374680 | 39.724541 | `7632ee10236606023be84b87bcdd27e95eced0650d9d2ab50b00001b6b7aaded` |
+| 1024 | b3 | 2.000864878336 | +0.000000000000 | 0 | 29 | 212.216507 | 72.697513 | `2573298bf610536ff56ac4f8002fa0546fed31acf130f347df97a9fb325d9b21` |
+| 1024 | river | 1.976533436117 | -0.024331442218 | 1 | 141 | 208.946854 | 64.249257 | `205094a97db9cfe2480d4e3dd9e6976c0e05a970928bce742bdc0b849c04ade4` |
+
+</details>
+
+<details>
+<summary>All 78 seed-42 selection runs at 512 updates</summary>
+
+| Run | Build | Recipe | BPB | Δ B3 | Dormant | Below 25% | ‖logits‖₂ | Wall s | Export | Decision |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1.01 | T0 | B3 at main | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 36.166313 | E00 | Control |
+| 1.02 | T1 | B3 + guard | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 36.212743 | E00 | KEEP |
+| 1.03 | T2 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 36.193822 | E00 | Control |
+| 1.04 | T2 | PE3 | 2.155467929098 | -0.010275396085 | 0 | 13 | 201.945663 | 39.986906 | E01 | DROP alone |
+| 1.05 | T2 | PE6 | 2.154893334234 | -0.010849990949 | 0 | 45 | 202.132507 | 48.953445 | E02 | KEEP |
+| 1.06 | T2 | MuonH | 2.190096002614 | +0.024352677431 | 0 | 2 | 195.946869 | 38.934075 | E03 | DROP |
+| 1.07 | T2 | PE3 + MuonH | 2.190505510490 | +0.024762185307 | 0 | 8 | 194.796234 | 45.636073 | E04 | DROP |
+| 1.08 | T2 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 41.131857 | E00 | Control |
+| 1.09 | T3 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 42.284275 | E00 | Control |
+| 1.10 | T3 | XSA | 2.173131172966 | +0.007387847783 | 0 | 37 | 208.758636 | 38.057653 | E05 | DROP |
+| 1.11 | T3 | S128 | 2.159899991107 | -0.005843334076 | 0 | 82 | 204.135193 | 39.439496 | E06 | DROP |
+| 1.12 | T3 | S256 | 2.167102615695 | +0.001359290512 | 0 | 262 | 205.223221 | 40.332931 | E07 | DROP |
+| 1.13 | T3 | S512 | 2.171271695214 | +0.005528370031 | 0 | 169 | 204.223312 | 39.700493 | E08 | DROP |
+| 1.14 | T3 | S128 + XSA | 2.159955021640 | -0.005788303543 | 0 | 11 | 206.572723 | 38.828485 | E09 | DROP |
+| 1.15 | T3 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 40.192246 | E00 | Control |
+| 1.16 | T4 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 42.042700 | E00 | Control |
+| 1.17 | T4 | natural split | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 39.798774 | E00 | DROP |
+| 1.18 | T4 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 40.260731 | E10 | Control |
+| 1.19 | T4 | 12.5% zero + step 256 split | 2.172081782676 | +0.006338457493 | 0 | 309 | 203.341980 | 41.934815 | E11 | DROP |
+| 1.20 | T4 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 40.834419 | E00 | Control |
+| 1.21 | T4 | PE3 | 2.155467929098 | -0.010275396085 | 0 | 13 | 201.945663 | 43.701996 | E01 | DROP alone |
+| 1.22 | T4 | PE6 | 2.154893334234 | -0.010849990949 | 0 | 45 | 202.132507 | 43.497008 | E02 | KEEP |
+| 1.23 | T4 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 40.332614 | E00 | Control |
+| 1.24 | T5 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 40.437746 | E00 | Control |
+| 1.25 | T5 | DS-mHC | 2.182498817037 | +0.016755491854 | 0 | 1 | 200.189301 | 48.638301 | E12 | DROP |
+| 1.26 | T5 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 42.821149 | E00 | Control |
+| 1.27 | T6 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 40.695724 | E00 | Control |
+| 1.28 | T6 | R128 | 2.160075994839 | -0.005667330344 | 0 | 60 | 203.280350 | 46.178938 | E13 | DROP |
+| 1.29 | T6 | N128 | 2.160191372592 | -0.005551952591 | 0 | 124 | 204.118317 | 40.225333 | E14 | DROP |
+| 1.30 | T6 | PE3 + S128 | 2.150040750768 | -0.015702574415 | 0 | 17 | 199.493286 | 35.179169 | E15 | DROP |
+| 1.31 | T6 | PE6 + S128 | 2.150877518975 | -0.014865806209 | 0 | 15 | 199.688080 | 37.501292 | E16 | DROP |
+| 1.32 | T6 | PE3 + N128 | 2.151200439143 | -0.014542886040 | 0 | 12 | 199.129395 | 35.676734 | E17 | DROP |
+| 1.33 | T6 | PE6 + N128 | 2.150769338741 | -0.014973986442 | 0 | 15 | 199.593842 | 39.544395 | E18 | DROP |
+| 1.34 | T6 | PE3 + R128 | 2.149881321142 | -0.015862004041 | 0 | 9 | 200.285843 | 36.621086 | E19 | DROP |
+| 1.35 | T6 | S64 | 2.151474041443 | -0.014269283740 | 0 | 33 | 203.075729 | 40.600172 | E20 | DROP |
+| 1.36 | T6 | PE3 + S64 | 2.145306947668 | -0.020436377516 | 4 | 262 | 198.945343 | 37.526283 | E21 | DROP |
+| 1.37 | T6 | PE6 + S64 | 2.145415109838 | -0.020328215346 | 0 | 193 | 199.185394 | 37.070719 | E22 | DROP |
+| 1.38 | T6 | PE3 + S256 | 2.158631718604 | -0.007111606579 | 0 | 69 | 202.356796 | 44.357239 | E23 | DROP |
+| 1.39 | T6 | PE3 + S128 + XSA | 2.147075869547 | -0.018667455636 | 0 | 6 | 206.396729 | 35.316982 | E24 | DROP |
+| 1.40 | T6 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 41.641185 | E00 | Control |
+| 1.41 | T6 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 37.960053 | E00 | Control |
+| 1.42 | T6 | S2048 | 2.171271695214 | +0.005528370031 | 0 | 169 | 204.223312 | 41.511475 | E08 | DROP |
+| 1.43 | T6 | PE3 + S32 | 2.142313973711 | -0.023429351473 | 0 | 160 | 199.978546 | 34.438859 | E25 | DROP |
+| 1.44 | T6 | PE6 + S32 | 2.142009378664 | -0.023733946519 | 0 | 181 | 199.928696 | 37.135391 | E26 | DROP |
+| 1.45 | T6 | PE6 + S16 | 2.140535334856 | -0.025207990328 | 0 | 2 | 198.059082 | 36.880204 | E27 | DROP |
+| 1.46 | T6 | PE3 + S16 | 2.140275953268 | -0.025467371915 | 0 | 0 | 198.046600 | 35.260772 | E28 | DROP |
+| 1.47 | T6 | PE3 + S8 | 2.141195685477 | -0.024547639706 | 0 | 0 | 201.377502 | 40.493629 | E29 | DROP |
+| 1.48 | T6 | PE6 + S8 | 2.139885491522 | -0.025857833662 | 0 | 3 | 200.877380 | 42.693466 | E30 | DROP |
+| 1.49 | T6 | PE6 + S4 | 2.141682658685 | -0.024060666498 | 0 | 2 | 202.196716 | 37.452833 | E31 | DROP |
+| 1.50 | T6 | PE3 + S4 | 2.142149589874 | -0.023593735309 | 0 | 2 | 202.875397 | 34.109762 | E32 | DROP |
+| 1.51 | T6 | S8 | 2.141932324079 | -0.023811001105 | 0 | 0 | 201.387527 | 37.076721 | E33 | DROP |
+| 1.52 | T6 | PE6 + N8 | 2.140231328004 | -0.025511997179 | 0 | 1 | 200.245331 | 36.365732 | E34 | DROP |
+| 1.53 | T6 | PE6 + R8 | 2.138972234063 | -0.026771091120 | 0 | 2 | 200.798279 | 36.633275 | E35 | DROP |
+| 1.54 | T6 | PE3 + S8 + XSA | 2.141697459143 | -0.024045866040 | 0 | 4 | 203.470673 | 34.939273 | E36 | DROP |
+| 1.55 | T6 | PE6 + S8 + XSA | 2.142407866501 | -0.023335458682 | 0 | 0 | 202.880798 | 36.950402 | E37 | DROP |
+| 1.56 | T6 | PE3 + S16 + XSA | 2.138200860274 | -0.027542464909 | 0 | 0 | 203.399811 | 35.075803 | E38 | DROP |
+| 1.57 | T6 | PE6 + S16 + XSA | 2.138603825301 | -0.027139499882 | 0 | 0 | 202.379303 | 39.943269 | E39 | DROP |
+| 1.58 | T6 | PE3 + S32 + XSA | 2.142530336894 | -0.023212988289 | 0 | 4 | 203.753525 | 34.909693 | E40 | DROP |
+| 1.59 | T6 | PE6 + S32 + XSA | 2.142742425496 | -0.023000899687 | 0 | 2 | 203.885040 | 36.838456 | E41 | DROP |
+| 1.60 | T6 | PE3 + S64 + XSA | 2.143687564997 | -0.022055760186 | 0 | 3 | 205.073242 | 35.164961 | E42 | DROP |
+| 1.61 | T6 | PE6 + S64 + XSA | 2.144493604340 | -0.021249720843 | 0 | 2 | 205.480408 | 37.729557 | E43 | DROP |
+| 1.62 | T6 | PE6 + S128 + XSA | 2.147375520813 | -0.018367804371 | 0 | 17 | 206.208984 | 38.039886 | E44 | DROP |
+| 1.63 | T6 | S8 + XSA | 2.149530409904 | -0.016212915279 | 0 | 0 | 204.111191 | 38.184010 | E45 | DROP |
+| 1.64 | T6 | B3 | 2.165743325183 | +0.000000000000 | 0 | 26 | 205.112839 | 40.412092 | E00 | Control |
+| 1.65 | T7 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 41.734635 | E10 | Control |
+| 1.66 | T7 | 12.5% zero + single split | 2.169170534008 | +0.003427208825 | 1407 | 1472 | 203.528534 | 39.301347 | E46 | DROP |
+| 1.67 | T6 | R32 | 2.146503560249 | -0.019239764934 | 0 | 36 | 200.833267 | 40.798415 | E85 | Ablation |
+| 1.68 | T6 | PE3 + R32 | 2.140220173413 | -0.025523151770 | 0 | 55 | 199.374680 | 37.042359 | E86 | KEEP |
+| 1.69 | T8 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 41.342966 | E10 | Control |
+| 1.70 | T8 | 12.5% zero + guarded split | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 66.051787 | E10 | DROP |
+| 1.71 | T4 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 45.115228 | E10 | Control |
+| 1.72 | T4 | 12.5% zero + step 64 split | 2.171933461104 | +0.006190135920 | 0 | 148 | 204.517029 | 46.873888 | E87 | DROP |
+| 1.73 | T8 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 41.520296 | E10 | Control |
+| 1.74 | T8 | 12.5% zero + guarded step 64 split | 2.169345434992 | +0.003602109809 | 1404 | 1560 | 204.215698 | 44.720756 | E88 | DROP |
+| 1.75 | T4 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 47.544411 | E10 | Control |
+| 1.76 | T4 | 12.5% zero + step 32 split | 2.171948853870 | +0.006205528687 | 0 | 217 | 205.805664 | 43.333664 | E89 | DROP |
+| 1.77 | T4 | 12.5% zero | 2.169075798278 | +0.003332473095 | 1410 | 1570 | 204.053131 | 51.658049 | E10 | Control |
+| 1.78 | T4 | 12.5% zero + step 16 split | 2.171330717153 | +0.005587391970 | 11 | 409 | 206.331573 | 52.507497 | E90 | DROP |
+
+</details>
+
+<details>
+<summary>All 40 seed-42 selection runs at 1,024 updates</summary>
+
+| Run | Build | Recipe | BPB | Δ B3 | Dormant | Below 25% | ‖logits‖₂ | Wall s | Export | Decision |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 2.01 | T6 | B3 | 2.000864878336 | +0.000000000000 | 0 | 29 | 212.216507 | 79.657260 | E47 | Control |
+| 2.02 | T6 | PE3 + S16 | 1.981660110405 | -0.019204767930 | 0 | 99 | 208.547852 | 80.214844 | E48 | DROP |
+| 2.03 | T6 | PE3 + S16 + XSA | 1.980598639313 | -0.020266239023 | 0 | 1 | 211.641739 | 77.352333 | E49 | DROP |
+| 2.04 | T6 | PE6 + S8 | 1.982425473794 | -0.018439404542 | 0 | 30 | 211.781830 | 81.474565 | E50 | DROP |
+| 2.05 | T6 | PE6 + S16 + XSA | 1.981174070240 | -0.019690808095 | 0 | 1 | 211.732574 | 81.597432 | E51 | DROP |
+| 2.06 | T6 | PE3 | 1.988610416775 | -0.012254461561 | 596 | 1632 | 209.812210 | 80.042647 | E52 | DROP (spike) |
+| 2.07 | T6 | PE6 | 1.985952126170 | -0.014912752166 | 0 | 119 | 209.704178 | 82.652178 | E53 | KEEP |
+| 2.08 | T6 | S16 | 1.985512130687 | -0.015352747649 | 0 | 1 | 209.947723 | 78.467067 | E54 | DROP |
+| 2.09 | T6 | PE3 + N16 + XSA | 1.981179537744 | -0.019685340591 | 0 | 0 | 211.684357 | 67.987599 | E55 | DROP |
+| 2.10 | T6 | PE3 + R16 + XSA | 1.977388428743 | -0.023476449593 | 0 | 1 | 211.268845 | 69.179050 | E56 | DROP |
+| 2.11 | T6 | S16 + XSA | 1.988625229795 | -0.012239648540 | 0 | 0 | 212.682343 | 76.917511 | E57 | DROP |
+| 2.12 | T6 | PE3 + S8 | 1.984295405389 | -0.016569472947 | 0 | 14 | 211.594635 | 68.196776 | E58 | DROP |
+| 2.13 | T6 | PE3 + N8 | 1.982802150144 | -0.018062728192 | 0 | 10 | 211.808533 | 67.660693 | E59 | DROP |
+| 2.14 | T6 | PE3 + R8 | 1.978012809369 | -0.022852068966 | 0 | 18 | 211.919403 | 68.227637 | E60 | DROP |
+| 2.15 | T6 | PE6 + N8 | 1.981483072575 | -0.019381805761 | 0 | 34 | 212.121628 | 72.273591 | E61 | DROP |
+| 2.16 | T6 | PE6 + R8 | 1.977267003019 | -0.023597875317 | 0 | 12 | 211.612091 | 72.190830 | E62 | DROP |
+| 2.17 | T6 | S8 | 1.986355349147 | -0.014509529189 | 0 | 6 | 211.104980 | 74.681088 | E63 | DROP |
+| 2.18 | T6 | PE3 + N16 | 1.980888397353 | -0.019976480982 | 0 | 186 | 208.397614 | 68.478105 | E64 | DROP |
+| 2.19 | T6 | PE3 + R16 | 1.978136248289 | -0.022728630046 | 0 | 13 | 210.266800 | 68.702780 | E65 | DROP |
+| 2.20 | T6 | PE6 + S16 | 1.982119000651 | -0.018745877685 | 16 | 371 | 208.469467 | 72.141374 | E66 | DROP |
+| 2.21 | T6 | PE6 + N16 | 1.981407466327 | -0.019457412008 | 0 | 142 | 208.476135 | 72.165631 | E67 | DROP |
+| 2.22 | T6 | PE6 + R16 | 1.979436713395 | -0.021428164941 | 0 | 25 | 209.605576 | 72.394458 | E68 | DROP |
+| 2.23 | T6 | PE3 + S32 | 1.980116892793 | -0.020747985542 | 44 | 402 | 209.969604 | 68.472508 | E69 | DROP |
+| 2.24 | T6 | PE3 + S64 | 1.983416337294 | -0.017448541042 | 227 | 959 | 209.679489 | 69.073948 | E70 | DROP |
+| 2.25 | T6 | B3 | 2.000864878336 | +0.000000000000 | 0 | 29 | 212.216507 | 79.306812 | E47 | Control |
+| 2.26 | T6 | XSA | 2.020090592902 | +0.019225714566 | 0 | 19 | 214.481384 | 77.955433 | E71 | DROP |
+| 2.27 | T6 | R16 | 1.982590679131 | -0.018274199205 | 0 | 22 | 209.960220 | 74.841630 | E72 | DROP |
+| 2.28 | T6 | PE3 + N32 | 1.979370015989 | -0.021494862346 | 47 | 537 | 208.973984 | 68.707912 | E73 | DROP |
+| 2.29 | T6 | PE3 + N64 | 1.983920706215 | -0.016944172120 | 140 | 816 | 209.356537 | 68.548624 | E74 | DROP |
+| 2.30 | T6 | PE3 + R32 | 1.976533436117 | -0.024331442218 | 1 | 141 | 208.946854 | 72.020606 | E75 | KEEP |
+| 2.31 | T6 | PE3 + R64 | 1.981176776237 | -0.019688102098 | 430 | 1449 | 209.570602 | 73.079731 | E76 | DROP |
+| 2.32 | T6 | PE6 + N32 | 1.977748867016 | -0.023116011319 | 33 | 410 | 209.897552 | 75.033836 | E77 | DROP |
+| 2.33 | T6 | PE6 + N64 | 1.983434021876 | -0.017430856460 | 0 | 111 | 209.330643 | 75.467079 | E78 | DROP |
+| 2.34 | T6 | PE6 + R32 | 1.977142126579 | -0.023722751756 | 21 | 486 | 208.895218 | 75.092868 | E79 | DROP |
+| 2.35 | T6 | PE6 + R64 | 1.981097252094 | -0.019767626242 | 102 | 740 | 209.333099 | 75.210320 | E80 | DROP |
+| 2.36 | T6 | PE6 + S32 | 1.979804169788 | -0.021060708548 | 213 | 950 | 209.290588 | 75.360735 | E81 | DROP |
+| 2.37 | T6 | PE6 + S64 | 1.984722323673 | -0.016142554662 | 401 | 1442 | 209.809998 | 76.025380 | E82 | DROP |
+| 2.38 | T6 | R32 | 1.985910028886 | -0.014954849450 | 0 | 28 | 210.670822 | 77.127883 | E83 | Ablation |
+| 2.39 | T6 | PE3 + R32 + XSA | 1.980584233571 | -0.020280644764 | 0 | 2 | 212.917145 | 75.053110 | E84 | DROP |
+| 2.40 | T9 | B3 at main | 2.000864878336 | +0.000000000000 | 0 | 29 | 212.216507 | 77.803151 | E47 | Control |
+
+</details>
+
+<details>
+<summary>All zero-shot selection comparisons on matched targets</summary>
+
+| Export | Steps | Recipe | 512 | 2,048 | 4,096 | 4,096 − 512 | Δ B3 at 4,096 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| E00 | 512 | B3 at main | 2.272759536966 | 2.276318674804 | 2.280567246452 | +0.007807709486 | +0.000000000000 |
+| E05 | 512 | XSA | 2.282880944463 | 2.285935709965 | 2.288709946149 | +0.005829001686 | +0.008142699697 |
+| E06 | 512 | S128 | 2.266907674281 | 2.264406303172 | 2.264524902411 | -0.002382771870 | -0.016042344041 |
+| E06 | 512 | S128 scale off at test | 2.266910456387 | 2.264363903578 | 2.264404662494 | -0.002505793893 | -0.016162583958 |
+| E07 | 512 | S256 | 2.273728523341 | 2.271168392277 | 2.271177626492 | -0.002550896849 | -0.009389619960 |
+| E07 | 512 | S256 scale off at test | 2.273728523341 | 2.271215300281 | 2.271236174197 | -0.002492349144 | -0.009331072255 |
+| E08 | 512 | S512 | 2.277854963056 | 2.275668622133 | 2.275642853415 | -0.002212109641 | -0.004924393037 |
+| E08 | 512 | S512 scale off at test | 2.277854963056 | 2.275690020474 | 2.275682958274 | -0.002172004781 | -0.004884288178 |
+| E09 | 512 | S128 + XSA | 2.268662489691 | 2.266910308261 | 2.266938584423 | -0.001723905268 | -0.013628662029 |
+| E01 | 512 | PE3 | 2.263931327373 | 2.267984425897 | 2.273681695878 | +0.009750368505 | -0.006885550574 |
+| E02 | 512 | PE6 | 2.262954170923 | 2.266189595159 | 2.271541006346 | +0.008586835423 | -0.009026240106 |
+| E13 | 512 | R128 | 2.267875951975 | 2.265745220971 | 2.266037481348 | -0.001838470627 | -0.014529765104 |
+| E14 | 512 | N128 | 2.267274901547 | 2.264914884689 | 2.264946771563 | -0.002328129984 | -0.015620474889 |
+| E15 | 512 | PE3 + S128 | 2.257444152467 | 2.254733373447 | 2.254827802142 | -0.002616350324 | -0.025739444310 |
+| E16 | 512 | PE6 + S128 | 2.259142519279 | 2.256215640217 | 2.256484191655 | -0.002658327624 | -0.024083054797 |
+| E17 | 512 | PE3 + N128 | 2.258548847279 | 2.255501135362 | 2.255516362358 | -0.003032484921 | -0.025050884094 |
+| E18 | 512 | PE6 + N128 | 2.259355975511 | 2.255923440474 | 2.256004767230 | -0.003351208280 | -0.024562479222 |
+| E19 | 512 | PE3 + R128 | 2.258832680259 | 2.256260326760 | 2.256613762799 | -0.002218917461 | -0.023953483653 |
+| E20 | 512 | S64 | 2.258557505732 | 2.256368323763 | 2.256475251016 | -0.002082254716 | -0.024091995436 |
+| E21 | 512 | PE3 + S64 | 2.254527410403 | 2.251501745448 | 2.251561204231 | -0.002966206172 | -0.029006042221 |
+| E22 | 512 | PE6 + S64 | 2.254688020584 | 2.251681615104 | 2.251778835873 | -0.002909184711 | -0.028788410579 |
+| E23 | 512 | PE3 + S256 | 2.265589344791 | 2.262101823538 | 2.262132298213 | -0.003457046578 | -0.018434948239 |
+| E24 | 512 | PE3 + S128 + XSA | 2.257320604838 | 2.254547206113 | 2.254443632990 | -0.002876971848 | -0.026123613462 |
+| E08 | 512 | S2048 | 2.277854963056 | 2.279893352238 | 2.280610989929 | +0.002756026873 | +0.000043743477 |
+| E25 | 512 | PE3 + S32 | 2.251777729278 | 2.249702478147 | 2.250032883599 | -0.001744845679 | -0.030534362853 |
+| E26 | 512 | PE6 + S32 | 2.250710587282 | 2.248673544659 | 2.248981112144 | -0.001729475138 | -0.031586134308 |
+| E27 | 512 | PE6 + S16 | 2.249780201651 | 2.247752535326 | 2.248269264681 | -0.001510936970 | -0.032297981771 |
+| E28 | 512 | PE3 + S16 | 2.250135710536 | 2.247958775658 | 2.248412323645 | -0.001723386891 | -0.032154922807 |
+| E29 | 512 | PE3 + S8 | 2.251226733197 | 2.249897013547 | 2.250133556532 | -0.001093176665 | -0.030433689920 |
+| E30 | 512 | PE6 + S8 | 2.249447056109 | 2.248276879295 | 2.248648440964 | -0.000798615145 | -0.031918805488 |
+| E31 | 512 | PE6 + S4 | 2.252488478489 | 2.252716747101 | 2.253977010012 | +0.001488531522 | -0.026590236440 |
+| E32 | 512 | PE3 + S4 | 2.253419706615 | 2.253337332633 | 2.254622058138 | +0.001202351523 | -0.025945188314 |
+| E33 | 512 | S8 | 2.252155517791 | 2.251536431462 | 2.252028264824 | -0.000127252967 | -0.028538981628 |
+| E34 | 512 | PE6 + N8 | 2.249862886455 | 2.248717029876 | 2.248979417186 | -0.000883469269 | -0.031587829266 |
+| E35 | 512 | PE6 + R8 | 2.247704089861 | 2.246977399946 | 2.248099005648 | +0.000394915787 | -0.032468240804 |
+| E36 | 512 | PE3 + S8 + XSA | 2.251064433420 | 2.250113757781 | 2.250639435615 | -0.000424997806 | -0.029927810837 |
+| E37 | 512 | PE6 + S8 + XSA | 2.253074131942 | 2.252152854341 | 2.252631738107 | -0.000442393835 | -0.027935508345 |
+| E38 | 512 | PE3 + S16 + XSA | 2.249459583796 | 2.247833743679 | 2.248109426313 | -0.001350157483 | -0.032457820139 |
+| E39 | 512 | PE6 + S16 + XSA | 2.249879366293 | 2.248294942218 | 2.248478005229 | -0.001401361064 | -0.032089241223 |
+| E40 | 512 | PE3 + S32 + XSA | 2.251034770654 | 2.248807092338 | 2.249138036631 | -0.001896734023 | -0.031429209821 |
+| E41 | 512 | PE6 + S32 + XSA | 2.252383280488 | 2.250372941689 | 2.250647974558 | -0.001735305930 | -0.029919271894 |
+| E42 | 512 | PE3 + S64 + XSA | 2.253045213366 | 2.250304640888 | 2.250267433018 | -0.002777780348 | -0.030299813434 |
+| E43 | 512 | PE6 + S64 + XSA | 2.252770611476 | 2.250072586391 | 2.250094483110 | -0.002676128366 | -0.030472763342 |
+| E44 | 512 | PE6 + S128 + XSA | 2.256494951882 | 2.253681038781 | 2.253617297554 | -0.002877654328 | -0.026949948898 |
+| E45 | 512 | S8 + XSA | 2.259383322466 | 2.258627179427 | 2.259385334106 | +0.000002011640 | -0.021181912346 |
+| E47 | 1024 | B3 | 2.113277616111 | 2.119318223554 | 2.129254879412 | +0.015977263301 | +0.000000000000 |
+| E48 | 1024 | PE3 + S16 | 2.096607395691 | 2.094553824298 | 2.095652923192 | -0.000954472499 | -0.033601956220 |
+| E48 | 1024 | PE3 + S16 scale off at test | 2.096514137894 | 2.093941863518 | 2.094579201801 | -0.001934936093 | -0.034675677611 |
+| E49 | 1024 | PE3 + S16 + XSA | 2.094167269764 | 2.092072476341 | 2.093183416349 | -0.000983853415 | -0.036071463062 |
+| E49 | 1024 | PE3 + S16 + XSA scale off at test | 2.094507384766 | 2.092086023912 | 2.092798545072 | -0.001708839694 | -0.036456334339 |
+| E50 | 1024 | PE6 + S8 | 2.095881885111 | 2.094317416484 | 2.095286502739 | -0.000595382372 | -0.033968376672 |
+| E50 | 1024 | PE6 + S8 scale off at test | 2.096344003570 | 2.094578824969 | 2.095324081788 | -0.001019921782 | -0.033930797624 |
+| E51 | 1024 | PE6 + S16 + XSA | 2.095817166687 | 2.093134378721 | 2.094118365317 | -0.001698801370 | -0.035136514095 |
+| E51 | 1024 | PE6 + S16 + XSA scale off at test | 2.096288556080 | 2.093569990814 | 2.094200346204 | -0.002088209876 | -0.035054533208 |
+| E52 | 1024 | PE3 | 2.103639615468 | 2.143094075869 | 2.154251746793 | +0.050612131325 | +0.024996867382 |
+| E53 | 1024 | PE6 | 2.099320144128 | 2.108197789125 | 2.120369209222 | +0.021049065095 | -0.008885670189 |
+| E54 | 1024 | S16 | 2.096976330974 | 2.095241979712 | 2.096057305593 | -0.000919025381 | -0.033197573819 |
+| E54 | 1024 | S16 scale off at test | 2.097134139152 | 2.095052259959 | 2.095559404419 | -0.001574734733 | -0.033695474993 |
+| E55 | 1024 | PE3 + N16 + XSA | 2.096383290492 | 2.093884856206 | 2.094473762518 | -0.001909527974 | -0.034781116894 |
+| E56 | 1024 | PE3 + R16 + XSA | 2.092696008995 | 2.091208072895 | 2.093037465327 | +0.000341456332 | -0.036217414085 |
+| E57 | 1024 | S16 + XSA | 2.101713291423 | 2.099114198759 | 2.100208805052 | -0.001504486372 | -0.029046074360 |
+| E57 | 1024 | S16 + XSA scale off at test | 2.101980423992 | 2.099370003964 | 2.100024508583 | -0.001955915409 | -0.029230370828 |
+| E58 | 1024 | PE3 + S8 | 2.097178456751 | 2.096280223369 | 2.097335092614 | +0.000156635863 | -0.031919786797 |
+| E58 | 1024 | PE3 + S8 scale off at test | 2.097464491622 | 2.096090044288 | 2.096655344428 | -0.000809147194 | -0.032599534983 |
+| E59 | 1024 | PE3 + N8 | 2.094720526483 | 2.092970918291 | 2.093698093425 | -0.001022433058 | -0.035556785986 |
+| E60 | 1024 | PE3 + R8 | 2.091089753013 | 2.089652419922 | 2.092049421537 | +0.000959668524 | -0.037205457875 |
+| E61 | 1024 | PE6 + N8 | 2.095530084339 | 2.093349559183 | 2.094075038467 | -0.001455045872 | -0.035179840945 |
+| E62 | 1024 | PE6 + R8 | 2.090916089381 | 2.088957572055 | 2.091474642468 | +0.000558553087 | -0.037780236943 |
+| E63 | 1024 | S8 | 2.098181207838 | 2.096581968737 | 2.097743281972 | -0.000437925866 | -0.031511597440 |
+| E63 | 1024 | S8 scale off at test | 2.098362057168 | 2.096662148353 | 2.097438117154 | -0.000923940015 | -0.031816762258 |
+| E64 | 1024 | PE3 + N16 | 2.095029796919 | 2.092655602966 | 2.093247130061 | -0.001782666858 | -0.036007749351 |
+| E65 | 1024 | PE3 + R16 | 2.092977028671 | 2.090432427728 | 2.092128737295 | -0.000848291376 | -0.037126142117 |
+| E66 | 1024 | PE6 + S16 | 2.096658365465 | 2.094638903761 | 2.095653769009 | -0.001004596456 | -0.033601110402 |
+| E66 | 1024 | PE6 + S16 scale off at test | 2.096604468520 | 2.094101763471 | 2.094600583341 | -0.002003885179 | -0.034654296070 |
+| E67 | 1024 | PE6 + N16 | 2.096400864548 | 2.093211906973 | 2.094048007893 | -0.002352856655 | -0.035206871519 |
+| E68 | 1024 | PE6 + R16 | 2.094604022698 | 2.092458417343 | 2.094135241805 | -0.000468780893 | -0.035119637607 |
+| E69 | 1024 | PE3 + S32 | 2.093086684240 | 2.089576381022 | 2.090417121395 | -0.002669562844 | -0.038837758016 |
+| E69 | 1024 | PE3 + S32 scale off at test | 2.093221199299 | 2.089508138539 | 2.090103426334 | -0.003117772966 | -0.039151453078 |
+| E70 | 1024 | PE3 + S64 | 2.098391596480 | 2.094744850529 | 2.095383585089 | -0.003008011391 | -0.033871294322 |
+| E70 | 1024 | PE3 + S64 scale off at test | 2.098325904884 | 2.094190542087 | 2.094464981612 | -0.003860923271 | -0.034789897799 |
+| E71 | 1024 | XSA | 2.134133433996 | 2.140065133626 | 2.148105395609 | +0.013971961613 | +0.018850516198 |
+| E72 | 1024 | R16 | 2.096736970533 | 2.094512194143 | 2.096050568488 | -0.000686402044 | -0.033204310923 |
+| E73 | 1024 | PE3 + N32 | 2.093002567606 | 2.089166083008 | 2.089780260046 | -0.003222307560 | -0.039474619366 |
+| E74 | 1024 | PE3 + N64 | 2.098805094480 | 2.094511300746 | 2.094886883607 | -0.003918210873 | -0.034367995805 |
+| E75 | 1024 | PE3 + R32 | 2.091361281087 | 2.088072797724 | 2.089302871069 | -0.002058410018 | -0.039952008343 |
+| E76 | 1024 | PE3 + R64 | 2.095655995660 | 2.092528880171 | 2.093444390217 | -0.002211605443 | -0.035810489195 |
+| E77 | 1024 | PE6 + N32 | 2.094061250562 | 2.090464738273 | 2.091257779786 | -0.002803470776 | -0.037997099626 |
+| E78 | 1024 | PE6 + N64 | 2.097131856568 | 2.093291116769 | 2.093595479676 | -0.003536376892 | -0.035659399736 |
+| E79 | 1024 | PE6 + R32 | 2.091580179888 | 2.088775853939 | 2.090156063758 | -0.001424116130 | -0.039098815653 |
+| E80 | 1024 | PE6 + R64 | 2.094470403124 | 2.091461745991 | 2.092662827008 | -0.001807576116 | -0.036592052404 |
+| E81 | 1024 | PE6 + S32 | 2.093115949862 | 2.089751552160 | 2.090901173646 | -0.002214776216 | -0.038353705766 |
+| E81 | 1024 | PE6 + S32 scale off at test | 2.093217453140 | 2.089408027904 | 2.090091246635 | -0.003126206504 | -0.039163632776 |
+| E82 | 1024 | PE6 + S64 | 2.098473211362 | 2.094440412345 | 2.095170318377 | -0.003302892985 | -0.034084561035 |
+| E82 | 1024 | PE6 + S64 scale off at test | 2.098420035821 | 2.093976207768 | 2.094421489469 | -0.003998546352 | -0.034833389943 |
+| E83 | 1024 | R32 | 2.098677091531 | 2.095742274681 | 2.096801947636 | -0.001875143895 | -0.032452931776 |
+| E84 | 1024 | PE3 + R32 + XSA | 2.095406055402 | 2.093397155261 | 2.094774661486 | -0.000631393916 | -0.034480217926 |
+| E85 | 512 | R32 | 2.252670105188 | 2.250791283814 | 2.251042895538 | -0.001627209650 | -0.029524350914 |
+| E86 | 512 | PE3 + R32 | 2.249030964668 | 2.246262286638 | 2.246743114212 | -0.002287850456 | -0.033824132240 |
+
+</details>
+
+<details>
+<summary>SHA-256 receipts for all screening builds and exports</summary>
+
+Each export digest covers the entire FP32 `model.safetensors`. Identical
+files share a receipt even when the configuration or binary differs.
+
+| Build | Description | AOT executable SHA-256 |
+| --- | --- | --- |
+| T0 | Initial B3 | `3b8ad85836d1c586f3a0c8e4d13f2cf4cd3738f18d6ce9f941f99b0c5fa9ed96` |
+| T1 | Absolute guard | `5937a6bd379fb996a0dcc2cf23d084a7b38d5edbd8ab10e40179edb1d06239fa` |
+| T2 | Per-head and MuonH | `4a588c9f7128f7226e2fec09755cc2105396c2843be86baf19b3b169cdb1241e` |
+| T3 | Attention | `a00112d0605c5583febdda96d7494d449ea8451a35cd75df12898a3e45f83684` |
+| T4 | Batched heads and revival | `8b83441ddb5300fc2f533dc59fe78c3f807c794465773069e1b316db815be6a9` |
+| T5 | DS-mHC | `85baa298fa2041a9fcd28070dbc36ea611cd2c6266435e9e8f6896c04d94ba7b` |
+| T6 | Factorial grid | `043fa9ba295a4ed683706555a95370184e776a3cf8bab566cdda1cf25911d3e6` |
+| T7 | Single split | `c5e126bb0d04a603e78f7a0d12012597dbbc2d337b7d22c2370045ec8ff209d0` |
+| T8 | Guarded split | `8a13aba5707581b58f1b194adbd4c4a5253013316984aa348eaf76d98717d174` |
+| T9 | Rebuilt 5410396 | `c46949a1ad6d8b2c6462cea5f037e7f8eae8ed9a6f653a15da91b3cddf105d91` |
+
+| Export | Weights SHA-256 |
+| --- | --- |
+| E00 | `d535b854710e4ace34adf526d57a177c6b54ab70783f4b6ee2f1fab04d5f79e5` |
+| E01 | `0be80a6867b382a3e422742b6e3e503eb53cfcb9e5f0c9c3fd8f33365b409db4` |
+| E02 | `8004c9824a2be62450fde6b99d69aeab1dd40f4c187d8b29f5314a7bda38d404` |
+| E03 | `d29c3b9c74b26d2bbeee4b7bc0799ff0d9e7496befd45a65acfb61c8e06fb61f` |
+| E04 | `e49ac11b3dba3e1057f5a921cff5cb755cf07e61856ac8a3198dca05c16f4498` |
+| E05 | `74403b48b56353ed8c897d63e8653832d14700ebd319fe2981844f7c0331e7fc` |
+| E06 | `7cc9bd982df9190d5ba75131cb7bb76c30a6c93a1ff4c627985a577d23839df1` |
+| E07 | `5204dc373cefe482f4a387a2d4cab28e50186c80c6a73696a05daf1b9a57a08e` |
+| E08 | `dad86b3bda1b037e6be0c971cdb86cee50f05abe6cfcc013d34f780df5ab6138` |
+| E09 | `992a5077b8cb908946bc9ef11c865132cfb2c78de3744ae95c1e5967dd48ac65` |
+| E10 | `9711d9458157ba6a3f6496a9641dadeaf8eabdf7f2e02d87b1625bd28a1ead66` |
+| E11 | `b892753e2dc61be9b1742e4d7facb0c3a9f9ceb8c4262ce4f953aa3fc08407e7` |
+| E12 | `735f437cae9a7a5bca6034485a3de8c3826d3345d9f50c4ed266a2af5c8d60a1` |
+| E13 | `57cfaa69a60e9ebb417602759750392fbf4af1d020d58580d5240cea0f0d6592` |
+| E14 | `1ac134518e760d501c5ea8ed4c0c419cf8840c296e93e087586b702d72a40844` |
+| E15 | `056e842cfd52077823f5fca7b24ffb242eed45c938793d5610cb9865edcd37c6` |
+| E16 | `2b1213d731a7ca1714c20fcb5444c6d50b359cf0e23433aa1308bf7c7efba8bd` |
+| E17 | `ade0e1533e51afb462e1135dd16cc837362988ca7a6508338cd0279f5caa3308` |
+| E18 | `9661465b242aa914c38ce4e656b11d09da5ffd8ad203166c4d7c282b2eb0ecd7` |
+| E19 | `76cd574c27e793805a59cfe978fe480257ec64220cc32a40ae99a3f9d3a913a7` |
+| E20 | `d54aaabda1f6b8dc3587429b6d5eeeca3ea527053afd4c8ae2940b046824c211` |
+| E21 | `52de281308bd3605b2b5ea6bb345f96f1f4dcceae068a5be918a439926a6ccd2` |
+| E22 | `91c11e36177b34b3c13ffc6926ba1aee1504b3a8715ba695f03ef181ec90f641` |
+| E23 | `bc976a48079d4d0ef5b9d1f4be3b37444a2cd073710aa622428e86161c7754bc` |
+| E24 | `581c21b9daf9cc1a7c6224315f2a1bf1889be9b0e08b697671b13e21af43bcf8` |
+| E25 | `e3ac1fa334d1d9505c6196d0b36fe45979b5d59768dfcaa9730d2b3337113d22` |
+| E26 | `ea746306ff0be509cd255cc6a3b0ff5921c80197b384e691b813fa9d77665513` |
+| E27 | `173850f7a7f652a7a0058f0f3ac27f64722b6b321616acc178883b9955760330` |
+| E28 | `e9b6ef44450fa80300a3224a46c724bb3fb9ad53794ee2aa40ed818a3e2a0cca` |
+| E29 | `77c1bf5a0d54646282e36219c27cb5598dc054002b97acbe64a6166b6d00cfa1` |
+| E30 | `1654238f8209d3bd804aefdcc6a10d8d05ee5392cc3c3c99e4658ba0d1ecca7f` |
+| E31 | `97b6402aabb33f93bad0110e69c1fa9c8efcee525cbf29ae53be4bee7d4391d0` |
+| E32 | `49143d31079703ac5e00525fdd4810fee0ab93add39c18d44e752f356d5b8dc6` |
+| E33 | `73d9d3a48f580d719e48f5f78d0191a5abea3a4d84597471a28dbd430d912d18` |
+| E34 | `6e5d13e07a387d2eb00027f19a20516dab4de7e8adf4fa677a7583ba177a10c0` |
+| E35 | `3e900706100481bf7e30c0170dcb4710bfe6256e0cc4f3acc6f60594fb03d2b3` |
+| E36 | `e77d275c6fb5a35714cdb79a669231cfb31c163ee30dfea13bbba5255e19df95` |
+| E37 | `a8557f839fd7e537195a661c6729182e5f5706521b61df45db4d83192ea80924` |
+| E38 | `b1bf6dc4d6b97d16aac0b4c9d6c4ff592be5141dfdc258a46205b87372d779a0` |
+| E39 | `941fef7c47389ee108a761b903048145d447de3aa45b3cae3a8de526249ace43` |
+| E40 | `404641e571f3ab5fea1173442df451beeda289c7fb794670135c951078b6ed1c` |
+| E41 | `e9cfaf07d378340fbc5a42b73e46fe4aa08543beba9b25079f0fc77b372b4efd` |
+| E42 | `dd4ac250b7bec0df4a457acdf1b7b8fcb5dd4f12f42415b2be7ae5fc814fc9cd` |
+| E43 | `0091003735ebd5045e180298e5b1a0ce633d0971cfa811926b8ff5473b9405ba` |
+| E44 | `4d1612ed40edf99dc9d3fa203ee8f3af72a26ec03997937e20fa06b52fa53b4c` |
+| E45 | `74c2ba99c30952b2e3ea43bf9baa555dc3dad12327fbe1cf336671ca45b50965` |
+| E46 | `14b1701d864965f29840671facc0ce81cf16bb14c8f2be7a664f22fa50f4d2bd` |
+| E47 | `2573298bf610536ff56ac4f8002fa0546fed31acf130f347df97a9fb325d9b21` |
+| E48 | `03bd6acb3befe3a5b8e92af42f4e4e760f2dac1a320f90f008339f0eecb86ec9` |
+| E49 | `94887476997dfc6fafbd1d85e7731a2d5fe6d7b6a58a4b1f1203794edbd65c27` |
+| E50 | `7d8ac4820efb807f58f76441e41c314d384eac9e0af7420380b14bf08a6d3e6e` |
+| E51 | `dff54ef6243c42605e6f958d87789c0d26e5b66c0d88866708732bce35789eef` |
+| E52 | `b7080470c2178ad0cbf8a177f2b29fafe1c494b87950425cb1ba2cc00589dd6d` |
+| E53 | `748a6cb435f07face2150458dc192b0fbe95cc334fdd0163b7321ea7cd9372f0` |
+| E54 | `3973aae8119c3a225506d9b95c33f37a65046101b8c78c5384d5cb5c94ee45ce` |
+| E55 | `fdc1f427e6ca68fbacd76c94d49912187915526f37558f13d806cebb4a9835de` |
+| E56 | `b34e0d6e2ea618a9854f227b517577c12953e172f3d38f890d6c9ecbc761ac70` |
+| E57 | `c73038035c0b7ad3d41d88b102131f0824e67dd3c0dc13d7059611a1199069ef` |
+| E58 | `5b8aa8e7682b22f2aff70e115cd0e52eeadf8fcf8d5883c18f92f1fc9cb72169` |
+| E59 | `8cc7c31505d7ca823131ac36a0260bfc7ca3679011f0f9d7d5fbf5f5dafc6e2e` |
+| E60 | `4a51bcffce7876dc5c945c2537830aee20f731a0d9fff509c53077faafd3ca85` |
+| E61 | `df2519dd883f6aa05eab12182f3bb1e86e7f7f51efc518aa3010bc4e0785787f` |
+| E62 | `89e91dfc21fed65ec0bf8b846099771925f79f6d971c6f5b6dae1b8265c23fe4` |
+| E63 | `dc7fffe2e790ab9ac9c098b763e0add3a47498facad50dd5b4600e398fc90a1d` |
+| E64 | `dd095fec271724defcb35a5b3b9f05d63bde6e408e53241ae314e15976d12136` |
+| E65 | `46e33929068046e1e754c4a4d01c78909b78270cde82d04af221b2f27dda9ca1` |
+| E66 | `c72f0facc648636fc4489ee7204f5d81187c16230a9f216305abd9b0eb615da8` |
+| E67 | `c1aeebd3f8a50aba046e529dfc48f8ed336d79ec35120db72219bf7c66d1ce5c` |
+| E68 | `63a3f6f7dfeeda83d704b7bb53ded1bce23e3071d602554c586d95936639ac82` |
+| E69 | `dc7b19fe61ff65daafd1079939885c8b073b8cb77033149879924da811de771e` |
+| E70 | `ecca3134fd57c6937ab4d53b00604d87acf9fa61b65d66784d5784007b2eeb8b` |
+| E71 | `a797adb68f3a2df74beb4fdb703a5a87e4d3259e5bda26a568b0b1b7d12a70bb` |
+| E72 | `c17a1868c87a66deacc1891c2d7b96d7a14d7053d4cce34e74f3d324667cc6f9` |
+| E73 | `99342a71b3d5834aeeaab0066eb043d4dc32a892b1ebf297fcf62e0a005434fb` |
+| E74 | `fb535d79a474ddfe9a3e1dc620299d2a3f5ed2ad2779fc8933466a375db23aa9` |
+| E75 | `205094a97db9cfe2480d4e3dd9e6976c0e05a970928bce742bdc0b849c04ade4` |
+| E76 | `bec8d0e18d16866dc0019c60ee212cd03163dffb6aa656932cc0dcdd995fe01c` |
+| E77 | `550d062b5aa6c2bfacc46a4ec918a4487cb8a69de8ddab8eecca05409d2b5ffc` |
+| E78 | `b4942a28d010aee21105febcf06cf19b4ad2eca7c4f981eec067a2b1e25a37e1` |
+| E79 | `6364a3ccc27653f50bb835ca0c4ea69a42f3866db7db59da6c4f69469c0da905` |
+| E80 | `2d50dab070576cbc88ebbb447b1fb08c1888e94929eb9a64f32512dfbba020b3` |
+| E81 | `c6357854a822441973e452786eb976e6c82add8f82436028b854258769f108d6` |
+| E82 | `6eb7e6b07e112e4364ff037755dfef1f8bc3bed67980cb0c32e97c64a845ad1e` |
+| E83 | `5fd1c40bc7b81c3b6d75dae6f1b28a51ce35a0bb9e5a699773308966f4d98bdf` |
+| E84 | `9b11d8f56415e3f65e6f2932200ec0d469e1ef947210086f31be4de04d9a5d38` |
+| E85 | `2023a0e28f44934793cc28f7ca2c0ad184385326ce58819858716b99129a0f37` |
+| E86 | `7632ee10236606023be84b87bcdd27e95eced0650d9d2ab50b00001b6b7aaded` |
+| E87 | `c8b6d5cb1107f301bc0c9173dbc8a45feccf37e430f00d786016a561a7a28259` |
+| E88 | `ec059968778d5db81a9630f594a4c5bceef01f85a7deb83cf49c30b877b6dfae` |
+| E89 | `bfcbac98cd9d9f640303456ff71009768cd7dc255d6de480498d0f0b4b22653a` |
+| E90 | `e6f8169618fd1de74078beb683fd6cd5673622daa341eb8d85a94f218634d893` |
+
+</details>

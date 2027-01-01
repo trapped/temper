@@ -143,6 +143,65 @@ Suppress a recipe's output path with `--adapter-path none`. Directory publicatio
 - `--adapter-from RUN_OR_DIR` starts a new optimizer from compatible decoder matrices. Keep the model, rank, scale, layers and projections consistent. This is the warm-start path from SFT into policy training.
 - `temper runs resume RUN --step N --epochs E` resumes into a new run at a saved step. Omit `--step` to use the newest checkpoint. Increase the total epochs or iterations to extend a completed job. Temper checks dataset and checkpoint hashes and restores optimizer moments, pending accumulation, random state and prior validation winners. When cancellation interrupts an accumulation group, default resume includes completed microbatches of that group. Explicit `--step` selects a complete checkpoint. Jobs saved under the old microbatch clock retain it on resume.
 
+### Pretrain a hybrid decoder
+
+For `--recipe pretrain`, put the decoder settings in the model directory's
+`config.json` alongside the matching `tokenizer.json`. This example uses the
+8,192-entry SuperBPE vocabulary and the [FineWeb-Edu recipe](compute-multipliers.md#river-1-ablations-on-m4-max).
+In each group of four layers the first three attend to the last 32 positions,
+including the current token. The fourth attends to the entire causal prefix.
+All eight layers use RoPE.
+
+```json
+{
+  "model_type": "transformer",
+  "hidden_size": 512,
+  "intermediate_size": 1408,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 4,
+  "head_dim": 128,
+  "max_position_embeddings": 4097,
+  "tie_word_embeddings": false,
+  "vocab_size": 8192,
+  "rope_theta": 1000000,
+  "rms_norm_eps": 1e-06,
+  "block_attnres": true,
+  "depth_stacking": true,
+  "polar_express": true,
+  "head_polar_steps": 3,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "sliding_window": 32
+}
+```
+
+`head_polar_steps` takes 3 or 6 for per-head Polar Express on Q, K, V and O
+in plain transformers. Omit it or use 0 for ordinary matrix updates.
+`polar_express` still controls the other Muon matrices. These optimizer
+settings are saved for resume and omitted from the inference export.
+The attention layout stays in the export. For depth stacking, both
+halves of the decoder must have the same layer types.
+
+Training used `--max-length 513` for 512 predicted tokens. The larger
+serving limit permits testing 4,096 positions with the same weights.
+With global attention in all eight layers, the three-step per-head option
+triggered the gradient spike guard on seed 42. The hybrid layout above
+completed the same training schedule.
+
+Dense pretraining checks the joint gradient norm after accumulation and
+normalization, before clipping. A nonfinite norm or a spike stops the run
+before the optimizer changes weights or moments. The last saved checkpoint
+retains the health history, so an unchanged replay can hit the same spike.
+
 ### Use a Muse adapter
 
 The [16-layer recipe](../examples/muse-sft.yaml) exercises eight AdamW updates over 32 microbatches. It uses the same example for both splits to check optimization. Use distinct files for training and evaluation when measuring quality. After the `arithmetic` run above, inspect the prompt mask and test the exported adapter before merging it.
