@@ -456,6 +456,12 @@ priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding
     }
     let limit = std.num.min(1024u64,std.num.max(32u64,(8388608/n/32)*32))
     let width = std.num.min(limit,std.num.max(1u64,(head.rows-1)/32*32))
+    // Keep at most eight small panels for in-place differentiation.
+    // Leave room for reverse scratch and stream larger vocabularies.
+    let bytes = 4*n*head.rows
+    let retain = backward && head.rows <= 8*width && bytes <= std.num.min(ARENA_BYTES/4,b.m.working_set/512) &&
+                 b.cursor+bytes+ARENA_BYTES <= b.m.slab_limit*ARENA_BYTES
+    let panels: Vec<Binding> = []
     let stats = b.scratch(16*n)?
     let first: u64 = 0
     while first < head.rows {
@@ -465,7 +471,7 @@ priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding
         let dims: [u32;4] = [count.to_u32(),first.to_u32(),scale.to_bits(),cap.to_bits()]
         let dest: Option<Binding> = if first == 0 { .Some(stats) } else { .None }
         let part = dispatch_fields(mut b,b.m.pre.logits,[logits,ctx.table],dims,1,n,4,2,true,dest)?
-        b.retire(logits)
+        if retain { panels.push(logits) } else { b.retire(logits) }
         if first != 0 {
             let merged = dispatch_fields(mut b,b.m.pre.merge,[stats,part],[],n,1,4,2,false)?
             b.retire(stats)
@@ -483,7 +489,8 @@ priv fn pre_head(mut b: MetalBatch, ctx: PreContext, head: PreTensor, x: Binding
         let count = std.num.min(width,head.rows-first)
         let w = float_slice(head.value,first*d,count*d)?
         let grad = float_slice(head.grad,first*d,count*d)?
-        let g = pre_gemm(mut b,x,w,d,.Forward,.None,.Float)?
+        let g = if retain { panels[first/width] }
+            else { pre_gemm(mut b,x,w,d,.Forward,.None,.Float)? }
         let dims: [u32;5] = [count.to_u32(),first.to_u32(),scale.to_bits(),cap.to_bits(),z_loss.to_bits()]
         pre_change(mut b,b.m.pre.dlogit,g,[stats,ctx.table],dims)?
         let dw = pre_gemm(mut b,g,x,n,.Weight,if add { .None } else { .Some(grad) },.Float)?

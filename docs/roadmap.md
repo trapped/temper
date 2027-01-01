@@ -36,6 +36,8 @@ B1 ran 10.6654× faster by wall time. Peak footprint rose 246.734 MiB and BPB re
 
 **M4 Max.** [Paired B2 and B3](compute-multipliers.md#same-update-and-token-budgets) used identical windows, 1,024 updates and 1,048,576 labels. B3 improved 2.076115930845 to 2.014318865718 BPB and reduced wall time from 112.478988 to 86.633112 s (1.298337×). Peak memory grew by 128.109 MiB. On a separate 64-step checkpoint grid, B3 first reached B1 quality at step 384 in 23.614662 s and B2 quality at step 896 in 79.888677 s. The [44.437098× ratio](compute-multipliers.md#cumulative-wall-time-to-b1-quality) compares B0's full endpoint with B3's observed B1 crossing. B0 had no intermediate probes.
 
+**Follow-up for single-machine 1B–30B recipes.** Test [Rootstock-1B’s optimizer split](https://arxiv.org/html/2612.45579v1) in dense pretraining. Keep Muon on hidden matrices and use blockwise 8-bit AdamW for embeddings, norms and other non-Muon parameters. Two FP32 moments cost eight bytes per parameter. Two 8-bit moments cost two before scales. Target a greater than 2× reduction in AdamW state including metadata, report total optimizer memory separately and compare held-out BPB, spikes and resume fidelity.
+
 ## 4. One-device sparse pretraining
 
 **Projection.** The [30B-A3B CLI profile](single-node-30b.md) is **plan-only**. Its 30,485,198,848 total and 3,306,108,928 active parameters are design counts. Track total storage, active compute, routing imbalance and bytes moved separately.
@@ -56,6 +58,8 @@ B1 ran 10.6654× faster by wall time. Peak footprint rose 246.734 MiB and BPB re
 **M4 Max.** [B3 teacher to B2 student](metal-ablation-results.md#cached-distillation) took 1.636 s to cache 256 targets at top 64 plus one tail bin. Median replay time for steps 2–10 fell from 2,894.274 ms on CPU to 130.710 ms on Metal (22.14×). The largest CPU/Metal loss difference was 3.89e−8. The dense marginal KL was 0.124968285 versus 0.266330470 for the full vocabulary. The tail preserves total mass and loses the within-tail preferences. With Q4 Qwen3.5-2B and 0.8B, the two warmed steps averaged 7,702.154 and 442.355 ms (17.41×). Both devices reduced first-batch KL from 0.711181 to 0.254011.
 
 **Policy checks.** [M1 CPU tests](posttrain-multipliers.md#m1-measurements) produced 15,408 finite coefficients across 7,704 cases. M4 Max Metal exercised dynamic DAPO, SAPO, GSPO, CISPO, IPO, IcePop and label-free TTRL. The default GRPO control reproduced token and adapter hashes. These checks cover numerical stability and replay, with no claim about answer quality.
+
+**RLVR follow-up.** Before training, lock the SFT baseline, evaluation cadence, held-out examples and regression limits for tool use, reading comprehension, supervised loss and paired coding scores. Stop on drift and restore the last checkpoint that passed every gate, falling back to SFT if necessary. In [Rootstock-1B §5.2](https://arxiv.org/html/2612.45579v1#S5.SS2), single-task training began collapsing around step 180 and stopped at 247. A six-task pilot passed the preset gates at step 50 and raised agent success from 81.0% to 88.9%. In a longer run tool quality fell at step 50, well before the KL stop at 165.
 
 ## 6. Prefill-only decisions
 

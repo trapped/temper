@@ -45,6 +45,21 @@ test "dashboard fits the original monitor sizes and switches layouts on resize" 
     }
 }
 
+test "dashboard shows measured MFU as a percentage while running and after completion" {
+    let s = example_snapshot()
+    assert !(text_frame(s,80,24)?).contains("MFU")
+    s.metrics[639].mfu = 0.213
+    for status in ["running","succeeded"] {
+        s.run.status = status.clone()
+        for dims in [[80u64,24u64],[100,28],[60,18]] {
+            let frame = text_frame(s,dims[0],dims[1])?
+            assert frame.contains("262.7k tok/s · 21.3% MFU")
+        }
+        let metrics = text_frame(s,90,25,true)?
+        assert metrics.contains("21.3% MFU")
+    }
+}
+
 test "dashboard treats labels as plain text and shows no invented points during load" {
     let s = example_snapshot()
     s.metrics = []

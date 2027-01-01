@@ -59,7 +59,7 @@ priv fn metrics_dashboard(mut g: terminal.Grid, s: Snapshot, view: View) {
     metric_row(mut g,mut row,history,if policy { "Positive rewards" } else { "Accuracy" },"${fixed(last.accuracy*100.0,2)}%",.Good,{ m => m.accuracy })
     metric_row(mut g,mut row,history,"Gradient norm",fixed(last.grad_norm,5),.Pink,{ m => m.grad_norm })
     metric_row(mut g,mut row,history,"Learning rate",std.text.fmt_f32_sci(last.lr,3),.Quiet,{ m => m.lr })
-    metric_row(mut g,mut row,history,"Throughput","${quantity(last.tok_s)} tok/s",.Good,{ m => m.tok_s })
+    metric_row(mut g,mut row,history,"Throughput",throughput(last),.Good,{ m => m.tok_s })
     metric_row(mut g,mut row,history,"Step time","${fixed(last.step_ms,2)} ms",.Cyan,{ m => m.step_ms })
     if last.metal_dispatches > 0 && row+2 < g.rows {
         row += 1

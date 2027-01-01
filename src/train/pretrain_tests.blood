@@ -861,6 +861,11 @@ test "pretrain cut cross-entropy matches dense FP32 derivatives and bounds vocab
     provide { Apple } {
         let m = open_metal()?
         defer close_metal(m)
+        // Eight panels fit the cache. Include a short last panel and
+        // exercise its in-place derivative with both cap and z-loss.
+        for e in [pre_cut_errors(m,8192,0.0,0.0)?,pre_cut_errors(m,7169,1.5,0.001)?] {
+            assert e.loss <= 0.0001 && e.dx <= 0.0001 && e.dw <= 0.0001
+        }
         for e in [pre_cut_errors(m,32768,0.0,0.0)?,pre_cut_errors(m,32771,1.5,0.001)?] {
             if !(e.loss <= 0.0001 && e.dx <= 0.0001 && e.dw <= 0.0001 && e.dense_bytes >= 5*e.scratch_bytes) {
                 fail bad("Cut cross-entropy error ${std.json.encode(e)}")

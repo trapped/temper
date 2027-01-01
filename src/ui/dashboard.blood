@@ -38,7 +38,8 @@ priv fn stats(s: Snapshot) -> str {
     let r = s.run
     if s.metrics.is_empty() { return "" }
     let latest = s.metrics[s.metrics.len()-1]
-    if finished(r) { return "${quantity(latest.tok_s)} tok/s" }
+    let speed = throughput(latest)
+    if finished(r) { return move speed }
     let n = std.num.min(s.metrics.len(),20u64)
     let base_ms: u64 = 0
     let base_step: u64 = 0
@@ -49,7 +50,7 @@ priv fn stats(s: Snapshot) -> str {
     }
     let per = sub(latest.elapsed_ms,base_ms)/std.num.max(1u64,sub(latest.step,base_step))
     let eta = duration(per*sub(r.steps,r.step))
-    "${quantity(latest.tok_s)} tok/s  ·  ETA $eta"
+    "$speed  ·  ETA $eta"
 }
 
 priv fn meter(mut g: terminal.Grid, row: u64, pad: u64, label: str, counts: str, len: u64, active: u64, total: u64, suffix: str, ink: Ink) {
@@ -80,6 +81,10 @@ priv fn meters(mut g: terminal.Grid, s: Snapshot, row: u64, pad: u64, wide: bool
     let epochs = "${fixed(consumed.to_f32()/std.num.max(r.per_epoch,1u64).to_f32(),2)} / ${r.config.epochs}"
     let n = std.num.max(20u64,8+std.num.max(width(steps),width(epochs)))
     let suffix = if wide { stats(s) } else { "" }
+    // Prefer measured throughput over the ETA when the meter is tight.
+    if wide && !s.metrics.is_empty() && n+width(suffix)+17 > g.cols-2*pad {
+        suffix = throughput(s.metrics[s.metrics.len()-1])
+    }
     let tok = if wide { "${quantity(r.tokens.to_f32())} tokens" } else { "" }
     let space = std.num.max(width(suffix),width(tok))
     meter(mut g,row,pad,"step",steps,n,r.step,r.steps,left(suffix,space),progress_ink(r))

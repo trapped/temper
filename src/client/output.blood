@@ -38,6 +38,12 @@ pub fn quantity(n: f32) -> str {
     fixed(n,0)
 }
 
+pub fn throughput(m: Metric) -> str {
+    let speed = "${quantity(m.tok_s)} tok/s"
+    if m.mfu > 0.0 { return "$speed · ${fixed(m.mfu*100.0,1)}% MFU" }
+    move speed
+}
+
 pub fn duration(ms: u64) -> str {
     let secs = ms/1000
     if secs >= 3600 { return "${secs/3600}h${secs%3600/60}m" }
@@ -122,8 +128,8 @@ pub fn wait_plain(e: Endpoint, id: str, a: Args) -> Run needs { std.sys.Stdio, s
                 let eval = if m.eval_loss >= 0.0 { "   eval ${fixed(m.eval_loss,4)}" } else { "" }
                 if m.generations > 0 {
                     let score = if m.eval_loss >= 0.0 { "   eval ${fixed(m.eval_reward,4)}" } else { "" }
-                    say("  step ${m.step}/${s.run.steps}   reward ${fixed(m.reward,4)} ± ${fixed(m.reward_std,4)}$score   KL ${fixed(m.kl,4)}   clip ${fixed(m.clip_fraction,3)}   ${quantity(m.tok_s)} tok/s")?
-                } else { say("  step ${m.step}/${s.run.steps}   loss ${fixed(m.loss,4)}$eval   lr ${m.lr}   ${quantity(m.tok_s)} tok/s")? }
+                    say("  step ${m.step}/${s.run.steps}   reward ${fixed(m.reward,4)} ± ${fixed(m.reward_std,4)}$score   KL ${fixed(m.kl,4)}   clip ${fixed(m.clip_fraction,3)}   ${throughput(m)}")?
+                } else { say("  step ${m.step}/${s.run.steps}   loss ${fixed(m.loss,4)}$eval   lr ${m.lr}   ${throughput(m)}")? }
             }
             metrics += 1
         }

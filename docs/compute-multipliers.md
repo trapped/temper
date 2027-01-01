@@ -1737,3 +1737,268 @@ uv run scripts/verify_river.py
 uv run scripts/bench_river.py full --muoneq
 uv run scripts/bench_river.py confirm --muoneq
 ```
+
+## M4 Max Metal profile and MFU
+
+### Where the baseline spends GPU time
+
+The 34,097,664-parameter hybrid PE3 model uses six W=32 layers and two
+global layers at full depth. C adds column equalization. Each step packs
+two 512-token examples. The measurements below use the 32-core M4 Max,
+the `08f3bdc` kernels, seed 42 and the first 256 FineWeb-Edu windows.
+The 128-step profiling schedule switches from four to eight layers at
+step 52. We exclude warmup and the depth transition from the samples.
+
+For attribution, a separate build puts each dispatch in its own serial
+compute encoder in the same command buffer. Metal timestamp counter
+attachments bracket each encoder. We sum the resolved nanoseconds by
+pipeline and position in the dispatch sequence, then average per step.
+The denominator is the command buffer's GPU end minus start time.
+The gap includes encoder boundaries and other time outside those samples.
+Splitting encoders changes scheduling and adds overhead. All speed and
+MFU comparisons below use ordinary, single-encoder builds.
+
+Each layer issues seven forward projections, seven dX and seven dW
+products. **Decoder replay costs 0 ms** here. All layer traces fit and
+there are no extra layer forwards in reverse. The head separately
+recomputes eight FP32 logits panels. We separate those products from
+Polar Express even though they share pipeline names. Local and global
+attention share kernels and follow opposite layer orders on the two
+passes. Norm includes fused RoPE. The residual row includes depth
+queries, branch sums and gradient accumulation.
+
+#### Eight layers, steps 65–128
+
+| Stage | PE3 calls | ms/step | GPU % | C calls | ms/step | GPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Polar Express GEMMs | 504 | 22.09146 | 29.26 | 504 | 22.12617 | 28.63 |
+| GEMM dW | 56 | 8.75613 | 11.60 | 56 | 8.71194 | 11.27 |
+| GEMM forward | 56 | 7.37484 | 9.77 | 56 | 7.39645 | 9.57 |
+| GEMM dX | 56 | 7.22388 | 9.57 | 56 | 7.21091 | 9.33 |
+| Depth and residuals | 150 | 5.05457 | 6.70 | 150 | 5.05220 | 6.54 |
+| Muon momentum, direction, transpose, update | 184 | 3.81237 | 5.05 | 184 | 3.78803 | 4.90 |
+| GPU time outside samples | 0 | 2.97921 | 3.95 | 0 | 3.36015 | 4.35 |
+| Norm/RoPE | 182 | 2.79096 | 3.70 | 182 | 2.78605 | 3.61 |
+| Polar reductions, scaling, polynomial | 392 | 2.77103 | 3.67 | 392 | 2.78193 | 3.60 |
+| AdamW | 153 | 2.09309 | 2.77 | 153 | 2.08892 | 2.70 |
+| Gradient norm and clip | 109 | 1.63372 | 2.16 | 109 | 1.61606 | 2.09 |
+| Column equalization | 0 | 0.00000 | 0.00 | 112 | 1.46396 | 1.89 |
+| SwiGLU | 16 | 1.15107 | 1.52 | 16 | 1.14147 | 1.48 |
+| Vocabulary recompute | 8 | 1.04644 | 1.39 | 8 | 1.04530 | 1.35 |
+| Vocabulary dW | 8 | 1.04839 | 1.39 | 8 | 1.04298 | 1.35 |
+| Vocabulary forward | 8 | 1.04924 | 1.39 | 8 | 1.04274 | 1.35 |
+| Vocabulary dX | 8 | 1.00615 | 1.33 | 8 | 1.01374 | 1.31 |
+| Global dK/dV | 2 | 0.80169 | 1.06 | 2 | 0.81720 | 1.06 |
+| Global dQ | 2 | 0.81288 | 1.08 | 2 | 0.81608 | 1.06 |
+| Local dQ | 6 | 0.57188 | 0.76 | 6 | 0.56549 | 0.73 |
+| Local dK/dV | 6 | 0.42574 | 0.56 | 6 | 0.42086 | 0.54 |
+| Cross-entropy, merge and accumulation | 31 | 0.40111 | 0.53 | 31 | 0.39882 | 0.52 |
+| Global forward | 2 | 0.27653 | 0.37 | 2 | 0.27606 | 0.36 |
+| Local forward | 6 | 0.20968 | 0.28 | 6 | 0.20817 | 0.27 |
+| Embedding | 2 | 0.10887 | 0.14 | 2 | 0.10938 | 0.14 |
+| **Total** | 1947 | 75.49095 | 100 | 2059 | 77.28105 | 100 |
+
+<details>
+<summary>Shallow phase</summary>
+
+#### Four layers, steps 12–43
+
+| Stage | PE3 calls | ms/step | GPU % | C calls | ms/step | GPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Polar Express GEMMs | 252 | 11.10963 | 27.93 | 252 | 11.07179 | 27.29 |
+| GEMM dW | 28 | 4.37484 | 11.00 | 28 | 4.39497 | 10.83 |
+| GEMM forward | 28 | 3.68441 | 9.26 | 28 | 3.70223 | 9.12 |
+| GEMM dX | 28 | 3.61282 | 9.08 | 28 | 3.58673 | 8.84 |
+| AdamW | 81 | 2.03688 | 5.12 | 81 | 2.01932 | 4.98 |
+| Muon momentum, direction, transpose, update | 92 | 1.90217 | 4.78 | 92 | 1.90001 | 4.68 |
+| Depth and residuals | 76 | 1.87495 | 4.71 | 76 | 1.83700 | 4.53 |
+| Norm/RoPE | 94 | 1.44972 | 3.64 | 94 | 1.45765 | 3.59 |
+| Polar reductions, scaling, polynomial | 196 | 1.41577 | 3.56 | 196 | 1.38029 | 3.40 |
+| Vocabulary recompute | 8 | 1.04876 | 2.64 | 8 | 1.05591 | 2.60 |
+| Vocabulary forward | 8 | 1.04259 | 2.62 | 8 | 1.03457 | 2.55 |
+| Vocabulary dX | 8 | 1.00854 | 2.54 | 8 | 1.01700 | 2.51 |
+| Vocabulary dW | 8 | 1.01552 | 2.55 | 8 | 1.01032 | 2.49 |
+| Gradient norm and clip | 57 | 0.91671 | 2.30 | 57 | 0.93177 | 2.30 |
+| GPU time outside samples | 0 | 0.71260 | 1.79 | 0 | 0.84303 | 2.08 |
+| Column equalization | 0 | 0.00000 | 0.00 | 56 | 0.74820 | 1.84 |
+| SwiGLU | 8 | 0.54576 | 1.37 | 8 | 0.54495 | 1.34 |
+| Global dK/dV | 1 | 0.40594 | 1.02 | 1 | 0.41633 | 1.03 |
+| Global dQ | 1 | 0.40374 | 1.01 | 1 | 0.41137 | 1.01 |
+| Cross-entropy, merge and accumulation | 31 | 0.39716 | 1.00 | 31 | 0.38803 | 0.96 |
+| Local dQ | 3 | 0.27873 | 0.70 | 3 | 0.27199 | 0.67 |
+| Local dK/dV | 3 | 0.21424 | 0.54 | 3 | 0.21217 | 0.52 |
+| Global forward | 1 | 0.13658 | 0.34 | 1 | 0.13956 | 0.34 |
+| Local forward | 3 | 0.10788 | 0.27 | 3 | 0.10363 | 0.26 |
+| Embedding | 2 | 0.08734 | 0.22 | 2 | 0.09585 | 0.24 |
+| **Total** | 1017 | 39.78327 | 100 | 1073 | 40.57468 | 100 |
+
+</details>
+
+<details>
+<summary>Full-depth dispatch timings by kernel</summary>
+
+Names omit the common `blood_` prefix. These are the same samples
+grouped by symbol. Times sum all calls to each kernel in a step.
+
+| Kernel | PE3 ms | GPU % | C ms | GPU % |
+| --- | ---: | ---: | ---: | ---: |
+| `matmul_epilogue_train_linear` | 16.05283 | 21.26 | 16.07057 | 20.79 |
+| `matmul_outer_train_f16_dense` | 8.75613 | 11.60 | 8.71194 | 11.27 |
+| `matmul_train_f16_dense` | 7.37484 | 9.77 | 7.39645 | 9.57 |
+| `matmul_transposed_train_f16_dense` | 7.22388 | 9.57 | 7.21091 | 9.33 |
+| `matmul_outer_epilogue_train_linear` | 5.62560 | 7.45 | 5.64458 | 7.30 |
+| `matmul_transposed_epilogue_train_linear` | 4.56326 | 6.04 | 4.55577 | 5.90 |
+| `update_pre_moment` | 3.12282 | 4.14 | 3.12595 | 4.04 |
+| `reduce_pre_sum` | 2.95620 | 3.92 | 2.96251 | 3.83 |
+| `update_pre_res_dx` | 1.71435 | 2.27 | 1.70501 | 2.21 |
+| `update_pre_muon` | 1.51463 | 2.01 | 1.50089 | 1.94 |
+| `dq_flash_128_causal` | 1.38476 | 1.83 | 1.38157 | 1.79 |
+| `dkv_flash_128_causal` | 1.22743 | 1.63 | 1.23806 | 1.60 |
+| `map_pre_unit` | 1.13780 | 1.51 | 1.12611 | 1.46 |
+| `reduce_pre_dw` | 1.11916 | 1.48 | 1.11210 | 1.44 |
+| `reduce_pre_res_dq` | 1.01077 | 1.34 | 1.01417 | 1.31 |
+| `reduce_pre_eq_col` | 0.00000 | 0.00 | 0.88211 | 1.14 |
+| `map_swiglu_dx` | 0.79758 | 1.06 | 0.79405 | 1.03 |
+| `reduce_pre_res_slope` | 0.65380 | 0.87 | 0.65035 | 0.84 |
+| `update_pre_adam` | 0.61261 | 0.81 | 0.59651 | 0.77 |
+| `map_pre_eq` | 0.00000 | 0.00 | 0.58185 | 0.75 |
+| `map_pre_direction` | 0.50184 | 0.66 | 0.50071 | 0.65 |
+| `map_pre_norm` | 0.48844 | 0.65 | 0.48572 | 0.63 |
+| `flash_128_causal` | 0.48622 | 0.64 | 0.48423 | 0.63 |
+| `reduce_pre_res_stats` | 0.44396 | 0.59 | 0.44626 | 0.58 |
+| `map_pre_res_read` | 0.38754 | 0.51 | 0.38560 | 0.50 |
+| `map_swiglu` | 0.35349 | 0.47 | 0.34742 | 0.45 |
+| `reduce_squares` | 0.32367 | 0.43 | 0.33145 | 0.43 |
+| `map_pre_polynomial` | 0.30805 | 0.41 | 0.30678 | 0.40 |
+| `simd_pre_head_dx` | 0.29301 | 0.39 | 0.29019 | 0.38 |
+| `map_scaled_sum` | 0.27890 | 0.37 | 0.27671 | 0.36 |
+| `map_pre_dx` | 0.22502 | 0.30 | 0.22710 | 0.29 |
+| `update_pre_accum` | 0.19631 | 0.26 | 0.19982 | 0.26 |
+| `map_pre_columns` | 0.19230 | 0.25 | 0.19036 | 0.25 |
+| `map_pre_res_write` | 0.18299 | 0.24 | 0.18742 | 0.24 |
+| `update_pre_clear` | 0.17772 | 0.24 | 0.18210 | 0.24 |
+| `update_pre_dlogit` | 0.17024 | 0.23 | 0.17311 | 0.22 |
+| `map_pre_transpose` | 0.15357 | 0.20 | 0.15289 | 0.20 |
+| `reduce_pre_dot` | 0.14936 | 0.20 | 0.14913 | 0.19 |
+| `reduce_pre_logits` | 0.12496 | 0.17 | 0.11940 | 0.15 |
+| `update_pre_embed` | 0.08420 | 0.11 | 0.08087 | 0.10 |
+| `map_pre_res_weight` | 0.08051 | 0.11 | 0.07977 | 0.10 |
+| `map_pre_embed` | 0.02468 | 0.03 | 0.02851 | 0.04 |
+| `pack_pre_merge` | 0.02200 | 0.03 | 0.01993 | 0.03 |
+| `reduce_pre_loss` | 0.01163 | 0.02 | 0.01134 | 0.01 |
+| `map_pre_clip` | 0.00270 | 0.00 | 0.00259 | 0.00 |
+
+</details>
+
+### How to read live MFU
+
+The CLI, dashboard and metrics view display positive `mfu` values
+as percentages. [Pretraining](../src/train/pretrain.blood) writes a
+fraction to `metrics.jsonl`. For each step it divides `model_flops`
+(6 × active parameters × processed positions) by elapsed step seconds
+and the device's FP32 peak in FLOP/s. On this machine `peak_tflops`
+is 32 × 128 × 2 × 1.578 GHz = 12.926976 TFLOP/s. Unknown peaks and
+unavailable estimates stay hidden. LoRA and rollout token counts omit
+masked inputs and cannot distinguish frozen, cached, reference and
+trainable passes. They do not support the same 6N estimate.
+
+Run MFU divides the sum of step FLOPs by the sum of step seconds times
+peak. Throughput uses the same seconds. Wall time also includes startup,
+checkpointing and export, excluding tokenizer fitting and validation.
+The FP16 comparison uses twice the FP32 peak, 25.853952 TFLOP/s. Both
+columns use identical useful FLOPs, excluding optimizer and replay work.
+Neither measures the fraction of instructions executed at that precision.
+
+### Lossless systems comparison
+
+We used [River's training and evaluation functions](../scripts/bench_river.py)
+with the pinned 8,192-entry tokenizer, 2,048 windows and 1,024 updates
+per run. The first 409 steps use 21,243,392 active parameters, the
+remaining 615 use 34,097,664. Each step processes 1,024 positions.
+The two AOT binaries use the same 238 kernels. We screened triangular
+Gram products, alternating FP16 matrix panels and separate residual
+plane updates. None consistently improved the short comparisons.
+
+The candidate keeps up to eight FP32 logits panels until the reverse
+pass, then overwrites each with its derivative. It keeps panel order,
+softmax merging and gradient accumulation unchanged. This costs up to
+32 MiB, capped at 1/512 of the GPU working set with a full scratch slab
+left in reserve. Larger heads still stream. On this model the cache
+removes eight forward GEMMs per update. Peak full-depth scratch rises
+from 463.96 to 467.96 MiB for PE3 and 463.97 to 467.97 MiB for C.
+The shallow phase rises from 250.18 to 279.34 MiB for PE3 and
+250.19 to 279.35 MiB for C.
+
+We fixed binary hashes, input hashes and run order before training.
+For default PE3, seed 42 runs baseline/candidate, candidate/baseline,
+baseline/candidate. C reverses each pair. Seed 1337 gets one fresh
+pair per recipe in the opposite order from the first round. Seed 1337
+was excluded from this sprint's tuning and used in earlier River work.
+The tables report per-column medians for seed 42 and single runs for
+1337. Validation uses all 218,130 labels over 961,928 UTF-8 bytes.
+
+| Seed | Recipe | Build | Wall s | tok/s | FP32 MFU | FP16 MFU | GPU ms/step | Peak MiB | BPB | 4,096 BPB |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 42 | PE3 | 08f3bdc | 67.801235 | 16015.36 | 21.5299% | 10.7649% | 61.76709 | 1330.60 | 1.990469699809 | 2.237618627935 |
+| 42 | PE3 | Cache | 66.587733 | 16312.38 | 21.9292% | 10.9646% | 60.65718 | 1331.03 | 1.990469699809 | 2.237618627935 |
+| 42 | PE3 + C | 08f3bdc | 69.679564 | 15568.29 | 20.9289% | 10.4644% | 63.58907 | 1330.67 | 1.983413822587 | 2.226275171226 |
+| 42 | PE3 + C | Cache | 67.449496 | 16071.26 | 21.6050% | 10.8025% | 61.50614 | 1329.63 | 1.983413822587 | 2.226275171226 |
+| 1337 | PE3 | 08f3bdc | 68.081371 | 15997.12 | 21.5054% | 10.7527% | 61.87401 | 1329.00 | 1.999413575186 | 2.238392004444 |
+| 1337 | PE3 | Cache | 66.932597 | 16309.62 | 21.9255% | 10.9627% | 60.61847 | 1330.80 | 1.999413575186 | 2.238392004444 |
+| 1337 | PE3 + C | 08f3bdc | 68.906476 | 15736.25 | 21.1547% | 10.5773% | 62.82624 | 1328.75 | 1.991292252418 | 2.230676679908 |
+| 1337 | PE3 + C | Cache | 67.650216 | 16040.96 | 21.5643% | 10.7822% | 61.65670 | 1329.47 | 1.991292252418 | 2.230676679908 |
+
+For PE3 the three wall times in seconds were 67.6569, 67.8012, 68.0119
+before and 67.8624, 66.3359, 66.5877 after. The first pair was slower
+by 0.2055 s. For C they were 69.6796, 72.5479, 68.8001 before and
+67.4495, 66.8930, 67.4584 after. Timing variation exceeds the cost
+of the eliminated GEMMs in some pairs. The median gains apply to this
+workload and device.
+
+The following phase means exclude the first 11 steps and step 410,
+which performs the depth copy. Each value is the median across the
+three seed-42 runs. The whole-run table above includes all steps.
+
+| Recipe | Build | Layers | Step ms | GPU ms | FP32 MFU | FP16 MFU | Dispatches |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PE3 | 08f3bdc | 4 | 41.48754 | 39.82621 | 24.3366% | 12.1683% | 1017 |
+| PE3 | Cache | 4 | 40.54951 | 38.86761 | 24.8996% | 12.4498% | 1009 |
+| PE3 | 08f3bdc | 8 | 79.04073 | 76.68884 | 20.5035% | 10.2517% | 1947 |
+| PE3 | Cache | 8 | 77.47981 | 75.18900 | 20.9166% | 10.4583% | 1939 |
+| PE3 + C | 08f3bdc | 4 | 42.27251 | 40.54287 | 23.8847% | 11.9424% | 1073 |
+| PE3 + C | Cache | 4 | 41.03383 | 39.23402 | 24.6057% | 12.3029% | 1065 |
+| PE3 + C | 08f3bdc | 8 | 81.32861 | 78.99198 | 19.9267% | 9.9634% | 2059 |
+| PE3 + C | Cache | 8 | 78.75915 | 76.36063 | 20.5768% | 10.2884% | 2051 |
+
+### Numerical checks and sprint receipts
+
+The [independent FP64 check](../scripts/verify_river.py) ran PE3, PE6
+and PE3 + C on CPU and Metal. Each case checked 110 gradient probes
+and 28 matrix updates. On Metal the maximum relative gradient error
+was 1.051e−6 and the largest absolute update error was 1.857e−8.
+Dense-reference tests cover cached heads with 8,192 and 7,169 classes
+and streaming heads with 32,768 and 32,771 classes.
+
+Within each seed and recipe, all 1,024 tuples of loss, gradient norm,
+accuracy, tokens, learning rate and model FLOPs matched across builds
+and repeats. The exports and inference configurations matched byte for
+byte. All 16 runs used one Metal submission per step, with zero scratch
+overflows and zero health warnings or gradient spikes. We scored one
+export per build, recipe and seed after replay verification.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| PE3, seed 42, both exports | `205094a97db9cfe2480d4e3dd9e6976c0e05a970928bce742bdc0b849c04ade4` |
+| PE3 + C, seed 42, both exports | `a3afe6f7eb041b6f3c9de323e21c0ed3f5c9871197b946a68f1687a172f748a4` |
+| PE3, seed 1337, both exports | `b3b26e4700e675d989f28df2c27063b959f507443b6afc650b5d5a0ff93de4ac` |
+| PE3 + C, seed 1337, both exports | `268c60b1ad09df72bc45f5fdbc5a472d72d6c31131d6175988cff5eb20d2a76a` |
+| Baseline AOT | `ffbcbf059cda78a1ba1e7d75ff70dd97ef294ab46ed6684ebb84652760129c48` |
+| Cache AOT | `f19a5b948d308d92b83e771605c358a42fb8e46af782efdf3d11578da1a23d18` |
+| Profiling AOT | `7e5da8bde77036e2127d82184b8d11debdb4a8461be734f20cc6a4e4ca873b16` |
+| PE3 timestamp CSV | `0fd82a935e54a4d061bf9f9cef7149734d68b987b362d992f8c00616f7593631` |
+| PE3 + C timestamp CSV | `6d2898cfb2ed6d31fc5c0788e18d2c3c26dc8fa430c2017aead605ae7d13f314` |
+| Comparison lock | `c7e622a02e4d50d7db7f5256f5b6c3e8eb87024a65abe55f08f1494f9b09fa9e` |
+| Metrics and weights digest ledger | `f2b30b92571c4ea7de578052b3e6664046670c5501c77ff91c24c661e4a6ab98` |
+| Tokenizer | `8db188e2dbb6cf99e7394e2d47ddc1fd7ebb4b6b328c7c4dcd9b040e493178e9` |
+| Windows | `1309c9c63479119c7f3ac91242551388595f5b77553b9fb16022bf4b09ffb417` |
+| Validation shard | `ea12ba760ec85c00899c27f0532f1117cead9e2b6f438fb7f46b59a1be676f34` |
