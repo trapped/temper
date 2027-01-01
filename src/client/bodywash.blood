@@ -1,0 +1,12 @@
+namespace temper
+
+priv const BODYWASH_KEYS: str = "bodywash bodywash-kappa bodywash-mode bodywash-length-weight"
+
+priv fn bodywash_options(a: Args) -> BodyWash fails { Problem } {
+    let enabled = on_off(a.opt("bodywash","off"))?
+    if !enabled && (a.has("bodywash-kappa") || a.has("bodywash-mode") || a.has("bodywash-length-weight")) {
+        fail bad("BodyWash settings require --bodywash")
+    }
+    BodyWash { enabled, kappa: a.real("bodywash-kappa",0.5)?, mode: a.opt("bodywash-mode","keep-one"),
+               length_weight: a.real("bodywash-length-weight",0.0)? }
+}

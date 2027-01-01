@@ -1,0 +1,238 @@
+namespace temper
+
+priv fn wash_close(actual: [f32], expected: [f32], tol: f32 = 0.000005) {
+    assert actual.len == expected.len
+    for i in 0..actual.len { assert (actual[i]-expected[i]).abs() < tol }
+}
+
+test "BodyWash cyclic Jacobi resolves a scaled indefinite matrix and zero modes" {
+    let n = 9u64
+    let s = Vec.filled(n*n,0.0f64)
+    let rng = Generator { state: 87 }
+    for i in 0..n-1 {
+        for j in i..n-1 {
+            s[i*n+j] = (rng.uniform().to_f64()-0.5)*1e-36
+            s[j*n+i] = s[i*n+j]
+        }
+    }
+    let e = wash_eigh(s.clone(),n)?
+    assert e.lambda[n-1] == 0.0
+    for i in 0..n {
+        for j in 0..n {
+            let sv = 0.0f64
+            let vv = 0.0f64
+            for k in 0..n {
+                sv += s[i*n+k]*e.v[k*n+j]
+                vv += e.v[k*n+i]*e.v[k*n+j]
+            }
+            assert (sv-e.v[i*n+j]*e.lambda[j]).abs() < 1e-49
+            assert (vv-(if i == j { 1.0f64 } else { 0.0f64 })).abs() < 1e-13
+        }
+    }
+}
+
+// Independent NumPy FP64 oracle: eigh((A.T@B+B.T@A)/2), project by
+// V[:,positive] and compute the partial polar by SVD (discard s < 1e-12).
+// These cases converge to that polar with Temper's five quintics.
+test "BodyWash Python FP64 parity across orientations, all modes and nested length" {
+    provide { Apple } {
+        let a: Vec<f32> = [1.0,2.0,-1.0,0.0,2.0,1.0,2.0,1.0,1.0,1.0,0.0,2.0]
+        let b: Vec<f32> = [2.0,-1.0,2.0,1.0,0.0,-1.0,1.0,-1.0,2.0,0.0,2.0,1.0]
+        let z: Vec<f32> = [1.0,-1.0,2.0,0.0,1.0,-1.0,-2.0,1.0,0.0,1.0,1.0,1.0]
+        let expected: Vec<Vec<f32>> = [
+            [0.4120441980,0.2282889355,0.0956293768,-0.0815281547,0.2377100115,0.2737415061,
+             0.5445089825,0.2090302623,0.3092243056,0.3511990248,0.1872337159,0.4559257500],
+            [0.3738956949,0.2011810746,0.2888027664,0.1800860594,0.0968984330,0.1391012329,
+             0.4612233759,0.2481692505,0.3562560058,0.3810863554,0.2050501344,0.2943569427],
+            [0.5491057095,0.1750169531,0.1539020906,0.2347576874,0.2155596507,0.0820323689,
+             0.4664054558,0.1337256310,0.3685252323,0.1486463823,0.3039614471,0.4704692771],
+            [0.4189993916,0.2729706567,0.1637904028,-0.1330040099,0.1813432001,0.1804674644,
+             0.5300131821,0.1523775845,0.2187907900,0.3494188290,0.2382325307,0.5294356798],
+        ]
+        let modes = ["keep-one","drop-both","keep-both","keep-one"]
+        for i in 0..4u64 {
+            let p = BodyWash { enabled: true, mode: modes[i].clone(), length_weight: if i == 3 { 1.0 } else { 0.0 } }
+            wash_close(bodywash_matrix(.Cpu,a,b,4,3,p,z)?,expected[i])
+            let wide = bodywash_matrix(.Cpu,transpose(a,3),transpose(b,3),3,4,p,transpose(z,3))?
+            wash_close(transpose(wide,4),expected[i])
+        }
+    }
+}
+
+test "BodyWash Python FP64 row AdamW parity over two steps with uncancelled variance" {
+    let x: Vec<f32> = [1.0,2.0,3.0,4.0,5.0,6.0]
+    let opt = moments(6)
+    let f = wash_factor(6,false)
+    f.positive = [2.0,1.0,-1.0,1.0,2.0,1.0]
+    f.negative = [-3.0,0.0,1.0,2.0,-1.0,2.0]
+    let p = BodyWash { enabled: true }
+    wash_adamw(mut x,mut opt,mut f,3,p,1,1.0,0.01,0.1)
+    wash_close(x,[0.9987329011,1.9975184806,2.9973404857,3.9825835922,4.9905278641,5.9805835922])
+    wash_close(opt.v,[0.013,0.001,0.002,0.005,0.005,0.005],0.0000003)
+    f.positive = [-3.0,0.0,1.0,2.0,-1.0,2.0]
+    f.negative = [-2.0,-1.0,1.0,-1.0,-2.0,-1.0]
+    wash_adamw(mut x,mut opt,mut f,3,p,2,1.0,0.01,0.1)
+    wash_close(x,[1.0063466186,1.9960472779,2.9868999159,3.9698921123,4.9904802233,5.9658941123])
+    wash_close(opt.v,[0.025987,0.001999,0.003998,0.009995,0.009995,0.009995],0.0000005)
+}
+
+test "BodyWash Proposition 1 rotates with both bases and recovers the drift projector" {
+    provide { Apple } {
+        let p = BodyWash { enabled: true }
+        // Rotate the rows by 90 degrees and columns by the 3-4-5 rotation.
+        let a: Vec<f32> = [2.0,0.0,0.0,1.0,0.0,0.0]
+        let b: Vec<f32> = [1.0,0.0,0.0,-4.0,0.0,0.0]
+        let x: Vec<f32> = [-0.8,-0.6,1.2,-1.6,0.0,0.0]
+        let y: Vec<f32> = [3.2,2.4,0.6,-0.8,0.0,0.0]
+        let e = wash_spectrum(x,y,2)?
+        let negative = zeros(4)
+        for k in 0..2u64 {
+            if e.lambda[k] >= 0.0 { continue }
+            for i in 0..2u64 {
+                for j in 0..2u64 { negative[2*i+j] += (e.v[2*i+k]*e.v[2*j+k]).to_f32() }
+            }
+        }
+        wash_close(negative,[0.64,0.48,0.48,0.36],0.0000001)
+        let o = bodywash_matrix(.Cpu,a,b,3,2,p)?
+        wash_close(bodywash_matrix(.Cpu,x,y,3,2,p)?,[0.0,0.0,0.6*o[0],-0.8*o[0],0.0,0.0])
+    }
+}
+
+test "BodyWash Proposition 2 cancels pure drift and preserves cooperative Muon bit for bit" {
+    provide { Apple } {
+        let p = BodyWash { enabled: true }
+        let a: Vec<f32> = [2.0,0.0,0.0,1.0,0.0,0.0]
+        let b: Vec<f32> = [1.0,0.0,0.0,-4.0,0.0,0.0]
+        let o = bodywash_matrix(.Cpu,a,b,3,2,p)?
+        assert o[3] == 0.0
+        wash_close(o,muon_polar(.Cpu,[3.0,0.0,0.0,0.0,0.0,0.0],3,2)?)
+        assert bodywash_matrix(.Cpu,a,zeros(6),3,2,p)? == muon_polar(.Cpu,a.clone(),3,2)?
+        assert bodywash_matrix(.Cpu,a,a,3,2,p)? == muon_polar(.Cpu,[4.0,0.0,0.0,2.0,0.0,0.0],3,2)?
+    }
+}
+
+test "BodyWash train extensions validate, round trip YAML and default off" {
+    let args = cli_args(["train","rows","--recipe","rlvr","--verifier","check","--bodywash",
+                         "--bodywash-kappa","0.8","--bodywash-mode=drop-both","--bodywash-length-weight","0.25"])?
+    args.accept(2,cli_keys("train",""))?
+    let c = training_config(args)?
+    let p = c.policy.bodywash
+    assert p.enabled && p.kappa == 0.8 && p.mode == "drop-both" && p.length_weight == 0.25
+    assert std.json.encode(training_config(training_file(recipe_yaml(c))?)?) == std.json.encode(c)
+    assert !training_config(cli_args(["train","rows"])?)?.policy.bodywash.enabled
+    assert (try training_config(cli_args(["train","rows","--bodywash"])?)).is_err()
+    assert (try cli_args(["train","rows","--bodywash=false"])).is_err()
+    for pair in [["bodywash-mode","keep"],["bodywash-kappa","1.1"],["bodywash-length-weight","-1"]] {
+        let bad_args = args.clone()
+        bad_args.values.insert(pair[0].clone(),pair[1].clone())
+        assert (try training_config(bad_args)).is_err()
+    }
+}
+
+// Same score vector on both sides. The off-policy loss has ratio two
+// for the losing trajectory and one for the winner, so ordinary replay
+// moves against the winner. Use rank one to isolate this single mode.
+test "BodyWash RLVR blocks off-policy drift inversion and disabled replay is byte exact" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let s = tiny_shape()
+        let c = Config { recipe: "rlvr", rank: 1, num_layers: 1, target_modules: "v", decay: 0.0, clip: 0.0,
+                         policy: Policy { group_size: 2, kl: 0.0, updates: 1 } }
+        let base = build_tuning(s,c)?
+        w.tuning = base.clone()
+        let u = updates(base,42)
+        let seq = prepare(Tokenizer { family: "tiny" },pair_record("Pick","A"),48,false)?
+        let prefix = Prefix {}
+        let score = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+        let old = score.logprobs.clone()
+        for i in 0..old.len() { old[i] -= 2.0f32.ln() }
+        let rows: Vec<Rollout> = [
+            Rollout { seq: seq.clone(), reward: 1.0, weight: 1.0, old: score.logprobs.clone() },
+            Rollout { seq: seq.clone(), reward: 0.0, weight: 1.0, old: move old },
+        ]
+        let _ = normalize_rewards(mut rows,0)
+        let legacy = rows.clone()
+        let b = Batch {}
+        let remaining = 0u64
+        policy_gradient(mut w,s,c.policy,mut u,mut legacy[0],mut b,mut remaining,false)?
+        let winner = u.states[0].b.grad.clone()
+        policy_gradient(mut w,s,c.policy,mut u,mut legacy[1],mut b,mut remaining,false)?
+        assert dot(winner,u.states[0].b.grad) < 0.0
+        let norm = update_tuning(mut w.tuning,mut u,0.001,b.count,c.decay,c.clip)?
+        let expected = digest(tuning_state(w.tuning,u).view_of())
+        assert dot(winner,w.tuning.params[0].b) > 0.0
+        w.tuning = base.clone()
+        let off = updates(base,42)
+        let plain = rows.clone()
+        let before = Batch {}
+        assert optimize_rollouts(mut w,s,c,mut off,0.001,mut plain,mut before)? == norm
+        assert off.wash.is_empty() && digest(tuning_state(w.tuning,off).view_of()) == expected
+        w.tuning = base.clone()
+        c.policy.bodywash.enabled = true
+        let on = updates(base,42)
+        let after = Batch {}
+        assert optimize_rollouts(mut w,s,c,mut on,0.001,mut rows,mut after)? > 0.0
+        assert after.count == before.count && after.loss == before.loss && on.policy_updates == 1
+        assert dot(on.states[0].b.m,on.wash[1].m2) < 0.0
+        assert dot(winner,w.tuning.params[0].b) <= 0.0
+        wash_close(w.tuning.params[0].b,zeros(winner.len()),0.0000001)
+    }
+}
+
+test "BodyWash three-stream checkpoint resumes exactly through policy replay" {
+    provide { std.sys.Host, Apple, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-wash")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let c = Config { model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", recipe: "grpo",
+                         iters: 3, seed: 190, rank: 3, alpha: 6.0, save_every: 1, num_layers: 1, target_modules: "v",
+                         policy: Policy { verifier: ["/usr/bin/awk","-F","\"token_ids\":.","{ print $$2+0 }"],
+                             group_size: 4, rollout_batch_size: 4, temperature: 10.0, max_new_tokens: 3, updates: 2,
+                             bodywash: BodyWash { enabled: true, length_weight: 0.3 } } }
+        let raw = "{\"prompt\":\"Count\"}\n"
+        let run = create_run(root,plan_run(c,raw,"","")?,raw,"")?
+        train_worker(root,run.id)?
+        let dir = run_dir(root,run.id)?
+        // This seed produces an early stop, so the restored third EMA
+        // is actually nonzero even on the first round.
+        let first = load_verified("$dir/checkpoints/step-1.safetensors",read_checkpoint(dir,1)?.sha256)?
+        defer first.close()
+        let length = first.vector("adam.layers.1.self_attn.v_proj.b.m3",tiny_shape().kv*tiny_shape().hd*c.rank)?
+        assert dot(length,length) > 0.0
+        let child = resume_run(root,run.id,Resume { step: 1 })?
+        train_worker(root,child.id)?
+        let resumed = run_dir(root,child.id)?
+        let cp = read_checkpoint(dir,3)?
+        assert cp.policy_updates == 6 && read_checkpoint(resumed,3)?.sha256 == cp.sha256
+        assert read_artifact(resumed)?.sha256 == read_artifact(dir)?.sha256
+    }
+}
+
+@target(os: "macos")
+@tag("gpu")
+test "BodyWash Metal LoRA replay separates sign and length buckets and refreshes factors" {
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        w.backend = .Metal(m)
+        let c = Config { recipe: "grpo", rank: 4, num_layers: 2, alpha: 8.0,
+                         policy: Policy { group_size: 2, updates: 2, bodywash: BodyWash { enabled: true, length_weight: 0.5 } } }
+        w.tuning = build_tuning(s,c)?
+        let u = updates(w.tuning,42)
+        let rows: Vec<Rollout> = [
+            Rollout { seq: Sequence { ids: [2,3,7,9,13,35,5,8],mask: [false,false,false,false,false,true,true,true] }, reward: 1.0, weight: 1.0 },
+            Rollout { seq: Sequence { ids: [2,3,7,9,13,4],mask: [false,false,false,false,false,true] }, reward: 0.0, weight: 1.0 },
+        ]
+        let _ = normalize_rewards(mut rows,0)
+        let b = Batch {}
+        assert optimize_rollouts(mut w,s,c,mut u,0.001,mut rows,mut b)? > 0.0
+        assert u.policy_updates == 2 && b.count == 4.0 && b.kl > 0.0 && !equals_base(w.tuning)
+        assert w.tuning.resident.is_empty() && u.sums.active.is_empty() && !has_gradient(u)
+        assert dot(u.states[0].b.m,u.states[0].b.m) > 0.0
+        assert dot(u.wash[1].m2,u.wash[1].m2) > 0.0 && dot(u.wash[1].m3,u.wash[1].m3) > 0.0
+    }
+}

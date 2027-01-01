@@ -28,12 +28,26 @@ priv fn tuning_file(l: Tuning, family: str, mlx: bool) -> std.bytes.Bytes {
     f.finish()
 }
 
+priv fn save_wash(mut file: TensorFile, key: str, f: WashFactor) {
+    if !f.m2.is_empty() { file.put("$key.m2",[f.m2.len()],f.m2) }
+    if !f.m3.is_empty() { file.put("$key.m3",[f.m3.len()],f.m3) }
+}
+
+priv fn load_wash(w: Weights, key: str, mut f: WashFactor) fails { Problem } {
+    if !f.m2.is_empty() { f.m2 = w.vector("$key.m2",f.m2.len())? }
+    if !f.m3.is_empty() { f.m3 = w.vector("$key.m3",f.m3.len())? }
+}
+
 priv fn tuning_state(l: Tuning, u: Updates) -> std.bytes.Bytes {
     let f = TensorFile {}
     encode_tuning(mut f,l,"",false)
     for i in 0..u.states.len() {
         let o = u.states[i]
         let k = "adam.${l.targets[i].name}"
+        if !u.wash.is_empty() {
+            save_wash(mut f,"$k.a",u.wash[2*i])
+            save_wash(mut f,"$k.b",u.wash[2*i+1])
+        }
         if u.pending > 0 {
             if !o.a.grad.is_empty() { f.put("$k.a.grad",[o.a.grad.len()],o.a.grad) }
             f.put("$k.b.grad",[o.b.grad.len()],o.b.grad)
@@ -53,6 +67,10 @@ priv fn restore_updates(mut u: Updates, l: Tuning, w: Weights, cp: Checkpoint) f
         let k = "adam.${l.targets[i].name}"
         let a = u.states[i].a.m.len()
         let b = u.states[i].b.m.len()
+        if !u.wash.is_empty() {
+            load_wash(w,"$k.a",mut u.wash[2*i])?
+            load_wash(w,"$k.b",mut u.wash[2*i+1])?
+        }
         if cp.pending > 0 {
             if a != 0 { u.states[i].a.grad = w.vector("$k.a.grad",a)? }
             u.states[i].b.grad = w.vector("$k.b.grad",b)?

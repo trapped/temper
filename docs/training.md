@@ -311,6 +311,28 @@ For grouped Muse sampling with capped logits, Metal reports upper and lower boun
 
 When the entire prompt group fits the cache budget, Metal saves the input of Muse's first trainable layer during sampling. Each policy step reruns all trainable layers and differentiates them using these inputs. On eligible Muse batches, Metal sums each factor gradient in answer order and transfers it to AdamW once per update. The same accumulation works for supervised microbatches. Cancellation flushes partial sums into the saved optimizer state. If an example exceeds the GPU budget, Temper flushes the sums before switching to split replay. Set `--cache-mib 0` to recompute the lower layers from the complete sequence instead. Different matrix tile shapes can produce small floating-point differences. The reference and live policies share only frozen layers. When both policies have identical weights, the first likelihood pass supplies both sets of probabilities.
 
+### BodyWash for RLVR and GRPO
+
+Add `--bodywash` to a new policy run on CPU or Metal. Without it, Temper uses the existing AdamW path. The [BodyWash report](https://youjiacheng.github.io/bodywash-report/) describes the matrix filter and the [reference implementation](https://github.com/zyc00/bodywash) covers the vector case.
+
+```sh
+temper train -f examples/rlvr.yaml --name arithmetic-wash --device metal \
+  --bodywash --bodywash-mode keep-one --bodywash-kappa 0.5
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--bodywash` | off | Separate positive and negative advantage gradients before the optimizer step. |
+| `--bodywash-mode` | `keep-one` | On conflicting directions keep the positive stream, discard both with `drop-both`, or sum both with `keep-both` before the polar step. |
+| `--bodywash-kappa` | `0.5` | Scale the post-polar weight on conflicting directions. Accepts 0 through 1. Zero removes them completely. |
+| `--bodywash-length-weight` | `0` | A positive value enables a third stream and selects nested keep-one for both filters. |
+
+One backward pass per answer supplies all buckets. Active groups share the weighted token divisor and a joint gradient norm for clipping. Each stream has a separate momentum average with decay 0.9. The host computes the symmetric cross-Gram matrix and its eigensystem in FP64 with cyclic Jacobi rotations on the smaller dimension of each factor. Temper runs its Muon polar iteration on the selected backend, then attenuates conflicting directions by `kappa × max(0, 1 + cosine)`. Cooperative directions keep full weight. The vector and indexed-row AdamW rule uses the sum of squared stream gradients for its second moment. Frozen base parameters stay frozen.
+
+For length weighting, the auxiliary advantage is `weight × (group mean length − answer length) / max_new_tokens`, counting only generated labels. For nonzero accuracy advantage, the length bucket reweights the same trajectory gradient by the ratio of auxiliary to accuracy advantage. This shares the accuracy clipping mask and any sampled KL contribution. A neutral answer can contribute only to length. Tied groups still skip replay. The outer filter admits length directions that cooperate with the accuracy update. Only the inner filter attenuates the result after the single polar step.
+
+Metal reads back gradients per answer while BodyWash is active. Allow extra memory for the buckets and momentum averages. YAML uses `bodywash: true`, `bodywash_mode`, `bodywash_kappa` and `bodywash_length_weight`. Use `temper train --resume RUN` with the usual extended training budget. The saved plan restores the settings and the checkpoint restores all stream averages and the inner update count.
+
 ### Warm-starting RLVR from SFT
 
 `--kl-ref initial` is the default for new policy runs. With `--adapter-from RUN_OR_DIRECTORY`, Temper freezes the starting adapter for the entire job. Without an adapter the initial policy is the base model. Use `--kl-ref base` to regularize toward the unadapted model explicitly. YAML accepts `kl_ref: initial` at the top level or inside `policy`. The HTTP field is `config.policy.kl_ref`.

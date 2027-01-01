@@ -12,6 +12,7 @@ pub struct Tuning {
 }
 
 pub struct Updates {
+    wash: Vec<WashFactor> = [],
     // Immutable initial policy for warm-start GRPO. Empty means base.
     reference: Tuning = Tuning {}, sums: GradientSums = GradientSums {},
     states: Vec<Optimizer> = [], step: u64 = 0, policy_updates: u64 = 0, pending: u64 = 0, rng: Generator,

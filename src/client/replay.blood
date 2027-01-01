@@ -39,6 +39,10 @@ priv fn recipe_yaml(c: Config, base: str = "", validation: str = "", initial: st
         else { s.push("verifier: ${std.json.encode(p.verifier)}\nverifier_timeout: ${p.timeout}\n") }
         s.push("group_size: ${p.group_size}\nrollout_batch_size: ${p.rollout_batch_size}\nmax_new_tokens: ${p.max_new_tokens}\ntemperature: ${p.temperature}\n")
         if reinforcement(c.recipe) {
+            let wash = p.bodywash
+            if wash.enabled {
+                s.push("bodywash: true\nbodywash_kappa: ${wash.kappa}\nbodywash_mode: ${wash.mode}\nbodywash_length_weight: ${wash.length_weight}\n")
+            }
             yaml_text(mut s,"kl_ref",p.kl_ref)
             s.push("clip_epsilon: ${p.epsilon}\ngrpo_beta: ${p.kl}\npolicy_steps: ${p.updates}\n")
         }

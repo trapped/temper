@@ -27,7 +27,7 @@ priv fn completion_rule(mut rules: ShellRules, cmd: str, verb: str, actions: str
         if key == "remote" && !remote_completion(cmd,verb) { continue }
         opts.push("--$key")
         // --stop takes text for infer/chat and is a switch only for ui.
-        if key != "stop" && (flag(key,cmd) || (cmd == "edit" && prune_flag(key))) && !rules.switches.contains("--$key") {
+        if key != "stop" && (flag(key,cmd) || extension_flag(cmd,key)) && !rules.switches.contains("--$key") {
             rules.switches.push("--$key")
         }
     }
@@ -252,6 +252,7 @@ priv fn completion_values(fish: bool) -> str {
         ("edit:*:--thinking",""),
         ("*:*:--thinking","on off"),
         ("*:*:--reasoning-effort",EFFORT_NAMES),
+        ("train:*:--bodywash-mode","keep-one drop-both keep-both"),
         ("train:*:--compute","local remote"),
         ("runs:*:--compute","local remote"),
         ("distill:*:--compute","local remote"),

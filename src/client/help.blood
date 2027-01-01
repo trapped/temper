@@ -382,6 +382,8 @@ Advanced / Compatibility Overrides
     --env retry|ARGV             Local sandbox, CPU or Metal policy. See temper sandbox --help.
     --verifier PROGRAM  --verifier-args JSON  --verifier-timeout SECONDS
     --clip-epsilon N  --grpo-beta N  --policy-steps N  --kl-ref initial|base
+    --bodywash  --bodywash-kappa F  --bodywash-length-weight F
+    --bodywash-mode keep-one|drop-both|keep-both
 
   Embeddings and routing
     --pool mean|last|cls  --temp N  --matryoshka-dims N,N  --query-prefix TEXT

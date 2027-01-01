@@ -1,0 +1,322 @@
+namespace temper
+
+@derive(std.Json)
+pub struct BodyWash {
+    enabled: bool = false, kappa: f32 = 0.5, mode: str = "keep-one", length_weight: f32 = 0.0,
+}
+
+priv fn check_bodywash(c: Config) fails { Problem } {
+    let p = c.policy.bodywash
+    if p.enabled && !reinforcement(c.recipe) { fail bad("--bodywash requires --recipe grpo or rlvr") }
+    if !p.kappa.is_finite() || p.kappa < 0.0 || p.kappa > 1.0 { fail bad("Expected --bodywash-kappa in [0,1]") }
+    if p.mode != "keep-one" && p.mode != "keep-both" && p.mode != "drop-both" {
+        fail bad("Expected --bodywash-mode keep-one, drop-both or keep-both")
+    }
+    if !p.length_weight.is_finite() || p.length_weight < 0.0 { fail bad("Expected nonnegative --bodywash-length-weight") }
+}
+
+// Columns of V are the eigenvectors. No ordering is needed because both
+// spectral functions use the same basis. Accumulate and rotate in FP64.
+priv struct WashSpectrum { v: Vec<f64>, lambda: Vec<f64> }
+
+priv fn wash_eigh(move s: Vec<f64>, n: u64) -> WashSpectrum fails { Problem } {
+    let v = Vec.filled(n*n,0.0f64)
+    for i in 0..n { v[i*n+i] = 1.0 }
+    for _ in 0..64u64 {
+        let changed = false
+        for p in 0..n {
+            for q in p+1..n {
+                let x = s[p*n+p]
+                let y = s[q*n+q]
+                let z = s[p*n+q]
+                if z.abs() <= 2.22e-16f64*x.abs().sqrt()*y.abs().sqrt() { continue }
+                changed = true
+                // Choose the smaller root of t^2 + 2*tau*t - 1 = 0.
+                let tau = (y-x)/(2.0*z)
+                let t = (if tau < 0.0 { -1.0f64 } else { 1.0f64 })/(tau.abs()+(1.0+tau*tau).sqrt())
+                let c = 1.0/(1.0+t*t).sqrt()
+                let h = t*c
+                s[p*n+p] = x-t*z
+                s[q*n+q] = y+t*z
+                s[p*n+q] = 0.0
+                s[q*n+p] = 0.0
+                for k in 0..n {
+                    let a = v[k*n+p]
+                    let b = v[k*n+q]
+                    v[k*n+p] = c*a-h*b
+                    v[k*n+q] = h*a+c*b
+                    if k == p || k == q { continue }
+                    let u = s[k*n+p]
+                    let w = s[k*n+q]
+                    s[k*n+p] = c*u-h*w
+                    s[p*n+k] = s[k*n+p]
+                    s[k*n+q] = h*u+c*w
+                    s[q*n+k] = s[k*n+q]
+                }
+            }
+        }
+        if !changed {
+            let lambda: Vec<f64> = []
+            for i in 0..n { lambda.push(s[i*n+i]) }
+            return WashSpectrum { v: move v,lambda: move lambda }
+        }
+    }
+    fail bad("BodyWash Jacobi iteration did not converge")
+}
+
+priv fn wash_spectrum(a: [f32], b: [f32], n: u64) -> WashSpectrum fails { Problem } {
+    let s = Vec.filled(n*n,0.0f64)
+    for k in 0..a.len/n {
+        for i in 0..n {
+            let x = a[k*n+i].to_f64()
+            let y = b[k*n+i].to_f64()
+            for j in i..n { s[i*n+j] += x*b[k*n+j].to_f64()+y*a[k*n+j].to_f64() }
+        }
+    }
+    for i in 0..n {
+        for j in i..n {
+            s[i*n+j] *= 0.5
+            s[j*n+i] = s[i*n+j]
+        }
+    }
+    wash_eigh(move s,n)?
+}
+
+priv fn wash_weight(xy: f64, xx: f64, yy: f64, kappa: f32) -> f64 {
+    if xy >= 0.0 { return 1.0 }
+    kappa.to_f64()*std.num.max(0.0f64,1.0+xy/(xx*yy).sqrt())
+}
+
+// Form V diag(d) V' directly. The identity case preserves every bit of
+// the ordinary Muon direction, including when one bucket is empty.
+priv fn wash_filter(e: WashSpectrum, d: [f64]) -> Vec<f64> {
+    let n = d.len
+    let out = Vec.filled(n*n,0.0f64)
+    for i in 0..n {
+        for k in 0..n {
+            let a = e.v[i*n+k]*d[k]
+            for j in 0..n { out[i*n+j] += a*e.v[j*n+k] }
+        }
+    }
+    move out
+}
+
+priv fn wash_right(x: [f32], filter: [f64], n: u64) -> Vec<f32> {
+    let out = zeros(x.len)
+    for i in 0..x.len/n {
+        for j in 0..n {
+            let sum = 0.0f64
+            for k in 0..n { sum += x[i*n+k].to_f64()*filter[k*n+j] }
+            out[i*n+j] = sum.to_f32()
+        }
+    }
+    move out
+}
+
+priv fn wash_pre(a: [f32], b: [f32], n: u64, p: BodyWash, inner: bool)
+    -> (Vec<f32>,Vec<f64>) fails { Problem } {
+    let e = wash_spectrum(a,b,n)?
+    let positive = Vec.filled(n,1.0f64)
+    let weight = Vec.filled(n,1.0f64)
+    let conflict = false
+    for j in 0..n {
+        if e.lambda[j] >= 0.0 { continue }
+        conflict = true
+        positive[j] = 0.0
+        if !inner { continue }
+        let xx = 0.0f64
+        let yy = 0.0f64
+        let xy = 0.0f64
+        for i in 0..a.len/n {
+            let x = 0.0f64
+            let y = 0.0f64
+            for k in 0..n {
+                x += a[i*n+k].to_f64()*e.v[k*n+j]
+                y += b[i*n+k].to_f64()*e.v[k*n+j]
+            }
+            xx += x*x
+            yy += y*y
+            xy += x*y
+        }
+        weight[j] = wash_weight(xy,xx,yy,p.kappa)
+    }
+    let post = if inner && conflict { wash_filter(e,weight) } else { [] }
+    let nested = !inner || p.length_weight > 0.0
+    let keep_one = nested || p.mode == "keep-one"
+    let x = if conflict && keep_one { wash_right(b,wash_filter(e,positive),n) } else { b.to_vec() }
+    for i in 0..x.len() { x[i] += a[i] }
+    if conflict && !nested && p.mode == "drop-both" { x = wash_right(x,wash_filter(e,positive),n) }
+    (move x,move post)
+}
+
+priv fn bodywash_matrix(device: Backend, a: [f32], b: [f32], rows: u64, cols: u64, p: BodyWash, third: [f32] = [])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if rows == 0 || cols == 0 || a.len != rows*cols || b.len != a.len ||
+       (p.length_weight > 0.0 && third.len != a.len) { fail bad("Invalid BodyWash matrix") }
+    // Work on the smaller Gram side. A nested update uses the inner
+    // attenuation only, and calls the existing polar implementation once.
+    if rows < cols {
+        let z = if third.len == 0 { [] } else { transpose(third,cols) }
+        let out = bodywash_matrix(device,transpose(a,cols),transpose(b,cols),cols,rows,p,z)?
+        return transpose(out,rows)
+    }
+    let (x,post) = wash_pre(a,b,cols,p,true)?
+    if p.length_weight > 0.0 {
+        let (direction,_) = wash_pre(x,third,cols,p,false)?
+        x = move direction
+    }
+    let polar = muon_polar(device,move x,rows,cols)?
+    if post.is_empty() { move polar } else { wash_right(polar,post,cols) }
+}
+
+// opt.grad remains the single-trajectory scratch plane, opt.m the first
+// EMA and opt.v the uncancelled AdamW variance. Only opted-in runs allocate
+// buckets. Checkpoints occur between rounds, never inside policy replay.
+pub struct WashFactor {
+    positive: Vec<f32>, negative: Vec<f32>, m2: Vec<f32>,
+    length: Vec<f32> = [], m3: Vec<f32> = [],
+}
+
+priv fn wash_factor(n: u64, length: bool) -> WashFactor {
+    let f = WashFactor { positive: zeros(n), negative: zeros(n), m2: zeros(n) }
+    if length { f.length = zeros(n); f.m3 = zeros(n) }
+    move f
+}
+
+priv fn wash_init(mut u: Updates, p: BodyWash) {
+    if !p.enabled || !u.wash.is_empty() { return }
+    for o in u.states {
+        u.wash.push(wash_factor(o.a.m.len(),p.length_weight > 0.0))
+        u.wash.push(wash_factor(o.b.m.len(),p.length_weight > 0.0))
+    }
+}
+
+// Count labels only. Prompt tokens and environment observations carry
+// no length penalty. The scale is shared across the whole prompt group.
+priv fn wash_lengths(mut lengths: Vec<f32>, rows: Vec<Rollout>, first: u64, p: Policy) {
+    let mean = 0.0f32
+    for i in first..first+p.group_size {
+        for j in 1..rows[i].seq.mask.len() { if rows[i].seq.mask[j] { lengths[i] += 1.0 } }
+        mean += lengths[i]
+    }
+    mean /= p.group_size.to_f32()
+    for i in first..first+p.group_size {
+        lengths[i] = p.bodywash.length_weight*(mean-lengths[i])/p.max_new_tokens.to_f32()
+    }
+}
+
+priv fn wash_bucket(mut f: WashFactor, mut g: Vec<f32>, advantage: f32, length: f32) {
+    for j in 0..g.len() {
+        if advantage > 0.0 { f.positive[j] += g[j] }
+        if advantage < 0.0 { f.negative[j] += g[j] }
+        if length != 0.0 { f.length[j] += length*g[j] }
+        g[j] = 0.0
+    }
+}
+
+priv fn wash_collect(mut u: Updates, advantage: f32, length: f32) {
+    for i in 0..u.states.len() {
+        wash_bucket(mut u.wash[2*i],mut u.states[i].a.grad,advantage,length)
+        wash_bucket(mut u.wash[2*i+1],mut u.states[i].b.grad,advantage,length)
+    }
+}
+
+// One signed eigenvalue per vector (or per indexed row). AdamW supplies
+// the normalization here, so there is no matrix polar or aspect gain.
+priv fn wash_adamw(mut value: Vec<f32>, mut opt: Moments, mut f: WashFactor, width: u64,
+                   p: BodyWash, step: u64, scale: f32, lr: f32, decay: f32) {
+    let b1 = 0.9f32
+    let b2 = 0.999f32
+    let c1 = 1.0/(1.0-b1.pow(step.to_f32()))
+    let c2 = 1.0/(1.0-b2.pow(step.to_f32()))
+    for r in 0..value.len()/width {
+        let start = r*width
+        let xx = 0.0f64
+        let yy = 0.0f64
+        let xy = 0.0f64
+        for j in start..start+width {
+            let a = scale*f.positive[j]
+            let b = scale*f.negative[j]
+            opt.m[j] = b1*opt.m[j]+(1.0-b1)*a
+            f.m2[j] = b1*f.m2[j]+(1.0-b1)*b
+            opt.v[j] = b2*opt.v[j]+(1.0-b2)*(a*a+b*b)
+            let x = opt.m[j].to_f64()
+            let y = f.m2[j].to_f64()
+            xx += x*x
+            yy += y*y
+            xy += x*y
+            f.positive[j] = 0.0
+            f.negative[j] = 0.0
+        }
+        let weight = wash_weight(xy,xx,yy,p.kappa).to_f32()
+        let outer = 0.0f64
+        for j in start..start+width {
+            let x = if xy >= 0.0 || (f.length.is_empty() && p.mode == "keep-both") { opt.m[j]+f.m2[j] }
+                else if f.length.is_empty() && p.mode == "drop-both" { 0.0f32 } else { opt.m[j] }
+            opt.grad[j] = x
+            if !f.length.is_empty() {
+                f.m3[j] = b1*f.m3[j]+(1.0-b1)*scale*f.length[j]
+                outer += x.to_f64()*f.m3[j].to_f64()
+                f.length[j] = 0.0
+            }
+        }
+        for j in start..start+width {
+            let x = opt.grad[j]
+            if !f.m3.is_empty() && outer >= 0.0 { x += f.m3[j] }
+            value[j] -= lr*(weight*x*c1/((opt.v[j]*c2).sqrt()+0.00000001)+decay*value[j])
+            opt.grad[j] = 0.0
+        }
+    }
+}
+
+priv fn wash_apply(device: Backend, mut value: Vec<f32>, mut opt: Moments, mut f: WashFactor,
+                   name: str, rows: u64, cols: u64, p: BodyWash, step: u64, scale: f32, lr: f32, decay: f32)
+    needs { Apple } fails { Problem } {
+    if value.is_empty() { return }
+    let vector = name.contains("norm") || name.ends_with("bias") || rows == 0
+    let indexed = name.contains("embed") || name.contains("lm_head") || name == "head" || name == "head.weight" || name.contains("router") ||
+                  name.ends_with("mlp.gate") || name.ends_with("mlp.gate.weight")
+    if vector || indexed {
+        wash_adamw(mut value,mut opt,mut f,if vector { value.len() } else { cols },p,step,scale,lr,decay)
+        return
+    }
+    let beta = 0.9f32
+    for j in 0..value.len() {
+        opt.m[j] = beta*opt.m[j]+(1.0-beta)*(scale*f.positive[j])
+        f.m2[j] = beta*f.m2[j]+(1.0-beta)*(scale*f.negative[j])
+        f.positive[j] = 0.0
+        f.negative[j] = 0.0
+        if !f.length.is_empty() {
+            f.m3[j] = beta*f.m3[j]+(1.0-beta)*(scale*f.length[j])
+            f.length[j] = 0.0
+        }
+    }
+    let out = bodywash_matrix(device,opt.m,f.m2,rows,cols,p,f.m3)?
+    let gain = 0.2f32*std.num.max(rows,cols).to_f32().sqrt()
+    for j in 0..value.len() { value[j] -= lr*(gain*out[j]+decay*value[j]) }
+}
+
+priv fn wash_update(device: Backend, mut l: Tuning, mut u: Updates, c: Config, lr: f32, count: f32)
+    -> f32 needs { Apple } fails { Problem } {
+    let square = 0.0f64
+    for f in u.wash {
+        square += dot(f.positive,f.positive).to_f64()+dot(f.negative,f.negative).to_f64()
+        if !f.length.is_empty() { square += dot(f.length,f.length).to_f64() }
+    }
+    let norm = square.sqrt().to_f32()/count
+    if !norm.is_finite() || count <= 0.0 { fail bad("Invalid BodyWash gradient") }
+    if norm == 0.0 { return 0.0 }
+    let scale = if norm > c.clip && c.clip > 0.0 { c.clip/(norm*count) } else { 1.0/count }
+    l.resident = []
+    u.step += 1
+    let p = c.policy.bodywash
+    for i in 0..l.params.len() {
+        let t = l.targets[i]
+        let rank = l.params[i].rank
+        wash_apply(device,mut l.params[i].a,mut u.states[i].a,mut u.wash[2*i],t.name,
+                   rank,t.input,p,u.step,scale,lr,c.decay)?
+        wash_apply(device,mut l.params[i].b,mut u.states[i].b,mut u.wash[2*i+1],t.name,
+                   t.output,if rank == 0 { t.input } else { rank },p,u.step,scale,lr,c.decay)?
+    }
+    norm
+}

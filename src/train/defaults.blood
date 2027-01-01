@@ -38,6 +38,7 @@ priv fn recipe_rate(profile: ModelDefaults, recipe: str, dense: bool) -> f32 {
 // The parser must validate generation budgets and explicit LR bounds
 // before it has access to the dataset or the checkpoint tokenizer.
 priv fn initial_defaults(a: Args, mut c: Config) fails { Problem } {
+    c.policy.bodywash = bodywash_options(a)?
     let m = lookup(c.model)?
     if !a.has("max-length") && on_policy(c.recipe) && c.policy.max_new_tokens >= c.max_length {
         c.max_length = 8192

@@ -166,6 +166,9 @@ priv fn has_gradient(u: Updates) -> bool {
 priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, lr: f32,
                           mut rollouts: Vec<Rollout>, mut batch: Batch, frontier: Option<Frontier> = .None)
     -> f32 needs { Apple } fails { Problem } {
+    let wash = c.policy.bodywash
+    wash_init(mut u,wash)
+    let lengths = if wash.length_weight > 0.0 && wash.enabled { zeros(rollouts.len()) } else { [] }
     let remaining = c.cache_mib*1048576
     for r in rollouts { remaining = sub(remaining,nbytes(r.prefix)) }
     let norm: f32 = 0.0
@@ -175,7 +178,7 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
     let outer = u.step
     // Filtering is per prompt, including when a frozen reference has
     // drifted away from the student. A zero-advantage member of an
-    // otherwise active group still contributes its KL and token count.
+    // otherwise active group still contributes to the reported KL and token count.
     let indices: Vec<u64> = []
     let first: u64 = 0
     let weight: f32 = 0.0
@@ -188,6 +191,7 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
             if rollouts[i].advantage != 0.0 { active = true }
         }
         if active {
+            if !lengths.is_empty() { wash_lengths(mut lengths,rollouts,first,c.policy) }
             batch.active += 1
             for i in first..first+size { indices.push(i) }
         } else { batch.skipped_tied += 1 }
@@ -203,17 +207,32 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
     u.step = u.policy_updates
     for inner in 0..updates {
         pin_factors(w.backend,s,mut w.tuning)?
-        begin_gradient_sums(w,s,mut u)?
+        if !wash.enabled { begin_gradient_sums(w,s,mut u)? }
         let b = Batch {}
         for i in indices {
+            let advantage = rollouts[i].advantage
+            let length = if lengths.is_empty() { 0.0f32 } else { lengths[i] }
+            if wash.enabled {
+                begin_gradient_sums(w,s,mut u)?
+                // Share the actual clipped trajectory adjoint. A neutral
+                // answer can supply a length signal without entering G1/G2.
+                if advantage == 0.0 && length != 0.0 { rollouts[i].advantage = length }
+            }
             if frontier is .Some(rule) && !(rule.objective is .Dapo) {
                 frontier_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0,rule)?
             } else {
                 policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
             }
+            if wash.enabled {
+                finish_gradient_sums(w,mut u)?
+                let ratio = if length == 0.0 { 0.0f32 } else { length/rollouts[i].advantage }
+                wash_collect(mut u,advantage,ratio)
+                rollouts[i].advantage = advantage
+            }
         }
         finish_gradient_sums(w,mut u)?
-        if has_gradient(u) { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
+        if wash.enabled { norm = wash_update(w.backend,mut w.tuning,mut u,c,lr,b.count)? }
+        else if has_gradient(u) { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
         else { norm = 0.0 }
         // A later pass may be saturated even when averaging over the
         // initial, unclipped policy makes the round look healthy.

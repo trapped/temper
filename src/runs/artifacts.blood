@@ -85,12 +85,16 @@ pub fn restore_checkpoint(root: str, p: Plan, mut run: Run, mut l: Tuning, mut o
     let cp = if p.resume_partial { interrupted_checkpoint(dir)? } else { read_checkpoint(dir,p.resume_step)? }
     if cp.reference_sha256 != p.reference_sha256 || base.reference_sha256 != p.reference_sha256 ||
        base.config.policy.kl_ref != p.config.policy.kl_ref { fail bad("KL reference changed during resume") }
+    if std.json.encode(base.config.policy.bodywash) != std.json.encode(p.config.policy.bodywash) {
+        fail bad("BodyWash settings changed during resume")
+    }
     if cp.step != p.resume_step || cp.pending >= p.config.accumulation { fail bad("Inconsistent accumulation state") }
     if cp.step >= p.steps { fail bad("Increase --epochs or --max-steps to train past step ${cp.step}") }
     let label = if p.resume_partial { "partial" } else { "step-${cp.step}" }
     let w = load_verified("$dir/checkpoints/$label.safetensors",cp.sha256)?
     defer w.close()
     restore_tuning(mut l,w)?
+    if cp.step > 0 { wash_init(mut o,p.config.policy.bodywash) }
     restore_updates(mut o,l,w,cp)?
     if on_policy(p.config.recipe) {
         o.policy_updates = if cp.policy_updates == std.u64.MAX { o.step*p.config.policy.updates } else { cp.policy_updates }

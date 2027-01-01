@@ -65,7 +65,7 @@ pub fn train_cli(e: Endpoint, args: Args) -> u8 needs { std.sys.Stdio, std.sys.F
     }
     let a = with_training_file(args)?
     if a.has("peers") && !e.remote.is_empty() { fail bad("--peers requires a local coordinator") }
-    a.accept(2,TRAIN_CLI_KEYS)?
+    a.accept(2,"$TRAIN_CLI_KEYS $BODYWASH_KEYS")?
     if a.opt("dataset",a.word(1)).is_empty() { fail bad("Pass --dataset FILE or NAME. Try $TRAIN_EXAMPLE") }
     if a.opt("recipe") == "distill" && !a.has("teacher") { fail bad("Distillation requires --teacher MODEL_OR_DIR. ${example_hint(a)}") }
     if a.has("preflight") && !a.has("plan") { a.put("plan","true")? }

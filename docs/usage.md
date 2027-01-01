@@ -36,6 +36,8 @@ Use `temper datasets import hf OWNER/NAME --split train` to fetch a public JSONL
 
 In LFM3, Inkling, Neutrino and both Qwen families, a checkpoint control token quoted in assistant text or `reasoning_content` receives its native ID. The same spelling in user, system or tool input stays literal. Temper builds the training mask from message roles so quoted delimiters cannot move the prompt boundary. Inspect the IDs, `first_label` and `mask` with `temper datasets tokenize FILE --model PATH --thinking on --mask-prompt --json`.
 
+For RLVR or GRPO on CPU or Metal, add [`--bodywash`](training.md#bodywash-for-rlvr-and-grpo) to separate positive and negative advantage gradients. The option defaults to off.
+
 ## Keep experiments organized
 
 ```sh

@@ -81,6 +81,7 @@ priv fn validate_text(c: Config) fails { Problem } {
 }
 
 pub fn validate_config(c: Config) fails { Problem } {
+    check_bodywash(c)?
     if !safe_name(c.name) || !safe_name(c.project) { fail bad("Use a short name with letters, digits, dot, dash or underscore") }
     if !c.teacher.is_empty() && c.recipe != "distill" { fail bad("--teacher requires --recipe distill") }
     if c.recipe == "distill" { validate_distillation(c)? }

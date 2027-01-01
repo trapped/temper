@@ -2,6 +2,7 @@ namespace temper
 
 @derive(std.Json)
 pub struct Policy {
+    bodywash: BodyWash = BodyWash {},
     verifier: Vec<str> = [],
     timeout: u64 = 30,
     group_size: u64 = 4,

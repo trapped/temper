@@ -119,10 +119,10 @@ pub fn training_file(raw: str) -> Args fails { Problem } {
         let out = Args {}
         for key in a.names { if key != "schedule-lr" { out.put(key,a.opt(key))? } }
         if !out.has("learning-rate") { out.put("learning-rate",a.opt("schedule-lr"))? }
-        out.accept(0,TRAIN_KEYS)?
+        out.accept(0,"$TRAIN_KEYS $BODYWASH_KEYS")?
         return move out
     }
-    a.accept(0,TRAIN_KEYS)?
+    a.accept(0,"$TRAIN_KEYS $BODYWASH_KEYS")?
     move a
 }
 
