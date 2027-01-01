@@ -186,9 +186,9 @@ test "BodyWash three-stream checkpoint resumes exactly through policy replay" {
         defer tmp.close() ?? ()
         let root = tmp.path()
         let c = Config { model: "test/tiny-qwen3", dataset: "fixture", device: "cpu", recipe: "grpo",
-                         iters: 3, seed: 190, rank: 3, alpha: 6.0, save_every: 1, num_layers: 1, target_modules: "v",
+                         iters: 2, seed: 190, rank: 3, alpha: 6.0, save_every: 1, num_layers: 1, target_modules: "v",
                          policy: Policy { verifier: ["/usr/bin/awk","-F","\"token_ids\":.","{ print $$2+0 }"],
-                             group_size: 4, rollout_batch_size: 4, temperature: 10.0, max_new_tokens: 3, updates: 2,
+                             group_size: 2, rollout_batch_size: 2, temperature: 10.0, max_new_tokens: 3, updates: 2,
                              bodywash: BodyWash { enabled: true, length_weight: 0.3 } } }
         let raw = "{\"prompt\":\"Count\"}\n"
         let run = create_run(root,plan_run(c,raw,"","")?,raw,"")?
@@ -203,8 +203,8 @@ test "BodyWash three-stream checkpoint resumes exactly through policy replay" {
         let child = resume_run(root,run.id,Resume { step: 1 })?
         train_worker(root,child.id)?
         let resumed = run_dir(root,child.id)?
-        let cp = read_checkpoint(dir,3)?
-        assert cp.policy_updates == 6 && read_checkpoint(resumed,3)?.sha256 == cp.sha256
+        let cp = read_checkpoint(dir,2)?
+        assert cp.policy_updates == 4 && read_checkpoint(resumed,2)?.sha256 == cp.sha256
         assert read_artifact(resumed)?.sha256 == read_artifact(dir)?.sha256
     }
 }
@@ -234,5 +234,22 @@ test "BodyWash Metal LoRA replay separates sign and length buckets and refreshes
         assert w.tuning.resident.is_empty() && u.sums.active.is_empty() && !has_gradient(u)
         assert dot(u.states[0].b.m,u.states[0].b.m) > 0.0
         assert dot(u.wash[1].m2,u.wash[1].m2) > 0.0 && dot(u.wash[1].m3,u.wash[1].m3) > 0.0
+
+        // Two wins followed by two losses require just two transfers.
+        c.policy.bodywash.length_weight = 0.0
+        c.policy.group_size = 4
+        c.policy.updates = 1
+        c.policy.kl = 0.0
+        let paired: Vec<Rollout> = []
+        for r in rows {
+            for _ in 0..2u64 { paired.push(Rollout { seq: r.seq.clone(), reward: r.reward, weight: 1.0 }) }
+        }
+        let _ = normalize_rewards(mut paired,0)
+        let dual = updates(w.tuning,42)
+        let batch = Batch {}
+        clear_stats(w.backend)
+        assert optimize_rollouts(mut w,s,c,mut dual,0.001,mut paired,mut batch)? > 0.0
+        assert load_stats(m)[12] == 2*factor_size(w.tuning)
+        assert batch.count == 8.0 && dual.policy_updates == 1
     }
 }

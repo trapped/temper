@@ -331,7 +331,7 @@ One backward pass per answer supplies all buckets. Active groups share the weigh
 
 For length weighting, the auxiliary advantage is `weight × (group mean length − answer length) / max_new_tokens`, counting only generated labels. For nonzero accuracy advantage, the length bucket reweights the same trajectory gradient by the ratio of auxiliary to accuracy advantage. This shares the accuracy clipping mask and any sampled KL contribution. A neutral answer can contribute only to length. Tied groups still skip replay. The outer filter admits length directions that cooperate with the accuracy update. Only the inner filter attenuates the result after the single polar step.
 
-Metal reads back gradients per answer while BodyWash is active. Allow extra memory for the buckets and momentum averages. YAML uses `bodywash: true`, `bodywash_mode`, `bodywash_kappa` and `bodywash_length_weight`. Use `temper train --resume RUN` with the usual extended training budget. The saved plan restores the settings and the checkpoint restores all stream averages and the inner update count.
+On eligible Metal runs, consecutive answers of the same sign share one gradient readback. Length weighting needs a readback per answer. Allow extra memory for the buckets and momentum averages. YAML uses `bodywash: true`, `bodywash_mode`, `bodywash_kappa` and `bodywash_length_weight`. Use `temper train --resume RUN` with the usual extended training budget. The saved plan restores the settings and the checkpoint restores all stream averages and the inner update count.
 
 ### Warm-starting RLVR from SFT
 

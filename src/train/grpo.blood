@@ -207,30 +207,37 @@ priv fn optimize_rollouts(mut w: Weights, s: Shape, c: Config, mut u: Updates, l
     u.step = u.policy_updates
     for inner in 0..updates {
         pin_factors(w.backend,s,mut w.tuning)?
-        if !wash.enabled { begin_gradient_sums(w,s,mut u)? }
+        begin_gradient_sums(w,s,mut u)?
         let b = Batch {}
-        for i in indices {
+        for j in 0..indices.len() {
+            let i = indices[j]
             let advantage = rollouts[i].advantage
             let length = if lengths.is_empty() { 0.0f32 } else { lengths[i] }
-            if wash.enabled {
-                begin_gradient_sums(w,s,mut u)?
-                // Share the actual clipped trajectory adjoint. A neutral
-                // answer can supply a length signal without entering G1/G2.
-                if advantage == 0.0 && length != 0.0 { rollouts[i].advantage = length }
-            }
+            // Share the actual clipped trajectory adjoint. A neutral
+            // answer can supply a length signal without entering G1/G2.
+            if advantage == 0.0 && length != 0.0 { rollouts[i].advantage = length }
             if frontier is .Some(rule) && !(rule.objective is .Dapo) {
                 frontier_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0,rule)?
             } else {
                 policy_gradient(mut w,s,c.policy,mut u,mut rollouts[i],mut b,mut remaining,same && inner == 0)?
             }
             if wash.enabled {
+                // Consecutive answers with the same destination can share
+                // one gradient plane and one Metal readback. A length
+                // multiplier is specific to the individual answer.
+                let more = j+1 < indices.len()
+                if more && lengths.is_empty() {
+                    let next = rollouts[indices[j+1]].advantage
+                    if (next > 0.0 && advantage > 0.0) || (next < 0.0 && advantage < 0.0) { continue }
+                }
                 finish_gradient_sums(w,mut u)?
                 let ratio = if length == 0.0 { 0.0f32 } else { length/rollouts[i].advantage }
                 wash_collect(mut u,advantage,ratio)
                 rollouts[i].advantage = advantage
+                if more { begin_gradient_sums(w,s,mut u)? }
             }
         }
-        finish_gradient_sums(w,mut u)?
+        if !wash.enabled { finish_gradient_sums(w,mut u)? }
         if wash.enabled { norm = wash_update(w.backend,mut w.tuning,mut u,c,lr,b.count)? }
         else if has_gradient(u) { norm = update_tuning(mut w.tuning,mut u,lr,b.count,c.decay,c.clip)? }
         else { norm = 0.0 }
