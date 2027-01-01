@@ -59,9 +59,9 @@ priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut re
         for f in shard.fields {
             if f.matrix is .Some(m) {
                 let actual = matrix(result,f.key,m.cols)?
-                let kind = if !f.quantize { scalar_format(p.options.dtype) }
-                    else if p.options.format == "mlx" { p.options.bits } else { block_kind(p.options.bits) }
-                if actual.kind != kind || (f.quantize && (actual.group != p.options.group_size ||
+                let kind = if f.bits == 0 { scalar_format(f.dtype) }
+                    else if p.options.format == "mlx" { f.bits } else { block_kind(f.bits) }
+                if actual.kind != kind || (f.bits != 0 && (actual.group != p.options.group_size ||
                    actual.scale_kind != scalar_format(p.options.dtype))) { fail bad("Incorrect output layout for ${f.name}") }
                 let s = quant_measure(w,result,m,actual,f.name)?
                 all.elements += s.elements

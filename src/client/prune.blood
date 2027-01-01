@@ -5,7 +5,9 @@ priv const PRUNE_KEYS: str = "output layers keep ratio calibration transition-al
 priv fn cli_keys(cmd: str, action: str) -> str {
     if cmd == "edit" && action == "prune" { return PRUNE_KEYS }
     if cmd == "edit" && action == "loop" { return "output passes plan verify" }
-    command_keys(cmd,action)
+    let keys = command_keys(cmd,action)
+    if cmd == "quantize" { return "$keys protect-spectral-top protect-spectral-frac protect-precision" }
+    move keys
 }
 
 priv fn prune_flag(name: str) -> bool { name == "adaptive-alpha" || name == "no-swaps" }

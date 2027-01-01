@@ -35,7 +35,7 @@ priv struct QuantReport {
 
 priv struct QuantField {
     name: str, key: str, dtype: str, shape: Vec<u64>, source: Span,
-    matrix: Option<Matrix> = .None, quantize: bool = false,
+    matrix: Option<Matrix> = .None, bits: u64 = 0,
     weight: Span = Span {}, scales: Span = Span {}, biases: Span = Span {},
 }
 
@@ -63,7 +63,7 @@ priv fn quant_linear(name: str, shape: [u64]) -> bool {
     shape[shape.len-1] != 0
 }
 
-priv fn quant_config(raw: str, q: QuantOptions) -> str fails { Problem } {
+priv fn quant_config(raw: str, q: QuantOptions, overrides: str) -> str fails { Problem } {
     let c = std.json.Cursor.new(raw)
     let out = "{"
     while (c.next_field() ?? fail bad("Malformed checkpoint config")) is .Some(f) {
@@ -73,7 +73,7 @@ priv fn quant_config(raw: str, q: QuantOptions) -> str fails { Problem } {
         out.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(value)},")
     }
     if q.format == "mlx" {
-        let cfg = "{\"group_size\":${q.group_size},\"bits\":${q.bits},\"mode\":\"affine\"}"
+        let cfg = "{\"group_size\":${q.group_size},\"bits\":${q.bits},\"mode\":\"affine\"$overrides}"
         out.push("\"quantization\":$cfg,\"quantization_config\":$cfg")
     } else { out.push("\"temper_quantization\":${std.json.encode(q)}") }
     out.push("}")
@@ -103,7 +103,7 @@ priv fn quant_matrix(w: Weights, key: str, t: Tensor, cfg: std.json.Cursor, name
     fail bad("Cannot convert ${t.dtype} matrix $name. Use a float, MLX affine or Temper block checkpoint.")
 }
 
-priv fn quant_shards(w: Weights, raw: str, mut p: QuantPlan) -> Set<str> fails { Problem } {
+priv fn quant_shards(w: Weights, raw: str, selected: Set<str>, precision: str, mut p: QuantPlan) -> Set<str> fails { Problem } {
     let cfg = std.json.Cursor.new(raw)
     let omit: Set<str> = Set.new()
     // Look up normalized engine keys by extent. Original, possibly
@@ -151,12 +151,16 @@ priv fn quant_shards(w: Weights, raw: str, mut p: QuantPlan) -> Set<str> fails {
                         let _ = omit.insert("$base.scales")
                         if m.biases.size > 0 { let _ = omit.insert("$base.biases") }
                     }
-                    if eligible && m.cols%p.options.group_size == 0 {
-                        field.quantize = true
+                    let protect = selected.contains(key)
+                    if protect && precision == "bf16" {
+                        field.dtype = "BF16"
+                        field.matrix = .Some(m)
+                    } else if eligible && m.cols%p.options.group_size == 0 {
+                        field.bits = if protect { 8 } else { p.options.bits }
                         field.matrix = .Some(m)
                     } else {
                         if eligible { p.report.unaligned_tensors += 1 }
-                        if packed { field.matrix = .Some(m) }
+                        if packed { field.dtype = p.options.dtype.clone(); field.matrix = .Some(m) }
                     }
                 }
             }
@@ -188,12 +192,13 @@ priv fn quant_place(mut p: QuantPlan, file: u64, name: str, dtype: str, move sha
     Span { file,start,size: bytes }
 }
 
-priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantPlan fails { Problem } {
+priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str, selected: Set<str>, precision: str) -> QuantPlan fails { Problem } {
     if !w.pack.is_empty() { fail bad("Expected a safetensors checkpoint, not a native pack") }
     let report = QuantReport { output: output.clone(),format: q.format.clone(),bits: q.bits,
                                group_size: q.group_size,dtype: lower(q.dtype) }
-    let p = QuantPlan { options: q.clone(),report: move report,config: quant_config(raw,q)? }
-    let omit = quant_shards(w,raw,mut p)?
+    let p = QuantPlan { options: q.clone(),report: move report,config: "" }
+    let omit = quant_shards(w,raw,selected,precision,mut p)?
+    let overrides = ""
     for file in 0..p.shards.len() {
         let fields = std.mem.take(mut p.shards[file].fields)
         for f in fields {
@@ -202,23 +207,25 @@ priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantP
             if f.matrix is .Some(m) {
                 let last = f.shape.len()-1
                 let shape = f.shape.clone()
-                if f.quantize {
+                if f.bits != 0 {
                     let mlx = q.format == "mlx"
-                    let dtype = if mlx { "U32" } else if q.bits == 8 { "F8_E4M3" } else { "U8" }
-                    let (width,groups) = if mlx { affine_widths(m.cols,q.bits,q.group_size)? }
-                        else { (m.cols/(8/q.bits),m.cols/q.group_size) }
+                    let dtype = if mlx { "U32" } else if f.bits == 8 { "F8_E4M3" } else { "U8" }
+                    let (width,groups) = if mlx { affine_widths(m.cols,f.bits,q.group_size)? }
+                        else { (m.cols/(8/f.bits),m.cols/q.group_size) }
                     shape[last] = width
                     item.dtype = dtype.clone()
                     item.weight = quant_place(mut p,file,f.name,dtype,shape.clone())?
                     let base = f.name[0..f.name.len()-7]
+                    if f.bits != q.bits {
+                        overrides.push(",${std.json.encode(base)}:{\"group_size\":${q.group_size},\"bits\":${f.bits},\"mode\":\"affine\"}")
+                    }
                     shape[last] = groups
                     item.scales = quant_place(mut p,file,"$base.scales",q.dtype,shape.clone())?
                     if mlx { item.biases = quant_place(mut p,file,"$base.biases",q.dtype,move shape)? }
                     p.report.quantized_tensors += 1
                 } else {
                     shape[last] = m.cols
-                    item.dtype = q.dtype.clone()
-                    item.weight = quant_place(mut p,file,f.name,q.dtype,move shape)?
+                    item.weight = quant_place(mut p,file,f.name,f.dtype,move shape)?
                     p.report.restored_tensors += 1
                 }
             } else {
@@ -235,6 +242,7 @@ priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str) -> QuantP
         p.report.quantized_bytes += p.shards[file].bytes
         p.report.output_file_bytes += 8+p.shards[file].header.len()+p.shards[file].bytes
     }
+    p.config = quant_config(raw,q,overrides)?
     if p.report.quantized_tensors == 0 { fail bad("No linear projections divisible by group size ${q.group_size}. Try --group-size 32.") }
     p.report.compression_ratio = p.report.source_bytes.to_f64()/p.report.quantized_bytes.to_f64()
     p.index.push("}")

@@ -1,0 +1,213 @@
+namespace temper
+
+// Independent FP64 one-sided Jacobi SVD. Recover each singular value
+// from ||W v|| for the orthonormal right singular vectors v.
+test "CPU quantize spectral moments match FP64 SVD on rectangular and rank deficient matrices" {
+    provide { Apple } {
+        let rng = Generator { state: 914 }
+        for rows in [1u64,5,11,513] {
+            let d = if rows > 512 { 33u64 } else { 7u64 }
+            let x = rng.init(rows*d,0.75)
+            if rows > 1 { for j in 0..d { x[d+j] = x[j] } }
+            let f = TensorFile {}
+            f.put("projection.weight",[rows,d],x)
+            let w = Weights.empty()
+            defer w.close()
+            w.add(std.ReadMap.from_bytes(f.finish()))?
+            let sums = SpectralMoments {}
+            spectral_accumulate(w,matrix(w,"projection.weight",d)?,mut sums)?
+            let result = spectral_layer(0,sums)
+            // Use the transpose for tall inputs to keep the SVD small.
+            let a = if rows > d { transpose(x,d) } else { x.clone() }
+            let width = std.num.max(rows,d)
+            let vectors: Vec<Vec<f64>> = []
+            for i in 0..a.len()/width {
+                vectors.push(Vec.from_fn(width,{ j => a[i*width+j].to_f64() }))
+            }
+            let e = 0.0f64
+            let fourth = 0.0f64
+            for v in jacobi_right(mut vectors,width)? {
+                let y = svd_multiply(a,width,v,false)
+                let sigma = basis_dot(y,y).sqrt()
+                e += sigma*sigma
+                fourth += sigma*sigma*sigma*sigma
+            }
+            assert (result.energy/e-1.0).abs() < 1e-11
+            assert (result.participation_ratio/(e*e/fourth)-1.0).abs() < 1e-11
+            assert (result.score/(e*e*e/fourth)-1.0).abs() < 1e-11
+        }
+    }
+}
+
+test "CPU quantize spectral selectors reject invalid and incompatible options" {
+    let q = QuantOptions {}
+    for arg in ["--protect-spectral-top=0","--protect-spectral-top=1.5","--protect-precision=q8",
+                "--protect-spectral-frac=0","--protect-spectral-frac=nan","--protect-spectral-frac=1.01"] {
+        let a = parse_args(["quantize","dir",arg.clone()])?
+        assert (try spectral_options(a,q)).is_err()
+    }
+    for arg in ["--protect-spectral-frac=0.5","--protect-precision=f32"] {
+        let a = parse_args(["quantize","dir","--protect-spectral-top=1",arg.clone()])?
+        assert (try spectral_options(a,q)).is_err()
+    }
+    let a = parse_args(["quantize","dir","--protect-spectral-top=1"])?
+    assert (try spectral_options(a,QuantOptions { bits: 8 })).is_err()
+    assert (try spectral_options(a,QuantOptions { format: "int4" })).is_err()
+}
+
+test "CPU quantize spectral ties use numeric layer order and fractions round up after filtering" {
+    provide { Apple } {
+        let f = TensorFile {}
+        let kinds: Vec<str> = ["global_attention","sliding_attention","full_attention","full_attention"]
+        for i in 0..kinds.len() {
+            let layer = kinds.len()-1-i
+            for proj in ["q","k","v","o"] {
+                f.put("model.layers.$layer.self_attn.${proj}_proj.weight",[2,3],zeros(6))
+            }
+        }
+        let w = Weights.empty()
+        defer w.close()
+        w.add(std.ReadMap.from_bytes(f.finish()))?
+        let raw = "{\"text_config\":{\"layer_types\":${std.json.encode(kinds)}}}"
+        let selected: Set<str> = Set.new()
+        let r = spectral_analyze(w,raw,SpectralOptions { fraction: 0.5 },mut selected)?
+        assert r.layers.len() == 3 && r.layers[0].layer < r.layers[1].layer && r.layers[1].layer < r.layers[2].layer
+        for i in 0..r.layers.len() {
+            let item = r.layers[i]
+            assert item.selected == (i < 2) && kinds[item.layer] != "sliding_attention"
+            assert item.energy == 0.0 && item.participation_ratio == 0.0 && item.score == 0.0
+        }
+        assert (try spectral_analyze(w,raw,SpectralOptions { top: 4 },mut selected)).is_err()
+    }
+}
+
+priv fn spectral_fixture(dir: str, s: Shape, winner: u64, dense: bool) needs { std.sys.Fs,Apple } fails { Problem } {
+    make_dir(dir)?
+    let model = pre_init(s,417)?
+    let f = TensorFile {}
+    for t in model.params {
+        // Make one global projection dominant. An even stronger bounded
+        // projection must have no influence on the selection.
+        let values = t.value.clone()
+        for i in 0..s.layers {
+            if t.name != "layers.$i.self_attn.v_proj.weight" { continue }
+            let scale = if s.kinds[i] == "sliding_attention" { 32.0f32 } else if i == winner { 8.0f32 } else { 1.0f32 }
+            for j in 0..values.len() { values[j] *= scale }
+        }
+        f.put("model.${t.name}",t.dims,values)
+    }
+    let cfg = pre_config(s)
+    atom("$dir/config.json",if dense { cfg.replace("layer_types","unused") } else { cfg })?
+    atom("$dir/tokenizer.json",pre_tokenizer_text("",s)?)?
+    atom("$dir/model.safetensors",f.finish().view_of())?
+}
+
+test "CPU quantize spectral Q8 and BF16 reload dense and hybrid decoders with finite logits" {
+    provide { LinuxFiles,Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-spectral")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for dense in [true,false] {
+            let s = if dense { depth_fixture() } else { lfm3_example() }
+            s.block_attnres = false
+            s.vocab = 262
+            if !dense {
+                s.kinds = ["full_attention","conv","sliding_attention","full_attention","conv","full_attention"]
+                s.layers = s.kinds.len()
+            }
+            let eligible: Vec<u64> = []
+            for i in 0..s.layers { if s.kinds[i] == "full_attention" { eligible.push(i) } }
+            for precision in ["q8","bf16"] {
+                let index = if precision == "q8" { eligible.len()-1 } else { 0u64 }
+                let winner = eligible[index]
+                let src = "$root/in-$dense-$precision"
+                let dest = "$root/out-$dense-$precision"
+                spectral_fixture(src,s,winner,dense)?
+                let a = parse_args(["quantize",src.clone(),"-o",dest.clone()])?
+                let (base,off) = quantize_run(root,parse_args(["quantize",src.clone(),"--plan"])?)?
+                assert off.layers.is_empty()
+                if precision == "q8" { a.put("protect-spectral-top","1")? }
+                else { a.put("protect-spectral-frac","0.25")?; a.put("protect-precision","bf16")? }
+                let dry = a.clone()
+                dry.put("plan","true")?
+                let (plan,r) = quantize_run(root,dry)?
+                assert !exists(dest) && plan.quantized_bytes > base.quantized_bytes
+                assert r.precision == precision && r.layers.len() == eligible.len() && r.layers[0].layer == winner
+                for item in r.layers {
+                    assert eligible.contains(item.layer) && item.selected == (item.layer == winner)
+                }
+                a.put("verify","true")?
+                let (live,again) = quantize_run(root,a)?
+                assert live.verified && live.decoder_verified && live.output_file_bytes == plan.output_file_bytes
+                assert std.json.encode(again) == std.json.encode(r)
+                let w = load_weights(dest)?
+                defer w.close()
+                let cfg = read_text("$dest/config.json")?
+                let table = std.json.Cursor.new(cfg)
+                for i in 0..s.layers {
+                    let p = "layers.$i"
+                    assert matrix(w,"$p.${dense_layout(s).down}.weight",s.inter)?.kind == 4
+                    if s.kinds[i] == "conv" { continue }
+                    for proj in ["q","k","v","o"] {
+                        let name = "$p.self_attn.${proj}_proj.weight"
+                        let m = quant_matrix(w,name,w.tensor(name)?,table,"model.$name")?
+                        let expected = if i != winner { 4u64 } else if precision == "q8" { 8u64 } else { 2u64 }
+                        assert m.kind == expected && m.cols == s.hidden
+                    }
+                }
+                let history = History.create(s,false)
+                let z = decoder_logits(w,s,[1,5,9],mut history)?
+                assert z.len() == s.vocab
+                for v in z { assert v.is_finite() }
+                let packed = parse_args(["quantize",dest.clone(),"--plan","--protect-spectral-top","1"])?
+                let (_,rescored) = quantize_run(root,packed)?
+                assert rescored.layers[0].layer == winner
+            }
+        }
+    }
+}
+
+test "CPU quantize spectral selection rewards broader spectra at equal pooled energy" {
+    provide { Apple } {
+        let f = TensorFile {}
+        for proj in ["q","k","v","o"] {
+            // Both have squared Frobenius norm 4. The rows of the second
+            // are orthogonal, so its two singular values have equal power.
+            f.put("layers.0.self_attn.${proj}_proj.weight",[2,2],[1.0,1.0,1.0,1.0])
+            f.put("layers.1.self_attn.${proj}_proj.weight",[2,2],[1.0,1.0,1.0,-1.0])
+        }
+        let w = Weights.empty()
+        defer w.close()
+        w.add(std.ReadMap.from_bytes(f.finish()))?
+        let selected: Set<str> = Set.new()
+        let r = spectral_analyze(w,"{}",SpectralOptions { top: 1 },mut selected)?
+        let broad = r.layers[0]
+        let narrow = r.layers[1]
+        assert broad.selected && !narrow.selected && broad.energy == 16.0 && narrow.energy == broad.energy
+        assert broad.participation_ratio == 8.0 && narrow.participation_ratio == 4.0
+        assert broad.score == 128.0 && narrow.score == 64.0
+    }
+}
+
+test "CPU quantize spectral rejects absent, incomplete and nonfinite global attention" {
+    provide { Apple } {
+        for complete in [true,false] {
+            let f = TensorFile {}
+            for proj in ["q","k","v","o"] {
+                if !complete && proj == "o" { continue }
+                let row = zeros(32)
+                if proj == "o" { row[0] = std.f32.from_bits(0x7fc00000) }
+                f.put("layers.0.self_attn.${proj}_proj.weight",[1,32],row)
+            }
+            let w = Weights.empty()
+            defer w.close()
+            w.add(std.ReadMap.from_bytes(f.finish()))?
+            let selected: Set<str> = Set.new()
+            let opts = SpectralOptions { top: 1 }
+            let bounded = r#"{"layer_types":["sliding_attention"]}"#
+            let .Err(err) = try spectral_analyze(w,bounded,opts,mut selected) else { assert false; return }
+            assert err.message.contains("No eligible")
+            assert (try spectral_analyze(w,"{}",opts,mut selected)).is_err()
+        }
+    }
+}

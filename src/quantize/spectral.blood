@@ -1,0 +1,168 @@
+namespace temper
+
+priv struct SpectralOptions {
+    top: u64 = 0, fraction: f64 = 0.0, precision: str = "q8",
+}
+
+priv fn spectral_options(a: Args, q: QuantOptions) -> SpectralOptions fails { Problem } {
+    let count = a.has("protect-spectral-top")
+    let frac = a.has("protect-spectral-frac")
+    if !count && !frac && !a.has("protect-precision") { return SpectralOptions {} }
+    if count == frac { fail bad("Choose one of --protect-spectral-top or --protect-spectral-frac") }
+    let top = a.uint("protect-spectral-top")?
+    if count && top == 0 { fail bad("--protect-spectral-top must be positive") }
+    let fraction = std.num.parse_f64(a.opt("protect-spectral-frac","0")) ?? fail bad("Expected numeric --protect-spectral-frac")
+    if frac && !(fraction > 0.0 && fraction <= 1.0) { fail bad("Expected 0 < --protect-spectral-frac <= 1") }
+    let precision = lower(a.opt("protect-precision","q8"))
+    if precision != "q8" && precision != "bf16" { fail bad("Expected --protect-precision q8 or bf16") }
+    if precision == "q8" && (q.format != "mlx" || q.bits != 4) {
+        fail bad("Q8 protection requires MLX Q4. Use --protect-precision bf16 for other formats.")
+    }
+    SpectralOptions { top,fraction,precision: move precision }
+}
+
+@derive(std.Json,Copy)
+priv struct SpectralLayer {
+    layer: u64, energy: f64, participation_ratio: f64, score: f64, selected: bool = false,
+}
+
+@derive(std.Json)
+priv struct SpectralReport {
+    precision: str, layers: Vec<SpectralLayer> = [],
+}
+
+@derive(Copy)
+priv struct SpectralMoments { energy: f64 = 0.0, fourth: f64 = 0.0 }
+
+// Separate accumulators keep the portable FP64 inner loop independent
+// of platform BLAS packages.
+priv fn spectral_dot(a: [f64], b: [f64]) -> f64 {
+    let v0 = std.simd.f64x2.splat(0.0)
+    let v1 = v0
+    for k in 0..a.len/4 {
+        let i = k*4
+        v0 = std.simd.f64x2.fma(std.simd.f64x2.load_slice(a,i),std.simd.f64x2.load_slice(b,i),v0)
+        v1 = std.simd.f64x2.fma(std.simd.f64x2.load_slice(a,i+2),std.simd.f64x2.load_slice(b,i+2),v1)
+    }
+    let sum = std.simd.f64x2.reduce_add(v0+v1)
+    for i in a.len/4*4..a.len { sum += a[i]*b[i] }
+    sum
+}
+
+// C = A B^T, two row panels of the same projection.
+priv fn spectral_product(a: [f64], b: [f64], d: u64, mut c: [f64]) needs { Apple } {
+    let m = a.len/d
+    let n = b.len/d
+    if std.os.target() == .MacOs && d >= 32 {
+        // CblasRowMajor, CblasNoTrans, CblasTrans.
+        Apple.gram_product(101,111,112,m.to_i32(),n.to_i32(),d.to_i32(),
+            1.0,a,d.to_i32(),b,d.to_i32(),0.0,mut c,n.to_i32())
+    } else {
+        for i in 0..m {
+            for j in 0..n { c[i*n+j] = spectral_dot(a[i*d..(i+1)*d],b[j*d..(j+1)*d]) }
+        }
+    }
+}
+
+priv fn spectral_panel(w: Weights, m: Matrix, start: u64, size: u64) -> Vec<f64> fails { Problem } {
+    let row = zeros(m.cols)
+    let data = Vec.filled(size*m.cols,0.0f64)
+    for i in 0..size {
+        unpack(w,m,start+i,mut row.slice_mut(0,m.cols))
+        for j in 0..m.cols {
+            if !row[j].is_finite() { fail bad("Nonfinite attention weight in spectral analysis") }
+            data[i*m.cols+j] = row[j].to_f64()
+        }
+    }
+    move data
+}
+
+// For G = W W^T, tr(G) = sum(sigma^2), ||G||_F^2 = sum(sigma^4).
+// Stream lower-triangle tiles so even a large projection needs neither
+// a full FP64 copy nor a square Gram allocation.
+priv fn spectral_accumulate(w: Weights, m: Matrix, mut sums: SpectralMoments) needs { Apple } fails { Problem } {
+    if m.cols > 1048576 { fail bad("Attention projection exceeds the row limit") }
+    let tile = std.num.min(m.rows,std.num.min(512u64,2097152/m.cols))
+    let gram = Vec.filled(tile*tile,0.0f64)
+    let i = 0u64
+    while i < m.rows {
+        let rows = std.num.min(tile,m.rows-i)
+        let a = spectral_panel(w,m,i,rows)?
+        let j = 0u64
+        while j <= i {
+            let cols = std.num.min(tile,m.rows-j)
+            if i == j {
+                spectral_product(a,a,m.cols,mut gram.slice_mut(0,rows*cols))
+                for k in 0..rows { sums.energy += gram[k*cols+k] }
+            } else {
+                let b = spectral_panel(w,m,j,cols)?
+                spectral_product(a,b,m.cols,mut gram.slice_mut(0,rows*cols))
+            }
+            let g = gram.view_of()[0..rows*cols]
+            let power = basis_dot(g,g)
+            sums.fourth += if i == j { power } else { 2.0*power }
+            j += tile
+        }
+        i += tile
+    }
+}
+
+priv fn spectral_layer(layer: u64, sums: SpectralMoments) -> SpectralLayer {
+    let e = sums.energy
+    let rank = if e == 0.0 { 0.0f64 } else { e*e/sums.fourth }
+    SpectralLayer { layer,energy: e,participation_ratio: rank,score: e*rank }
+}
+
+// Pool the four singular spectra as a direct sum. Discover attention
+// blocks from normalized tensor names, independent of file or map order.
+priv fn spectral_analyze(w: Weights, raw: str, opts: SpectralOptions, mut selected: Set<str>)
+    -> SpectralReport needs { Apple } fails { Problem } {
+    let report = SpectralReport { precision: opts.precision.clone() }
+    if opts.top == 0 && opts.fraction == 0.0 { return move report }
+    let root = std.json.Cursor.new(raw)
+    let cfg = root.field("text_config") ?? root
+    let kinds: Vec<str> = if (cfg.get_field("layer_types") ?? .None) is .Some(k) {
+        k.decode<Vec<str>>() ?? fail bad("Invalid layer_types")
+    } else { [] }
+    let prefixes: Map<u64,str> = Map.new()
+    let attention: Vec<str> = ["self_attn","attention","attn"]
+    let global: Vec<str> = ["full_attention","global_attention","full","global","attention"]
+    for key in w.tensors.keys() {
+        if !key.starts_with("layers.") || !key.ends_with(".q_proj.weight") { continue }
+        let parts = std.text.split(key,".")
+        if parts.len() != 5 || !attention.contains(parts[2]) { continue }
+        let layer = std.num.parse_u64(parts[1]) ?? fail bad("Invalid layer in $key")
+        if !kinds.is_empty() {
+            if layer >= kinds.len() { fail bad("Missing layer type for $key") }
+            if !global.contains(kinds[layer]) { continue }
+        }
+        let prefix = "layers.$layer.${parts[2]}"
+        if prefixes.contains(layer) { fail bad("Ambiguous attention projections in layer $layer") }
+        prefixes.insert(layer,prefix.clone())
+        let sums = SpectralMoments {}
+        for proj in ["q","k","v","o"] {
+            let name = "$prefix.${proj}_proj.weight"
+            let t = w.tensor(name)?
+            if t.shape.len() != 2 { fail bad("Expected an attention matrix for $name") }
+            let m = quant_matrix(w,name,t,root,"${w.prefix}$name")?
+            spectral_accumulate(w,m,mut sums)?
+        }
+        report.layers.push(spectral_layer(layer,sums))
+    }
+    report.layers.sort_by({ a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else if a.layer < b.layer { .Less } else if a.layer > b.layer { .Greater } else { .Equal }
+    })
+    let n = report.layers.len()
+    if n == 0 { fail bad("No eligible global attention layers with separate Q, K, V and O projections") }
+    if opts.top > n { fail bad("--protect-spectral-top exceeds $n eligible attention layers") }
+    // Compare the fraction already selected to F. This rounds up
+    // without accidentally adding a layer when F*n rounds above an integer.
+    for i in 0..n {
+        if i >= opts.top && i.to_f64()/n.to_f64() >= opts.fraction { break }
+        report.layers[i].selected = true
+        let prefix = prefixes.get(report.layers[i].layer) ?? fail bad("Missing attention prefix")
+        for proj in ["q","k","v","o"] { let _ = selected.insert("$prefix.${proj}_proj.weight") }
+    }
+    move report
+}

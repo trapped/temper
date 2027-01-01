@@ -10,6 +10,11 @@ temper quantize MODEL --plan [options]
   --bits 4|8               MLX bit width, default 4. FP8 and Int4 fix the width.
   --group-size 32|64|128   Values per row group, default 32
   --dtype f16|bf16         Scale and offset precision, default f16
+  --protect-spectral-top K  Protect the K highest-scoring global attention layers
+  --protect-spectral-frac F Protect a fraction instead (0 < F <= 1, round up)
+  --protect-precision q8|bf16
+                            Promote Q/K/V/O to Q8 (default, MLX Q4 only) or BF16
+                            Spectral protection is off without a selector
   --plan                    Show tensor counts and storage without writing
   --verify                  Reload weights, measure RMSE, max error and SNR
                             and run a decoder probe on supported models
@@ -65,9 +70,16 @@ priv fn publish_checkpoint(stage: str, dest: str, replace: bool) needs { std.sys
 }
 
 priv fn quantize_model(root: str, a: Args) -> QuantReport needs { std.sys.Fs,std.sys.Env,std.sys.Random,LinuxFiles, Apple } fails { Problem } {
-    a.accept(2,command_keys("quantize",""))?
+    let (report,_) = quantize_run(root,a)?
+    move report
+}
+
+priv fn quantize_run(root: str, a: Args) -> (QuantReport,SpectralReport)
+    needs { std.sys.Fs,std.sys.Env,std.sys.Random,LinuxFiles, Apple } fails { Problem } {
+    a.accept(2,cli_keys("quantize",""))?
     let model = a.required(1,"a model name or checkpoint path")?
     let q = quant_options(a)?
+    let opts = spectral_options(a,q)?
     let plan = a.has("plan")
     if plan && a.has("verify") { fail bad("--verify needs an output checkpoint. Omit --plan.") }
     if !plan && !a.has("output") { fail bad("Use -o DIR to save the model. ${example_hint(a)}") }
@@ -77,9 +89,11 @@ priv fn quantize_model(root: str, a: Args) -> QuantReport needs { std.sys.Fs,std
     let cfg = if source.is_empty() { pre_config(tiny_shape()) } else { read_text("$source/config.json")? }
     let w = if source.is_empty() { tiny_weights()? } else { load_weights(source)? }
     defer w.close()
-    let p = quant_plan(w,cfg,q,dest)?
+    let selected: Set<str> = Set.new()
+    let spectral = spectral_analyze(w,cfg,opts,mut selected)?
+    let p = quant_plan(w,cfg,q,dest,selected,opts.precision)?
     let report = p.report.clone()
-    if plan { return move report }
+    if plan { return (move report,move spectral) }
     let stage = export_stage(dest,if replace { "previous" } else { "quantize" })?
     errdefer std.sys.Fs.remove_tree(stage) ?? ()
     quant_write(w,source,stage,p)?
@@ -87,7 +101,7 @@ priv fn quantize_model(root: str, a: Args) -> QuantReport needs { std.sys.Fs,std
     report.planned = false
     if replace { report.previous_output = stage.clone() }
     publish_checkpoint(stage,dest,replace)?
-    move report
+    (move report,move spectral)
 }
 
 priv fn quant_error_line(v: QuantError) -> str {
@@ -97,12 +111,22 @@ priv fn quant_error_line(v: QuantError) -> str {
 
 priv fn quantize_cli(e: Endpoint, a: Args) needs { std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,LinuxFiles, Apple } fails { Problem } {
     if !e.remote.is_empty() { fail bad("Quantization runs beside the checkpoint. Use a local model.") }
-    let q = quantize_model(e.root,a)?
-    if a.has("json") { json_out(q)?; return }
+    let (q,spectral) = quantize_run(e.root,a)?
+    if a.has("json") {
+        if spectral.layers.is_empty() { json_out(q)?; return }
+        let data = std.json.encode(q)
+        say("{\"ok\":true,\"data\":${data[0..data.len()-1]},\"spectral\":${std.json.encode(spectral)}}}")?
+        return
+    }
     if q.planned || a.show_status() {
         say("${q.format} · ${q.bits} bits · groups of ${q.group_size} · ${q.dtype}")?
         say("${q.source_bytes} → ${q.quantized_bytes} tensor bytes (${fixed(q.compression_ratio.to_f32(),2)}× compression)")?
         say("${q.quantized_tensors} quantized · ${q.kept_tensors} unchanged · ${q.restored_tensors} restored to float · ${q.unaligned_tensors} unaligned")?
+        let promotion = "protect ${spectral.precision}"
+        for layer in spectral.layers {
+            let precision = if layer.selected { promotion } else { "base" }
+            say("Layer ${layer.layer}   score ${layer.score}   energy ${layer.energy}   participation ratio ${layer.participation_ratio}   $precision")?
+        }
     }
     if a.show_status() { for t in q.tensors { say(quant_error_line(t))? } }
     if q.aggregate is .Some(all) {

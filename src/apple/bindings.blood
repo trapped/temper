@@ -4,6 +4,9 @@ namespace temper
 // Shape buffers are used only during construction, which copies their data.
 @target(os: "macos")
 pub shareable extern service Apple {
+    fn gram_product(order: i32, trans_a: i32, trans_b: i32, m: i32, n: i32, k: i32,
+                    alpha: f64, @ptr a: [f64], lda: i32, @ptr b: [f64], ldb: i32,
+                    beta: f64, @ptr mut c: [f64], ldc: i32) = "cblas_dgemm"
     fn available(mut yes: bool) -> i32 = "mlx_metal_is_available"
     fn gpu() -> u64 = "mlx_default_gpu_stream_new"
     fn release_stream(s: u64) -> i32 = "mlx_stream_free"

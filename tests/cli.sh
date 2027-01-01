@@ -6,6 +6,15 @@ temper=$1
 dir=$(mktemp -d "${TMPDIR:-/tmp}/temper-cli.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
 export TEMPER_HOME="$dir"
+
+"$temper" quantize test/tiny-qwen3 --plan --json >"$dir/base"
+if grep -q '"spectral"' "$dir/base"; then exit 1; fi
+"$temper" quantize test/tiny-qwen3 --plan --protect-spectral-frac 0.5 --json >"$dir/ranked"
+grep -q '"spectral":{"precision":"q8","layers":' "$dir/ranked"
+grep -q '"participation_ratio":.*"selected":true.*"selected":false' "$dir/ranked"
+"$temper" quantize test/tiny-qwen3 --plan --protect-spectral-top 1 --protect-precision bf16 >"$dir/plan"
+grep -q 'participation ratio .*protect bf16' "$dir/plan"
+
 for shell in bash zsh fish; do
     "$temper" completions "$shell" >"$dir/temper.$shell"
     if command -v "$shell" >/dev/null; then
@@ -30,6 +39,8 @@ if command -v bash >/dev/null; then
         check_temper --top-k distill cache --top
         check_temper --loss distill train --lo
         check_temper --verify quantize --ver
+        check_temper --protect-spectral-top quantize --protect-spectral-t
+        check_temper bf16 quantize --protect-precision b
         check_temper hf datasets import h
         check_temper watch -q --home dir runs wa
         check_temper thinkingless edit thi

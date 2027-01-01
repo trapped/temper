@@ -143,6 +143,26 @@ Norms, biases, embeddings, routers and rows that cannot form full groups stay in
 
 Publication requires a fresh directory. On macOS, `--force` swaps the completed export with the old directory and reports the retained backup in `previous_output`. Keep room for both versions.
 
+### Protect high-energy, high-rank attention layers
+
+Spectral protection is off by default. Choose one selector to rank layers directly from their weights. The scan needs no prompts or calibration data.
+
+```sh
+temper quantize ./model --plan --protect-spectral-frac 0.33 --json
+temper quantize ./model -o ./mixed --protect-spectral-top 2 --verify
+temper quantize ./model -o ./mixed-bf16 --protect-spectral-frac 0.33 --protect-precision bf16 --verify
+```
+
+- `--protect-spectral-top K` selects exactly K eligible layers. K must be positive and no larger than the eligible count.
+- `--protect-spectral-frac F` selects the ceiling of F times the eligible count, with 0 < F ≤ 1. For example, 0.33 selects two of six layers.
+- `--protect-precision q8` (default) promotes the selected projections in an MLX Q4 export to affine Q8. The config records per-projection overrides. Use `bf16` to store the selected projections as BF16 with any base format. All other tensors follow the usual rules, including the floating-point fallback for unaligned rows. Promoting packed source weights cannot recover information lost in earlier quantization.
+
+Temper reads `layer_types` from the text config and scores global attention only, skipping convolution and sliding-window blocks. Without layer types, it considers every decoder attention block with separate `q_proj`, `k_proj`, `v_proj` and `o_proj` matrices. Only these four projections receive protection.
+
+Pool the singular values σ of the four matrices. Energy E = Σσ² measures weight magnitude. The participation ratio R = E² / Σσ⁴ measures the effective number of active directions. The score E × R favors layers that have both high energy and a broad spectrum. An all-zero layer gets zero rank and score. Temper computes the moments in FP64 from tiled Gram products. This score is a static heuristic. Evaluate the exported decoder on your workload.
+
+`--plan` lists the layers by decreasing score, breaking ties by lower layer index. With `--json`, read `data.spectral.precision` and `data.spectral.layers`. Each entry includes `layer`, `energy`, `participation_ratio`, `score` and `selected`.
+
 ## Export and fuse
 
 ```sh

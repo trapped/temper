@@ -96,11 +96,13 @@ priv fn quant_write_shard(w: Weights, q: QuantOptions, shard: QuantShard, stage:
     let header = start.len()
     for f in shard.fields {
         if f.matrix is .Some(m) {
+            let target = q.clone()
+            if f.bits == 0 { target.dtype = f.dtype.clone() } else { target.bits = f.bits }
             let first = 0u64
             let rows = std.num.max(1u64,1048576/m.cols)
             while first < m.rows {
                 let n = std.num.min(rows,m.rows-first)
-                let tile = quant_tile(w,m,q,f.quantize,first,first+n)?
+                let tile = quant_tile(w,m,target,f.bits != 0,first,first+n)?
                 quant_write_part(fd,header,f.weight,m.rows,first,n,tile.data.view_of(),f.dtype,f.name)?
                 quant_write_part(fd,header,f.scales,m.rows,first,n,tile.scales.view_of(),q.dtype,f.name)?
                 quant_write_part(fd,header,f.biases,m.rows,first,n,tile.biases.view_of(),q.dtype,f.name)?
