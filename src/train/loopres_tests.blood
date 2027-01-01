@@ -1,0 +1,168 @@
+namespace temper
+
+test "ReDAPT schedules two six-layer blocks and only the last two passes at exit" {
+    let s = lfm3_example()
+    s.layers = 24
+    configure_loop(mut s,std.json.Cursor.new(r#"{"temper_loop_passes":3}"#))?
+    assert History.create(s,true).layers.len() == 48
+    assert loop_read_plan(s,0).sources == [0]
+    assert loop_read_plan(s,12).sources == [0,12]
+    assert loop_read_plan(s,24).sources == [0,12,24]
+    assert loop_read_plan(s,37).sources == [0,12,24,36,37]
+    assert loop_read_plan(s,48).layer == 6 && loop_read_plan(s,48).visit == 30
+    assert loop_read_plan(s,72).sources == [0,36,48,60,72]
+    assert (try configure_loop(mut s,std.json.Cursor.new(r#"{"temper_loop_passes":0}"#))).is_err()
+    let nodes: Vec<Vec<f32>> = [[3.0,4.0,0.0,2.0],[1.0,1.0,0.0,4.0],[2.0,3.0,0.0,2.0]]
+    assert loop_magnitude(nodes,1,2) == 4.0
+}
+
+test "ReDAPT LFM3 caches isolate each repeated convolution and KV history" {
+    provide { Apple } {
+        let s = lfm3_example()
+        s.passes = 3
+        let model = pre_init(s,731)?
+        let w = pre_weights(model,.Cpu)?
+        defer w.close()
+        let ids: Vec<u64> = [2,17,31,9,47,105,6,9,17,24]
+        let all = decoder(w,s,ids)?
+        let h = History.create(s,true)
+        for end in [2u64,5u64,9u64,10u64] {
+            let from = h.pos
+            let y = forward_chunk(w,s,ids.view_of()[from..end],mut h)?
+            assert max_difference(y,all.view_of()[from*s.hidden..end*s.hidden]) < 0.00001
+        }
+        assert h.pos == 10 && h.layers.len() == 8
+        for pass in 0..3u64 {
+            let i = 1+2*pass
+            assert h.layers[i].input_conv.len() == 6*s.hidden
+            assert h.layers[i+1].keys.len() == ids.len()*s.kv*s.hd
+            assert h.layers[i+1].values.len() == ids.len()*s.kv*s.hd
+            if pass > 0 {
+                assert h.layers[i].input_conv != h.layers[i-2].input_conv
+                assert h.layers[i+1].keys != h.layers[i-1].keys
+            }
+        }
+        let seq = Sequence { ids: move ids,mask: [false,false,false,false,false,false,false,true,true,true] }
+        for rank in [0u64,2u64] {
+            w.tuning = build_tuning(s,Config { num_layers: 4,rank,alpha: 4.0 })?
+            let u = updates(w.tuning,91)
+            let prefix = Prefix {}
+            let before = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+            assert before.magnitudes.len() == 3
+            for _ in 0..4u64 {
+                let score = decoder_objective(w,s,seq,mut prefix,mut u,1.0)?
+                let _ = update_tuning(mut w.tuning,mut u,0.0004,score.tokens.to_f32(),0.0,1.0)?
+            }
+            let after = decoder_objective(w,s,seq,mut prefix,mut u,0.0)?
+            assert after.loss < before.loss
+            let phi = w.tuning.params[w.tuning.index.get("loopres")?].b
+            for pass in 0..3u64 {
+                let from = (13+8*pass)*s.hidden
+                let block = phi.view_of()[from..from+8*s.hidden]
+                assert dot(block,block) > 0.0
+            }
+        }
+    }
+}
+
+test "ReDAPT conversion reloads one and three passes, trains offline and restores the routing delta" {
+    provide { std.sys.Host,LinuxFiles,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-loop")?
+        defer tmp.close_quiet()
+        let root = tmp.join("root")?
+        for passes in [1u64,3u64] {
+            let dest = tmp.join("pass-$passes")?
+            let a = cli_args(["edit","loop","test/tiny-qwen3","-o",dest.clone(),"--passes","$passes"])?
+            let plan = a.clone()
+            plan.put("plan","true")?
+            assert edit_loop(root,plan)?.visits == 2*passes && !exists(dest)
+            let saved = edit_loop(root,a)?
+            assert saved.verified && saved.passes == passes
+            assert (try edit_loop(root,a)).is_err()
+        }
+        let three = tmp.join("pass-3")?
+        let a = distill_session(root,tmp.join("pass-1")?)?
+        defer a.close()
+        let b = distill_session(root,three)?
+        defer b.close()
+        let ids: Vec<u64> = [1,2,3,4]
+        let initial = base_scores(b.weights,b.shape,decoder(b.weights,b.shape,ids)?)?
+        for z in initial { assert z.is_finite() }
+        assert initial != base_scores(a.weights,a.shape,decoder(a.weights,a.shape,ids)?)?
+        let data = tmp.join("scores.jsonl")?
+        let block = RolloutBlock { ids: ids.clone(),targets: [oracle_anchors()] }
+        block.targets[0].b = Vec.filled(16,0.02)
+        let second = block.targets[0].clone()
+        block.targets[0].position = 0
+        block.targets[0].log_t_minus = []
+        block.targets.push(move second)
+        atom(data,std.json.encode(block))?
+        let out = tmp.join("adapter")?
+        let opts = parse_args(["distill","train",data.clone(),"--model",three.clone(),"--loss","dopd",
+            "--iters","3","--learning-rate","0.001","--rank","2","--adapter-path",out.clone()])?
+        let result = distill_train(root,opts,8)?
+        assert result.trained_tokens == 6 && (result.final_loss ?? 1e9) < (result.initial_loss ?? 0.0)
+        b.weights.tuning = read_external_tuning(out,b.shape)?
+        let trained = base_scores(b.weights,b.shape,decoder(b.weights,b.shape,ids)?)?
+        assert initial != trained
+        let dest = tmp.join("fused")?
+        let _ = merge_model(b,plan_fusion(b,dest,"source")?,"")?
+        let fused = distill_session(root,dest)?
+        defer fused.close()
+        let scores = base_scores(fused.weights,fused.shape,decoder(fused.weights,fused.shape,ids)?)?
+        assert max_difference(trained,scores) < 0.0001
+    }
+}
+
+test "ReDAPT tilted targets select student top 16, preserve tail odds and handle one teacher" {
+    let a = oracle_anchors()
+    let pair = dopd_target(a,19)?
+    assert (pair.mass-16.0/19.0).abs() < 1e-12
+    assert ((pair.log_q[15]-pair.log_q[16]).exp()-4.0/3.0).abs() < 1e-12
+    a.log_t_minus = []
+    let single = dopd_target(a,19)?
+    assert ((single.log_q[15]-single.log_q[16]).exp()-(16.0f64*19.0/200.0).sqrt()/3.0).abs() < 1e-12
+    a.top_ids[0] = 2
+    assert (try dopd_target(a,19)).is_err()
+    a.top_ids = []
+    a.b = Vec.from_fn(19,{ i => (i+1).to_f64()/190.0 })
+    a.log_t_plus = Vec.from_fn(19,{ i => a.b[i].ln() })
+    let dense = dopd_target(a,19)?
+    assert dense.ids[0] == 18 && dense.ids[15] == 3
+    for i in 0..17u64 { assert (dense.b[i]-dense.log_q[i].exp()).abs() < 1e-12 }
+    let z = Vec.filled(19,1000.0f32)
+    for i in 0..3u64 { z[i] = -1000.0 }
+    assert dopd_loss(tiny_shape(),dense,mut z.slice_mut(0,19))? > 0.0
+}
+
+test "ReDAPT full training starts at converted weights, decreases loss and resumes exactly" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-loop-full")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let input = "$root/loop"
+        let _ = edit_loop(root,cli_args(["edit","loop","test/tiny-qwen3","-o",input.clone()])?)?
+        let raw = r#"{"prompt":"a","completion":"b"}"#
+        let c = Config { recipe: "pretrain",model: "test/tiny-qwen3",device: "cpu",dataset: "train",
+            iters: 3,max_length: 128,save_every: 1,learning_rate: 0.0005 }
+        let p = plan_run(c,raw,"",input)?
+        let initial = distill_session(root,input)?
+        defer initial.close()
+        let seq = prepare(initial.tok,parse_one(raw,"sft")?,128,c.thinking)?
+        let prefix = Prefix {}
+        let unused = Updates { rng: Generator { state: 0 } }
+        let loss = decoder_objective(initial.weights,initial.shape,seq,mut prefix,mut unused,0.0)?
+        let first = create_run(root,p,raw,"")?
+        train_worker(root,first.id)?
+        let dir = run_dir(root,first.id)?
+        let metrics = get_metrics(dir)?
+        assert metrics.len() == 3 && metrics[2].loss < metrics[0].loss
+        assert metrics[0].tokens == loss.tokens && (metrics[0].loss-loss.loss/loss.tokens.to_f32()).abs() < 0.00001
+        let child = resume_run(root,first.id,Resume { step: 1 })?
+        train_worker(root,child.id)?
+        assert read_artifact(dir)?.sha256 == read_artifact(run_dir(root,child.id)?)?.sha256
+        let w = load_weights("$dir/artifact")?
+        defer w.close()
+        assert loop_parameters(w,initial.shape)? != loop_parameters(initial.weights,initial.shape)?
+    }
+}

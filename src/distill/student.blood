@@ -20,7 +20,7 @@ priv fn distill_mix(name: str) -> KdMix fails { Problem } {
         "forward-kl" => KdMix {}
         "reverse-kl" => KdMix { forward: 0.0,reverse: 1.0 }
         "js" => KdMix { forward: 0.0,js: 1.0 }
-        _ => fail bad("Expected --loss forward-kl, reverse-kl or js")
+        _ => fail bad("Expected --loss forward-kl, reverse-kl, js or dopd")
     }
 }
 
@@ -163,13 +163,22 @@ priv fn distill_train(root: str, a: Args, uma_gib: u64) -> DistillResult needs {
     if !a.has("model") { fail bad("Use --model STUDENT to select a student checkpoint. ${example_hint(a)}") }
     let dir = expand_home(a.required(2,"a teacher cache directory")?)
     let objective = lower(a.opt("loss","forward-kl"))
-    let mix = distill_mix(objective)?
-    let (m,sha) = cache_manifest(dir)?
+    let dopd = objective == "dopd"
+    let mix = if dopd { KdMix {} } else { distill_mix(objective)? }
     let device = resolve_device(a.opt("device","cpu"))?
     if device != "cpu" && device != "metal" { fail bad("Cached distillation supports --device cpu, metal or auto") }
     let s = distill_session(root,a.opt("model"),device)?
     defer s.close()
     if !s.weights.tuning.targets.is_empty() { fail bad("Use a base or merged student checkpoint") }
+    let rows: Vec<DopdRow> = []
+    let (m,sha) = if dopd {
+        let raw = read_text(dir)?
+        let meta = DistillCache { version: 1,teacher: "offline",vocab_size: s.shape.vocab,
+            tokenizer_sha256: tokenizer_sha256(s)?,top_k: 16,temperature: 1.0,max_length: s.shape.context,
+            fingerprint_sha256: "",cache_bytes: raw.len(),dataset_sha256: digest(raw) }
+        rows = dopd_rows(raw,s.shape,mut meta)?
+        (move meta,digest(raw))
+    } else { cache_manifest(dir)? }
     if s.shape.vocab != m.vocab_size || tokenizer_sha256(s)? != m.tokenizer_sha256 {
         fail bad("Student tokenizer fingerprint or vocabulary differs from the teacher cache")
     }
@@ -182,17 +191,21 @@ priv fn distill_train(root: str, a: Args, uma_gib: u64) -> DistillResult needs {
     if !plan && exists(dest) { fail bad("Refusing to overwrite $dest. Set --adapter-path to a new directory.") }
     let sources = Vec.new_linear<NvmeSource>()
     defer sources.drain_with { move src => nvme_close(move src) }
-    let (targets,sequences) = cache_files(dir,m,mut sources)?
-    if targets != m.targets_sha256 || sequences != m.sequences_sha256 { fail bad("Cache file SHA-256 mismatch") }
+    let staging = if dopd { m.cache_bytes } else {
+        let (targets,sequences) = cache_files(dir,m,mut sources)?
+        if targets != m.targets_sha256 || sequences != m.sequences_sha256 { fail bad("Cache file SHA-256 mismatch") }
+        sources[0].index.stride+sources[1].index.stride+2*(NVME_PAGE-1)
+    }
     let result = DistillResult { planned: plan,device: c.device.clone(),model: s.model.id.clone(),objective: move objective,
         mode: if c.rank == 0 { "dense" } else { "lora" },top_k: m.top_k,temperature: m.temperature,
         manifest_sha256: move sha,dataset_sha256: m.dataset_sha256.clone(),sequences: m.sequences,tokens: m.tokens,cache_bytes: m.cache_bytes,
-        staging_bytes: sources[0].index.stride+sources[1].index.stride+2*(NVME_PAGE-1),trainable: params,
+        staging_bytes: staging,trainable: params,
         num_layers: c.num_layers,rank: c.rank,iters: c.iters,batch_size: c.batch_size,learning_rate: c.learning_rate }
     if !plan {
         let stage = export_stage(dest,"distill")?
         defer std.sys.Fs.remove_tree(stage) ?? ()
-        fit_cached(sources,m,mut s,c,mix,"$stage/metrics.jsonl",mut result)?
+        if dopd { fit_dopd(rows,mut s,c,"$stage/metrics.jsonl",mut result)? }
+        else { fit_cached(sources,m,mut s,c,mix,"$stage/metrics.jsonl",mut result)? }
         result.output = "."
         export_student(s,c,id,"$stage/output",result)?
         std.sys.Fs.rename("$stage/metrics.jsonl","$stage/output/metrics.jsonl") ?? fail bad("Cannot publish distillation metrics")

@@ -71,6 +71,45 @@ The last four layers span all three operators. Layer 20 uses a 256-token window,
 
 LFM3 defaults to thinking on. Generation begins after `<think>`, or after `<think></think>` with `--thinking off`. The template retains explicit reasoning after the last user turn and strips older reasoning. The assistant mask includes the answer, `<|im_end|>` (124900) and the following newline. The stop ID ends decoding. Structured calls use `<tool_call>` and results use `<tool_response>`. Temper returns proposed calls to the client without executing them. [Examples](../tests/fixtures/lfm3.jsonl) cover tool arguments, grouped responses and deferred tool declarations.
 
+## Train a LoopRes decoder
+
+Start from [a converted checkpoint](editing.md#add-recurrent-depth-with-loopres). Train on demonstrations first. This example selects every physical LFM3 layer and reuses the same factors on each visit.
+
+```sh
+temper eval ./loop -d held.jsonl --metric loss --device metal --json
+temper train demos.jsonl --name loop-sft --model ./loop --recipe sft \
+  --num-layers 24 --rank 4 --mask-prompt --learning-rate 0.0001 --device metal
+temper eval loop-sft -d held.jsonl --metric loss --device metal --baseline base --json
+temper fuse loop-sft -o ./adapted
+```
+
+Use `--device cpu` on Linux. LoRA and `--dense` update the selected projections and the routing vectors. The adapter stores a dense `loopres.delta` alongside the projection updates. Read it with Temper or fuse before the next stage. Training recomputes each sublayer and accumulates gradients through every pass, including the paths through the partial sums and the normalized inputs. Each physical scale receives contributions from all passes.
+
+For full-parameter updates on unquantized LFM3, plain transformer or unfolded Qwen3.5 weights, use `temper train demos.jsonl --model ./loop --recipe pretrain --mask-prompt --device cpu`. With a looped model this snapshots and loads the converted tensors, including the embeddings, norms and filters. It uses the full decoder optimizer and exports standalone weights. Budget space for a checkpoint copy, FP32 parameters, gradients, optimizer state and activation checkpoints. Ordinary config-only pretraining retains random initialization.
+
+Loss evaluation reports `result.pass_activations`, `activation_positions` and, with at least three passes and nonzero A₁, `a3_over_a1`. Each Aₛ is the mean over input positions of `norm(B_s1 + B_s2) / norm(h)` before the coda, with h the prelude output ([Eq. 17](https://arxiv.org/pdf/2612.44397v1#page=21)). Compare identical prefixes before and after training. A₃/A₁ above one means the third pass has larger mean magnitude. Crossing one depends on the checkpoint, data and training duration.
+
+### Offline tilted-target DOPD
+
+```sh
+temper distill train block.jsonl --model ./adapted --loss dopd --plan
+temper distill train block.jsonl --model ./adapted --loss dopd --iters 200 \
+  --batch-size 2 --learning-rate 0.00001 --device metal --adapter-path ./stage2
+temper infer ./adapted "What is 23 times 17?" --adapter ./stage2 --max-tokens 32
+```
+
+Supply one student rollout per line. Use the same tokenizer and vocabulary for student and anchors. Each zero-based `position` ends the prefix predicting the next ID. Include only supervised predictions in increasing order. Here the prefix `[1,2]` predicted token 3.
+
+```json
+{"ids":[1,2,3],"targets":[{"position":1,"top_ids":[3,7,9,12,1,18,4,0,6,8,2,10,5,11,14,13],"b":[0.12,0.10,0.08,0.07,0.06,0.05,0.04,0.04,0.03,0.03,0.03,0.03,0.02,0.02,0.02,0.02],"log_t_plus":[-2,-3,-3,-3,-3,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4],"log_t_minus":[-3,-3,-3,-3,-3,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4]}]}
+```
+
+- Store the generating student's 16 highest probabilities in descending order, without renormalizing them. Align both teachers' natural log probabilities with those IDs. Alternatively omit `top_ids` and supply full vocabulary vectors in token ID order. Temper then selects the student's top 16. With a single teacher omit `log_t_minus` to use the frozen student's log probability as the reference.
+- Temper groups all other tokens into one tail of mass `1 − m_b`, where `m_b = sum(b[top_ids])`. The tail has zero reward. With `r = log_t_plus − log_t_minus`, the target is proportional to `b exp(r/2)` over all 17 outcomes. The per-position loss is `sum(b (log p − log q)^2) / m_b` ([Eqs. 3–4](https://arxiv.org/pdf/2612.44397v1#page=4)). Omitted logits receive gradients via their conditional probabilities in the tail.
+- One invocation holds the block in memory and keeps its targets fixed across updates. Refresh rollouts and teacher scores between blocks. Use `--dense` to publish merged projections directly. Metal runs decoder projections and their adjoints on the GPU. The FP32 residual reads and FP64 loss reductions run on the host.
+
+Run `blood --db .blood/build --frozen test --engine native -k ReDAPT` for the conversion, cache, training and reload checks. A separate scalar FP64 forward checks every coordinate of a small hybrid LFM3, both LoRA factors and all routing parameters at two perturbation radii. CPU and Metal tests enforce 1% relative error on each tensor for the first pair and fitted slope, and check individual DOPD logits including the tail.
+
 ## Decoder updates
 
 The pretrained model is read-only. Temper trains a suffix of the physical decoder layers. Set `--num-layers N` to choose its depth. `--target-modules all` selects the supported projections. For a smaller job use `--target-modules q,v,o` or an explicit suffix list such as `self_attn.q_proj,mlp.down_proj`. A missing selector fails planning when the checkpoint is available.

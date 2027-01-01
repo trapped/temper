@@ -180,6 +180,7 @@ priv fn write_adapter(out: str, id: str, step: u64, model: Model, c: Config, dat
         if c.recipe == "embedding" { config.task_type = "FEATURE_EXTRACTION" }
         let modules: Vec<str> = []
         for t in l.targets {
+            if t.name == "loopres" { continue }
             config.target_modules.push("${adapter_prefix(model.family)}${t.name}")
             let tail = std.text.split_once(t.name,".") ?? fail bad("Invalid adapter name")
             let key = std.text.split_once(tail.after,".") ?? fail bad("Invalid layer in adapter")

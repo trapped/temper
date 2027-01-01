@@ -66,7 +66,7 @@ pub fn adapter_forward(b: Backend, l: Adapter, x: [f32], mut scores: Vec<f32>) -
     move z
 }
 
-pub struct Score { total_nll: f64 = 0.0, logprobs: Vec<f32> = [], terms: Vec<Surrogate> = [], loss: f32 = 0.0, gain: f32 = 0.0, correct: u64 = 0, tokens: u64 = 0 }
+pub struct Score { magnitudes: Vec<f64> = [], total_nll: f64 = 0.0, logprobs: Vec<f32> = [], terms: Vec<Surrogate> = [], loss: f32 = 0.0, gain: f32 = 0.0, correct: u64 = 0, tokens: u64 = 0 }
 
 test "all backends lower language loss and update both low-rank factors" {
     provide { Apple, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {

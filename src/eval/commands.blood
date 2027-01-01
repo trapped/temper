@@ -178,6 +178,8 @@ pub fn eval_cli(e: Endpoint, a: Args) -> u8 needs {
         say(eval_line(report))?
         if report.improvement is .Some(v) { say("  Improvement over ${clean(report.baseline)}   ${fixed(v,6)}")? }
         if report.result is .Some(v) {
+            if !v.pass_activations.is_empty() { say("  LoopRes A_s   ${std.json.encode(v.pass_activations)}")? }
+            if v.a3_over_a1 is .Some(ratio) { say("  A_3 / A_1   $ratio")? }
             if v.routing is .Some(r) {
                 say("  Quality ${fixed(v.score,4)}   ${clean(r.fallback)} ${fixed(r.fallback_quality,4)}   offload ${fixed(100.0*r.offload_rate,2)}%   misses ${r.quality_misses}")?
                 say("  Trace cost ${fixed(r.cost_usd.to_f32(),6)} USD   saved ${fixed(r.saved_usd.to_f32(),6)} USD   oracle agreement ${fixed(100.0*v.accuracy,2)}%")?

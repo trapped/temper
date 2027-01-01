@@ -4,6 +4,7 @@ priv const PRUNE_KEYS: str = "output layers keep ratio calibration transition-al
 
 priv fn cli_keys(cmd: str, action: str) -> str {
     if cmd == "edit" && action == "prune" { return PRUNE_KEYS }
+    if cmd == "edit" && action == "loop" { return "output passes plan verify" }
     command_keys(cmd,action)
 }
 

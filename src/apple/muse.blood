@@ -10,7 +10,7 @@ priv struct MusePass {
 }
 
 priv fn muse_eligible(s: Shape) -> bool {
-    s.family == "muse" && s.hd == 128 && s.rotary == 128
+    s.passes == 0 && s.family == "muse" && s.hd == 128 && s.rotary == 128
 }
 
 // Count each residual, projection, normalized head and dropout activation.

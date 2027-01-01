@@ -1,0 +1,73 @@
+namespace temper
+
+@derive(std.Json)
+priv struct LoopExport {
+    passes: u64, prelude: u64, core: u64, coda: u64, visits: u64,
+    routing_parameters: u64, output: str, planned: bool, verified: bool = false,
+}
+
+// Keep the original shards byte-identical. Use their physical names
+// (including any vendor prefixes) in the expanded checkpoint index.
+priv fn loop_stage(base: Session, s: Shape, stage: str) needs { std.sys.Fs,Apple } fails { Problem } {
+    let paths = copy_checkpoint(base,stage)?
+    let name = "loopres.safetensors"
+    if exists("$stage/$name") { fail bad("Reserved LoopRes shard name already in use") }
+    let file = TensorFile {}
+    let routing = "${base.weights.prefix}loopres.weight"
+    file.put(routing,[loop_rows(s),s.hidden],loop_initial(s))
+    atom("$stage/$name",file.finish().view_of())?
+    let map = "{${std.json.encode(routing)}:\"$name\""
+    for i in 0..paths.len() {
+        let leaf = std.path.file_name(paths[i]) ?? fail bad("Missing shard name")
+        let bytes = base.weights.files[i].view_of()
+        let header = std.json.Cursor.new(bytes[8..8+le64(bytes,0)])
+        while (header.next_field() ?? fail bad("Invalid shard header")) is .Some(field) {
+            let key = field.key_str() ?? fail bad("Invalid tensor name")
+            if key != "__metadata__" { map.push(",${std.json.encode(key)}:${std.json.encode(leaf)}") }
+        }
+    }
+    let size = tensor_payload(base.weights)+4*loop_rows(s)*s.hidden
+    atom("$stage/model.safetensors.index.json","{\"metadata\":{\"total_size\":$size},\"weight_map\":$map}}")?
+    if base.base_path.is_empty() || s.family == "tiny" {
+        atom("$stage/config.json",pre_config(s))?
+        atom("$stage/tokenizer.json",pre_tokenizer_text(base.base_path,s)?)?
+    } else {
+        let raw = read_text("$stage/config.json")?
+        let config = raw.trim()
+        atom("$stage/config.json","{\"temper_loop_passes\":${s.passes},${config[1..]}")?
+    }
+}
+
+priv fn edit_loop(root: str, a: Args) -> LoopExport needs {
+    std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(3,cli_keys("edit","loop"))?
+    let planned = a.has("plan")
+    let output = if a.has("output") { export_target(a.opt("output"))? } else { "" }
+    if !planned && (output.is_empty() || exists(output)) { fail bad("Use -o DIR with a new directory") }
+    let base = distill_session(root,a.required(2,"a dense model")?)?
+    defer base.close()
+    if !base.weights.tuning.params.is_empty() || base.weights.has("loopres.weight") || base.shape.passes != 0 {
+        fail bad("LoopRes requires an unlooped standalone checkpoint")
+    }
+    let s = base.shape.clone()
+    let passes = a.uint("passes",3)?
+    configure_loop(mut s,std.json.Cursor.new("{\"temper_loop_passes\":$passes}"))?
+    let edge = s.layers/4
+    let report = LoopExport { passes,prelude: edge,core: core_layers(s),coda: edge,
+        visits: 2*edge+passes*core_layers(s),routing_parameters: loop_rows(s)*s.hidden,output: output.clone(),planned }
+    if planned { return move report }
+    let stage = export_stage(output,"loop")?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    loop_stage(base,s,stage)?
+    let candidate = distill_session(root,stage)?
+    defer candidate.close()
+    if candidate.shape.passes != passes { fail bad("Failed to reload LoopRes configuration") }
+    let y = decoder(candidate.weights,candidate.shape,[0])?
+    for z in base_scores(candidate.weights,candidate.shape,y)? {
+        if !z.is_finite() { fail bad("Nonfinite LoopRes logits") }
+    }
+    report.verified = true
+    publish_directory(stage,output)?
+    move report
+}

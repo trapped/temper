@@ -306,6 +306,10 @@ priv fn dense_embeddings(w: Weights, s: Shape, ids: [u64]) -> Vec<f32> fails { P
 }
 
 pub fn dense_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f32> needs { Apple } fails { Problem } {
+    if s.passes > 0 {
+        let tape = Checkpoints {}
+        return loop_decoder(w,s,ids,mut h,mut tape)?
+    }
     if s.block_attnres {
         let prefix = Prefix {}
         let tape = Checkpoints {}

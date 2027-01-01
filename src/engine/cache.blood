@@ -23,7 +23,7 @@ pub struct History {
 }
 
 pub fn History.create(s: Shape, keep: bool) -> History {
-    let count = if s.family == "inkling" || s.family == "neutrino" { 48u64 } else { s.layers }
+    let count = if s.family == "inkling" || s.family == "neutrino" { 48u64 } else if s.passes > 0 { s.layers+(s.passes-1)*core_layers(s) } else { s.layers }
     let h = History { keep }
     for _ in 0..count { h.layers.push(LayerState {}) }
     move h

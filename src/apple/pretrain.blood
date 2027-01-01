@@ -626,6 +626,7 @@ priv fn pre_submit(m: Metal, model: PreModel, s: Shape, mut group: PreGroup, c: 
 // Keep independent documents together while bounding masked attention
 // work. An individual long pack must never be split inside a document.
 priv fn pre_extent(s: Shape, c: Config) -> u64 {
+    if s.passes > 0 { return 0 }
     let n = std.num.max(16u64,c.max_length-1)
     let attn = s.clone()
     attn.hd = (s.hd+127)/128*128

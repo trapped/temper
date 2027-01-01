@@ -82,13 +82,14 @@ pub fn decoder_targets(s: Shape, c: Config) -> Vec<Target> fails { Problem } {
         let found = for t in dest { if requested(name.trim(),t.name) { break true } } else { false }
         if !found { fail bad("No target '$name' in the selected decoder layers") }
     }
+    if s.passes > 0 { dest.push(Target { name: "loopres",input: d,output: loop_rows(s) }) }
     move dest
 }
 
 pub fn parameter_count(targets: Vec<Target>, rank: u64) -> u64 fails { Problem } {
     let n: u64 = 0
     for target in targets {
-        n += if rank == 0 { target.input*target.output } else { rank*(target.input+target.output) }
+        n += if rank == 0 || target.name == "loopres" { target.input*target.output } else { rank*(target.input+target.output) }
         if n > 250000000 { fail bad("Update exceeds 250M parameters. Reduce --rank, --target-modules or --num-layers.") }
     }
     n
@@ -102,7 +103,8 @@ pub fn build_tuning(s: Shape, c: Config) -> Tuning fails { Problem } {
     for i in 0..targets.len() {
         let target = targets[i]
         a.index.insert(target.name.clone(),i)
-        a.params.push(adapter(target.input,target.output,c.rank,c.alpha,c.dropout,rng.next()))
+        let rank = if target.name == "loopres" { 0u64 } else { c.rank }
+        a.params.push(adapter(target.input,target.output,rank,c.alpha,c.dropout,rng.next()))
     }
     a.targets = move targets
     move a

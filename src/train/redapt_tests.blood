@@ -1,0 +1,315 @@
+namespace temper
+
+// Scalar FP64 oracle for a four-layer LFM3 with one width-four head.
+// No production schedule, read, branch, projection or gradient is used.
+// The reference keeps each coefficient in double precision even for
+// perturbations below the spacing of the original FP32 checkpoint.
+priv struct RedaptOracle {
+    names: Map<str,u64> = Map.new(), values: Vec<Vec<f64>> = [],
+    gradients: Vec<Vec<f32>> = [], labels: Vec<str> = [],
+}
+
+priv fn oracle_add(mut o: RedaptOracle, key: str, values: [f32], grad: [f32]) {
+    o.names.insert(key.clone(),o.values.len())
+    o.labels.push(key.clone())
+    o.values.push(Vec.from_fn(values.len,{ i => values[i].to_f64() }))
+    o.gradients.push(grad.to_vec())
+}
+
+priv fn oracle_tensor(o: RedaptOracle, key: str) -> [f64] from { o } fails { Problem } {
+    let i = o.names.get(key) ?? fail bad("Missing FP64 tensor $key")
+    o.values[i].view_of()
+}
+
+priv fn oracle_mat(o: RedaptOracle, name: str, x: [f64], d: u64) -> Vec<f64> fails { Problem } {
+    let w = oracle_tensor(o,"$name.weight")?
+    let rows = w.len/d
+    let out = Vec.filled(x.len/d*rows,0.0f64)
+    for t in 0..x.len/d {
+        for j in 0..rows {
+            for i in 0..d { out[t*rows+j] += w[j*d+i]*x[t*d+i] }
+        }
+    }
+    if o.names.contains("$name.A") {
+        let a = oracle_tensor(o,"$name.A")?
+        let b = oracle_tensor(o,"$name.B")?
+        for t in 0..x.len/d {
+            for k in 0..2u64 {
+                let v = 0.0f64
+                for i in 0..d { v += a[k*d+i]*x[t*d+i] }
+                for j in 0..rows { out[t*rows+j] += 2.0*b[j*2+k]*v }
+            }
+        }
+    }
+    move out
+}
+
+priv fn oracle_rms(o: RedaptOracle, name: str, x: [f64]) -> Vec<f64> fails { Problem } {
+    let w = oracle_tensor(o,"$name.weight")?
+    let y = x.to_vec()
+    for t in 0..x.len/4 {
+        let v = 0.00001f64
+        for j in 4*t..4*t+4 { v += x[j]*x[j]/4.0 }
+        for j in 4*t..4*t+4 { y[j] *= w[j%4]/v.sqrt() }
+    }
+    move y
+}
+
+priv fn oracle_qk(o: RedaptOracle, p: str, x: [f64], sliding: bool) -> Vec<f64> fails { Problem } {
+    let a = oracle_rms(o,"${p}_norm",oracle_mat(o,"${p}_proj",x,4)?)?
+    for t in 0..3u64 {
+        for i in 0..(if sliding { 2u64 } else { 1u64 }) {
+            let at = 4*t+i
+            let angle = t.to_f64()*(if i == 0 { 1.0f64 } else { 0.01f64 })
+            let lo = a[at]
+            a[at] = angle.cos()*lo-angle.sin()*a[at+2]
+            a[at+2] = angle.sin()*lo+angle.cos()*a[at+2]
+        }
+    }
+    move a
+}
+
+priv fn oracle_operator(o: RedaptOracle, layer: u64, x: [f64]) -> Vec<f64> fails { Problem } {
+    let p = "layers.$layer"
+    let y = Vec.filled(12,0.0f64)
+    if layer%2 == 1 {
+        let input = oracle_mat(o,"$p.conv.in_proj",x,4)?
+        let kernel = oracle_tensor(o,"$p.conv.conv.weight")?
+        for t in 0..3u64 {
+            for j in 0..4u64 {
+                for k in 0..t+1 {
+                    let i = 12*k+j
+                    y[4*t+j] += input[i]*input[i+8]*kernel[3*j+2+k-t]*input[12*t+4+j]
+                }
+            }
+        }
+        return oracle_mat(o,"$p.conv.out_proj",y,4)?
+    }
+    let q = oracle_qk(o,"$p.self_attn.q",x,layer == 0)?
+    let k = oracle_qk(o,"$p.self_attn.k",x,layer == 0)?
+    let v = oracle_mat(o,"$p.self_attn.v_proj",x,4)?
+    let gate = oracle_mat(o,"$p.self_attn.gate_proj",x,4)?
+    for t in 0..3u64 {
+        let z = 0.0f64
+        for i in 0..t+1 {
+            let score = 0.0f64
+            for j in 0..4u64 { score += q[4*t+j]*k[4*i+j]/2.0 }
+            z += score.exp()
+            for j in 0..4u64 { y[4*t+j] += score.exp()*v[4*i+j] }
+        }
+        for j in 4*t..4*t+4 { y[j] /= z*(1.0+(-gate[t]).exp()) }
+    }
+    oracle_mat(o,"$p.self_attn.o_proj",y,4)?
+}
+
+priv fn oracle_branch(o: RedaptOracle, layer: u64, ff: bool, x: [f64]) -> Vec<f64> fails { Problem } {
+    let p = "layers.$layer"
+    if !ff {
+        let a = oracle_operator(o,layer,oracle_rms(o,"$p.operator_norm",x)?)?
+        return oracle_rms(o,"$p.post_operator_norm",a)?
+    }
+    let v = oracle_rms(o,"$p.ffn_norm",x)?
+    let a = oracle_mat(o,"$p.feed_forward.w1",v,4)?
+    let b = oracle_mat(o,"$p.feed_forward.w3",v,4)?
+    for j in 0..a.len() { a[j] *= b[j]/(1.0+(-a[j]).exp()) }
+    oracle_rms(o,"$p.post_ffn_norm",oracle_mat(o,"$p.feed_forward.w2",a,5)?)?
+}
+
+priv fn oracle_read(o: RedaptOracle, nodes: Vec<Vec<f64>>, ids: [u64]) -> Vec<f64> fails { Problem } {
+    let p = oracle_tensor(o,"loopres.weight")?
+    let j = nodes.len()-1
+    let q = 4*(13+2*j)
+    let g = 4*(39+(if j == 12 { 4u64 } else { j%4 }))
+    let y = Vec.filled(12,0.0f64)
+    for t in 0..3u64 {
+        let z = 0.0f64
+        for id in ids {
+            let x = nodes[id].view_of()[4*t..4*t+4]
+            let rms2 = 0.000001f64
+            for v in x { rms2 += v*v/4.0 }
+            let e = 0.0f64
+            for i in 0..4u64 { e += p[4*id+i]*p[q+i]+p[g+i]*p[q+4+i]*x[i]/rms2.sqrt() }
+            z += e.exp()
+            for i in 0..4u64 { y[4*t+i] += e.exp()*x[i] }
+        }
+        for i in 4*t..4*t+4 { y[i] /= z }
+    }
+    move y
+}
+
+priv fn oracle_logits(o: RedaptOracle) -> Vec<f64> fails { Problem } {
+    let x = oracle_tensor(o,"embed_tokens.weight")?[4..16].to_vec()
+    for ff in [false,true] {
+        let y = oracle_branch(o,0,ff,x)?
+        for k in 0..12u64 { x[k] += y[k] }
+    }
+    let nodes: Vec<Vec<f64>> = [move x]
+    for pass in 0..3u64 {
+        let ids: Vec<u64> = [0]
+        if pass > 0 { ids.push(4*pass-2); ids.push(4*pass) }
+        for layer in [1u64,2u64] {
+            let a = oracle_branch(o,layer,false,oracle_read(o,nodes,ids)?)?
+            ids.push(nodes.len())
+            nodes.push(a.clone())
+            let f = oracle_branch(o,layer,true,oracle_read(o,nodes,ids)?)?
+            for k in 0..12u64 { a[k] += f[k] }
+            ids[ids.len()-1] = nodes.len()
+            nodes.push(move a)
+        }
+    }
+    let top = oracle_read(o,nodes,[0,6,8,10,12])?
+    for ff in [false,true] {
+        let y = oracle_branch(o,3,ff,top)?
+        for k in 0..12u64 { top[k] += y[k] }
+    }
+    oracle_mat(o,"embed_tokens",oracle_rms(o,"embedding_norm",top.view_of()[8..12])?,4)?
+}
+
+// Uniform behavior over 19 tokens. The first 16 are tilted by unequal
+// teacher odds. Calculate directly in probability space, including tail.
+priv fn oracle_dopd(z: [f64]) -> f64 {
+    let partition = 0.0f64
+    for v in z { partition += v.exp() }
+    let norm = 3.0f64
+    for i in 1..17u64 { norm += i.to_f64().sqrt() }
+    let loss = 0.0f64
+    for i in 0..16u64 {
+        let delta = (z[i].exp()/partition).ln()-((i+1).to_f64().sqrt()/norm).ln()
+        loss += delta*delta
+    }
+    let tail = z[16].exp()+z[17].exp()+z[18].exp()
+    let delta = (tail/partition).ln()-(3.0/norm).ln()
+    (loss+3.0*delta*delta)/16.0
+}
+
+priv fn oracle_loss(o: RedaptOracle, dopd: bool) -> f64 fails { Problem } {
+    let z = oracle_logits(o)?
+    if dopd { oracle_dopd(z) } else { probe_nll(z,4) }
+}
+
+priv fn oracle_anchors() -> AnchorScores {
+    AnchorScores { position: 2,top_ids: Vec.from_fn(16,{ i => i }),b: Vec.filled(16,1.0f64/19.0),
+        log_t_plus: Vec.from_fn(16,{ i => ((i+1).to_f64()/200.0).ln() }),log_t_minus: Vec.filled(16,(1.0f64/200.0).ln()) }
+}
+
+// Check every component at two radii. Compare both Jacobian vectors
+// per tensor, plus the directional inner pair and fit. Singleton reads
+// have identically zero query and content derivatives.
+priv fn oracle_check(mut o: RedaptOracle, dopd: bool) -> u64 fails { Problem } {
+    let count = 0u64
+    let report = ScaleFd {}
+    for i in 0..o.values.len() {
+        let g = o.gradients[i]
+        if g.is_empty() { continue }
+        let norm = scale_probe(g,g)
+        let err = 0.0f64
+        let fit = 0.0f64
+        let projections = Vec.filled(2,0.0f64)
+        for k in 0..g.len() {
+            let v = o.values[i][k]
+            let slopes: Vec<f64> = []
+            for h in [0.000002f64,0.000004f64] {
+                o.values[i][k] = v+h
+                let hi = oracle_loss(o,dopd)?
+                o.values[i][k] = v-h
+                let lo = oracle_loss(o,dopd)?
+                slopes.push((hi-lo)/(2.0*h))
+            }
+            o.values[i][k] = v
+            let a = g[k].to_f64()
+            let e = slopes[0]-a
+            let f = (slopes[0]+4.0*slopes[1])/5.0-a
+            err += e*e
+            fit += f*f
+            for j in 0..2u64 { projections[j] += a*slopes[j] }
+            count += 1
+        }
+        if !(norm > 0.0 && err <= 0.0001*norm && fit <= 0.0001*norm) {
+            fail bad("FP64 ${o.labels[i]} norm $norm error $err fit $fit")
+        }
+        scale_fd(mut report,o.labels[i],norm,projections)?
+    }
+    count
+}
+
+priv fn redapt_fd(device: Backend) needs { Apple } fails { Problem } {
+    let s = lfm3_example()
+    s.hidden = 4; s.heads = 1; s.kv = 1; s.hd = 4; s.rotary = 2
+    s.kernel = 3; s.inter = 5; s.vocab = 19; s.passes = 3
+    let model = pre_init(s,731)?
+    let rng = Generator { state: 31 }
+    let id = pre_id(model,"loopres.weight")?
+    let phi = model.params[id].value.clone()
+    // Excite both attention paths, including dkey and dscale.
+    for i in 52..156u64 { phi[i] = 0.08*(rng.uniform()-0.5) }
+    model.params[id].value = move phi
+    let w = pre_weights(model,device)?
+    defer w.close()
+    let seq = Sequence { ids: [1,2,3,4],mask: [false,false,false,true] }
+    let packed = pack_sequences([move seq],4)?
+    let score = pre_objective(w,s,packed[0],mut model,true)?
+    let full = RedaptOracle {}
+    let lora = RedaptOracle {}
+    for p in model.params {
+        oracle_add(mut full,p.name,p.value,p.opt.grad)
+        oracle_add(mut lora,p.name,p.value,[])
+    }
+    let ref = oracle_loss(full,false)?
+    if (score.nll-ref).abs() > 0.0001 { fail bad("Full forward ${score.nll} vs $ref") }
+    assert pre_count(s)? == 864 && oracle_check(mut full,false)? == 864
+    w.tuning = build_tuning(s,Config { num_layers: 4,rank: 2,alpha: 4.0 })?
+    for i in 0..w.tuning.params.len()-1 {
+        let size = w.tuning.params[i].b.len()
+        w.tuning.params[i].b = rng.init(size,0.025)
+    }
+    let u = updates(w.tuning,91)
+    let prefix = Prefix {}
+    let tape = Checkpoints { record: true }
+    let h = training_forward(w,s,[1,2,3],mut prefix,mut tape)?
+    let z = base_scores(w,s,h.view_of()[8..12])?
+    let tilt = dopd_target(oracle_anchors(),19)?
+    let grad = z.clone()
+    let loss = dopd_loss(s,tilt,mut grad.slice_mut(0,19))?
+    let dh = zeros(8)
+    dh.append_copy(head_adjoint(w,s,grad)?)
+    training_reverse(w,s,[1,2,3],prefix,tape,dh,mut u)?
+    for i in 0..w.tuning.params.len() {
+        let key = w.tuning.targets[i].name
+        if key == "loopres" { lora.gradients[id] = u.states[i].b.grad.clone(); continue }
+        oracle_add(mut lora,"$key.A",w.tuning.params[i].a,u.states[i].a.grad)
+        oracle_add(mut lora,"$key.B",w.tuning.params[i].b,u.states[i].b.grad)
+    }
+    let expected = oracle_loss(lora,true)?
+    if (loss-expected).abs() > 0.0001 { fail bad("DOPD forward $loss vs $expected") }
+    assert parameter_count(w.tuning.targets,2)? == 636 && oracle_check(mut lora,true)? == 636
+    let report = ScaleFd {}
+    let logits = Vec.from_fn(19,{ j => z[j].to_f64() })
+    for i in 0..19u64 {
+        let slopes: Vec<f64> = []
+        let v = logits[i]
+        for radius in [0.00001f64,0.00002f64] {
+            logits[i] = v+radius
+            let hi = oracle_dopd(logits)
+            logits[i] = v-radius
+            let lo = oracle_dopd(logits)
+            slopes.push((hi-lo)/(2.0*radius))
+        }
+        logits[i] = v
+        scale_fd(mut report,"DOPD $i",grad[i].to_f64(),slopes)?
+    }
+    assert report.checks == 19
+}
+
+test "ReDAPT CPU FP64 checks every LFM3 weight, LoRA factor, residual and DOPD logit" {
+    provide { Apple } { redapt_fd(.Cpu)? }
+}
+
+@target(os: "macos")
+@tag("gpu")
+test "ReDAPT Metal FP64 checks every LFM3 weight, LoRA factor, residual and DOPD logit" {
+    provide { Apple,std.sys.Host } {
+        let m = open_metal()?
+        defer close_metal(m)
+        redapt_fd(.Metal(m))?
+    }
+}

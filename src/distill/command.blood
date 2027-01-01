@@ -5,6 +5,7 @@ priv const DISTILL_HELP: str = r#"temper distill   ·   transfer a teacher's pre
   Offline, with a reusable local cache
     temper distill cache DATA.jsonl --teacher TEACHER -o CACHE_DIR
         [--top-k 64] [--temperature 1.0] [--max-length N] [--plan] [--json]
+    temper distill train ROLLOUTS.jsonl --model STUDENT --loss dopd
     temper distill train CACHE_DIR --model STUDENT
         [--loss forward-kl|reverse-kl|js] [--iters N] [--batch-size N]
         [--learning-rate LR] [--lora | --dense] [--rank N]

@@ -103,10 +103,11 @@ priv fn verify_derivatives(mut w: Weights, s: Shape, c: Config, ids: Vec<u64>) -
     let result = GradientReport {
         model: c.model.clone(), device: device_name(w.backend), rank: c.rank,
         layers: c.num_layers, tokens: ids.clone(), loss: ref.loss,
-        paired_forward: (s.family == "qwen3.5" || s.family == "lfm3") && (w.backend is .Metal(_) || w.backend is .Cpu),
+        paired_forward: s.passes == 0 && (s.family == "qwen3.5" || s.family == "lfm3") && (w.backend is .Metal(_) || w.backend is .Cpu),
     }
     for i in 0..w.tuning.params.len() {
         for a in [true,false] {
+            if a && w.tuning.params[i].rank == 0 { continue }
             let g = if a { u.states[i].a.grad.clone() } else { u.states[i].b.grad.clone() }
             let original = if a { w.tuning.params[i].a.clone() } else { w.tuning.params[i].b.clone() }
             let norm = dot(g,g).sqrt()

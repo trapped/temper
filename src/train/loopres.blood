@@ -1,0 +1,257 @@
+namespace temper
+
+// ReDAPT, Appendix B.1. Node 0 is the prelude. Each subsequent node is
+// the partial sum through one more sublayer, never the sublayer input.
+// Physical layer numbers address weights. Visit numbers address caches.
+priv struct LoopRead {
+    sources: Vec<u64>, layer: u64, visit: u64, extend: bool,
+    query: u64, content: u64, scale: u64,
+}
+
+priv fn core_layers(s: Shape) -> u64 { s.layers-2*(s.layers/4) }
+
+priv fn configure_loop(mut s: Shape, root: std.json.Cursor) fails { Problem } {
+    if (root.get_field("temper_loop_passes") ?? .None) is .None { return }
+    s.passes = number(root,"temper_loop_passes",0)
+    if s.passes == 0 || s.passes > 16 || core_layers(s) < 2 || s.block_attnres ||
+       (s.family != "lfm3" && s.family != "tiny" && s.family != "qwen3.5" && s.family != "muse") {
+        fail bad("LoopRes requires two core blocks, a dense decoder and 1–16 passes")
+    }
+}
+
+// One row per source key, two per read (including the exit), then
+// one RMS scale per physical sublayer and one for the exit.
+priv fn loop_rows(s: Shape) -> u64 { 3*(2*core_layers(s)*s.passes+1)+2*core_layers(s)+1 }
+
+priv fn loop_initial(s: Shape) -> Vec<f32> {
+    let n = 2*core_layers(s)*s.passes+1
+    let x = zeros(loop_rows(s)*s.hidden)
+    let rng = Generator { state: 42 }
+    for i in 0..n*s.hidden {
+        let radius = (-2.0f32*(1.0-rng.uniform()).ln()).sqrt()
+        x[i] = radius*(6.2831853f32*rng.uniform()).cos()
+    }
+    for i in 3*n*s.hidden..x.len() { x[i] = 1.0 }
+    move x
+}
+
+priv fn loop_parameters(w: Weights, s: Shape) -> Vec<f32> fails { Problem } {
+    let x = read_matrix(w,"loopres.weight",loop_rows(s),s.hidden)?
+    if w.tuning.enabled && (try w.tuning.index.get("loopres")) is .Ok(i) {
+        residual(mut x,w.tuning.params[i].b)
+    }
+    move x
+}
+
+priv fn loop_read_plan(s: Shape, j: u64) -> LoopRead {
+    let width = 2*core_layers(s)
+    let split = 2*(core_layers(s)/2)
+    let n = width*s.passes+1
+    let exit = j == n-1
+    let start = if exit { j-width } else { j/width*width }
+    let local = j-start
+    let src: Vec<u64> = [0]
+    if start > 0 { src.push(start-width+split); src.push(start) }
+    if local >= split { src.push(start+split) }
+    let extend = local != 0 && local != split && !exit
+    if extend || exit { src.push(j) }
+    LoopRead { sources: move src, layer: s.layers/4+local/2, visit: s.layers/4+j/2, extend,
+               query: n+2*j, content: n+2*j+1, scale: 3*n+local }
+}
+
+// Compute the value and, when dy is supplied, scatter both paths of
+// the read adjoint to their source nodes. Scores use FP32 (Eq. 16).
+priv fn loop_mix(r: LoopRead, d: u64, phi: [f32], nodes: Vec<Vec<f32>>, dy: [f32],
+                 mut grad: Vec<Vec<f32>>, mut dp: Vec<f32>) -> Vec<f32> {
+    let q = phi[r.query*d..(r.query+1)*d]
+    let c = phi[r.content*d..(r.content+1)*d]
+    let g = phi[r.scale*d..(r.scale+1)*d]
+    let gc = Vec.from_fn(d,{ k => g[k]*c[k] })
+    let count = r.sources.len()
+    let bias = zeros(count)
+    let inv = zeros(count)
+    let weights = zeros(count)
+    let out = zeros(nodes[0].len())
+    for i in 0..count {
+        let a = r.sources[i]*d
+        bias[i] = dot(q,phi[a..a+d])
+    }
+    for t in 0..out.len()/d {
+        let at = t*d
+        for i in 0..count {
+            let v = nodes[r.sources[i]].view_of()[at..at+d]
+            inv[i] = 1.0/(dot(v,v)/d.to_f32()+0.000001).sqrt()
+            weights[i] = bias[i]+dot(gc,v)*inv[i]
+        }
+        let _ = softmax(mut weights.slice_mut(0,count))
+        for i in 0..count {
+            axpy(mut out.slice_mut(at,at+d),nodes[r.sources[i]].view_of()[at..at+d],weights[i])
+        }
+        if dy.len == 0 { continue }
+        let delta = dy[at..at+d]
+        let common = dot(delta,out.view_of()[at..at+d])
+        for i in 0..count {
+            let id = r.sources[i]
+            let v = nodes[id].view_of()[at..at+d]
+            let a = weights[i]*(dot(delta,v)-common)
+            let b = a*inv[i]
+            axpy(mut dp.slice_mut(id*d,(id+1)*d),q,a)
+            axpy(mut dp.slice_mut(r.query*d,(r.query+1)*d),phi[id*d..(id+1)*d],a)
+            for k in 0..d {
+                dp[r.content*d+k] += b*g[k]*v[k]
+                dp[r.scale*d+k] += b*c[k]*v[k]
+            }
+            let dx = grad[id].slice_mut(at,at+d)
+            axpy(mut dx,delta,weights[i])
+            axpy(mut dx,gc,b)
+            axpy(mut dx,v,-b*dot(gc,v)*inv[i]*inv[i]/d.to_f32())
+        }
+    }
+    move out
+}
+
+priv fn loop_value(r: LoopRead, d: u64, phi: [f32], nodes: Vec<Vec<f32>>) -> Vec<f32> {
+    let grad: Vec<Vec<f32>> = []
+    let dp: Vec<f32> = []
+    loop_mix(r,d,phi,nodes,[],mut grad,mut dp)
+}
+
+priv fn loop_branch(w: Weights, s: Shape, j: u64, layer: u64, x: [f32], pos: u64, keep: bool,
+                    mut state: LayerState, mut t: DenseTrace, layout: PackedLayout)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let names = dense_layout(s)
+    let bias = decoder_bias(w,s)
+    if j%2 == 0 {
+        t.input = norm(w,"$p.${names.input}.weight",x,s.hidden,s.eps,bias)?
+        t.pre_post = layer_attention(w,s,layer,t.input,pos,keep,mut state,mut t.attention,t.record,layout)?
+        if names.post.is_empty() { return std.mem.take(mut t.pre_post) }
+        norm(w,"$p.${names.post}.weight",t.pre_post,s.hidden,s.post_eps,bias)?
+    } else {
+        let v = norm(w,"$p.${names.mid}.weight",x,s.hidden,s.eps,bias)?
+        t.pre_out = dense_mlp(w,s,p,v,mut t)?
+        if t.record { t.v = move v }
+        if names.post_ffn.is_empty() { return std.mem.take(mut t.pre_out) }
+        norm(w,"$p.${names.post_ffn}.weight",t.pre_out,s.hidden,s.post_eps,bias)?
+    }
+}
+
+// Eq. 17 averages the ratio of norms at each position, before readout.
+priv fn loop_magnitude(nodes: Vec<Vec<f32>>, split: u64, d: u64) -> f64 {
+    let end = nodes.len()-1
+    let total = 0.0f64
+    for i in 0..nodes[0].len()/d {
+        let a = 0.0f64
+        let b = 0.0f64
+        for k in i*d..(i+1)*d {
+            let x = nodes[end][k].to_f64()+nodes[split][k].to_f64()
+            let h = nodes[0][k].to_f64()
+            a += x*x
+            b += h*h
+        }
+        if b > 0.0 { total += (a/b).sqrt() }
+    }
+    total
+}
+
+priv fn loop_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let edge = s.layers/4
+    let width = 2*core_layers(s)
+    let phi = loop_parameters(w,s)?
+    let x = dense_embeddings(w,s,ids)?
+    for i in 0..edge {
+        let t = DenseTrace {}
+        let y = dense_block(w,s,i,x,h.pos,h.keep,mut h.layers[i],mut t,tape.layout)?
+        if tape.record { tape.inputs.push(move x) }
+        x = move y
+        h.taps.capture(i,x)
+        h.finish_layer(i)
+    }
+    let nodes: Vec<Vec<f32>> = [move x]
+    for j in 0..width*s.passes {
+        let r = loop_read_plan(s,j)
+        let input = loop_value(r,s.hidden,phi,nodes)
+        let t = DenseTrace {}
+        let y = loop_branch(w,s,j,r.layer,input,h.pos,h.keep,mut h.layers[r.visit],mut t,tape.layout)?
+        if r.extend {
+            residual(mut y,nodes[j])
+            if !tape.record { nodes[j] = [] }
+        }
+        nodes.push(move y)
+        if j%2 == 1 {
+            if j/width+1 == s.passes { h.taps.capture(r.layer,nodes[j+1]) }
+            h.finish_layer(r.visit)
+        }
+        if tape.measure && (j+1)%width == 0 {
+            tape.magnitudes.push(loop_magnitude(nodes,j+1-width+2*(core_layers(s)/2),s.hidden))
+        }
+    }
+    let top = loop_value(loop_read_plan(s,width*s.passes),s.hidden,phi,nodes)
+    if tape.record { tape.nodes = move nodes }
+    for i in s.layers-edge..s.layers {
+        let visit = i+(s.passes-1)*core_layers(s)
+        let t = DenseTrace {}
+        let y = dense_block(w,s,i,top,h.pos,h.keep,mut h.layers[visit],mut t,tape.layout)?
+        if tape.record { tape.inputs.push(move top) }
+        top = move y
+        h.taps.capture(i,top)
+        h.finish_layer(visit)
+    }
+    let out = norm(w,final_norm(s),top,s.hidden,s.eps,final_bias(w,s))?
+    if tape.record { tape.raw = move top }
+    move out
+}
+
+// A full model accumulates directly into physical weights. Adapter
+// training reuses the same reverse graph, including frozen projections.
+priv fn loop_reverse(w: Weights, s: Shape, tape: Checkpoints, move dy: Vec<f32>,
+                     mut u: Updates, mut model: PreModel) -> Vec<f32> needs { Apple } fails { Problem } {
+    let full = !model.params.is_empty()
+    let edge = s.layers/4
+    let i = edge
+    while i > 0 {
+        i -= 1
+        let x = tape.inputs[edge+i]
+        let layer = s.layers-edge+i
+        dy = if full { pre_block_backward(w,mut model,s,layer,x,dy,tape.layout)? }
+             else { dense_backward(w,s,layer,x,dy,mut u,tape.layout)? }
+    }
+    let phi = loop_parameters(w,s)?
+    let dp = zeros(phi.len())
+    let grads = Vec.from_fn(tape.nodes.len(),{ _ => zeros(dy.len()) })
+    let j = tape.nodes.len()-1
+    let _ = loop_mix(loop_read_plan(s,j),s.hidden,phi,tape.nodes,dy,mut grads,mut dp)
+    while j > 0 {
+        j -= 1
+        let r = loop_read_plan(s,j)
+        let g = grads.pop() ?? fail bad("Missing LoopRes node")
+        if r.extend { residual(mut grads[j],g) }
+        let x = loop_value(r,s.hidden,phi,tape.nodes)
+        let state = LayerState {}
+        let t = DenseTrace { record: true }
+        let _ = loop_branch(w,s,j,r.layer,x,0,false,mut state,mut t,tape.layout)?
+        let dx = if full {
+            if j%2 == 0 { pre_attention_pull(w,s,r.layer,x,t,g,mut model)? }
+            else { pre_ff_pull(w,s,r.layer,x,t,g,mut model)? }
+        } else {
+            if j%2 == 0 { dense_attention_pull(w,s,r.layer,x,t,g,mut u)? }
+            else { dense_ff_pull(w,s,r.layer,x,t,g,mut u)? }
+        }
+        let _ = loop_mix(r,s.hidden,phi,tape.nodes,dx,mut grads,mut dp)
+    }
+    if full {
+        let id = pre_id(model,"loopres.weight")?
+        residual(mut model.params[id].opt.grad,dp)
+    } else if w.tuning.enabled && (try w.tuning.index.get("loopres")) is .Ok(id) {
+        residual(mut u.states[id].b.grad,dp)
+    }
+    dy = grads.pop() ?? fail bad("Missing prelude gradient")
+    i = edge
+    while i > 0 {
+        i -= 1
+        dy = if full { pre_block_backward(w,mut model,s,i,tape.inputs[i],dy,tape.layout)? }
+             else { dense_backward(w,s,i,tape.inputs[i],dy,mut u,tape.layout)? }
+    }
+    move dy
+}

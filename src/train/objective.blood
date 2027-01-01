@@ -44,7 +44,7 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
            (c.distill && (c.same_reference || !c.old.is_empty())) ||
            ((c.distill || c.policy.kl > 0.0) && !c.same_reference && c.reference.len() != labeled.len()) { fail bad("Invalid policy loss dimensions") }
     }
-    let tape = Checkpoints { record: factor != 0.0 }
+    let tape = Checkpoints { record: factor != 0.0,measure: factor == 0.0 && s.passes > 0 }
     let blocks: Vec<DocumentTape> = []
     let resident = if packed { reserve_tape(w,s,n,tape.record,false,seq.local_pos.view_of()[0..n])? }
         else { reserve_tape(w,s,n,tape.record)? }
@@ -137,6 +137,7 @@ priv fn decoder_objective(w: Weights, s: Shape, seq: Sequence, mut prefix: Prefi
         else if std.os.target() == .MacOs && ink is .Some(loop_state) { ink_train_reverse(loop_state,w,s,tape,dh,mut u)? }
         else { training_reverse(w,s,ids,prefix,tape,dh,mut u)? }
     }
+    score.magnitudes = move tape.magnitudes
     move score
 }
 

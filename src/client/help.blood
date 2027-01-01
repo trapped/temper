@@ -9,7 +9,7 @@ priv fn command_actions(cmd: str) -> str {
         "draft" => "cache train eval"
         "worker" => "diloco"
         "distill" => "cache train"
-        "edit" => "abliterate thinkingless lobotomize prune"
+        "edit" => "abliterate thinkingless lobotomize prune loop"
         "runs" => "plan create list counts get watch wait view cancel resume metrics checkpoints logs events"
         "projects" => "list create link current move"
         "artifacts" => "list get download export"

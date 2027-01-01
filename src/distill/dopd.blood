@@ -1,0 +1,201 @@
+namespace temper
+
+// Offline behavior and teacher scores are immutable for a replay block.
+// Position i is the last token of the prefix that predicted ids[i+1].
+@derive(std.Json)
+priv struct AnchorScores {
+    position: u64, top_ids: Vec<u64> = [], b: Vec<f64>,
+    log_t_plus: Vec<f64>, log_t_minus: Vec<f64> = [],
+}
+
+@derive(std.Json)
+priv struct RolloutBlock { ids: Vec<u64>, targets: Vec<AnchorScores> }
+
+priv struct Tilt {
+    position: u64, ids: Vec<u64>, b: Vec<f64>, log_q: Vec<f64>, mass: f64,
+}
+
+priv struct DopdRow { ids: Vec<u64>, targets: Vec<Tilt> = [] }
+
+priv fn dopd_lse(x: [f64]) -> f64 {
+    let high = x[0]
+    for v in x { high = std.num.max(high,v) }
+    let sum = 0.0f64
+    for v in x { sum += (v-high).exp() }
+    high+sum.ln()
+}
+
+// Equation 3. Dense records select K here. Sparse records have already
+// selected K at rollout time and carry unnormalized-by-K probabilities.
+priv fn dopd_target(a: AnchorScores, vocab: u64) -> Tilt fails { Problem } {
+    let dense = a.top_ids.is_empty()
+    let n = if dense { vocab } else { 16u64 }
+    if vocab <= 16 || (!dense && a.top_ids.len() != n) || a.b.len() != n || a.log_t_plus.len() != n ||
+       (!a.log_t_minus.is_empty() && a.log_t_minus.len() != n) { fail bad("Expected 16 aligned scores or full vocabulary vectors") }
+    let ids: Vec<u64> = []
+    let total = 0.0f64
+    for i in 0..n {
+        let v = a.b[i]
+        if !v.is_finite() || v <= 0.0 || v > 1.0 || !a.log_t_plus[i].is_finite() || a.log_t_plus[i] > 0.0 ||
+           (!a.log_t_minus.is_empty() && (!a.log_t_minus[i].is_finite() || a.log_t_minus[i] > 0.0)) {
+            fail bad("Invalid behavior probability or teacher log probability")
+        }
+        total += v
+        if !dense {
+            if a.top_ids[i] >= vocab || ids.contains(a.top_ids[i]) || (i > 0 && v > a.b[i-1]) { fail bad("Expected distinct top IDs in descending student probability order") }
+            ids.push(a.top_ids[i])
+        } else {
+            if ids.len() == 16 && v <= a.b[ids[15]] { continue }
+            if ids.len() < 16 { ids.push(i) }
+            let at = ids.len()-1
+            while at > 0 && v > a.b[ids[at-1]] { ids[at] = ids[at-1]; at -= 1 }
+            ids[at] = i
+        }
+    }
+    if dense && (total-1.0).abs() > 0.000001 { fail bad("Student distribution must sum to one") }
+    let b: Vec<f64> = []
+    let log_q: Vec<f64> = []
+    let mass = 0.0f64
+    for j in 0..16u64 {
+        let i = if dense { ids[j] } else { j }
+        let v = a.b[i]
+        let reference = if a.log_t_minus.is_empty() { v.ln() } else { a.log_t_minus[i] }
+        mass += v
+        b.push(v)
+        log_q.push(v.ln()+0.5*(a.log_t_plus[i]-reference))
+    }
+    if mass >= 1.0 || 1.0-mass > (vocab-16).to_f64()*b[15]+0.000001 {
+        fail bad("Inconsistent top-16 and tail mass")
+    }
+    b.push(1.0-mass)
+    log_q.push((1.0-mass).ln())
+    let z = dopd_lse(log_q)
+    for i in 0..17u64 { log_q[i] -= z }
+    Tilt { position: a.position,ids: move ids,b: move b,log_q: move log_q,mass }
+}
+
+// Equation 4. Log-sum-exp over omitted logits avoids cancellation when
+// p(tail) is tiny. Its pullback is the conditional softmax on that set.
+priv fn dopd_loss(s: Shape, t: Tilt, mut logits: [f32]) -> f64 fails { Problem } {
+    let z = Vec.filled(logits.len,0.0f64)
+    let group = Vec.filled(logits.len,16u64)
+    for i in 0..16u64 { group[t.ids[i]] = i }
+    let tail: Vec<f64> = []
+    for i in 0..logits.len {
+        let v = logits[i].to_f64()*s.logit_scale.to_f64()
+        if s.softcap > 0.0 { v = s.softcap.to_f64()*(v/s.softcap.to_f64()).tanh() }
+        z[i] = v
+        if group[i] == 16 { tail.push(v) }
+    }
+    let all = dopd_lse(z)
+    let other = dopd_lse(tail)
+    let g = Vec.filled(17,0.0f64)
+    let loss = 0.0f64
+    let sum = 0.0f64
+    for i in 0..17u64 {
+        let x = if i == 16 { other } else { z[t.ids[i]] }
+        let e = x-all-t.log_q[i]
+        loss += t.b[i]*e*e/t.mass
+        g[i] = 2.0*t.b[i]*e/t.mass
+        sum += g[i]
+    }
+    for i in 0..logits.len {
+        let direct = if group[i] == 16 { g[16]*(z[i]-other).exp() } else { g[group[i]] }
+        let slope = if s.softcap > 0.0 { 1.0-z[i]*z[i]/(s.softcap.to_f64()*s.softcap.to_f64()) } else { 1.0f64 }
+        logits[i] = ((direct-sum*(z[i]-all).exp())*slope*s.logit_scale.to_f64()).to_f32()
+        if !logits[i].is_finite() { fail bad("Nonfinite DOPD derivative") }
+    }
+    if !loss.is_finite() { fail bad("Nonfinite DOPD loss") }
+    loss
+}
+
+priv fn dopd_rows(raw: str, s: Shape, mut m: DistillCache) -> Vec<DopdRow> fails { Problem } {
+    let rows: Vec<DopdRow> = []
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        let a = std.json.decode<RolloutBlock>(line) ?? fail bad("Invalid DOPD rollout ${rows.len()+1}")
+        let n = a.ids.len()
+        if n < 2 || n-1 > s.context || a.targets.is_empty() { fail bad("Empty or overlong DOPD rollout") }
+        for id in a.ids { if id >= s.vocab { fail bad("Invalid rollout token") } }
+        let row = DopdRow { ids: move a.ids }
+        let next = 0u64
+        for item in a.targets {
+            if item.position < next || item.position >= n-1 { fail bad("Expected increasing DOPD prediction positions") }
+            row.targets.push(dopd_target(item,s.vocab)?)
+            next = item.position+1
+        }
+        m.sequences += 1
+        m.tokens += row.targets.len()
+        m.longest = std.num.max(m.longest,n)
+        rows.push(move row)
+    }
+    if rows.is_empty() { fail bad("Empty DOPD block") }
+    move rows
+}
+
+priv fn dopd_batch(mut session: Session, rows: Vec<DopdRow>, start: u64, count: u64, lr: f32, mut u: Updates)
+    -> DistillMetric needs { Apple } fails { Problem } {
+    let train = lr > 0.0
+    session.weights.tuning.training = train
+    let m = DistillMetric { optimizer_step: u.step,tokens: 0,sequences: count,loss: 0.0,grad_norm: 0.0,lr }
+    let s = session.shape
+    let d = s.hidden
+    for i in start..start+count {
+        let row = rows[i]
+        let ids = row.ids.view_of()[0..row.ids.len()-1]
+        let tape = Checkpoints { record: train }
+        let prefix = Prefix {}
+        let h = training_forward(session.weights,s,ids,mut prefix,mut tape)?
+        let dh = zeros(h.len())
+        // Tile the head over supervised positions only. Each target
+        // belongs to the rollout, never to the current model's top K.
+        let first = 0u64
+        while first < row.targets.len() {
+            let n = vocab_count(.None,s,row.targets.len()-first)
+            let x = zeros(n*d)
+            for j in 0..n {
+                let at = row.targets[first+j].position*d
+                for k in 0..d { x[j*d+k] = h[at+k] }
+            }
+            let z = base_scores(session.weights,s,x)?
+            for j in 0..n {
+                m.loss += dopd_loss(s,row.targets[first+j],mut z.slice_mut(j*s.vocab,(j+1)*s.vocab))?
+            }
+            if train {
+                let dx = head_adjoint(session.weights,s,z)?
+                for j in 0..n {
+                    let at = row.targets[first+j].position*d
+                    for k in 0..d { dh[at+k] = dx[j*d+k] }
+                }
+            }
+            m.tokens += n
+            first += n
+        }
+        if train { training_reverse(session.weights,s,ids,prefix,tape,dh,mut u)? }
+    }
+    m.loss /= m.tokens.to_f64()
+    if train {
+        m.grad_norm = update_tuning(mut session.weights.tuning,mut u,lr,m.tokens.to_f32(),0.0,1.0)?
+        m.optimizer_step = u.step
+    }
+    move m
+}
+
+priv fn fit_dopd(rows: Vec<DopdRow>, mut session: Session, c: Config, log: str, mut result: DistillResult)
+    needs { std.sys.Fs,Apple } fails { Problem } {
+    session.weights.tuning = build_tuning(session.shape,c)?
+    let u = updates(session.weights.tuning,c.seed)
+    atom(log,"")?
+    let cursor = 0u64
+    for i in 0..c.iters {
+        let count = std.num.min(c.batch_size,rows.len()-cursor)
+        let m = dopd_batch(mut session,rows,cursor,count,c.learning_rate,mut u)?
+        if i == 0 { result.initial_loss = .Some(m.loss); result.probe_tokens = m.tokens }
+        result.trained_tokens += m.tokens
+        append_line(log,std.json.encode(m))?
+        cursor = (cursor+count)%rows.len()
+    }
+    let probe = dopd_batch(mut session,rows,0,std.num.min(c.batch_size,rows.len()),0.0,mut u)?
+    result.final_loss = .Some(probe.loss)
+    result.optimizer_step = u.step
+}

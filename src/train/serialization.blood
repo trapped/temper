@@ -124,6 +124,11 @@ priv fn read_external_tuning(path: str, shape: Shape) -> Tuning needs { std.sys.
     let l = Tuning { first: shape.layers }
     for t in decoder_targets(shape,cfg)? {
         let key = t.name
+        if key == "loopres" {
+            l.index.insert(key.clone(),l.targets.len())
+            l.targets.push(t.clone())
+            continue
+        }
         if !w.has("$key.lora_a") && (try factor_name(w,key,true)).is_err() { continue }
         let parts = std.text.split(key,".")
         let layer = std.num.parse_u64(parts[1]) ?? fail bad("Invalid layer in adapter")
@@ -131,9 +136,10 @@ priv fn read_external_tuning(path: str, shape: Shape) -> Tuning needs { std.sys.
         l.index.insert(key.clone(),l.targets.len())
         l.targets.push(t.clone())
     }
-    if l.targets.is_empty() || w.tensors.len() != 2*l.targets.len() { fail bad("Unrecognized or incomplete decoder LoRA matrices in $path") }
+    let routes = if shape.passes > 0 { 1u64 } else { 0u64 }
+    if l.targets.len() <= routes || w.tensors.len() != 2*l.targets.len()-routes { fail bad("Unrecognized or incomplete decoder LoRA matrices in $path") }
     let _ = parameter_count(l.targets,cfg.rank)?
-    for t in l.targets { l.params.push(adapter(t.input,t.output,cfg.rank,cfg.alpha,0.0,0)) }
+    for t in l.targets { l.params.push(adapter(t.input,t.output,if t.name == "loopres" { 0u64 } else { cfg.rank },cfg.alpha,0.0,0)) }
     restore_tuning(mut l,w)?
     move l
 }

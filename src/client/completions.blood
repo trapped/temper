@@ -257,7 +257,7 @@ priv fn completion_values(fish: bool) -> str {
         ("quantize:*:--group-size","32 64 128"),
         ("quantize:*:--format","mlx fp8 int4"),
         ("quantize:*:--dtype","f16 bf16"),
-        ("distill:*:--loss","forward-kl reverse-kl js"),
+        ("distill:*:--loss","forward-kl reverse-kl js dopd"),
         ("artifacts:*:--format","dir mlx peft-dir archive"),
         ("fuse:*:--dtype","auto source f16 bf16 f32"),
         ("eval:*:--metric","loss exact retrieval router reward"),

@@ -48,6 +48,10 @@ priv fn pre_specs(s: Shape) -> Vec<PreSpec> fails { Problem } {
     }
     let targets = decoder_targets(s,Config { num_layers: s.layers })?
     for t in targets {
+        if t.name == "loopres" {
+            specs.push(PreSpec { name: "loopres.weight",dims: [t.output,t.input] })
+            continue
+        }
         let gain: f32 = 1.0/t.input.to_f32().sqrt()
         if t.name.ends_with(".o_proj") || t.name.ends_with(".down_proj") || t.name.ends_with(".out_proj") {
             gain /= (2.0*s.layers.to_f32()).sqrt()
@@ -85,7 +89,7 @@ priv fn pre_init(s: Shape, seed: u64) -> PreModel fails { Problem } {
     let model = PreModel { rng: Generator { state: seed } }
     for t in pre_specs(s)? {
         let n = pre_elements(t.dims)
-        let value = if t.limit > 0.0 { model.rng.init(n,t.limit) } else { Vec.filled(n,t.fill) }
+        let value = if t.name == "loopres.weight" { loop_initial(s) } else if t.limit > 0.0 { model.rng.init(n,t.limit) } else { Vec.filled(n,t.fill) }
         pre_parameter(mut model,t,move value,zeros(n),if t.muon { [] } else { zeros(n) })
     }
     move model
@@ -344,6 +348,15 @@ priv fn pre_block_backward(w: Weights, mut model: PreModel, s: Shape, layer: u64
     let t = DenseTrace { record: true }
     let state = LayerState {}
     let _ = dense_block(w,s,layer,x,0,false,mut state,mut t,layout)?
+    let dx = pre_ff_pull(w,s,layer,t.mid,t,dy,mut model)?
+    residual(mut dx,dy)
+    let da = pre_attention_pull(w,s,layer,x,t,dx,mut model)?
+    residual(mut dx,da)
+    move dx
+}
+
+priv fn pre_ff_pull(w: Weights, s: Shape, layer: u64, x: [f32], t: DenseTrace, dy: [f32], mut model: PreModel)
+    -> Vec<f32> needs { Apple } fails { Problem } {
     let p = "layers.$layer"
     let names = dense_layout(s)
     let bias = decoder_bias(w,s)
@@ -354,17 +367,23 @@ priv fn pre_block_backward(w: Weights, mut model: PreModel, s: Shape, layer: u64
     let g = dense_gate_adjoint(t.gate,t.up,dg,s.relu2)
     let dv = pre_linear(w.backend,mut model,"$p.${names.gate}",t.v,g.gate)?
     residual(mut dv,pre_linear(w.backend,mut model,"$p.${names.up}",t.v,g.up)?)
-    let dx = pre_norm(mut model,"$p.${names.mid}.weight",t.mid,dv,d,s.eps,bias)?
-    residual(mut dx,dy)
-    let da = if names.post.is_empty() { dx.clone() }
-        else { pre_norm(mut model,"$p.${names.post}.weight",t.pre_post,dx,d,s.post_eps,bias)? }
+    pre_norm(mut model,"$p.${names.mid}.weight",x,dv,d,s.eps,bias)?
+}
+
+priv fn pre_attention_pull(w: Weights, s: Shape, layer: u64, x: [f32], t: DenseTrace, dy: [f32], mut model: PreModel)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let names = dense_layout(s)
+    let bias = decoder_bias(w,s)
+    let d = s.hidden
+    let da = if names.post.is_empty() { dy.to_vec() }
+        else { pre_norm(mut model,"$p.${names.post}.weight",t.pre_post,dy,d,s.post_eps,bias)? }
     let di = match s.kinds[layer] {
         "conv" => pre_short_conv(w.backend,mut model,s,layer,t.input,t.attention.short,da)?
         "linear_attention" => pre_delta(w,mut model,s,layer,t.input,t.attention.delta,da)?
         _ => pre_attention(w.backend,mut model,s,layer,t.input,t.attention.full,da)?
     }
-    residual(mut dx,pre_norm(mut model,"$p.${names.input}.weight",x,di,d,s.eps,bias)?)
-    move dx
+    pre_norm(mut model,"$p.${names.input}.weight",x,di,d,s.eps,bias)?
 }
 
 @derive(Copy)
@@ -435,7 +454,10 @@ priv fn pre_objective(w: Weights, s: Shape, seq: Sequence, mut model: PreModel, 
     if score.labels == 0 || !score.nll.is_finite() { fail bad("Nonfinite or empty pretraining loss") }
     if backward {
         let g = pre_norm(mut model,final_norm(s),tape.raw,dh,d,s.eps,final_bias(w,s))?
-        if s.block_attnres {
+        if s.passes > 0 {
+            let u = Updates { rng: Generator { state: 0 } }
+            g = loop_reverse(w,s,tape,move g,mut u,mut model)?
+        } else if s.block_attnres {
             g = pre_depth_reverse(w,mut model,s,tape,move g)?
         } else {
             let layer = s.layers
@@ -540,6 +562,8 @@ priv fn pre_shape(raw: str) -> Shape fails { Problem } {
         kernel: if lfm { number(c,"conv_L_cache",7) } else { number(c,"linear_conv_kernel_dim",4) },
         tied: c.bool_or("tie_word_embeddings",root.bool_or("tie_word_embeddings",lfm) ?? lfm) ?? fail bad("Invalid embedding tying"),
     }
+    configure_loop(mut s,root)?
+    if s.passes > 0 && math.stack { fail bad("LoopRes cannot use depth stacking") }
     if math.head_steps > 0 && family != "tiny" { fail bad("Per-head Muon requires a plain transformer") }
     if s.block_attnres && family != "tiny" { fail bad("block_attnres requires a plain transformer") }
     if lfm {
@@ -648,9 +672,10 @@ priv fn pre_defaults(a: Args, mut c: Config, m: Model, raw: str, validation: str
         }
     }
     c.num_layers = s.layers
-    c.mask_prompt = false
+    if s.passes == 0 { c.mask_prompt = false }
     let n = pre_count(s)?
     let info = TrainingDefaults { uma_gib: uma,reason: "Random initialization · $n trainable parameters · Muon and AdamW" }
+    if s.passes > 0 { info.reason = "LoopRes checkpoint · $n trainable parameters · Muon and AdamW" }
     for key in ["learning-rate","max-length","schedule","warmup-steps","min-lr","schedule-steps",
                 "batch-size","accumulation",if c.iters > 0 { "iters" } else { "epochs" }] {
         info.sources.insert(std.text.replace(key,"-","_"),if a.has(key) { "set" } else { "auto" })
@@ -671,7 +696,7 @@ priv fn pre_plan(c: Config, raw: str, validation: str, dir: str) -> Plan needs {
     let config = c.clone()
     config.schedule_steps = horizon
     config.num_layers = s.layers
-    config.mask_prompt = false
+    if s.passes == 0 { config.mask_prompt = false }
     if c.iters > 0 { config.epochs = (microbatches+per-1)/per }
     Plan {
         config: move config,model: move m,device: resolve_device(c.device)?,sha256: digest(raw),
@@ -705,6 +730,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     // Keep the canonical default configuration and checkpoint fingerprint
     // byte-identical to earlier exports.
     let extra = ""
+    if s.passes > 0 { extra.push(",\"temper_loop_passes\":${s.passes}") }
     if s.block_attnres { extra.push(",\"block_attnres\":true") }
     if s.relu2 { extra.push(",\"hidden_act\":\"relu2\"") }
     if s.softcap != 0.0 { extra.push(",\"final_logit_softcapping\":${std.json.encode(s.softcap)}") }
@@ -814,9 +840,9 @@ priv fn pre_check_document(t: Tokenizer, c: Config, s: Shape, row: Record, mut s
     while start+1 < n {
         let part = pre_fragment(seq,c.max_length,mut start)
         for i in 0..part.ids.len() {
-            if part.ids[i] >= s.vocab || part.mask[i] != (i > 0) { fail bad("Invalid pretraining token or mask") }
+            if part.ids[i] >= s.vocab || (!t.mask_prompt && part.mask[i] != (i > 0)) { fail bad("Invalid pretraining token or mask") }
         }
-        stats.supervised += part.ids.len()-1
+        for label in part.mask { if label { stats.supervised += 1 } }
     }
     if stats.records == 0 || n < stats.min_tokens { stats.min_tokens = n }
     stats.max_tokens = std.num.max(stats.max_tokens,n)
@@ -828,6 +854,7 @@ priv fn pre_check_document(t: Tokenizer, c: Config, s: Shape, row: Record, mut s
 priv fn pretrain_preflight(p: Plan, raw: str, validation: str) -> Preflight needs { std.sys.Fs } fails { Problem } {
     let s = pre_source(p.model,p.base_path)?
     let t = pre_tokenizer(pre_tokenizer_text(p.base_path,s)?,s)?
+    t.mask_prompt = p.config.mask_prompt
     let check = Preflight {}
     let offset: u64 = 0
     for i in 0..p.records+p.eval_records {
@@ -852,7 +879,9 @@ priv fn pre_next(mut stream: PreStream, c: Config, t: Tokenizer, raw: [u8], mut 
     let rows = PreRows {}
     while rows.docs.len() < c.batch_size {
         if stream.start+1 < stream.seq.ids.len() {
-            rows.docs.push(pre_fragment(stream.seq,c.max_length,mut stream.start))
+            let part = pre_fragment(stream.seq,c.max_length,mut stream.start)
+            if !part.mask.contains(true) { continue }
+            rows.docs.push(move part)
             rows.weights.push(stream.weight)
         } else {
             if stream.left == 0 { break }
@@ -957,6 +986,18 @@ priv fn pre_snapshot(dir: str, p: Plan) -> str needs { std.sys.Fs } fails { Prob
     make_dir(init)?
     atom("$init/config.json",pre_config(s,pre_math_source(p.base_path)?))?
     atom("$init/tokenizer.json",pre_tokenizer_text(p.base_path,s)?)?
+    if s.passes > 0 && p.resume_from.is_empty() {
+        let w = load_weights(p.base_path)?
+        defer w.close()
+        if w.folded_norm { fail bad("Full LoopRes training requires unfolded weights") }
+        let opts = std.sys.CopyOptions { overwrite: .FailIfExists,mode: .Default }
+        for path in w.paths {
+            let leaf = std.path.file_name(path) ?? fail bad("Invalid checkpoint shard")
+            let _ = std.sys.Fs.copy_file_with(path,"$init/$leaf",opts) ?? fail bad("Cannot snapshot LoopRes weights")
+        }
+        let index = "model.safetensors.index.json"
+        if exists("${p.base_path}/$index") { atom("$init/$index",read_text("${p.base_path}/$index")?)? }
+    }
     move init
 }
 
@@ -1124,6 +1165,20 @@ priv fn pre_restore(w: Weights, s: Shape, state: PreState) -> PreModel fails { P
 
 priv fn pre_start(root: str, dir: str, p: Plan, mut run: Run, s: Shape, mut guard: HealthWindow,
                   fingerprint: str, raw: [u8]) -> (PreModel,u64) needs { std.sys.Fs } fails { Problem } {
+    if p.resume_from.is_empty() && s.passes > 0 {
+        let w = load_weights(p.base_path)?
+        defer w.close()
+        let model = PreModel { rng: Generator { state: p.config.seed } }
+        for spec in pre_specs(s)? {
+            let n = pre_elements(spec.dims)
+            let shape = w.tensor(spec.name)?.shape
+            if shape != spec.dims && !(spec.name.ends_with(".conv.conv.weight") && shape == [s.hidden,s.kernel,1]) {
+                fail bad("Expected unquantized LoopRes tensor ${spec.name}")
+            }
+            pre_parameter(mut model,spec,w.vector(spec.name,n)?,zeros(n),if spec.muon { [] } else { zeros(n) })
+        }
+        return (move model,0)
+    }
     if p.resume_from.is_empty() { return (pre_init(s,p.config.seed)?,0) }
     let source = run_dir(root,p.resume_from)?
     let cp = read_checkpoint(source,p.resume_step)?
@@ -1308,6 +1363,7 @@ priv fn pre_run(root: str, dir: str, mut run: Run, p: Plan, start: u64, raw: [u8
     let fingerprint = pre_fingerprint(p,s,text,math)
     let t = pre_tokenizer(text,s)?
     let c = p.config
+    t.mask_prompt = c.mask_prompt
     let guard = HealthWindow {}
     let (model,offset) = pre_start(root,dir,p,mut run,s,mut guard,fingerprint,raw)?
     model.math = math

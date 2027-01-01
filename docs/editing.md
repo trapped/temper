@@ -14,6 +14,22 @@ temper edit lobotomize ./model --forget target.jsonl --retain canaries.jsonl \
   -o ./candidate --json
 ```
 
+## Add recurrent depth with LoopRes
+
+[ReDAPT](https://arxiv.org/pdf/2612.44397v1) reuses the middle layers of a trained decoder. Convert a standalone LFM3, plain transformer, Qwen3.5 or Muse safetensors checkpoint. Fuse existing adapters first.
+
+```sh
+temper edit loop ./lfm3 --passes 3 --plan --json
+temper edit loop ./lfm3 -o ./loop --passes 3
+temper infer ./loop "What is 23 times 17?" --max-tokens 32
+```
+
+The first and last `floor(L/4)` layers run once. Each pass runs two consecutive blocks from the remaining layers, with the extra layer in the second block for odd core depths. LFM3 runs layers 0–5, then 6–11 and 12–17 three times, then 18–23. That gives 48 layer visits with 24 physical layers. Token positions repeat across passes. Each visit has private KV, convolution or recurrent state.
+
+Each attention or convolution branch and each feed-forward branch reads a weighted mixture of the prelude, both previous blocks when available, the completed block in this pass and the partial sum in the current block. The coda reads the prelude and both blocks from each of the last two passes. The score combines a learned source key and query with a content score on the RMS-normalized source (Appendix B.1). Zero queries and content vectors, unit scales and seeded Gaussian keys initialize uniform reads. A one-pass conversion still uses these reads. Keep the original checkpoint as the ordinary decoder baseline.
+
+`--passes` defaults to 3 and accepts 1–16. The output must be new. Temper preserves the source tensor files, adds `loopres.safetensors` and an index, and records `temper_loop_passes` in the config. LFM3 with three passes adds 499,712 FP32 coefficients. The exporter reloads the staged model and checks finite logits before publication. Use a runtime that understands these residual reads. Continue with [SFT and offline distillation](training.md#train-a-loopres-decoder).
+
 ## Pruning routed experts
 
 [PURGE](https://arxiv.org/abs/2612.50731) removes whole routed experts from standalone Inkling, Neutrino and Qwen4 safetensors checkpoints. Run a plan first to check the tensor layouts, calibration rows and expected payload size. A plan writes nothing and does not fit the mask.

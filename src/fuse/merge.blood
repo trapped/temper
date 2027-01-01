@@ -13,7 +13,7 @@ priv fn patches(w: Weights, s: Shape) -> Vec<Patch> fails { Problem } {
     let tuning = w.tuning
     for i in 0..tuning.targets.len() {
         let t = tuning.targets[i]
-        let layer = std.num.parse_u64(std.text.split(t.name,".")[1]) ?? fail bad("Invalid layer in ${t.name}")
+        let layer = if t.name == "loopres" { 0u64 } else { std.num.parse_u64(std.text.split(t.name,".")[1]) ?? fail bad("Invalid layer in ${t.name}") }
         let p = Patch { key: "${t.name}.weight", a: i, input: t.input, output: t.output }
         if t.name.contains(".mlp.switch_mlp.") {
             let e = layout(w,s,layer)

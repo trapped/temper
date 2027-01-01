@@ -123,6 +123,15 @@ priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mu
     let t = DenseTrace { record: true }
     let state = LayerState {}
     let _ = dense_block(w,s,layer,x,0,false,mut state,mut t,layout)?
+    let dx = dense_ff_pull(w,s,layer,t.mid,t,dy,mut u)?
+    residual(mut dx,dy)
+    let da = dense_attention_pull(w,s,layer,x,t,dx,mut u)?
+    residual(mut dx,da)
+    move dx
+}
+
+priv fn dense_ff_pull(w: Weights, s: Shape, layer: u64, x: [f32], t: DenseTrace, dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
     let p = "layers.$layer"
     let names = dense_layout(s)
     let bias = decoder_bias(w,s)
@@ -133,12 +142,18 @@ priv fn dense_backward(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mu
     let g = dense_gate_adjoint(t.gate,t.up,dg,s.relu2)
     let dv = project_adjoint(w,"$p.${names.gate}",t.v,g.gate,d,h,mut u)?
     residual(mut dv,project_adjoint(w,"$p.${names.up}",t.v,g.up,d,h,mut u)?)
-    let dx = norm_adjoint(w,"$p.${names.mid}.weight",t.mid,dv,d,s.eps,bias)?
-    residual(mut dx,dy)
-    let da = if !names.post.is_empty() { norm_adjoint(w,"$p.${names.post}.weight",t.pre_post,dx,d,s.post_eps,bias)? } else { dx.clone() }
+    norm_adjoint(w,"$p.${names.mid}.weight",x,dv,d,s.eps,bias)?
+}
+
+priv fn dense_attention_pull(w: Weights, s: Shape, layer: u64, x: [f32], t: DenseTrace, dy: [f32], mut u: Updates)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let p = "layers.$layer"
+    let names = dense_layout(s)
+    let bias = decoder_bias(w,s)
+    let d = s.hidden
+    let da = if !names.post.is_empty() { norm_adjoint(w,"$p.${names.post}.weight",t.pre_post,dy,d,s.post_eps,bias)? } else { dy.to_vec() }
     let di = layer_attention_grad(w,s,layer,t.input,t.attention,da,mut u)?
-    residual(mut dx,norm_adjoint(w,"$p.${names.input}.weight",x,di,d,s.eps,bias)?)
-    move dx
+    norm_adjoint(w,"$p.${names.input}.weight",x,di,d,s.eps,bias)?
 }
 
 priv struct Prefix {
@@ -146,6 +161,7 @@ priv struct Prefix {
 }
 
 priv struct Checkpoints {
+    nodes: Vec<Vec<f32>> = [], measure: bool = false, magnitudes: Vec<f64> = [],
     layout: PackedLayout = PackedLayout {},
     record: bool = false,
     inputs: Vec<Vec<f32>> = [],
@@ -155,6 +171,10 @@ priv struct Checkpoints {
 
 priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut tape: Checkpoints)
     -> Vec<f32> needs { Apple } fails { Problem } {
+    if s.passes > 0 {
+        let h = History.create(s,false)
+        return loop_decoder(w,s,ids,mut h,mut tape)?
+    }
     if s.block_attnres {
         let h = History.create(s,false)
         return depth_decoder(w,s,ids,mut h,mut prefix,mut tape)?
@@ -191,6 +211,11 @@ priv fn dense_suffix(w: Weights, s: Shape, ids: [u64], mut prefix: Prefix, mut t
 priv fn dense_reverse(w: Weights, s: Shape, tape: Checkpoints, dy: [f32], mut u: Updates)
     needs { Apple } fails { Problem } {
     let dx = norm_adjoint(w,final_norm(s),tape.raw,dy,s.hidden,s.eps,final_bias(w,s))?
+    if s.passes > 0 {
+        let frozen = PreModel { rng: Generator { state: 0 } }
+        let _ = loop_reverse(w,s,tape,move dx,mut u,mut frozen)?
+        return
+    }
     if s.block_attnres { return depth_reverse(w,s,tape,move dx,mut u)? }
     let i = s.layers
     while i > w.tuning.first {

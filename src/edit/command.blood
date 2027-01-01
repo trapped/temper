@@ -15,6 +15,9 @@ priv const EDIT_HELP: str = r#"temper edit
     --max-retain-delta F  Maximum absolute NLL drift of any retain row (0.05)
     Publication always requires both gates and a larger drop than the control.
 
+  temper edit loop MODEL -o DIR [--passes 3] [--plan]
+    Share two middle blocks across passes. Always reload before publishing.
+
   temper edit prune MODEL -o DIR --keep M --calibration FILE
     --ratio R             Fraction to remove instead of --keep
     --transition-alpha F  Weight for predicting the end of reasoning (0.01)
@@ -90,6 +93,13 @@ priv fn edit_cli(e: Endpoint, a: Args) needs {
     std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,std.sys.Clock,LinuxFiles, Apple,objc.BlockRuntime,
 } fails { Problem } {
     if !e.remote.is_empty() { fail bad("Editing requires a local checkpoint") }
+    if a.word(1) == "loop" {
+        let r = edit_loop(e.root,a)?
+        if a.has("json") { json_out(r)?; return }
+        if r.planned || a.show_status() { say("LoopRes · ${r.prelude} + ${r.passes} × ${r.core} + ${r.coda} · ${r.visits} layer visits")? }
+        if !r.planned { say("Saved ${r.output}")? }
+        return
+    }
     if a.word(1) == "prune" { prune_cli(e.root,a)?; return }
     let r = edit_model(e.root,a)?
     if a.has("json") { json_out(r)?; return }

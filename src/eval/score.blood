@@ -8,6 +8,7 @@ pub struct ItemScore {
 
 @derive(std.Json)
 pub struct EvalResult {
+    pass_activations: Vec<f64> = [], a3_over_a1: Option<f64> = .None, activation_positions: u64 = 0,
     model: str, device: str, records: u64 = 0, tokens: u64 = 0, elapsed_ms: u64 = 0,
     routing: Option<RoutingMetrics> = .None,
     candidates: u64 = 0, mean_reciprocal_rank: Option<f32> = .None,
@@ -61,13 +62,18 @@ priv fn evaluation_rows(raw: str, metric: str, recipe: str, limit: u64) -> Vec<E
     move rows
 }
 
-priv fn score_loss(session: Session, row: EvalRow, c: Sampling, limit: u64) -> ItemScore needs { Apple } fails { Problem } {
+priv fn score_loss(session: Session, row: EvalRow, c: Sampling, limit: u64, mut out: EvalResult) -> ItemScore needs { Apple } fails { Problem } {
     let length = if row.record.route is .Some(_) && session.router is .Some(v) { v.max_length } else { std.u64.MAX }
     let seq = prepare(session.tok,row.record,length,c.thinking)?
     if seq.ids.len() > limit { fail bad("Row ${row.index} needs ${seq.ids.len()} tokens. Evaluation never truncates an answer.") }
     let prefix = Prefix {}
     let unused = Updates { rng: Generator { state: 0 } }
     let v = decoder_objective(session.weights,session.shape,seq,mut prefix,mut unused,0.0)?
+    if !v.magnitudes.is_empty() {
+        if out.pass_activations.is_empty() { out.pass_activations = Vec.filled(v.magnitudes.len(),0.0) }
+        for i in 0..v.magnitudes.len() { out.pass_activations[i] += v.magnitudes[i] }
+        out.activation_positions += seq.ids.len()-1
+    }
     ItemScore { index: row.index, id: row.id.clone(), category: row.category.clone(), tokens: v.tokens,
         score: v.loss/v.tokens.to_f32(), correct: v.correct }
 }
@@ -114,7 +120,7 @@ priv fn evaluate_session(session: Session, rows: Vec<EvalRow>, plan: Evaluation,
         for _ in 0..plan.samples {
             let time = std.sys.Clock.now()
             if out.records > 0 { c.seed = seeds.next() }
-            let item = if loss { score_loss(session,row,c,limit)? } else { score_completion(session,row,c,argv,timeout)? }
+            let item = if loss { score_loss(session,row,c,limit,mut out)? } else { score_completion(session,row,c,argv,timeout)? }
             item.elapsed_ms = elapsed(time)
             out.records += 1
             out.tokens += item.tokens
@@ -127,6 +133,10 @@ priv fn evaluate_session(session: Session, rows: Vec<EvalRow>, plan: Evaluation,
             }
             out.items.push(move item)
         }
+    }
+    for i in 0..out.pass_activations.len() { out.pass_activations[i] /= out.activation_positions.to_f64() }
+    if out.pass_activations.len() >= 3 && out.pass_activations[0] > 0.0 {
+        out.a3_over_a1 = .Some(out.pass_activations[2]/out.pass_activations[0])
     }
     out.score = (total/denom).to_f32()
     out.accuracy = correct.to_f32()/(if loss { out.tokens } else { out.records }).to_f32()

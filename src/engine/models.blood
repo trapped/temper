@@ -66,7 +66,7 @@ pub struct Shape {
     logit_scale: f32 = 1.0,
     softcap: f32 = 0.0,
     relu2: bool = false,
-    block_attnres: bool = false,
+    block_attnres: bool = false, passes: u64 = 0,
     key_heads: u64 = 0,
     value_heads: u64 = 0,
     kd: u64 = 0,
@@ -125,6 +125,7 @@ pub fn parse_shape(model: Model, raw: str) -> Shape fails { Problem } {
         tied: c.bool_or("tie_word_embeddings",false) ?? false,
         context: number(c,"max_position_embeddings",131072),
     }
+    configure_loop(mut s,root)?
     if family == "lfm3" { configure_lfm3(mut s,c)? }
     if s.vocab < 256 || s.vocab > 1_000_000 || s.inter == 0 || s.inter > 131072 || s.rotary%2 != 0 || s.eps <= 0.0 || s.theta <= 0.0 || s.window > 1048576 { fail bad("Invalid decoder dimensions") }
     if family == "inkling" || family == "neutrino" {
