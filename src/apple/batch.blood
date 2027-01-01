@@ -251,12 +251,12 @@ pub fn MetalBatch.pages(mut batch: MetalBatch, w: Weights, s: Span) -> Binding n
     // three bytes past word alignment cannot be bound as a uint32 array.
     // Stage immutable page-sized ranges once when direct mapping failed.
     // Charge rounded allocation sizes and cap retained copies per session.
-    if w.mapped && s.size >= m.page {
+    if w.persistent || (w.mapped && s.size >= m.page) {
         let key = ns_string("staged/${w.paths[s.file]}/${s.start}+${s.size}")?
         if Apple.cached(m.mapped,key) is .Some(b) { return Binding { buffer: b, bytes: s.size } }
         let count = load_stats(m)
         let cost = ((s.size+m.page-1)/m.page)*m.page
-        if count[8]+cost <= STAGING_LIMIT {
+        if w.persistent || count[8]+cost <= STAGING_LIMIT {
             if Apple.buffer(m.device,s.size,0) is .Some(b) {
                 let _ = Apple.fill_bytes(Apple.contents(b),parts(w,s),s.size)
                 Apple.assign(m.mapped,b,key)
@@ -268,6 +268,7 @@ pub fn MetalBatch.pages(mut batch: MetalBatch, w: Weights, s: Span) -> Binding n
             }
         }
     }
+    if w.persistent { fail bad("Cannot keep immutable projection resident on Metal") }
     batch.raw(parts(w,s))?
 }
 

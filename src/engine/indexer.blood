@@ -2,7 +2,7 @@ namespace temper
 
 // Qwen4 sparse attention ranks complete groups of four tokens. A partial
 // group is causal and sits outside the 2048-token retrieval budget.
-pub struct Pool { keys: Vec<f32> = [], sum: Vec<f32> = [] }
+pub struct Pool { record: bool = false, partial: Vec<Vec<f32>> = [], keys: Vec<f32> = [], sum: Vec<f32> = [] }
 
 priv fn pool_tokens(mut pool: Pool, mut qk: Vec<f32>, qnorm: [f32], knorm: [f32], s: Shape, pos: u64) {
     if pool.sum.is_empty() { pool.sum = zeros(128) }
@@ -15,6 +15,7 @@ priv fn pool_tokens(mut pool: Pool, mut qk: Vec<f32>, qnorm: [f32], knorm: [f32]
             pool.keys.append_copy(pool.sum)
             for i in 0..128u64 { pool.sum[i] = 0.0 }
         }
+        if pool.record { pool.partial.push(pool.sum.clone()) }
         if pos+t+1 < 2052 { continue }
         for h in 0..4u64 {
             let at = start+h*128

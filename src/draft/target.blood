@@ -3,10 +3,10 @@ namespace temper
 // Optional observer on ordinary causal decoding. Each forward chunk
 // replaces the observations, but leaves the decoder's KV / recurrent
 // state intact. Tap order always follows the target's execution order.
-pub struct DraftTaps { layers: Vec<u64> = [], values: Vec<Vec<f32>> = [] }
+pub struct DraftTaps { offset: u64 = 0, layers: Vec<u64> = [], values: Vec<Vec<f32>> = [] }
 
 pub fn DraftTaps.capture(mut t: DraftTaps, layer: u64, x: [f32]) {
-    if t.layers.contains(layer) { t.values.push(x.to_vec()) }
+    if t.layers.contains(layer) { t.values.push(x[t.offset..].to_vec()) }
 }
 
 priv fn draft_layers(spec: str, depth: u64) -> Vec<u64> fails { Problem } {
@@ -35,7 +35,7 @@ priv fn draft_forward(target: Session, ids: [u64], mut h: History) -> Vec<f32> n
     let x = forward_chunk(target.weights,target.shape,ids,mut h)?
     if h.taps.values.len() != h.taps.layers.len() { fail bad("Missing target layer observation") }
     for plane in h.taps.values {
-        if plane.len() != x.len() { fail bad("Invalid target hidden width") }
+        if plane.len()+h.taps.offset != x.len() { fail bad("Invalid target hidden width") }
     }
     move x
 }

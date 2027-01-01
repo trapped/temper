@@ -202,19 +202,22 @@ priv fn plan_with_clock(c: Config, raw: str, validation: str, dir: str, legacy: 
 }
 
 pub fn learning_rate(p: Plan, step: u64) -> f32 {
-    let c = p.config
+    scheduled_rate(p.config,step,p.steps,p.microbatches == 0)
+}
+
+priv fn scheduled_rate(c: Config, step: u64, steps: u64, legacy: bool) -> f32 {
     if step <= c.warmup_steps && c.warmup_steps > 0 {
         if c.warmup_init < 0.0 { return c.learning_rate*step.to_f32()/c.warmup_steps.to_f32() }
         return c.warmup_init+(c.learning_rate-c.warmup_init)*(step-1).to_f32()/c.warmup_steps.to_f32()
     }
-    let progress = if p.microbatches == 0 {
-        let updates = (p.steps+c.accumulation-1)/c.accumulation
+    let progress = if legacy {
+        let updates = (steps+c.accumulation-1)/c.accumulation
         let span = if c.schedule_steps > 0 { c.schedule_steps } else { std.num.max(1u64,sub(updates,c.warmup_steps)) }
         std.num.min(1.0f32,sub(step-1,c.warmup_steps).to_f32()/span.to_f32())
     } else {
         // The schedule horizon includes warmup. Its final update uses
         // min_lr, including when a run continues past the horizon.
-        let end = if c.schedule_steps > 0 { c.schedule_steps } else { p.steps }
+        let end = if c.schedule_steps > 0 { c.schedule_steps } else { steps }
         let peak = if c.warmup_init >= 0.0 { c.warmup_steps+1 } else { std.num.max(1u64,c.warmup_steps) }
         // WSD holds the peak through 80% of the update horizon. When
         // warmup is longer, the decay still starts after the peak.

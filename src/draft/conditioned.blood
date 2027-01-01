@@ -6,7 +6,7 @@ priv struct DraftLayer {
 }
 
 priv struct DraftFrame {
-    ids: Vec<u64>, blocks: Vec<DraftLayer> = [], raw: Vec<f32> = [], hidden: Vec<f32> = [],
+    ids: Vec<u64>, embedding: Vec<f32> = [], blocks: Vec<DraftLayer> = [], raw: Vec<f32> = [], hidden: Vec<f32> = [],
 }
 
 // Taps from different depths can have very different magnitudes.
@@ -21,12 +21,18 @@ priv fn draft_fuse(b: Backend, m: PreModel, s: DraftSpec, taps: [f32]) -> (Vec<f
 // At step zero, prior is the fusion of target states through token t-1.
 // Every subsequent Eagle step uses the draft's own prediction. The
 // embedding is shifted by one, so even the first prediction sees token t.
-priv fn draft_frame(b: Backend, m: PreModel, s: DraftSpec, ids: [u64], prior: [f32])
+priv fn draft_frame(w: Weights, shape: Shape, b: Backend, m: PreModel, s: DraftSpec, ids: [u64], prior: [f32])
     -> DraftFrame needs { Apple } fails { Problem } {
     let d = s.hidden
     if ids.len*d != prior.len { fail bad("Invalid draft feature width") }
     let frame = DraftFrame { ids: ids.to_vec() }
-    let x = draft_embed(m,ids)?
+    let x = if !s.shared { draft_embed(m,ids)? } else {
+        let lookup = draft_lookup(w,shape,ids)?
+        if d == shape.hidden { move lookup } else {
+            frame.embedding = move lookup
+            draft_project(b,m,"embed_proj",frame.embedding)?
+        }
+    }
     axpy(mut x.slice_mut(0,prior.len),prior,1.0/d.to_f32().sqrt())
     if s.arch == "dflash" { x = draft_masks(m,x,d,s.block_size)? }
     for i in 0..s.layers {
@@ -70,7 +76,8 @@ priv fn draft_frame_back(b: Backend, mut m: PreModel, s: DraftSpec, t: DraftFram
         if layer.attention is .Some(a) { dy = draft_attention_back(b,mut m,p,a,move dy,d,s.block_size)? }
     }
     if s.arch == "dflash" { dy = draft_masks_back(mut m,dy,d,s.block_size)? }
-    draft_scatter(mut m,t.ids,dy)?
+    if !s.shared { draft_scatter(mut m,t.ids,dy)? }
+    else if d != s.target.hidden { let _ = pre_linear(b,mut m,"embed_proj",t.embedding,dy)? }
     let scale = 1.0f32/d.to_f32().sqrt()
     for j in 0..dy.len() { dy[j] *= scale }
     move dy
@@ -98,7 +105,7 @@ priv struct DraftTrace {
     frames: Vec<DraftFrame> = [], inputs: Vec<f32>, slots: Vec<u64> = [], labels: Vec<u64> = [],
 }
 
-priv fn draft_unroll(b: Backend, m: PreModel, s: DraftSpec, rows: [DraftRow])
+priv fn draft_unroll(w: Weights, shape: Shape, b: Backend, m: PreModel, s: DraftSpec, rows: [DraftRow])
     -> DraftTrace needs { Apple } fails { Problem } {
     let windows = draft_windows(rows,s.block_size*s.unroll_steps)
     let taps: Vec<f32> = []
@@ -124,8 +131,8 @@ priv fn draft_unroll(b: Backend, m: PreModel, s: DraftSpec, rows: [DraftRow])
                 }
             }
         }
-        let frame = if step == 0 { draft_frame(b,m,s,ids,prior)? }
-            else { draft_frame(b,m,s,ids,trace.frames[step-1].hidden)? }
+        let frame = if step == 0 { draft_frame(w,shape,b,m,s,ids,prior)? }
+            else { draft_frame(w,shape,b,m,s,ids,trace.frames[step-1].hidden)? }
         trace.frames.push(move frame)
     }
     move trace

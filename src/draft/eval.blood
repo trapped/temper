@@ -19,7 +19,7 @@ priv fn draft_prompt(tok: Tokenizer, line: str) -> Vec<u64> fails { Problem } {
     policy_prompt(tok,row,false,8192)?.ids.clone()
 }
 
-priv fn draft_eval_rows(path: str, target: Session, s: DraftSpec, w: Weights, model: PreModel,
+priv fn draft_eval_rows(path: str, target: Session, s: DraftSpec, w: Weights,
                         mut r: DraftEval) needs { std.sys.Fs,Apple } fails { Problem } {
     let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot find evaluation dataset $path")
     if stat.kind != .File { fail bad("Expected a JSONL file") }
@@ -37,13 +37,16 @@ priv fn draft_eval_rows(path: str, target: Session, s: DraftSpec, w: Weights, mo
         let prompt = draft_prompt(target.tok,line) catch {
             Problem { message } => fail bad("Line $index — $message")
         }
+        let first = r.order == "target-first"
         let start = std.perf.now_ns()
-        let tokens = draft_speculate(target,s,w,model,prompt,mut r)?
-        let split = std.perf.now_ns()
-        let baseline = draft_reference(target,prompt,r.max_tokens)?
+        let baseline = if first { draft_reference(target,prompt,r.max_tokens)? } else { [] }
+        let begin = std.perf.now_ns()
+        let tokens = draft_speculate(target,s,w,prompt,mut r)?
         let end = std.perf.now_ns()
-        r.speculative_seconds += (split-start).to_f64()/1e9
-        r.target_only_seconds += (end-split).to_f64()/1e9
+        if !first { baseline = draft_reference(target,prompt,r.max_tokens)? }
+        let finish = std.perf.now_ns()
+        r.speculative_seconds += (end-begin).to_f64()/1e9
+        r.target_only_seconds += (if first { begin-start } else { finish-end }).to_f64()/1e9
         if tokens.len() != baseline.len() { fail bad("Greedy length mismatch on line $index") }
         for i in 0..tokens.len() {
             if tokens[i] != baseline[i] {
@@ -79,16 +82,31 @@ priv fn draft_lookahead(a: Args) -> u64 fails { Problem } {
 priv fn draft_eval(root: str, a: Args, target_device: str = "auto") -> DraftEval needs {
     std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime,
 } fails { Problem } {
-    a.accept(3,command_keys("draft","eval"))?
+    a.accept(3,cli_keys("draft","eval"))?
     let dir = expand_home(a.required(2,"a draft checkpoint")?)
     if !a.has("dataset") { fail bad("Use --dataset DATA.jsonl. ${example_hint(a)}") }
     let k = draft_lookahead(a)?
     let limit = a.uint("max-tokens",64)?
     if limit == 0 || limit > 4096 { fail bad("Expected --max-tokens between 1 and 4096") }
+    let order = a.opt("order","draft-first")
+    if order != "target-first" && order != "draft-first" { fail bad("Expected --order target-first or draft-first") }
     let m = draft_read_manifest(dir)?
     let target = draft_session(root,a,target_device)?
     defer target.close()
-    let t = m.spec.target
+    draft_match(target,m.spec.target)?
+    let w = draft_load(dir,m)?
+    defer w.close()
+    w.backend = target.weights.backend
+    let r = draft_stats(m,device_name(w.backend),k,limit)
+    r.order = move order
+    draft_eval_rows(expand_home(a.opt("dataset")),target,m.spec,w,mut r)?
+    move r
+}
+
+priv fn draft_match(target: Session, t: DraftTarget) needs { std.sys.Fs } fails { Problem } {
+    if target.weights.tuning.training || !target.weights.tuning.targets.is_empty() {
+        fail bad("Draft decoding requires a base or merged checkpoint")
+    }
     let current = draft_identity(target,t.tap_layers,draft_tokenizer_text(target)?,draft_tokenizer_config(target)?)
     if t.tokenizer_sha256 != current.tokenizer_sha256 || t.tokenizer_config_sha256 != current.tokenizer_config_sha256 {
         fail bad("Target and draft tokenizers differ")
@@ -97,12 +115,10 @@ priv fn draft_eval(root: str, a: Args, target_device: str = "auto") -> DraftEval
        current.vocab_size != t.vocab_size || current.hidden != t.hidden || current.layers != t.layers ||
        current.context != t.context || current.eos != t.eos || current.bytes != t.bytes ||
        current.tokenizer_family != t.tokenizer_family { fail bad("Draft expects a different frozen target") }
-    let w = draft_load(dir,m)?
-    defer w.close()
-    w.backend = target.weights.backend
-    let model = if m.spec.arch == "standalone" { PreModel { rng: Generator { state: 42 } } }
-        else { draft_read_conditioned(w,m.spec)? }
-    let r = draft_stats(m,device_name(w.backend),k,limit)
-    draft_eval_rows(expand_home(a.opt("dataset")),target,m.spec,w,model,mut r)?
-    move r
+}
+
+priv fn draft_lookup(w: Weights, shape: Shape, ids: [u64]) -> Vec<f32> fails { Problem } {
+    if !w.pack.is_empty() { return fv_embed(w,ids)? }
+    if w.has("embed.weight") { return embeddings(w,"embed.weight",ids,shape.hidden)? }
+    dense_embeddings(w,shape,ids)?
 }

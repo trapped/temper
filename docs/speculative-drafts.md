@@ -1,13 +1,14 @@
 # Speculative drafts
 
-Cache the frozen target once, train from the cache alone, then verify the draft against the same target. Use new output directories for each run.
+Cache the frozen target once, then train and verify a draft against that checkpoint. Pass the same target to training to share its vocabulary weights. Use new output directories for each run.
 
 ```sh
 printf '%s\n' '{"text":"ABCABCABCABC"}' '{"prompt":"say ABC","completion":"ABC"}' '{"prompt":"ABC"}' > train.jsonl
 printf '%s\n' '{"text":"ABCA"}' > prompts.jsonl
 temper draft cache train.jsonl --target test/tiny-qwen3 -o cache --tap-layers 0,last
-temper draft train cache -o eagle --arch eagle --hidden 32 --iters 20 --batch-size 3
+temper draft train cache -o eagle --target test/tiny-qwen3 --arch eagle --hidden 32 --iters 20 --batch-size 3 --warmup-steps 2 --schedule cosine
 temper draft eval eagle --target test/tiny-qwen3 --dataset prompts.jsonl --lookahead 4 --max-tokens 12 --json
+temper infer test/tiny-qwen3 ABCA --raw --draft eagle --lookahead 4 --max-tokens 12 --json
 ```
 
 Replace `test/tiny-qwen3` with a local model directory for real training. Use `text` for raw prefixes or `prompt` and `messages` for chat. An explicit `--max-length` allows truncation. Add `--plan` to cache to estimate disk use without scoring, or to train to verify the cache without writing a checkpoint.
@@ -20,7 +21,7 @@ Cache and checkpoint directories publish atomically. SHA-256 manifests cover the
 
 ```sh
 temper draft train cache -o control --arch eagle --hidden 32 --iters 0
-temper draft train cache -o parallel --arch dflash --block-size 8 --loss js
+temper draft train cache -o parallel --target test/tiny-qwen3 --arch dflash --block-size 8 --loss js
 temper draft train cache -o decoder --arch standalone --layers 2 --device metal
 ```
 
@@ -28,11 +29,19 @@ temper draft train cache -o decoder --arch standalone --layers 2 --device metal
 - **DFlash** uses a [DFlash](https://arxiv.org/abs/2602.06036)-style bidirectional denoiser. The taps and known anchor token condition an entire masked block. The draft predicts all positions in one pass without seeing future tokens.
 - **Standalone** is a causal Qwen3.5 text decoder with tied embeddings and the original target vocabulary. It runs without hidden-state taps.
 
+For Eagle and DFlash, `draft train --target MODEL` checks the target weights, architecture and tokenizer against the cache. It uses the frozen token lookup and the target's actual output head, including untied heads, logit scaling and soft caps. At unequal widths, the draft learns `embed_proj` and `head_proj`. Equal widths use the target directly. Neither frozen table enters the optimizer or draft file. Omit `--target` for cache-only training with a tied trainable table. Existing self-contained drafts still load.
+
+The default learning rate is constant. Set `--warmup-steps N` for linear warmup to `--learning-rate`, then use `--schedule cosine` for cosine decay or `--schedule wsd` to hold the peak until the final fifth of updates before cosine decay. The floor is `--min-lr` (default zero). Warmup counts optimizer updates within `--iters`.
+
 Training defaults to one pass with a possibly shorter final batch. Use `--iters 0` for a seeded untrained control. The loss report compares the same first batch before and after training. `--device auto` selects Metal on macOS. Metal accelerates matrix products while the host handles loss reductions and AdamW.
+
+## Greedy inference
+
+Use `temper infer MODEL PROMPT --draft DIR` with a base or merged checkpoint and temperature zero. The normal prompt template, token IDs, stop strings, streaming, first-token logits and JSON output still apply. The model and tokenizer hashes must match the draft manifest. On Metal, the decoder caches immutable draft projections for the session, batches sibling projections and scores only the requested DFlash rows.
 
 ## Loader compatibility
 
-All three exports work with `temper draft eval`. The conditioned formats are native to Temper. The standalone export also works as an ordinary checkpoint with `temper infer`, `temper quantize`, Inferrax `decode` and MLX-LM.
+All three exports work with `temper draft eval` and `temper infer MODEL --draft DIR`. The conditioned formats are native to Temper. The standalone export also works as an ordinary checkpoint with `temper infer`, `temper quantize`, Inferrax `decode` and MLX-LM.
 
 **Inferrax 0.1.1 cannot use a generic standalone checkpoint with `batch --draft`.** Its speculative loader expects a DFlash2 companion or a supported MTP format. With the standalone Qwen3.5 export it exited with `DFlash2 config.json missing dflash_config`. Temper's conditioned DFlash export has its own layout. Use `temper draft eval` for speculative verification.
 
@@ -42,23 +51,46 @@ The two-layer export produced identical six-token greedy continuations in Temper
 
 Choose `--lookahead` 1, 2, 4 (default) or 8. DFlash proposes at most its configured block size. A one-token budget or an immediate stop uses only the target's first token, with zero verification steps and no acceptance observations.
 
-The target chooses the first token. Each verification checks a candidate block in a single causal target pass, accepts the matching prefix and emits the target correction or bonus when budget permits. After rejection, replaying the committed prefix restores recurrent and convolution state as well as KV state. An independent greedy target-only run then checks every output ID, including any stop token. A mismatch fails evaluation.
+The target chooses the first token. Each verification checks a candidate block in a single causal target pass, accepts the matching prefix and emits the target correction or bonus when budget permits. Verification appends to the live cache and defers sliding-window eviction. If `j` guesses match, it keeps the pending token and those `j` rows, restores the corresponding recurrent, convolution and lexical state, and reads the accepted tap row directly. Each LoopRes visit has its own slot. Standalone proposals use the same rollback mechanism. When all proposals match, only the last unseen proposal needs to advance the standalone decoder.
+
+Rollback cost is independent of prefix length. Snapshot memory scales with the lookahead and non-KV state size, which can be significant for DeltaNet. Prefill captures only the final tap row. `target_forwards` excludes prefill and must equal `verify_steps`. A replay fails evaluation. An independent greedy target-only run checks every output ID, including any stop token. A mismatch fails evaluation.
 
 - `tau` counts accepted draft tokens per verification, excluding the initial token, corrections and bonuses.
 - `alpha[j]` divides accepted tokens at a position by attempts that reached it. Check `attempts[j]` before interpreting a zero. The CLI shows `n/a` when there were no attempts.
 - `size_ratio` divides draft weight-file bytes by target weight-file bytes. `--json` includes counts, both token digests and separate elapsed times for speculative and target-only generation.
 
-### M4 Max example
+### Repeated measurements
 
-The frozen target was Qwen3.5-0.8B MLX 4-bit. From the [FineWeb-Edu training shard](compute-multipliers.md), take the first 108 trimmed documents with at least 512 characters and distinct IDs, URLs and 96-character prefixes. Cache the first 512 characters of the first 96 documents as raw text. Evaluate on the first 96 characters of each remaining document. The validation shard was unused.
+```sh
+python3 scripts/bench_draft.py parallel --target test/tiny-qwen3 --dataset prompts.jsonl --lookahead 4 --max-tokens 12 --rounds 4
+```
 
-Caching with `--max-length 64 --top-k 64 --temperature 1 --tap-layers 0,12,23` produced 6,048 labels and 83,640,320 bytes of NVMe records. Two-layer Eagle used width 64, unroll 3, batch size 1, forward KL and learning rate 0.003. Metal training took 59.868 s for 192 updates and 12,096 labels. First-batch loss fell from 9.755911 to 4.247204. Draft weights occupied 64,554,800 bytes against 625,229,487 target bytes (10.325%).
+The runner alternates `--order draft-first` and `--order target-first`. Each pair uses one loaded target and the same prompts, device and budget. Times include prompt prefill and generation, excluding model loading, checksum validation and tokenization. The runner requires exact ID and SHA-256 parity, zero replays and unchanged inputs across all rounds. Speedup is the target-only median divided by the speculative median.
 
-| Updates | Accepted / verifies | τ | Accepted / attempts by position | Greedy match | Speculative | Target only |
-| ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| 0 | 3 / 370 | 0.008108 | 2/370, 1/1, 0/1, 0/0 | 384/384 | 22.361 s | 7.163 s |
-| 192 | 80 / 294 | 0.272109 | 62/294, 15/61, 2/14, 1/2 | 384/384 | 18.287 s | 7.243 s |
+Run `uv run --script scripts/verify_draft.py` for independent FP64 central differences across all three architectures and losses, including projected and direct frozen heads. It writes per-tensor errors to `.build/draft/gradients.json`.
 
-Both runs used `--lookahead 4 --max-tokens 32`. Acceptance improved, though speculative verification remained slower than target-only decoding on these 12 prompts. The last position had only two attempts after training.
+### M1 measurement
 
-Run `uv run --script scripts/verify_draft.py` for independent float64 central differences across all three architectures and losses. It writes per-tensor errors to `.build/draft/gradients.json`.
+On a 16 GB Apple M1, a shared DFlash draft for Qwen3.5-0.8B 4-bit **did not speed up greedy generation**. It accepted 18 guesses across 72 verifications per round (τ = 0.250). The first position matched 17/72 times (α₁ = 0.236) and the second 1/17 (α₂ = 0.059). Each round made exactly 72 target calls after prefill and replayed zero prefixes.
+
+The split uses Markdown files in `docs` at commit `6ba903f`. Split each file on blank lines, collapse whitespace, keep paragraphs starting with an ASCII capital and at least 96 characters, and deduplicate by the first 96 characters across both sets. Use raw `text` rows.
+
+- Train on the first 400 characters of up to eight qualifying paragraphs per file, in order from `training`, `distributed`, `control-models`, `decision-models`, `editing`, `compute-multipliers`, `single-node-30b` and `tokenization`. This yields 61 rows.
+- Hold out the first 96 characters of two qualifying paragraphs each from `remote`, `validation` and `roadmap`. The six prompts share no training prefix of that length.
+
+The cache used 48 tokens per row at most, top 64, temperature 1 and taps 0, 12 and 23. Two passes over 2,784 labels trained one layer of width 96 with block size 2, forward KL, batch size 1, 122 updates, WSD, eight warmup steps, peak rate 0.003 and floor 0.0003. The first-batch loss fell from 7.148 to 2.400. Draft weights occupied 2,337,952 bytes (584,160 trainable parameters) against 625,229,487 target bytes.
+
+Each timing covers all six prompts with lookahead 2 and a budget of 16 tokens each on Metal. Four rounds alternated which path ran first. All 96 IDs matched in every round. The ratio uses unrounded medians.
+
+| Wall time in seconds | Target median (range) | Speculative median (range) | Target / speculative |
+| --- | ---: | ---: | ---: |
+| Loaded model, including prefill | 5.650 (5.490–6.050) | 8.217 (7.942–8.414) | 0.688× |
+| Full CLI, one process per prompt | 6.839 (6.777–6.902) | 11.846 (11.629–11.971) | 0.577× |
+
+The CLI comparison used `temper infer` with `--raw --json --device metal --max-tokens 16`, adding `--draft DIR --lookahead 2` for the speculative runs. The complete JSON outputs matched. These measurements cover the M1 only.
+
+| SHA-256 | Digest |
+| --- | --- |
+| Frozen target weights | `f5a0d9dd3efa73510542a8023d610ff26be2b4b020d181cfc4bedaa1fcc5dd9e` |
+| Held-out JSONL | `cfafe57b5390d1ed63e0b4914a0d1d27fdd3b906b169dad4c63afcfbab7ce5e2` |
+| Greedy token IDs, both paths | `ae04eae34915c7a6fb00121247eb790c069c8af2d31375b764ee2c0610e16d3a` |

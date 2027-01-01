@@ -9,14 +9,15 @@ priv const DRAFT_HELP: str = r#"temper draft   ·   train and verify speculative
       [--arch eagle|dflash|standalone] [--layers 1|2|4] [--hidden N]
       [--block-size 8] [--unroll-steps 3] [--iters N] [--batch-size N]
       [--learning-rate LR] [--loss forward-kl|reverse-kl|js]
+      [--target MODEL] [--schedule constant|cosine|wsd] [--warmup-steps N] [--min-lr LR]
       [--device auto|metal|cpu] [--plan] [--json]
   temper draft eval DRAFT_DIR --target MODEL --dataset DATA.jsonl
-      [--lookahead 1|2|4|8] [--max-tokens 64] [--json]
+      [--lookahead 1|2|4|8] [--max-tokens 64] [--order draft-first|target-first] [--json]
 
   Use -o, --output for a new directory and -q, --quiet for results only.
   Cache text, assistant responses or prompts once. Select zero-based
   post-layer states with --tap-layers 0,7,last (default low, middle, last).
-  Replay checks the cache hashes and needs no target checkpoint.
+  Add --target to train Eagle or DFlash with the frozen embedding and head.
   Eagle unrolls predicted features. DFlash predicts a whole masked block.
   Standalone writes a complete causal decoder with the target tokenizer.
 
@@ -42,7 +43,7 @@ priv fn draft_cli(e: Endpoint, a: Args) needs {
             if !r.planned { say("Saved ${r.output} · SHA-256 ${r.manifest_sha256}")? }
         }
         "train" => {
-            let r = draft_train(a)?
+            let r = draft_train(a,e.root)?
             if a.has("json") { json_out(r)?; return }
             if r.planned || a.show_status() {
                 say("${r.arch} · ${r.layers} layers · width ${r.hidden} · ${r.trainable} parameters · ${r.device}")?

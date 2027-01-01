@@ -7,11 +7,11 @@ namespace temper
 priv struct DraftEval {
     arch: str, device: str, lookahead: u64, max_tokens: u64, prompts: u64 = 0, tokens: u64 = 0,
     draft_bytes: u64, target_bytes: u64, size_ratio: f64,
-    verify_steps: u64 = 0, proposed: u64 = 0, accepted: u64 = 0, tau: f64 = 0.0,
+    verify_steps: u64 = 0, target_forwards: u64 = 0, replays: u64 = 0, proposed: u64 = 0, accepted: u64 = 0, tau: f64 = 0.0,
     attempts: Vec<u64>, accepted_by_position: Vec<u64>, alpha: Vec<f64>,
     exact: bool = false, matched_tokens: u64 = 0, parity: f64 = 0.0,
     token_sha256: str = "", reference_sha256: str = "", dataset_sha256: str = "",
-    target_only_seconds: f64 = 0.0, speculative_seconds: f64 = 0.0,
+    order: str = "draft-first", target_only_seconds: f64 = 0.0, speculative_seconds: f64 = 0.0,
 }
 
 priv fn draft_stats(m: DraftManifest, device: str, k: u64, limit: u64) -> DraftEval {
@@ -26,35 +26,35 @@ priv fn draft_greedy(z: [f32]) -> u64 fails { Problem } {
     argmax(z)
 }
 
-priv fn draft_propose(target: Session, s: DraftSpec, w: Weights, model: PreModel, history: History,
+priv fn draft_propose(target: Session, s: DraftSpec, w: Weights, mut history: History,
                       taps: [f32], pending: u64, k: u64) -> Vec<u64> needs { Apple } fails { Problem } {
     let proposals: Vec<u64> = []
     let token = pending
     if s.arch == "standalone" {
-        let trial = history.clone()
+        history.begin_block(k)
         let shape = draft_shape(s)
         for _ in 0..k {
-            let z = decoder_logits(w,shape,[token],mut trial)?
+            let z = decoder_logits(w,shape,[token],mut history)?
             token = draft_greedy(z)?
             proposals.push(token)
             if stop_token(target.tok,token) { break }
         }
         return move proposals
     }
-    let b = w.backend
-    let (_,features) = draft_fuse(b,model,s,taps)?
+    let features = project(w,"fusion",plain_norm(taps,s.target.hidden),draft_width(s.target),s.hidden)?
     let width = s.target.vocab_size
     loop {
-        let t = draft_frame(b,model,s,[token],features)?
-        // DFlash scores the full block in a single parallel pass.
-        let z = draft_project(b,model,"embed_tokens",t.hidden)?
-        for i in 0..s.block_size {
+        features = draft_decode(target,s,w,token,features)?
+        // All masks participate in attention, but only requested rows
+        // need the expensive vocabulary projection.
+        let rows = std.num.min(k,s.block_size)
+        let z = draft_logits(target,s,w,features.view_of()[0..rows*s.hidden])?
+        for i in 0..rows {
             token = draft_greedy(z.view_of()[i*width..(i+1)*width])?
             proposals.push(token)
             if stop_token(target.tok,token) || proposals.len() == k { return move proposals }
         }
         if s.arch == "dflash" { return move proposals }
-        features = move t.hidden
     }
 }
 
@@ -90,57 +90,92 @@ priv fn draft_accept(t: Tokenizer, guesses: [u64], truth: [u64], budget: u64, mu
     guesses.len
 }
 
-priv fn draft_speculate(target: Session, s: DraftSpec, w: Weights, model: PreModel, prompt: [u64], mut r: DraftEval)
-    -> Vec<u64> needs { Apple } fails { Problem } {
-    let limit = std.num.min(8192u64,target.shape.context)
-    if prompt.len == 0 || prompt.len > limit { fail bad("Invalid evaluation prompt length") }
-    let budget = std.num.min(limit-prompt.len+1,r.max_tokens)
+priv struct DraftDecoder { draft: History, features: Vec<f32> = [] }
+
+priv fn draft_prefill(target: Session, s: DraftSpec, w: Weights, prompt: [u64], mut h: History, mut state: DraftDecoder)
+    -> Vec<f32> needs { Apple } fails { Problem } {
     let d = target.shape.hidden
-    let h = History.create(target.shape,true)
     let standalone = s.arch == "standalone"
     let student = draft_shape(s)
-    let draft = History.create(student,true)
-    if !standalone { h.taps.layers = s.target.tap_layers.clone() }
     let last: Vec<f32> = []
-    let features: Vec<f32> = []
     while h.pos < prompt.len {
         let start = h.pos
         let end = std.num.min(start+PREFILL_CHUNK,prompt.len)
         let input = prompt[start..end]
+        if !standalone && end == prompt.len {
+            h.taps.layers = s.target.tap_layers.clone()
+            h.taps.offset = (end-start-1)*d
+        }
         let x = draft_forward(target,input,mut h)?
-        if standalone { let _ = forward_chunk(w,student,input,mut draft)? }
+        if standalone { let _ = forward_chunk(w,student,input,mut state.draft)? }
         if end == prompt.len {
-            features = draft_features(h,end-start-1,d)
+            state.features = draft_features(h,0,d)
+            h.taps.offset = 0
             last = x.slice(x.len()-d,x.len())
         }
     }
     h.taps.values.clear()
-    let first = draft_choices(target,last)?
-    let out: Vec<u64> = [first[0]]
-    while out.len() < budget && !stop_token(target.tok,out[out.len()-1]) {
-        let remaining = budget-out.len()
-        let pending = out[out.len()-1]
-        let guesses = draft_propose(target,s,w,model,draft,features,pending,std.num.min(remaining,r.lookahead))?
-        // The entire candidate run, including a possible target bonus,
-        // is verified in one causal target pass, before reading any ID.
-        let input: Vec<u64> = [pending]
-        for j in 0..std.num.min(guesses.len(),remaining-1) { input.push(guesses[j]) }
-        let trial = h.clone()
-        let states = draft_forward(target,input,mut trial)?
-        let truth = draft_choices(target,states)?
-        let count = draft_accept(target.tok,guesses,truth,remaining,mut out,mut r)?
-        if out.len() == budget || stop_token(target.tok,out[out.len()-1]) { break }
-        // KV truncation alone cannot roll back a DeltaNet, lexical or
-        // convolution state. Replay only the committed prefix of a rejected
-        // block from the pristine history. Never consume the correction yet.
-        let committed = input.view_of()[0..count+1]
-        if count == guesses.len() { h = move trial }
-        else { let _ = draft_forward(target,committed,mut h)? }
-        if standalone { let _ = forward_chunk(w,student,committed,mut draft)? }
-        else { features = draft_features(h,count,d) }
-        h.taps.values.clear()
+    let scores = base_scores(target.weights,target.shape,last)?
+    finish_logits(target.shape,mut scores.slice_mut(0,target.shape.vocab))
+    move scores
+}
+
+priv fn draft_block(target: Session, s: DraftSpec, w: Weights, mut h: History, mut state: DraftDecoder,
+                    pending: u64, remaining: u64, mut r: DraftEval) -> Vec<u64> needs { Apple } fails { Problem } {
+    let out: Vec<u64> = []
+    let before = h.forwards
+    let guesses = draft_propose(target,s,w,mut state.draft,state.features,pending,std.num.min(remaining,r.lookahead))?
+    // The entire candidate run, including a possible target bonus,
+    // is verified in one causal target pass, before reading any ID.
+    let input: Vec<u64> = [pending]
+    for j in 0..std.num.min(guesses.len(),remaining-1) { input.push(guesses[j]) }
+    h.begin_block(input.len())
+    let states = draft_forward(target,input,mut h)?
+    let truth = draft_choices(target,states)?
+    let count = draft_accept(target.tok,guesses,truth,remaining,mut out,mut r)?
+    let calls = h.forwards-before
+    r.target_forwards += calls
+    r.replays += sub(calls,1)
+    if calls != 1 { fail bad("Expected one target forward per verification") }
+    if out.len() == remaining || stop_token(target.tok,out[out.len()-1]) { return move out }
+    h.commit_block(count+1)?
+    if s.arch == "standalone" {
+        // Proposing k tokens consumed pending and the first k-1.
+        // Only a fully accepted run has one unseen input left.
+        state.draft.commit_block(std.num.min(count+1,guesses.len()))?
+        if count == guesses.len() { let _ = forward_chunk(w,draft_shape(s),[guesses[count-1]],mut state.draft)? }
     }
+    else { state.features = draft_features(h,count,target.shape.hidden) }
+    h.taps.values.clear()
     move out
+}
+
+priv fn draft_advance(target: Session, s: DraftSpec, w: Weights, mut g: Generation, mut state: DraftDecoder,
+                      mut r: DraftEval) -> str needs { Apple } fails { Problem } {
+    if g.history.pos == 0 {
+        let scores = draft_prefill(target,s,w,g.ids,mut g.history,mut state)?
+        g.inspect_first(target,scores)
+        return g.consume(target,draft_greedy(scores)?)
+    }
+    let pending = g.ids[g.ids.len()-1]
+    let remaining = std.num.min(g.c.max_tokens-g.result.completion_tokens,
+        std.num.min(8192u64,target.shape.context)-g.history.pos)
+    let ids = draft_block(target,s,w,mut g.history,mut state,pending,remaining,mut r)?
+    let text = ""
+    for id in ids {
+        text.push(g.consume(target,id))
+        if g.done { break }
+    }
+    move text
+}
+
+priv fn draft_speculate(target: Session, s: DraftSpec, w: Weights, prompt: [u64], mut r: DraftEval)
+    -> Vec<u64> needs { Apple } fails { Problem } {
+    let g = generation(target,prompt,Sampling { max_tokens: r.max_tokens,raw: true },0)?
+    let state = DraftDecoder { draft: History.create(draft_shape(s),true) }
+    while !g.done { let _ = draft_advance(target,s,w,mut g,mut state,mut r)? }
+    if g.stop_id is .Some(id) { g.result.ids.push(id) }
+    move g.result.ids
 }
 
 // Independent public inference path, including the terminal stop ID.

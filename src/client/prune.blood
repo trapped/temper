@@ -6,6 +6,9 @@ priv fn cli_keys(cmd: str, action: str) -> str {
     if cmd == "edit" && action == "prune" { return PRUNE_KEYS }
     if cmd == "edit" && action == "loop" { return "output passes plan verify" }
     let keys = command_keys(cmd,action)
+    if cmd == "infer" { return "$keys draft lookahead" }
+    if cmd == "draft" && action == "eval" { return "$keys order" }
+    if cmd == "draft" && action == "train" { return "$keys target schedule warmup-steps min-lr" }
     if cmd == "quantize" { return "$keys protect-spectral-top protect-spectral-frac protect-precision" }
     move keys
 }

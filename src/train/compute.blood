@@ -13,6 +13,7 @@ pub fn forward_chunk(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f3
         "qwen4" => qwen4_decoder(w,s,ids,mut h)?
         _ => fail bad("Unsupported decoder ${s.family}")
     }
+    h.forwards += 1
     h.pos += ids.len
     move x
 }

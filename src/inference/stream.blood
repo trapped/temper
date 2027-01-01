@@ -150,15 +150,24 @@ priv fn continuation(session: Session, ids: [u64], mut h: History, mut store: De
 
 pub fn Generation.next(mut g: Generation, session: Session, mut store: DecodeStorage) -> str needs { Apple } fails { Problem } {
     if g.done { return "" }
-    g.reasoning_delta = ""
     let from = g.history.pos
     let y = continuation(session,g.ids.view_of()[from..],mut g.history,mut store,g.c.max_tokens)?
-    if from == 0 && g.inspect > 0 {
+    if from == 0 { g.inspect_first(session,y) }
+    let id = sample_token(y,g.c,mut g.rng)
+    g.consume(session,id)
+}
+
+pub fn Generation.inspect_first(mut g: Generation, session: Session, y: [f32]) {
+    if g.inspect > 0 {
         for id in top_k(y,g.inspect) {
             g.result.predictions.push(Prediction { id, text: decode(session.tok,[id]), logit: y[id] })
         }
     }
-    let id = sample_token(y,g.c,mut g.rng)
+}
+
+// Common text, stop and channel handling for individual and verified IDs.
+pub fn Generation.consume(mut g: Generation, session: Session, id: u64) -> str {
+    g.reasoning_delta = ""
     g.result.completion_tokens += 1
     if stop_token(session.tok,id) { g.stop_id = .Some(id); g.result.finish_reason = "stop"; g.done = true }
     else {

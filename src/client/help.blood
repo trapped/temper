@@ -207,6 +207,7 @@ temper datasets download NAME[@VERSION] [-o FILE] [--force]
         "infer" => r#"temper infer MODEL_OR_RUN [PROMPT] [--stream] [--max-tokens N]
 temper infer -m MODEL --prompt TEXT [--system TEXT] [--adapter DIR]
 
+  Use --draft DIR [--lookahead 1|2|4|8] for greedy speculative decoding.
   Read a missing prompt from stdin. Use --raw to bypass the chat template.
   Set --temperature N, --top-p N, --top-k N or --seed N to control sampling.
   Stop before a string with --stop TEXT. Use --token-ids IDS instead of a prompt.

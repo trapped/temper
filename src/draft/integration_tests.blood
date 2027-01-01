@@ -90,6 +90,7 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
             let eval = parse_args(["draft","eval",dir.clone(),"--target","test/tiny-qwen3","-d",data.clone(),
                                    "--lookahead","8","--max-tokens","12"])?
             let result = draft_eval("",eval,device)?
+            assert result.replays == 0 && result.target_forwards == result.verify_steps
             assert result.exact && result.parity == 1.0 && result.tokens == 36 && result.matched_tokens == result.tokens
             assert result.token_sha256 == result.reference_sha256 && result.verify_steps == result.attempts[0]
             assert result.prompts == 3 && result.tau == result.accepted.to_f64()/result.verify_steps.to_f64()
@@ -148,4 +149,70 @@ test "draft verification credits only the matching prefix and keeps EOS, correct
     let final: Vec<u64> = []
     assert draft_accept(t,[8],[8],1,mut final,mut r)? == 1 && final == [8]
     assert (try draft_accept(t,[1,2],[1],1,mut final,mut r)).is_err()
+}
+
+test "shared draft exports use the frozen classifier and preserve greedy infer output" {
+    provide { std.sys.Host,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc,NvmeMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-shared-draft")?
+        defer tmp.close_quiet()
+        let cache = tmp.join("cache")?
+        let data = tmp.join("train.jsonl")?
+        atom(data,DRAFT_ROWS)?
+        let args = parse_args(["draft","cache",data,"--target","test/tiny-qwen3","-o",cache.clone()])?
+        let _ = draft_cache("",args,"cpu")?
+        let target = draft_session("",args,"cpu")?
+        defer target.close()
+        for arch in ["eagle","dflash"] {
+            let dir = tmp.join(arch)?
+            let direct = arch == "eagle"
+            let train = parse_args(["draft","train",cache.clone(),"--target","test/tiny-qwen3","-o",dir.clone(),
+                "--arch",arch.clone(),"--hidden",if direct { "48" } else { "16" },"--iters","4","--device","cpu",
+                "--schedule",if direct { "cosine" } else { "wsd" },"--warmup-steps","2","--min-lr","0.0001"])?
+            let report = draft_train(train)?
+            let m = draft_read_manifest(dir)?
+            assert m.spec.shared && report.shared && m.schedule == report.schedule && m.warmup_steps == 2
+            let w = draft_load(dir,m)?
+            defer w.close()
+            assert !w.has("embed_tokens.weight") && !w.has("lm_head.weight")
+            assert w.has("head_proj.weight") != direct && w.has("embed_proj.weight") != direct
+            let a = cli_args(["infer","test/tiny-qwen3","--draft",dir,"--lookahead","4","--top-logits","3"])?
+            a.accept(3,cli_keys("infer",""))?
+            let c = Sampling { max_tokens: 17,raw: true }
+            let ids: Vec<u64> = [2,17,5,120,21,17,33,49,102]
+            let reference = generate(target,ids,c,3)?
+            let result = draft_infer(target,a,ids,c)?
+            assert std.json.encode(result) == std.json.encode(reference)
+            c.temperature = 0.1
+            assert (try draft_infer(target,a,ids,c)).is_err()
+        }
+    }
+}
+
+@target(os: "macos")
+@tag("gpu")
+test "draft projections reuse resident Metal buffers on the second proposal" {
+    provide { Apple,std.sys.Host } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let target = Session { model: lookup("test/tiny-qwen3")?,base_path: "",shape: tiny_shape(),
+            shards: open_shards(),tok: Tokenizer { family: "tiny" },weights: tiny_weights()? }
+        defer target.close()
+        for arch in ["eagle","dflash"] {
+            let (s,_,_) = draft_fixture(arch)?
+            let w = pre_weights(draft_init(s)?,.Metal(m))?
+            defer w.close()
+            w.persistent = true
+            w.paths.push(arch.clone())
+            let h = History {}
+            let taps = zeros(draft_width(s.target))
+            clear_stats(w.backend)
+            let first = draft_propose(target,s,w,mut h,taps,7,1)?
+            let cold = load_stats(m)
+            clear_stats(w.backend)
+            assert first == draft_propose(target,s,w,mut h,taps,7,1)?
+            let warm = load_stats(m)
+            assert warm[0] == cold[0] && warm[8] == cold[8] && warm[4] < cold[4]
+            assert warm[4] < 1024
+        }
+    }
 }

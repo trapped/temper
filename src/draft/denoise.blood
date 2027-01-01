@@ -16,23 +16,7 @@ priv fn draft_attention(b: Backend, m: PreModel, p: str, move x: Vec<f32>, d: u6
     let q = draft_project(b,m,"$p.self_attn.q_proj",h)?
     let k = draft_project(b,m,"$p.self_attn.k_proj",h)?
     let v = draft_project(b,m,"$p.self_attn.v_proj",h)?
-    let scale = 1.0f32/d.to_f32().sqrt()
-    let probs = zeros(n*block)
-    let y = zeros(n*d)
-    for i in 0..n {
-        let start = i-i%block
-        let a = i*d
-        let off = i*block
-        for j in 0..block {
-            let at = (start+j)*d
-            probs[off+j] = scale*dot(q.view_of()[a..a+d],k.view_of()[at..at+d])
-        }
-        let _ = softmax(mut probs.slice_mut(off,off+block))
-        for j in 0..block {
-            let at = (start+j)*d
-            axpy(mut y.slice_mut(a,a+d),v.view_of()[at..at+d],probs[off+j])
-        }
-    }
+    let (y,probs) = draft_context(q,k,v,d,block)
     let out = draft_project(b,m,"$p.self_attn.o_proj",y)?
     residual(mut out,x)
     (move out,DraftAttention { input: move x,norm: move h,q: move q,k: move k,v: move v,
@@ -90,4 +74,26 @@ priv fn draft_masks_back(mut m: PreModel, dy: [f32], d: u64, block: u64) -> Vec<
         }
     }
     move out
+}
+
+priv fn draft_context(q: [f32], k: [f32], v: [f32], d: u64, block: u64) -> (Vec<f32>,Vec<f32>) {
+    let n = q.len/d
+    let scale = 1.0f32/d.to_f32().sqrt()
+    let probs = zeros(n*block)
+    let y = zeros(n*d)
+    for i in 0..n {
+        let start = i-i%block
+        let a = i*d
+        let off = i*block
+        for j in 0..block {
+            let at = (start+j)*d
+            probs[off+j] = scale*dot(q[a..a+d],k[at..at+d])
+        }
+        let _ = softmax(mut probs.slice_mut(off,off+block))
+        for j in 0..block {
+            let at = (start+j)*d
+            axpy(mut y.slice_mut(a,a+d),v[at..at+d],probs[off+j])
+        }
+    }
+    (move y,move probs)
 }

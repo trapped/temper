@@ -137,6 +137,10 @@ priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin:
     let q = take_projection(mut inputs)?
     let kp = take_projection(mut inputs)?
     let vp = take_projection(mut inputs)?
+    if mem.rollback.active {
+        save_filter(mut mem.rollback.key,mem.key_conv,kp,kv,3,n-1)
+        save_filter(mut mem.rollback.value,mem.value_conv,vp,kv,3,n-1)
+    }
     let k = kv_conv(w,s,layer,"k",kp,kin,mut mem.key_conv)?
     let v = kv_conv(w,s,layer,"v",vp,vin,mut mem.value_conv)?
     let rel = take_projection(mut inputs)?
@@ -190,7 +194,7 @@ priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin:
         trace.bias = BiasTerms { relative: move rel, profiles: move profiles, sink: move sink }
         trace.qs = move qs; trace.rs = move rs
     }
-    if !global { trim_kv(mut mem,1024,kv) }
+    trim_kv(mut mem,if global { 0 } else { 1024 },kv)
     let gate = take_projection(mut inputs)?
     for i in 0..y.len() { y[i] *= sigmoid(gate[i]) }
     let out = if std.os.target() == .MacOs && w.backend is .Metal(m) { metal_ink_out(m,w,layer,y,qd,d)? } else { ink_proj(w,layer,"o",y,qd,d)? }

@@ -233,6 +233,12 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     if local.len != 0 && (local.len != n || prior != 0 || !mem.recurrent.is_empty()) {
         fail bad("Packed DeltaNet requires a fresh training context")
     }
+    if mem.rollback.active {
+        // Standalone proposals arrive one token per call. The target
+        // arrives as a single block and needs only intermediate versions.
+        let count = std.num.min(n,sub(mem.rollback.snapshots,mem.rollback.input.len()))
+        save_filter(mut mem.rollback.input,mem.input_conv,raw,m,s.kernel-1,count)
+    }
     let frame = if local.len == 0 { with_prefix(mut mem.input_conv,raw,(s.kernel-1)*m) } else { move raw }
     let mixed = zeros(n*m)
     if trace.record { trace.conv = zeros(n*m); trace.unscaled = zeros(n*vv) }
@@ -260,17 +266,17 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
     let out = zeros(n*vv)
     if mem.recurrent.is_empty() { mem.recurrent = zeros(vh*kd*vd) }
     trace.gate = delta_gate(s)?
-    for h in 0..vh {
-        let key = h/(vh/kh)
-        let prefix: Vec<f32> = []
-        for t in 0..n {
-            if shared > 0 && t == shared {
-                prefix = mem.recurrent.slice(h*kd*vd,(h+1)*kd*vd)
-            } else if shared > 0 && t > shared && local[t] == shared {
-                for j in 0..kd*vd { mem.recurrent[h*kd*vd+j] = prefix[j] }
-            } else if local.len != 0 && local[t] == 0 {
-                for j in h*kd*vd..(h+1)*kd*vd { mem.recurrent[j] = 0.0 }
-            }
+    let prefix: Vec<f32> = []
+    for t in 0..n {
+        if shared > 0 && t == shared {
+            prefix = mem.recurrent.clone()
+        } else if shared > 0 && t > shared && local[t] == shared {
+            mem.recurrent = prefix.clone()
+        } else if local.len != 0 && local[t] == 0 {
+            for j in 0..mem.recurrent.len() { mem.recurrent[j] = 0.0 }
+        }
+        for h in 0..vh {
+            let key = h/(vh/kh)
             let qi = t*m+key*kd
             let ki = qi+kk
             let vi = t*m+2*kk+h*vd
@@ -284,6 +290,7 @@ priv fn delta_forward(w: Weights, s: Shape, layer: u64, x: [f32], mut mem: Layer
             rms(mut out.slice_mut(oi,oi+vd),weights,s.eps,0.0)
             for j in oi..oi+vd { out[j] *= delta_activation(trace.gate,z[j]) }
         }
+        if mem.rollback.recurrent.len() < mem.rollback.snapshots { mem.rollback.recurrent.push(mem.recurrent.clone()) }
     }
     let y = project(w,"$p.out_proj",out,vv,d)?
     if trace.record {

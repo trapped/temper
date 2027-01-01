@@ -2,6 +2,7 @@ namespace temper
 
 @derive(std.Json)
 priv struct DraftManifest {
+    schedule: str = "constant", warmup_steps: u64 = 0, min_lr: f32 = 0.0,
     version: u64 = 1, spec: DraftSpec, loss: str, temperature: f64, top_k: u64,
     iters: u64, batch_size: u64, learning_rate: f32, seed: u64 = 42, trainable: u64,
     config_sha256: str, weights_sha256: str, cache_sha256: str, bytes: u64,
@@ -34,6 +35,7 @@ priv fn draft_config(s: DraftSpec) -> str {
     let taps = std.json.encode(s.target.tap_layers)
     let config = "{\"model_type\":\"temper_${s.arch}\",\"vocab_size\":${s.target.vocab_size},\"hidden_size\":${s.hidden},\"num_hidden_layers\":${s.layers}"
     config.push(",\"target_hidden_size\":${s.target.hidden},\"tap_layers\":$taps,\"block_size\":${s.block_size},\"unroll_steps\":${s.unroll_steps},\"tie_word_embeddings\":true}")
+    if s.shared { return std.text.replace(config,"\"tie_word_embeddings\":true","\"shared_target\":true") }
     move config
 }
 
@@ -84,22 +86,21 @@ priv fn draft_load(dir: str, m: DraftManifest) -> Weights needs { std.sys.Fs } f
     let map = std.sys.Fs.mmap_ro_fd(fd) ?? fail bad("Cannot map draft weights")
     w.add(move map)?
     if digest(w.files[0].view_of()) != m.weights_sha256 { fail bad("Draft weights SHA-256 mismatch") }
+    // The target owns the Metal session. Cache immutable ranges by
+    // content hash, including matrices smaller than a VM page.
+    w.paths.push(m.weights_sha256.clone())
+    w.persistent = true
     let specs = draft_specs(m.spec)?
     if specs.len() != w.tensors.len() { fail bad("Unexpected draft tensors") }
     for p in specs {
         let desc = w.tensor(p.name)?
         if desc.dtype != "F32" || desc.shape != p.dims { fail bad("Unexpected tensor layout for ${p.name}") }
+        if m.spec.arch != "standalone" {
+            let data = w.bytes(desc)
+            for i in 0..data.len/4 {
+                if !single(data,4*i).is_finite() { fail bad("Nonfinite draft parameter ${p.name}") }
+            }
+        }
     }
     move w
-}
-
-priv fn draft_read_conditioned(w: Weights, s: DraftSpec) -> PreModel fails { Problem } {
-    let model = PreModel { rng: Generator { state: 42 } }
-    for t in draft_specs(s)? {
-        let value = pre_read_param(w,t.name,t.dims)?
-        model.index.insert(t.name.clone(),model.params.len())
-        model.params.push(PreParam { name: t.name.clone(),dims: t.dims.clone(),muon: false,
-            value: move value,opt: moments(0) })
-    }
-    move model
 }

@@ -24,7 +24,7 @@ priv fn draft_fixture(arch: str) -> (DraftSpec,Vec<DraftRow>,Vec<f32>) fails { P
 }
 
 priv fn draft_write_oracle(dir: str, s: DraftSpec, rows: [DraftRow], dense: [f32], name: str,
-                           model: PreModel, loss: f64) needs { std.sys.Fs } fails { Problem } {
+                           model: PreModel, loss: f64, lookup: [f32] = [], head: [f32] = []) needs { std.sys.Fs } fails { Problem } {
     let file = TensorFile {}
     let ids: Vec<f32> = []
     let taps: Vec<f32> = []
@@ -36,7 +36,11 @@ priv fn draft_write_oracle(dir: str, s: DraftSpec, rows: [DraftRow], dense: [f32
     }
     file.put("ids",[rows.len],ids)
     file.put("learn",[rows.len],learn)
-    file.put("taps",[rows.len,2,6],taps)
+    file.put("taps",[rows.len,2,s.target.hidden],taps)
+    if s.shared {
+        file.put("frozen.lookup",[259,s.target.hidden],lookup)
+        file.put("frozen.head",[259,s.target.hidden],head)
+    }
     file.put("teacher",[rows.len,259],dense)
     file.put("objective",[1],[loss.to_f32()])
     for p in model.params {
@@ -50,12 +54,14 @@ priv fn draft_write_oracle(dir: str, s: DraftSpec, rows: [DraftRow], dense: [f32
 test "draft numerical gradients cover unrolled Eagle, masked DFlash and the standalone hybrid" {
     provide { Apple,std.sys.Host } {
         let dir = std.sys.Env.var("TEMPER_DRAFT_FD") ?? ""
+        let w = Weights.empty()
+        defer w.close()
         for arch in ["eagle","dflash","standalone"] {
             let (s,rows,dense) = draft_fixture(arch)?
             for name in ["forward-kl","reverse-kl","js"] {
                 let model = draft_init(s)?
                 let mix = distill_mix(name)?
-                let result = draft_objective(.Cpu,mut model,s,rows,mix,1.25,true)?
+                let result = draft_objective(w,tiny_shape(),.Cpu,mut model,s,rows,mix,1.25,true)?
                 assert result.tokens == 6 && result.loss > 0.0
                 for p in model.params { assert dot(p.opt.grad,p.opt.grad) > 0.0 }
                 if !dir.is_empty() { draft_write_oracle(dir,s,rows,dense,name,model,result.loss)? }
@@ -68,7 +74,7 @@ test "draft numerical gradients cover unrolled Eagle, masked DFlash and the stan
                 let values: Vec<f64> = []
                 for a in [-2.0f32,-1.0f32,1.0f32,2.0f32] {
                     model.params[id].value[at] = base+a*h
-                    values.push(draft_objective(.Cpu,mut model,s,rows,mix,1.25,false)?.loss)
+                    values.push(draft_objective(w,tiny_shape(),.Cpu,mut model,s,rows,mix,1.25,false)?.loss)
                 }
                 let fd = (values[0]-values[3]+8.0*(values[2]-values[1]))/(12.0*h.to_f64())
                 let g = model.params[id].opt.grad[at].to_f64()
@@ -80,10 +86,12 @@ test "draft numerical gradients cover unrolled Eagle, masked DFlash and the stan
 
 test "draft windows never reveal future target states or labels" {
     provide { Apple } {
+        let w = Weights.empty()
+        defer w.close()
         for arch in ["eagle","dflash"] {
             let (s,rows,_) = draft_fixture(arch)?
             let model = draft_init(s)?
-            let t = draft_unroll(.Cpu,model,s,rows)?
+            let t = draft_unroll(w,tiny_shape(),.Cpu,model,s,rows)?
             let d = s.hidden
             let count = d*s.block_size
             let other = rows.clone()
@@ -92,19 +100,19 @@ test "draft windows never reveal future target states or labels" {
                 other[i].teacher.top_k_logits = zeros(11)
                 if i > 1 { other[i].id = 111 }
             }
-            let changed = draft_unroll(.Cpu,model,s,other)?
+            let changed = draft_unroll(w,tiny_shape(),.Cpu,model,s,other)?
             assert changed.frames[0].hidden.slice(0,count) == t.frames[0].hidden.slice(0,count)
             assert changed.frames[0].hidden.slice(count,2*count) != t.frames[0].hidden.slice(count,2*count)
             if arch == "eagle" {
                 assert t.frames.len() == 3 && changed.frames[1].hidden.slice(0,d) != t.frames[1].hidden.slice(0,d)
                 for i in 1..rows.len() { rows[i].taps = zeros(12) }
-                let shifted = draft_unroll(.Cpu,model,s,rows)?
+                let shifted = draft_unroll(w,tiny_shape(),.Cpu,model,s,rows)?
                 for j in 0..3u64 { assert t.frames[j].hidden.slice(0,d) == shifted.frames[j].hidden.slice(0,d) }
             } else {
                 assert t.frames.len() == 1
                 let id = pre_id(model,"mask_positions.weight")?
                 model.params[id].value[2*d] += 1.0
-                let mixed = draft_unroll(.Cpu,model,s,rows)?
+                let mixed = draft_unroll(w,tiny_shape(),.Cpu,model,s,rows)?
                 assert mixed.frames[0].hidden.slice(0,d) != t.frames[0].hidden.slice(0,d)
             }
         }
@@ -117,13 +125,15 @@ test "draft Metal and CPU agree on every training gradient including the tied ta
         let b = open_backend("auto","")?
         defer close_backend(b)
         assert device_name(b) == if std.os.target() == .MacOs { "metal" } else { "cpu" }
+        let w = Weights.empty()
+        defer w.close()
         for arch in ["eagle","dflash","standalone"] {
             let (s,rows,_) = draft_fixture(arch)?
             let cpu = draft_init(s)?
             let gpu = draft_init(s)?
             clear_stats(b)
-            let ref = draft_objective(.Cpu,mut cpu,s,rows,KdMix {},1.25,true)?
-            let got = draft_objective(b,mut gpu,s,rows,KdMix {},1.25,true)?
+            let ref = draft_objective(w,tiny_shape(),.Cpu,mut cpu,s,rows,KdMix {},1.25,true)?
+            let got = draft_objective(w,tiny_shape(),b,mut gpu,s,rows,KdMix {},1.25,true)?
             assert (got.loss-ref.loss).abs() < 1e-5
             if std.os.target() == .MacOs && b is .Metal(device) { assert load_stats(device)[0] > 0 }
             for i in 0..cpu.params.len() {
@@ -131,6 +141,59 @@ test "draft Metal and CPU agree on every training gradient including the tied ta
                 let y = gpu.params[i].opt.grad
                 assert x.len() == y.len()
                 for j in 0..x.len() { assert (x[j]-y[j]).abs() < 1e-5 }
+            }
+        }
+    }
+}
+
+test "draft numerical gradients through frozen untied embeddings and scaled soft-capped heads" {
+    provide { Apple,std.sys.Host } {
+        let dir = std.sys.Env.var("TEMPER_DRAFT_FD") ?? ""
+        for arch in ["eagle","dflash"] {
+            for mode in ["shared","direct"] {
+                let (s,rows,dense) = draft_fixture(arch)?
+                s.shared = true
+                let rng = Generator { state: 124 }
+                if mode == "direct" {
+                    s.target.hidden = s.hidden
+                    for i in 0..rows.len() { rows[i].taps = rng.init(2*s.hidden,1.0) }
+                }
+                let d = s.target.hidden
+                let shape = tiny_shape()
+                shape.hidden = d
+                shape.tied = false
+                shape.logit_scale = 1.25
+                shape.softcap = 2.0
+                let lookup = rng.init(259*d,0.35)
+                let head = rng.init(259*d,0.35)
+                let file = TensorFile {}
+                file.put("embed_tokens.weight",[259,d],lookup)
+                file.put("lm_head.weight",[259,d],head)
+                let w = Weights.empty()
+                defer w.close()
+                w.add(std.ReadMap.from_bytes(file.finish()))?
+                for name in ["forward-kl","reverse-kl","js"] {
+                    let model = draft_init(s)?
+                    let mix = distill_mix(name)?
+                    let result = draft_objective(w,shape,.Cpu,mut model,s,rows,mix,1.25,true)?
+                    assert result.tokens == 6 && !model.index.contains("embed_tokens.weight")
+                    if !dir.is_empty() {
+                        draft_write_oracle(dir,s,rows,dense,"$mode-$name",model,result.loss,lookup,head)?
+                    }
+                    for key in ["fusion","embed_proj","head_proj"] {
+                        if mode == "direct" && key != "fusion" { continue }
+                        let i = pre_id(model,"$key.weight")?
+                        let base = model.params[i].value[2]
+                        let h = 0.002f32
+                        model.params[i].value[2] = base+h
+                        let plus = draft_objective(w,shape,.Cpu,mut model,s,rows,mix,1.25,false)?
+                        model.params[i].value[2] = base-h
+                        let minus = draft_objective(w,shape,.Cpu,mut model,s,rows,mix,1.25,false)?
+                        model.params[i].value[2] = base
+                        let fd = (plus.loss-minus.loss)/(2.0*h.to_f64())
+                        assert ((fd-model.params[i].opt.grad[2].to_f64())/6.0).abs() <= 1e-5
+                    }
+                }
             }
         }
     }

@@ -1,0 +1,128 @@
+namespace temper
+
+// Compare each committed prefix with an independent, ordinary decode.
+// Use different next IDs so a stale suffix cannot hide behind acceptance.
+priv fn draft_check_prefix(w: Weights, s: Shape, prefix: [u64], steps: u64, serial: bool = false)
+    needs { Apple } fails { Problem } {
+    let ids: Vec<u64> = [2,17,31,9,47,105,6,9,17]
+    for keep in 1..steps+1 {
+        let h = History.create(s,true)
+        let ref = History.create(s,true)
+        let _ = forward_chunk(w,s,prefix,mut h)?
+        let _ = forward_chunk(w,s,prefix,mut ref)?
+        h.begin_block(steps)
+        if serial {
+            for j in 0..steps { let _ = forward_chunk(w,s,[ids[j]],mut h)? }
+        } else {
+            let _ = forward_chunk(w,s,ids.view_of()[0..steps],mut h)?
+        }
+        h.commit_block(keep)?
+        assert h.forwards == 1+if serial { steps } else { 1u64 }
+        let _ = forward_chunk(w,s,ids.view_of()[0..keep],mut ref)?
+        assert h.pos == ref.pos && h.ids == ref.ids && h.lexical == ref.lexical
+        for i in 0..h.layers.len() {
+            let a = h.layers[i]
+            let b = ref.layers[i]
+            assert a.keys == b.keys && a.values == b.values
+            assert a.recurrent == b.recurrent && a.input_conv == b.input_conv
+            assert a.key_conv == b.key_conv && a.value_conv == b.value_conv
+            assert a.attn_conv == b.attn_conv && a.mlp_conv == b.mlp_conv
+            assert a.compressed.keys == b.compressed.keys && a.compressed.sum == b.compressed.sum
+        }
+        for id in [42u64,104,11] {
+            assert decoder_logits(w,s,[id],mut h)? == decoder_logits(w,s,[id],mut ref)?
+        }
+    }
+}
+
+test "draft rollback restores every DeltaNet and full attention boundary including serial proposals" {
+    provide { Apple } {
+        let (spec,_,_) = draft_fixture("standalone")?
+        let w = pre_weights(draft_init(spec)?,.Cpu)?
+        defer w.close()
+        for serial in [false,true] { draft_check_prefix(w,draft_shape(spec),[12],9,serial)? }
+        let tiny = tiny_weights()?
+        defer tiny.close()
+        draft_check_prefix(tiny,tiny_shape(),[3,5],9)?
+    }
+}
+
+test "draft rollback defers sliding eviction and isolates all LoopRes visits" {
+    provide { Apple } {
+        let s = lfm3_example()
+        for passes in [0u64,3] {
+            s.passes = passes
+            let w = pre_weights(pre_init(s,731)?,.Cpu)?
+            defer w.close()
+            draft_check_prefix(w,s,[12,31],9)?
+            draft_check_prefix(w,s,Vec.filled(129,13u64),4)?
+        }
+    }
+}
+
+test "draft rollback preserves all four Inkling and Neutrino filters across repeated layers" {
+    provide { Apple } {
+        let s = Shape { family: "inkling", hidden: 8, layers: 24, vocab: 259, heads: 2, kv: 1, hd: 4,
+                        inter: 8, experts: 2, top: 2, kinds: Vec.filled(24,"full_attention") }
+        let w = packing_loop_weights(s)?
+        defer w.close()
+        draft_check_prefix(w,s,[2,14],3)?
+        s.family = "neutrino"
+        draft_check_prefix(w,s,[3],3)?
+    }
+}
+
+test "draft rollback restores Muse sliding and global attention" {
+    provide { Apple } {
+        let s = muse_fixture_shape()
+        let w = derivative_fixture(s)?
+        defer w.close()
+        draft_check_prefix(w,s,[12,31],3)?
+    }
+}
+
+test "draft rollback preserves depth residuals and Qwen4 recurrent routing" {
+    provide { Apple } {
+        let depth = depth_fixture()
+        let w = pre_weights(depth_fixture_weights(depth)?,.Cpu)?
+        defer w.close()
+        draft_check_prefix(w,depth,[4,7],4)?
+        let s = tiny_shape()
+        s.family = "qwen4"; s.layers = 1; s.kinds = ["linear_attention"]
+        s.hidden = 64; s.hc = 4; s.hc_rank = 16
+        s.top = 8; s.experts = 12; s.inter = 32; s.shared = 32
+        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        let rng = Generator { state: 1694 }
+        let q = qwen_tape_fixture(s,mut rng)?
+        defer q.close()
+        draft_check_prefix(q,s,[5,6],3)?
+    }
+}
+
+test "draft rollback truncates pooled keys and restores the partial group and lexical history" {
+    let s = tiny_shape()
+    s.rotary = 64
+    let rng = Generator { state: 207 }
+    let raw = rng.init(9*640,1.0)
+    let scale = rng.init(128,0.2)
+    for count in 1..6u64 {
+        let h = History.create(s,true)
+        let first = raw.slice(0,3*640)
+        pool_tokens(mut h.layers[0].compressed,mut first,scale,scale,s,0)
+        h.pos = 3
+        h.begin_block(6)
+        let rest = raw.slice(3*640,9*640)
+        pool_tokens(mut h.layers[0].compressed,mut rest,scale,scale,s,3)
+        h.pos += 6
+        let ids: Vec<u64> = [2,3,4,5,6,7,8,9,10]
+        for j in 4..9u64 { h.saved_ids.push(ids.slice(j-2,j)) }
+        save_filter(mut h.saved_lexical,[2.0,3.0,4.0],[5.0,6.0,7.0,8.0,9.0,10.0],1,4,5)
+        h.commit_block(count)?
+        let ref = Pool {}
+        let x = raw.slice(0,h.pos*640)
+        pool_tokens(mut ref,mut x,scale,scale,s,0)
+        assert h.layers[0].compressed.keys == ref.keys && h.layers[0].compressed.sum == ref.sum
+        assert h.ids == ids.slice(h.pos-2,h.pos)
+        assert h.lexical == Vec.from_fn(4,{ j => ids[h.pos-4+j].to_f32() })
+    }
+}

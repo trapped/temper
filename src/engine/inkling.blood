@@ -113,6 +113,7 @@ priv fn ink_layer(w: Weights, s: Shape, layer: u64, x: [f32], mut blocks: Vec<Ve
     let qkv = ink_inputs(w,s,layer,x,blocks,prior,queries)?
     let out = ink_attention(w,s,layer,qkv[0],qkv[1],qkv[2],pos,mut mem)?
     let taps = w.vector(ink_key(w,"$p.attn_sconv.weight","$p.attn_sconv.conv.weight","$p.post_attention_convolution.conv1d.weight"),4*d)?
+    if mem.rollback.active { save_filter(mut mem.rollback.attention,mem.attn_conv,out,d,3,out.len()/d-1) }
     let y = cached_conv(out,taps,d,mut mem.attn_conv)
     if layer%6 == 0 { blocks.push(plain_norm(x,d)) } else { residual(mut y,x) }
     let q = w.vector(ink_key(w,"attn_res.mlp_queries.$layer","$p.mlp_input.query","$p.mlp_input.query"),d)?
@@ -123,6 +124,7 @@ priv fn ink_layer(w: Weights, s: Shape, layer: u64, x: [f32], mut blocks: Vec<Ve
     if mem.capture_moe { mem.moe_input = input.clone() }
     let expert = ink_moe(w,s,layer,input)?
     let mlp = w.vector(ink_key(w,"$p.mlp_sconv.weight","$p.mlp_sconv.conv.weight","$p.post_mlp_convolution.conv1d.weight"),4*d)?
+    if mem.rollback.active { save_filter(mut mem.rollback.mlp,mem.mlp_conv,expert,d,3,expert.len()/d-1) }
     residual(mut y,cached_conv(expert,mlp,d,mut mem.mlp_conv))
     move y
 }

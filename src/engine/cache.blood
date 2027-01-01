@@ -8,6 +8,7 @@ pub struct LayerState {
     recurrent: Vec<f32> = [], input_conv: Vec<f32> = [],
     key_conv: Vec<f32> = [], value_conv: Vec<f32> = [],
     attn_conv: Vec<f32> = [], mlp_conv: Vec<f32> = [],
+    rollback: LayerRollback = LayerRollback {},
     compressed: Pool = Pool {},
     conv_document: Option<u64> = .None,
 }
@@ -15,6 +16,8 @@ pub struct LayerState {
 pub struct History {
     pos: u64 = 0, layers: Vec<LayerState> = [],
     ids: Vec<u64> = [], lexical: Vec<f32> = [],
+    block_start: u64 = 0, block_size: u64 = 0, forwards: u64 = 0,
+    saved_ids: Vec<Vec<u64>> = [], saved_lexical: Vec<Vec<f32>> = [],
     keep: bool = true,
     taps: DraftTaps = DraftTaps {},
     // Optional policy checkpoint at the input of the first trainable layer.
@@ -48,6 +51,11 @@ pub fn with_prefix(mut buffer: Vec<f32>, x: [f32], count: u64) -> Vec<f32> {
 }
 
 pub fn trim_kv(mut mem: LayerState, window: u64, width: u64) {
+    if mem.rollback.active {
+        mem.rollback.window = window
+        mem.rollback.width = width
+        return
+    }
     if window == 0 { return }
     // Trim in chunks to avoid moving the entire window for every token.
     let len = mem.keys.len()

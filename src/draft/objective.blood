@@ -6,7 +6,7 @@ priv struct DraftScore { tokens: u64 = 0, loss: f64 = 0.0, matches: u64 = 0 }
 // A tile is bounded independently of sequence length. The teacher defines
 // the support. The gradient through the student's tail reaches every
 // omitted ID, including those absent from the draft's own top k.
-priv fn draft_head(b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRow], hidden: [f32],
+priv fn draft_head(w: Weights, shape: Shape, b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRow], hidden: [f32],
                    slots: [u64], labels: [u64], mix: KdMix, temperature: f64, backward: bool)
     -> (DraftScore,Vec<f32>) needs { Apple } fails { Problem } {
     let v = s.target.vocab_size
@@ -22,7 +22,12 @@ priv fn draft_head(b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRo
             let from = slots[begin+i]*d
             for j in 0..d { x[i*d+j] = hidden[from+j] }
         }
-        let z = draft_project(b,model,"embed_tokens",x)?
+        let z = if !s.shared { draft_project(b,model,"embed_tokens",x)? } else {
+            let logits = if d == shape.hidden { base_scores(w,shape,x)? }
+                else { base_scores(w,shape,draft_project(b,model,"head_proj",x)?)? }
+            finish_logits(shape,mut logits.slice_mut(0,n*v))
+            move logits
+        }
         for i in 0..n {
             let at = i*v
             let teacher = rows[labels[begin+i]].teacher
@@ -30,11 +35,18 @@ priv fn draft_head(b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRo
             if argmax(z.view_of()[at..at+v]) == teacher.top_k_ids[0].to_u64() { score.matches += 1 }
             score.loss += result.loss
             if backward {
-                for j in 0..v { z[at+j] = result.gradient[j] }
+                for j in 0..v {
+                    let cap = if s.shared && shape.softcap > 0.0 { z[at+j]/shape.softcap } else { 0.0f32 }
+                    let slope = if s.shared { shape.logit_scale*(1.0-cap*cap) } else { 1.0f32 }
+                    z[at+j] = result.gradient[j]*slope
+                }
             }
         }
         if backward {
-            let dx = pre_linear(b,mut model,"embed_tokens",x,z)?
+            let dx = if !s.shared { pre_linear(b,mut model,"embed_tokens",x,z)? } else {
+                let grad = head_adjoint(w,shape,z)?
+                if d == shape.hidden { move grad } else { pre_linear(b,mut model,"head_proj",x,grad)? }
+            }
             for i in 0..n {
                 let to = slots[begin+i]*d
                 for j in 0..d { dh[to+j] = dx[i*d+j] }
@@ -63,7 +75,7 @@ priv fn draft_standalone(b: Backend, mut model: PreModel, s: DraftSpec, rows: [D
     let prefix = Prefix {}
     let tape = Checkpoints { record: backward }
     let hidden = dense_suffix(w,shape,ids,mut prefix,mut tape)?
-    let (score,dh) = draft_head(b,mut model,s,rows,hidden,labels,labels,mix,temperature,backward)?
+    let (score,dh) = draft_head(w,shape,b,mut model,s,rows,hidden,labels,labels,mix,temperature,backward)?
     if backward {
         let g = pre_norm(mut model,final_norm(shape),tape.raw,dh,s.hidden,shape.eps,final_bias(w,shape))?
         let i = s.layers
@@ -76,15 +88,15 @@ priv fn draft_standalone(b: Backend, mut model: PreModel, s: DraftSpec, rows: [D
     move score
 }
 
-priv fn draft_objective(b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRow],
+priv fn draft_objective(w: Weights, shape: Shape, b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRow],
                         mix: KdMix, temperature: f64, backward: bool)
     -> DraftScore needs { Apple } fails { Problem } {
     if rows.len == 0 { fail bad("Empty draft sequence") }
     if s.arch == "standalone" { return draft_standalone(b,mut model,s,rows,mix,temperature,backward)? }
-    let t = draft_unroll(b,model,s,rows)?
+    let t = draft_unroll(w,shape,b,model,s,rows)?
     let hidden: Vec<f32> = []
     for frame in t.frames { hidden.append_copy(frame.hidden) }
-    let (score,dh) = draft_head(b,mut model,s,rows,hidden,t.slots,t.labels,mix,temperature,backward)?
+    let (score,dh) = draft_head(w,shape,b,mut model,s,rows,hidden,t.slots,t.labels,mix,temperature,backward)?
     if backward { draft_roll_back(b,mut model,s,t,dh)? }
     move score
 }

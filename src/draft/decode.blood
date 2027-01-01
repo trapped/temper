@@ -1,0 +1,68 @@
+namespace temper
+
+// Forward only. Use immutable checkpoint bindings directly and keep the
+// three MLP projections in one encoder on Metal.
+priv fn draft_decode(target: Session, s: DraftSpec, w: Weights, id: u64, prior: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let x = if s.shared { draft_lookup(target.weights,target.shape,[id])? }
+        else { embeddings(w,"embed_tokens.weight",[id],d)? }
+    if s.shared && d != target.shape.hidden { x = project(w,"embed_proj",x,target.shape.hidden,d)? }
+    axpy(mut x.slice_mut(0,d),prior,1.0/d.to_f32().sqrt())
+    if s.arch == "dflash" {
+        let masks = w.vector("mask_positions.weight",s.block_size*d)?
+        for i in 0..s.block_size { axpy(mut masks.slice_mut(i*d,(i+1)*d),x,1.0) }
+        x = move masks
+    }
+    let shape = draft_shape(s)
+    shape.inter = 2*d
+    for i in 0..s.layers {
+        let p = "layers.$i"
+        if s.arch == "dflash" {
+            let a = "$p.self_attn"
+            let h = norm(w,"$p.input_layernorm.weight",x,d,1e-6,0.0)?
+            let qkv = siblings(w,["$a.q_proj","$a.k_proj","$a.v_proj"],h,d,[d,d,d])?
+            let (context,_) = draft_context(qkv[0],qkv[1],qkv[2],d,s.block_size)
+            residual(mut x,project(w,"$a.o_proj",context,d,d)?)
+        }
+        let v = norm(w,"$p.post_attention_layernorm.weight",x,d,1e-6,0.0)?
+        let t = DenseTrace {}
+        residual(mut x,dense_mlp(w,shape,p,v,mut t)?)
+    }
+    norm(w,"norm.weight",x,d,1e-6,0.0)?
+}
+
+priv fn draft_logits(target: Session, s: DraftSpec, w: Weights, x: [f32])
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    if !s.shared { return project(w,"embed_tokens",x,s.hidden,s.target.vocab_size)? }
+    let h = target.shape.hidden
+    let z = if h == s.hidden { base_scores(target.weights,target.shape,x)? }
+        else { base_scores(target.weights,target.shape,project(w,"head_proj",x,s.hidden,h)?)? }
+    finish_logits(target.shape,mut z.slice_mut(0,z.len()))
+    move z
+}
+
+priv fn draft_infer(target: Session, a: Args, ids: [u64], c: Sampling)
+    -> Completion needs { Apple,std.sys.Stdio,std.sys.Fs,std.sys.Env } fails { Problem } {
+    if c.temperature != 0.0 { fail bad("--draft requires greedy decoding (--temperature 0)") }
+    let k = draft_lookahead(a)?
+    let g = generation(target,ids,c,a.uint("top-logits")?)?
+    let dir = expand_home(a.opt("draft"))
+    let m = draft_read_manifest(dir)?
+    draft_match(target,m.spec.target)?
+    let w = draft_load(dir,m)?
+    defer w.close()
+    w.backend = target.weights.backend
+    let stats = draft_stats(m,device_name(w.backend),k,c.max_tokens)
+    let state = DraftDecoder { draft: History.create(draft_shape(m.spec),true) }
+    while !g.done {
+        let text = draft_advance(target,m.spec,w,mut g,mut state,mut stats)?
+        if a.has("stream") {
+            let safe = std.bytes.Bytes.new()
+            terminal.push_sanitized(mut safe,text,true)
+            std.sys.Stdio.write_out(safe.to_str() ?? "") ?? fail bad("Output closed")
+        }
+    }
+    if a.has("stream") { say("")? }
+    move g.result
+}

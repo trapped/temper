@@ -94,6 +94,9 @@ priv fn lexical_embedding(w: Weights, p: str, ids: [u64], mut history: History) 
     let count = history.ids.len()
     let all = ngram_indices(history.ids,mult,sizes,offs)?
     let rows = all.slice(prior*16,count*16)
+    if history.block_size > 0 {
+        for end in prior+1..count { history.saved_ids.push(history.ids.slice(sub(end,2),end)) }
+    }
     history.ids = history.ids.slice(sub(count,2),count)
     let table = "$p.ngram_embedding"
     if w.has("$table.weight") { return embeddings(w,"$table.weight",rows,128)? }
@@ -129,6 +132,9 @@ priv fn lexical_residual(w: Weights, s: Shape, p: str, x: [f32], ids: [u64], mut
     }
     let conv_in = group_norm(w,s,"$p.norm_conv",residual)?
     let prior = history.lexical.len()/size
+    if history.block_size > 0 {
+        save_filter(mut history.saved_lexical,history.lexical,conv_in,size,9,ids.len-1)
+    }
     let frame = with_prefix(mut history.lexical,conv_in,9*size)
     let kernel = w.vector("$p.conv1d.weight",size*4)?
     for t in 0..ids.len {
@@ -173,7 +179,8 @@ pub fn qwen4_decoder(w: Weights, s: Shape, ids: [u64], mut h: History) -> Vec<f3
     for layer in 0..s.layers {
         q4_block(w,s,layer,mut streams,ids,mut h)?
         if h.taps.layers.contains(layer) {
-            let mixed = mix_streams(w,s,"hyper_connection_mixer",streams,false)?
+            let start = h.taps.offset*s.hc
+            let mixed = mix_streams(w,s,"hyper_connection_mixer",streams.view_of()[start..],false)?
             h.taps.values.push(move mixed.hidden)
         }
     }

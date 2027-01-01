@@ -1,0 +1,76 @@
+namespace temper
+
+// Only short filters and recurrent states need copies. The last state of
+// the block is already live. No storage here scales with prefix length.
+pub struct LayerRollback {
+    active: bool = false, snapshots: u64 = 0, saved: u64 = 0, window: u64 = 0, width: u64 = 0,
+    recurrent: Vec<Vec<f32>> = [], input: Vec<Vec<f32>> = [],
+    key: Vec<Vec<f32>> = [], value: Vec<Vec<f32>> = [],
+    attention: Vec<Vec<f32>> = [], mlp: Vec<Vec<f32>> = [],
+    documents: Vec<Option<u64>> = [],
+}
+
+priv fn save_filter(mut saved: Vec<Vec<f32>>, prefix: [f32], x: [f32], d: u64, taps: u64, count: u64) {
+    for t in 0..count {
+        let end = (t+1)*d
+        let start = sub(prefix.len+end,taps*d)
+        let row: Vec<f32> = Vec.with_capacity(taps*d)
+        for i in start..prefix.len { row.push(prefix[i]) }
+        for v in x[sub(start,prefix.len)..end] { row.push(v) }
+        saved.push(move row)
+    }
+}
+
+pub fn History.begin_block(mut h: History, count: u64) {
+    h.block_start = h.pos
+    h.block_size = count
+    for i in 0..h.layers.len() {
+        let saved = h.layers[i].keys.len()
+        h.layers[i].rollback = LayerRollback { active: true,snapshots: sub(count,1),saved }
+        h.layers[i].compressed.record = true
+    }
+}
+
+priv fn restore_filter(mut live: Vec<f32>, mut saved: Vec<Vec<f32>>, index: u64) {
+    if !saved.is_empty() { live = std.mem.take(mut saved[index]) }
+}
+
+priv fn finish_block(mut state: LayerState, keep: u64, rollback: bool, pos: u64) {
+    let tape = std.mem.replace(mut state.rollback,LayerRollback {})
+    if rollback {
+        if tape.width > 0 {
+            let end = tape.saved+keep*tape.width
+            state.keys.truncate(end)
+            state.values.truncate(end)
+        }
+        let j = keep-1
+        restore_filter(mut state.recurrent,mut tape.recurrent,j)
+        restore_filter(mut state.input_conv,mut tape.input,j)
+        restore_filter(mut state.key_conv,mut tape.key,j)
+        restore_filter(mut state.value_conv,mut tape.value,j)
+        restore_filter(mut state.attn_conv,mut tape.attention,j)
+        restore_filter(mut state.mlp_conv,mut tape.mlp,j)
+        if !tape.documents.is_empty() { state.conv_document = tape.documents[j] }
+        if !state.compressed.partial.is_empty() {
+            state.compressed.keys.truncate(pos/4*128)
+            restore_filter(mut state.compressed.sum,mut state.compressed.partial,j)
+        }
+    }
+    state.compressed.record = false
+    state.compressed.partial.clear()
+    if tape.width > 0 { trim_kv(mut state,tape.window,tape.width) }
+}
+
+pub fn History.commit_block(mut h: History, keep: u64) fails { Problem } {
+    let end = h.block_start+keep
+    if keep == 0 || keep > h.block_size || end > h.pos { fail bad("Invalid speculative prefix") }
+    for i in 0..h.layers.len() { finish_block(mut h.layers[i],keep,end < h.pos,end) }
+    if end < h.pos && !h.saved_ids.is_empty() {
+        h.ids = std.mem.take(mut h.saved_ids[keep-1])
+        restore_filter(mut h.lexical,mut h.saved_lexical,keep-1)
+    }
+    h.saved_ids.clear()
+    h.saved_lexical.clear()
+    h.block_size = 0
+    h.pos = end
+}

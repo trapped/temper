@@ -89,6 +89,11 @@ priv fn lfm3_mix(raw: [f32], kernel: [f32], d: u64, seq_idx: [u64], mut state: L
             y[t*d+j] = raw[at+d]*value
             if record { trace.filtered[t*d+j] = value }
         }
+        if state.rollback.active && t+1 < n {
+            let end = offset+d
+            state.rollback.input.push(frame.slice(end-std.num.min(available,k-1)*d,end))
+            state.rollback.documents.push(if seq_idx.len == 0 { state.conv_document } else { .Some(seq_idx[t]) })
+        }
     }
     let len = frame.len()
     state.input_conv = frame.slice(len-std.num.min(available,k-1)*d,len)

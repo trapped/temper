@@ -20,7 +20,7 @@ pub linear struct Weights {
     exp_codes: Vec<f32> = [], vocab_codes: Vec<f32> = [],
     vocab_order: std.bytes.Bytes = std.bytes.Bytes.new(),
     prefix: str = "",
-    mapped: bool = false, folded_norm: bool = false,
+    persistent: bool = false, mapped: bool = false, folded_norm: bool = false,
 }
 
 pub fn Weights.empty() -> Weights {

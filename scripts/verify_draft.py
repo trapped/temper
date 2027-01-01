@@ -145,12 +145,21 @@ def objective(data, arch, loss):
         return np.sum(a * np.log(a / b))
 
     def evaluate():
-        table = data["embed_tokens.weight"]
+        shared = "frozen.lookup" in data
+        inputs = data["frozen.lookup" if shared else "embed_tokens.weight"][ids]
+        head = data["frozen.head" if shared else "embed_tokens.weight"]
+        if "embed_proj.weight" in data:
+            inputs = inputs @ data["embed_proj.weight"].T
         if arch == "standalone":
-            y = standalone(data, table[ids])
+            y = standalone(data, inputs)
         else:
-            y = conditioned(data, table[ids], data["taps"], arch == "dflash")
-        q = partition(y[learn] @ table.T)
+            y = conditioned(data, inputs, data["taps"], arch == "dflash")
+        if "head_proj.weight" in data:
+            y = y @ data["head_proj.weight"].T
+        logits = y[learn] @ head.T
+        if shared:
+            logits = 2.0 * np.tanh(logits * 1.25 / 2.0)
+        q = partition(logits)
         if loss == "forward-kl":
             return kl(p, q)
         if loss == "reverse-kl":
@@ -163,6 +172,8 @@ def objective(data, arch, loss):
 
 def verify(path):
     arch, loss = path.stem.split("-", 1)
+    if loss.startswith(("shared-", "direct-")):
+        loss = loss.split("-", 1)[1]
     data = {k: v.astype(np.float64) for k, v in load_file(path).items()}
     score = objective(data, arch, loss)
     error = abs(score() - data["objective"][0])
@@ -202,8 +213,14 @@ def main():
             cwd=ROOT, check=True, env=dict(os.environ, TEMPER_DRAFT_FD=work, BLOOD_NO_VERDICT_CACHE="1"),
         )
         files = sorted(Path(work).glob("*.safetensors"))
-        if len(files) != 9:
-            raise RuntimeError("Expected three architectures and three loss functions")
+        expected = {
+            f"{arch}-{mode}{loss}"
+            for arch in ("eagle", "dflash", "standalone")
+            for mode in (("",) if arch == "standalone" else ("", "shared-", "direct-"))
+            for loss in ("forward-kl", "reverse-kl", "js")
+        }
+        if {p.stem for p in files} != expected:
+            raise RuntimeError("Incomplete architecture, sharing mode or loss coverage")
         result = {p.stem: verify(p) for p in files}
     (OUT / "gradients.json").write_text(json.dumps(result, indent=2) + "\n")
 

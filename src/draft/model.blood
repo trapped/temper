@@ -1,10 +1,10 @@
 namespace temper
 
-// The target vocabulary is never remapped. In all three decoders the
-// input embedding and the output classifier share one trainable table.
+// The target vocabulary is never remapped. Legacy drafts tie a trainable
+// table. Shared drafts borrow the target lookup and classifier separately.
 @derive(std.Json)
 priv struct DraftSpec {
-    arch: str, layers: u64, hidden: u64, block_size: u64, unroll_steps: u64, target: DraftTarget,
+    arch: str, layers: u64, hidden: u64, block_size: u64, unroll_steps: u64, target: DraftTarget, shared: bool = false,
 }
 
 priv fn draft_validate(s: DraftSpec) fails { Problem } {
@@ -14,6 +14,7 @@ priv fn draft_validate(s: DraftSpec) fails { Problem } {
     }
     if s.layers != 1 && s.layers != 2 && s.layers != 4 { fail bad("Expected --layers 1, 2 or 4") }
     if s.hidden < 4 || s.hidden > 4096 { fail bad("Expected --hidden between 4 and 4096") }
+    if s.shared && s.arch == "standalone" { fail bad("--target sharing requires Eagle or DFlash") }
     if s.arch == "standalone" && s.hidden%2 != 0 { fail bad("Standalone RoPE requires even --hidden") }
     if s.block_size == 0 || s.block_size > 128 || (s.arch != "dflash" && s.block_size != 1) {
         fail bad("Use --block-size 1–128 with --arch dflash")
@@ -27,7 +28,7 @@ priv fn draft_options(a: Args, target: DraftTarget) -> DraftSpec fails { Problem
     let arch = lower(a.opt("arch","eagle"))
     if a.has("block-size") && arch != "dflash" { fail bad("--block-size requires --arch dflash") }
     if a.has("unroll-steps") && arch != "eagle" { fail bad("--unroll-steps requires --arch eagle") }
-    let spec = DraftSpec { arch: arch.clone(),layers: a.uint("layers",2)?,hidden: a.uint("hidden",64)?,
+    let spec = DraftSpec { shared: a.has("target"),arch: arch.clone(),layers: a.uint("layers",2)?,hidden: a.uint("hidden",64)?,
         block_size: a.uint("block-size",if arch == "dflash" { 8 } else { 1 })?,
         unroll_steps: a.uint("unroll-steps",if arch == "eagle" { 3 } else { 1 })?,target: target.clone() }
     draft_validate(spec)?
@@ -54,11 +55,16 @@ priv fn draft_specs(s: DraftSpec) -> Vec<PreSpec> fails { Problem } {
     let d = s.hidden
     let width = draft_width(s.target)
     let scale = 1.0f32/d.to_f32().sqrt()
-    let params: Vec<PreSpec> = [
-        PreSpec { name: "embed_tokens.weight",dims: [s.target.vocab_size,d],limit: scale },
-        PreSpec { name: "fusion.weight",dims: [d,width],limit: 1.0/width.to_f32().sqrt() },
-        PreSpec { name: "norm.weight",dims: [d],fill: 1.0 },
-    ]
+    let params: Vec<PreSpec> = []
+    if !s.shared {
+        params.push(PreSpec { name: "embed_tokens.weight",dims: [s.target.vocab_size,d],limit: scale })
+    } else if d != s.target.hidden {
+        let h = s.target.hidden
+        params.push(PreSpec { name: "embed_proj.weight",dims: [d,h],limit: 1.0/h.to_f32().sqrt() })
+        params.push(PreSpec { name: "head_proj.weight",dims: [h,d],limit: scale })
+    }
+    params.push(PreSpec { name: "fusion.weight",dims: [d,width],limit: 1.0/width.to_f32().sqrt() })
+    params.push(PreSpec { name: "norm.weight",dims: [d],fill: 1.0 })
     if s.arch == "dflash" {
         params.push(PreSpec { name: "mask_positions.weight",dims: [s.block_size,d],limit: scale })
     }

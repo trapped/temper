@@ -49,9 +49,9 @@ test "draft lookahead limits preserve every greedy ID with zero random inverted 
                         let stats = DraftEval { arch: arch.clone(),device: "cpu",lookahead: k,max_tokens: budget,
                             draft_bytes: 1,target_bytes: 1,size_ratio: 1.0,attempts: Vec.filled(k,0u64),
                             accepted_by_position: Vec.filled(k,0u64),alpha: Vec.filled(k,0.0f64) }
-                        assert draft_speculate(target,s,w,student,[66],mut stats)? == [257]
+                        assert draft_speculate(target,s,w,[66],mut stats)? == [257]
                         assert stats.proposed == 0 && stats.verify_steps == 0
-                        let out = draft_speculate(target,s,w,student,[65],mut stats)?
+                        let out = draft_speculate(target,s,w,[65],mut stats)?
                         assert out == Vec.filled(budget,65u64) && stats.verify_steps == stats.attempts[0]
                         assert (stats.proposed == 0) == (budget == 1)
                         assert mode != "perfect" || stats.accepted == stats.proposed
