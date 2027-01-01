@@ -18,13 +18,21 @@ priv fn emit_update(mut p: Parser, sig: Signature) -> str fails { Error } {
     }
     let out = "kernel void ${kernel.symbol}(\n"
     let call = "b_$name("
+    let guards = ""
+    let loads = ""
+    let stores = ""
     for i in 0..n-1 {
         let v = sig.params[i]
         if !v.slice { fail err(p,"$name parameter ${v.name} must be a slice") }
         kernel.inputs.push(Binding { name: v.name.clone(), element: v.kind.clone(), slot: i, writable: v.writable })
         if v.writable {
-            out.push("    device float *target [[buffer(0)]],\n")
-            call.push("current, ")
+            let suffix = if i == 0 { "" } else { "$i" }
+            out.push("    device float *target$suffix [[buffer($i)]],\n")
+            call.push("current$suffix, ")
+            if p.checked { guards.push("    if (pos >= limits[$i]) return;\n") }
+            loads.push("    float current$suffix = target$suffix[pos];\n")
+            if p.checked { stores.push("    if (fault) current$suffix = as_type<float>(0x7fc00000u);\n") }
+            stores.push("    target$suffix[pos] = current$suffix;\n")
         } else {
             out.push("    ${arg_text(v)} [[buffer($i)]],\n")
             call.push("v_${v.name}, ")
@@ -34,13 +42,15 @@ priv fn emit_update(mut p: Parser, sig: Signature) -> str fails { Error } {
     if p.checked { out.push("    constant uint *limits [[buffer(30)]],\n") }
     out.push("    uint pos [[thread_position_in_grid]]) {\n")
     if p.checked {
-        out.push("    if (pos >= limits[0]) return;\n    bool fault = false;\n    uint fuel = 1048576u;\n")
+        out.push(guards)
+        out.push("    bool fault = false;\n    uint fuel = 1048576u;\n")
     }
-    out.push("    float current = target[pos];\n    ${call}pos")
+    out.push(loads)
+    out.push("    ${call}pos")
     if p.checked { out.push(", fault, fuel") }
     out.push(");\n")
-    if p.checked { out.push("    if (fault) current = as_type<float>(0x7fc00000u);\n") }
-    out.push("    target[pos] = current;\n}\n")
+    out.push(stores)
+    out.push("}\n")
     p.kernels.push(move kernel)
     move out
 }

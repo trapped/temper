@@ -210,3 +210,103 @@ test "hybrid pretraining restores per-head Muon at the depth transition and expo
         }
     }
 }
+
+test "resident optimizer lanes match FP64 for both moments, weights and batched O transpose" {
+    provide { Apple,std.sys.Host } {
+        let rng = Generator { state: 913 }
+        let n = 3u64*17*13
+        let w = rng.init(n,0.3)
+        let m = rng.init(n,0.2)
+        let v = Vec.filled(n,0.125f32)
+        let grad = rng.init(n,0.4)
+        let clip = [1.0f32,0.125]
+        let dims = [0.01f32.to_bits(),0.05f32.to_bits(),2.0f32.to_bits(),4.0f32.to_bits()]
+        let weight = w.clone()
+        let first = m.clone()
+        let second = v.clone()
+        let momentum = m.clone()
+        let direction = zeros(n)
+        let transposed = zeros(n)
+        for i in 0..n {
+            let g = grad[i].to_f64()/8.0
+            let a = 0.9*m[i].to_f64()+0.1*g
+            let b = 0.999*v[i].to_f64()+0.001*g*g
+            let u = 2.0*a/((4.0*b).sqrt()+0.00000001)
+            first[i] = a.to_f32()
+            second[i] = b.to_f32()
+            weight[i] = (w[i].to_f64()-0.01*(u+0.05*w[i].to_f64())).to_f32()
+            let next = 0.95*m[i].to_f64()+0.05*g
+            momentum[i] = next.to_f32()
+            direction[i] = (0.95*next+0.05*g).to_f32()
+            transposed[i/221*221+i%13*17+i%221/13] = w[i]
+        }
+        let cw = w.clone()
+        let cm = m.clone()
+        let cv = v.clone()
+        let cp = m.clone()
+        let cx = zeros(n)
+        for i in 0..n {
+            update_multi_pre_adam(mut cw,mut cm,mut cv,grad,clip,dims,i.to_u32())
+            update_multi_pre_direction(mut cx,mut cp,grad,clip,i.to_u32())
+            assert map_pre_transpose(w,[17,13],i.to_u32()) == transposed[i]
+        }
+        assert max_difference(cw,weight) < 0.000001 && max_difference(cm,first) < 0.000001
+        assert max_difference(cv,second) < 0.000001 && max_difference(cp,momentum) < 0.000001
+        assert max_difference(cx,direction) < 0.000001
+        if std.os.target() == .MacOs && !headless_ci() {
+            let device = open_metal()?
+            defer close_metal(device)
+            let b = begin_metal(device)?
+            defer b.close()
+            let gw = b.upload(w)?
+            let gm = b.upload(m)?
+            let gv = b.upload(v)?
+            let gp = b.upload(m)?
+            let gx = b.scratch(4*n)?
+            let gg = b.upload(grad)?
+            let scale = b.upload(clip)?
+            let gt = pre_transpose(mut b,gw,17,13)?
+            pre_change(mut b,b.m.pre.resident_adam,gw,[gm,gv,gg,scale],dims)?
+            pre_change(mut b,b.m.pre.resident_direction,gx,[gp,gg,scale],[])?
+            b.finish()?
+            assert read_result(b,gt)? == transposed
+            assert max_difference(read_result(b,gw)?,weight) < 0.000001
+            assert max_difference(read_result(b,gm)?,first) < 0.000001
+            assert max_difference(read_result(b,gv)?,second) < 0.000001
+            assert max_difference(read_result(b,gp)?,momentum) < 0.000001
+            assert max_difference(read_result(b,gx)?,direction) < 0.000001
+        }
+    }
+}
+
+test "resident Muon batches keep independent reductions and the single-matrix tail" {
+    provide { Apple,std.sys.Host } {
+        assert pre_batch_limit(33,32,PolarHeads {}) == 1
+        assert pre_batch_limit(64,32,PolarHeads {}) > 1
+        assert pre_batch_limit(512,512,PolarHeads { width: 16 }) == 8
+        if std.os.target() == .MacOs && !headless_ci() {
+            let device = open_metal()?
+            defer close_metal(device)
+            let rng = Generator { state: 913 }
+            for rows in [32u64,64] {
+                let b = begin_metal(device)?
+                defer b.close()
+                let n = rows*32
+                let x = rng.init(n,0.2)
+                x.append_copy(zeros(n))
+                x.append_copy(rng.init(n,0.00001))
+                let input = b.upload(x)?
+                let batch = pre_direction(mut b,input,rows,32,true,PolarHeads {})?
+                let singles: Vec<Binding> = []
+                for i in 0..3 {
+                    let one = b.upload(x.slice(i*n,(i+1)*n))?
+                    singles.push(pre_direction(mut b,one,rows,32,true,PolarHeads {})?)
+                }
+                b.finish()?
+                let expected: Vec<f32> = []
+                for single in singles { expected.append_copy(read_result(b,single)?) }
+                assert read_result(b,batch)? == expected
+            }
+        }
+    }
+}

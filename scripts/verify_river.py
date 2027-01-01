@@ -138,11 +138,14 @@ def verify(directory, docs, device, steps, eq_columns):
     value = loss(w, docs)
     value.backward()
     first, fit, relative, updates = [], [], [], []
+    adam, moments, variances = [], [], []
     with T.no_grad():
         for key, x in w.items():
             muon = f"variance.{key}" not in before
             beta = 0.95 if muon else 0.9
             m = before["moment." + key].double()
+            next_m = beta * m + (1 - beta) * x.grad
+            moments.append(float((after["moment." + key] - next_m).abs().max()))
             # Recover the *actual* average gradient from two successive first moments.
             grad = (after["moment." + key].double() - beta * m) / (1 - beta)
             relative.append(float((grad - x.grad).norm() / x.grad.norm()))
@@ -162,14 +165,24 @@ def verify(directory, docs, device, steps, eq_columns):
                 first.append(abs(slopes[0] - 1))
                 fit.append(abs((slopes[0] + 4 * slopes[1]) / 5 - 1))
             if muon:
-                expected = update(key, x, grad, m, steps, eq_columns)
+                expected = update(key, x, x.grad, m, steps, eq_columns)
                 updates.append(float((after[key] - expected).abs().max()))
+            else:
+                v = before["variance." + key].double()
+                next_v = 0.999 * v + 0.001 * x.grad.square()
+                variances.append(float((after["variance." + key] - next_v).abs().max()))
+                direction = (next_m / (1 - beta**2)) / ((next_v / (1 - 0.999**2)).sqrt() + 1e-8)
+                expected = x - LR * (direction + DECAY * x)
+                adam.append(float((after[key] - expected).abs().max()))
     error = abs(metrics[1]["loss"] - value.item())
     report = dict(loss_error=error, probes=len(first), first=max(first), fit=max(fit), relative=max(relative),
                   matrices=len(updates), update_error=max(updates),
+                  adam_tensors=len(adam), adam_error=max(adam), moment_error=max(moments),
+                  variance_error=max(variances),
                   checkpoints=[hashlib.sha256(p.read_bytes()).hexdigest() for p in paths])
     if (len(first) != 110 or len(updates) != 28 or not error < 1e-4 or
-            not all(e < 1e-4 for e in first + fit + relative) or not all(e < 1e-6 for e in updates)):
+            len(adam) != 27 or not all(e < 1e-4 for e in first + fit + relative) or
+            not all(e < 1e-6 for e in updates + adam + moments + variances)):
         raise ValueError(report)
     return report
 

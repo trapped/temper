@@ -2603,6 +2603,29 @@ pub fn map_pre_clip(square: [f32], dims: [u32], index: u32) -> f32 {
     return 1.0/mass
 }
 
+// Resident training owns disjoint weight, gradient and moment planes.
+// Streamed slots below still encode each quantized moment separately.
+// Match the split Metal kernels' rounding. Moments use the scaled
+// gradient, while the Nesterov blend multiplies the scale by 0.05 first.
+priv fn update_multi_pre_adam(mut w: [f32], mut m: [f32], mut v: [f32], grad: [f32], clip: [f32], dims: [u32], index: u32) {
+    if clip[1] > 0.0 {
+        let g = grad[index]*clip[1]
+        m[index] = mul_add(1.0-0.9,g,0.9*m[index])
+        v[index] = mul_add(1.0-0.999,g*g,0.999*v[index])
+        let u = (m[index]*float_bits(dims[2]))/((v[index]*float_bits(dims[3])).sqrt()+0.00000001)
+        w[index] -= float_bits(dims[0])*(u+float_bits(dims[1])*w[index])
+    }
+}
+
+priv fn update_multi_pre_direction(mut x: [f32], mut m: [f32], grad: [f32], clip: [f32], index: u32) {
+    x[index] = 0.0
+    if clip[1] > 0.0 {
+        let g = grad[index]*clip[1]
+        m[index] = mul_add(0.05,g,0.95*m[index])
+        x[index] = mul_add(0.05*clip[1],grad[index],0.95*m[index])
+    }
+}
+
 pub fn update_pre_moment(mut m: [f32], grad: [f32], clip: [f32], dims: [u32], index: u32) {
     if clip[1] > 0.0 {
         let g = grad[index]*clip[1]
@@ -2624,8 +2647,10 @@ pub fn map_pre_direction(m: [f32], grad: [f32], clip: [f32], index: u32) -> f32 
     return 0.95*m[index]+0.05*(clip[1]*grad[index])
 }
 
-pub fn map_pre_transpose(x: [f32], dims: [u32], index: u32) -> f32 {
-    x[index%dims[0]*dims[1]+index/dims[0]]
+priv fn map_pre_transpose(x: [f32], dims: [u32], index: u32) -> f32 {
+    let plane = dims[0]*dims[1]
+    let base = index/plane*plane
+    x[base+index%dims[0]*dims[1]+(index-base)/dims[0]]
 }
 
 // One SIMD group per input column and independent matrix.

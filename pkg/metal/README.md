@@ -82,13 +82,13 @@ The worker needs the same macOS and MLX support as the ordinary build. The optio
 
 ## Entry points
 
-Entry points take one or more input slices followed by the exact index parameters below. Inputs are read-only except for the first slice of `update_`. Most entries return `f32`. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
+Entry points take one or more input slices followed by the exact index parameters below. Inputs are read-only except for mutable slices of `update_` kernels. Most entries return `f32`. Prefixes determine dispatch. The same file can be compiled with the ordinary Blood compiler.
 
 | Prefix | Last parameters, all `u32` | Dispatch and result |
 | --- | --- | --- |
 | `map_` | `index` | One thread per element |
 | `grid_` | `col, row` | One thread per element of a row-major matrix |
-| `update_` | `index` | One thread updates its element of the first mutable `f32` slice in place |
+| `update_` | `index` | One thread updates its element in each mutable `f32` slice |
 | `pack_` | `index` | One thread returns 2, 3, 4, 8 or 16 adjacent floats |
 | `pack_grid_` | `col, row` | One tightly packed vector per cell, in row-major order |
 | `reduce_` | `row, sample, lane` | One 32-thread SIMD group per output. Lane contributions are summed into `result[sample * width + row]` |
@@ -112,7 +112,9 @@ Use `Kernel.symbol` as the pipeline name and `Kernel.inputs[*].slot` and `Kernel
 
 ## In-place updates
 
-An `update_` kernel takes a mutable `[f32]` first and has no return value. Each thread can read and write its own `y[index]`. Other slices remain read-only. The compiler rejects cross-thread indexing, forwarding the mutable slice to a helper, or adding a second mutable parameter. It passes a thread-local float to the body and writes it back to the original Metal buffer. Bind a distinct allocation to every other input. The first entry in `Kernel.inputs` has `writable: true` and `Kernel.output` equals its slot. Dispatch exactly as many threads as there are floats in that buffer.
+An `update_` kernel takes a mutable `[f32]` first and has no return value. Each thread can read and write its own `y[index]`. Other slices remain read-only. The compiler rejects cross-thread indexing, forwarding the mutable slice to a helper, or adding a second mutable parameter. It passes a thread-local float to the body and writes it back to the original Metal buffer. Bind disjoint ranges for all inputs. The first entry in `Kernel.inputs` has `writable: true` and `Kernel.output` equals its slot. Dispatch exactly as many threads as there are floats in that buffer.
+
+Use the `update_multi_` prefix to opt into additional mutable `[f32]` slices. Each writable slice must have the same element count and each thread still owns only `[index]`. Checked kernels guard all writable extents before loading any values. The first buffer remains the result returned by `metal run`. The training runtime also retains changes to the other buffers, such as optimizer moments.
 
 ```blood
 pub fn update_axpy(mut y: [f32], x: [f32], scale: [f32], index: u32) {

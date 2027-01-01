@@ -61,6 +61,13 @@ B1 ran 10.6654× faster by wall time. Peak footprint rose 246.734 MiB and BPB re
 
 **RLVR follow-up.** Before training, lock the SFT baseline, evaluation cadence, held-out examples and regression limits for tool use, reading comprehension, supervised loss and paired coding scores. Stop on drift and restore the last checkpoint that passed every gate, falling back to SFT if necessary. In [Rootstock-1B §5.2](https://arxiv.org/html/2612.45579v1#S5.SS2), single-task training began collapsing around step 180 and stopped at 247. A six-task pilot passed the preset gates at step 50 and raised agent success from 81.0% to 88.9%. In a longer run tool quality fell at step 50, well before the KL stop at 165.
 
+### Recurrent depth for dense and MoE models
+
+**Follow-up.** Test [ReDAPT v1](https://arxiv.org/html/2612.44397v1) on post-trained reasoning models. Keep the first and last ⌊L/4⌋ layers as the prelude and coda. Split the middle layers into two blocks and run this shared core three times. LoopRes uses pass-specific residual vectors φₛ to mix the prelude with earlier outputs. The coda reads the prelude and passes two and three. Sharing adds almost no weight memory. Measure the extra computation and KV cache separately.
+
+1. Start with supervised fine-tuning through all three passes. Track the third-to-first activation ratio A₃/A₁ on fixed prefixes and aim for a value above 1.0. The paper reports collapse when starting on-policy distillation immediately after conversion.
+2. Run direct on-policy distillation (DOPD). Score the student's top 16 tokens on its own prefixes with a base/reasoning teacher pair. Tilt the student probabilities by the exponential of half the reasoning-minus-base log probability, leave the tail bin untilted and renormalize. Refresh trajectories and targets every 200 updates.
+
 ## 6. Prefill-only decisions
 
 **Reference.** [Eight questions over a shared prefix](decision-models.md#m1-cpu-measurements) gave 6.85× prediction and 6.63× forward/backward speedups on M1 CPU. The largest absolute gradient difference was 2.78e−16. Existing single-question `temper train --recipe decision` produced byte-identical adapters against `724e275` in a three-step CPU check.

@@ -321,7 +321,7 @@ priv fn pre_polar(mut b: MetalBatch, src: Binding, rows: u64, cols: u64, method:
 
 priv fn pre_transpose(mut b: MetalBatch, x: Binding, rows: u64, cols: u64)
     -> Binding needs { Apple } fails { Problem } {
-    dispatch_fields(mut b,b.m.pre.transpose,[x],[rows.to_u32(),cols.to_u32()],rows*cols,1,1,2,false)?
+    dispatch_fields(mut b,b.m.pre.transpose,[x],[rows.to_u32(),cols.to_u32()],x.bytes/4,1,1,2,false)?
 }
 
 priv fn pre_eq_columns(mut b: MetalBatch, x: Binding, height: u64, cols: u64)
@@ -336,13 +336,53 @@ priv fn pre_eq_columns(mut b: MetalBatch, x: Binding, height: u64, cols: u64)
 
 priv fn pre_direction(mut b: MetalBatch, src: Binding, rows: u64, cols: u64, express: bool, heads: PolarHeads)
     -> Binding needs { Apple } fails { Problem } {
-    if heads.width == 0 { return pre_polar(mut b,src,rows,cols,matrix_polar(express))? }
+    if rows == 0 || cols == 0 || src.bytes%(4*rows*cols) != 0 { fail bad("Invalid Muon batch shape") }
+    if heads.width == 0 {
+        return pre_polar(mut b,src,rows,cols,matrix_polar(express),src.bytes/(4*rows*cols))?
+    }
     let x = if heads.output { pre_transpose(mut b,src,rows,cols)? } else { src }
     let d = if heads.output { rows } else { cols }
     let n = heads.width*d
     if n == 0 || src.bytes%(4*n) != 0 { fail bad("Invalid resident per-head Muon layout") }
     let out = pre_polar(mut b,x,heads.width,d,heads.method,src.bytes/(4*n))?
     if heads.output { pre_transpose(mut b,out,cols,rows)? } else { out }
+}
+
+// Keep each reduction tree identical to the single-tensor path. A
+// partial final 1024-element block cannot span two matrices. Per-head
+// batches already use one block per head for unaligned dimensions.
+priv fn pre_batch_limit(rows: u64, cols: u64, heads: PolarHeads) -> u64 {
+    let count = if heads.width == 0 { 1u64 }
+        else { (if heads.output { cols } else { rows })/heads.width }
+    if count == 0 || rows == 0 || cols == 0 { return 1 }
+    if count == 1 {
+        let r = std.num.min(rows,cols)
+        let n = rows*cols
+        if (n > 1024 && n%1024 != 0) || (r*r > 1024 && r*r%1024 != 0) { return 1 }
+    }
+    // Cap packed directions at 8 MiB and the product grid at 256
+    // matrices. Larger single tensors keep their original allocation.
+    let bytes = 8*1024*1024u64
+    std.num.max(1u64,std.num.min(256/count,bytes/(4*rows*cols)))
+}
+
+priv fn pre_muon_batch(mut b: MetalBatch, group: [PreTensor], scale: Binding, math: PreMath, lr: f32, decay: f32)
+    needs { Apple } fails { Problem } {
+    let t = group[0]
+    let n = t.rows*t.cols
+    let src = b.scratch(group.len*n*4)?
+    for i in 0..group.len {
+        let dst = float_slice(src,i*n,n)?
+        pre_change(mut b,b.m.pre.resident_direction,dst,[group[i].m,group[i].grad,scale],[])?
+    }
+    if math.eq_columns { src = pre_eq_columns(mut b,src,muon_eq_height(t.rows,t.heads),t.cols)? }
+    let polar = pre_direction(mut b,src,t.rows,t.cols,math.express,t.heads)?
+    let gain = 0.2f32*std.num.max(t.rows,t.cols).to_f32().sqrt()
+    let dims = [lr.to_bits(),decay.to_bits(),gain.to_bits()]
+    for i in 0..group.len {
+        pre_change(mut b,b.m.pre.muon,group[i].value,[float_slice(polar,i*n,n)?,scale],dims)?
+    }
+    b.end_replay_layer()
 }
 
 priv fn pre_encode_update(mut b: MetalBatch, tensors: [PreTensor], step: u64, lr: f32, mass: f32,
@@ -356,20 +396,26 @@ priv fn pre_encode_update(mut b: MetalBatch, tensors: [PreTensor], step: u64, lr
     let c1: f32 = 1.0/(1.0-0.9f32.pow(step.to_f32()))
     let c2: f32 = 1.0/(1.0-0.999f32.pow(step.to_f32()))
     let adam: [u32;4] = [lr.to_bits(),decay.to_bits(),c1.to_bits(),c2.to_bits()]
-    for t in tensors {
+    let used = Vec.filled(tensors.len,false)
+    for i in 0..tensors.len {
+        if used[i] { continue }
+        let t = tensors[i]
         if t.v is .Some(v) {
-            pre_change(mut b,b.m.pre.moment,t.m,[t.grad,scale],[1])?
-            pre_change(mut b,b.m.pre.moment,v,[t.grad,scale],[2])?
-            pre_change(mut b,b.m.pre.adam,t.value,[t.m,v,scale],adam)?
-        } else {
-            pre_change(mut b,b.m.pre.moment,t.m,[t.grad,scale],[0])?
-            let src = dispatch_fields(mut b,b.m.pre.direction,[t.m,t.grad,scale],[],t.grad.bytes/4,1,1,3,false)?
-            if math.eq_columns { src = pre_eq_columns(mut b,src,muon_eq_height(t.rows,t.heads),t.cols)? }
-            let polar = pre_direction(mut b,src,t.rows,t.cols,math.express,t.heads)?
-            let gain = 0.2f32*std.num.max(t.rows,t.cols).to_f32().sqrt()
-            pre_change(mut b,b.m.pre.muon,t.value,[polar,scale],[lr.to_bits(),decay.to_bits(),gain.to_bits()])?
-            b.end_replay_layer()
+            pre_change(mut b,b.m.pre.resident_adam,t.value,[t.m,v,t.grad,scale],adam)?
+            continue
         }
+        let capacity = pre_batch_limit(t.rows,t.cols,t.heads)
+        let group: Vec<PreTensor> = [t]
+        for j in i+1..tensors.len {
+            if group.len() >= capacity { break }
+            let u = tensors[j]
+            if used[j] || u.v is .Some(_) || t.rows != u.rows || t.cols != u.cols ||
+               t.heads.width != u.heads.width || t.heads.output != u.heads.output ||
+               polar_steps(t.heads.method) != polar_steps(u.heads.method) { continue }
+            group.push(u)
+            used[j] = true
+        }
+        pre_muon_batch(mut b,group,scale,math,lr,decay)?
     }
     float_slice(scale,0,1)?
 }

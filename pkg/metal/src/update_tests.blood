@@ -32,3 +32,21 @@ test "updates reject cross-lane aliases, scattering, mutation of inputs and call
         "fn update_bad(mut y: [f32], index: u32) { y[index] = 1.0 } fn map_bad(y: [f32], index: u32) -> f32 { update_bad(y,index) }",
     ] { assert (try compile(s)).is_err() }
 }
+
+test "multi-buffer updates guard every writable slice and retain lane ownership" {
+    let source = r#"fn update_multi_step(mut w: [f32], mut m: [f32], x: [f32], index: u32) {
+        m[index] += x[index]
+        w[index] -= m[index]
+    }"#
+    let lib = compile(source)?
+    let k = lib.kernels[0]
+    assert k.output == 0 && k.inputs[0].writable && k.inputs[1].writable && !k.inputs[2].writable
+    assert lib.msl().contains("if (pos >= limits[1]) return;")
+    assert lib.msl().contains("if (fault) current1 = as_type<float>")
+    assert lib.msl().contains("target1[pos] = current1;")
+    assert lib.msl().contains("thread float &v_m")
+    for bad in ["m[0]","m[index+1]"] {
+        assert (try compile(std.text.replace(source,"m[index]",bad))).is_err()
+    }
+    assert (try compile(std.text.replace(source,"mut m: [f32]","mut m: [u32]"))).is_err()
+}

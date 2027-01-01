@@ -13505,6 +13505,51 @@ kernel void blood_map_pre_clip(
     float value = b_map_pre_clip(v_square, v_dims, pos);
     result[pos] = value;
 }
+inline void b_update_multi_pre_adam(thread float &v_w, thread float &v_m, thread float &v_v, device const float *v_grad, device const float *v_clip, device const uint *v_dims, uint v_index) {
+    if ((v_clip[1u] > 0.0f)) {
+        float v_g = (v_grad[v_index] * v_clip[1u]);
+        v_m = fma((1.0f - 0.9f), v_g, (0.9f * v_m));
+        v_v = fma((1.0f - 0.999f), (v_g * v_g), (0.999f * v_v));
+        float v_u = ((v_m * as_type<float>(v_dims[2u])) / (sqrt((v_v * as_type<float>(v_dims[3u]))) + 0.00000001f));
+        v_w = (v_w - (as_type<float>(v_dims[0u]) * (v_u + (as_type<float>(v_dims[1u]) * v_w))));
+    }
+}
+kernel void blood_update_multi_pre_adam(
+    device float *target [[buffer(0)]],
+    device float *target1 [[buffer(1)]],
+    device float *target2 [[buffer(2)]],
+    device const float *v_grad [[buffer(3)]],
+    device const float *v_clip [[buffer(4)]],
+    device const uint *v_dims [[buffer(5)]],
+    uint pos [[thread_position_in_grid]]) {
+    float current = target[pos];
+    float current1 = target1[pos];
+    float current2 = target2[pos];
+    b_update_multi_pre_adam(current, current1, current2, v_grad, v_clip, v_dims, pos);
+    target[pos] = current;
+    target1[pos] = current1;
+    target2[pos] = current2;
+}
+inline void b_update_multi_pre_direction(thread float &v_x, thread float &v_m, device const float *v_grad, device const float *v_clip, uint v_index) {
+    v_x = 0.0f;
+    if ((v_clip[1u] > 0.0f)) {
+        float v_g = (v_grad[v_index] * v_clip[1u]);
+        v_m = fma(0.05f, v_g, (0.95f * v_m));
+        v_x = fma((0.05f * v_clip[1u]), v_grad[v_index], (0.95f * v_m));
+    }
+}
+kernel void blood_update_multi_pre_direction(
+    device float *target [[buffer(0)]],
+    device float *target1 [[buffer(1)]],
+    device const float *v_grad [[buffer(2)]],
+    device const float *v_clip [[buffer(3)]],
+    uint pos [[thread_position_in_grid]]) {
+    float current = target[pos];
+    float current1 = target1[pos];
+    b_update_multi_pre_direction(current, current1, v_grad, v_clip, pos);
+    target[pos] = current;
+    target1[pos] = current1;
+}
 inline void b_update_pre_moment(thread float &v_m, device const float *v_grad, device const float *v_clip, device const uint *v_dims, uint v_index) {
     if ((v_clip[1u] > 0.0f)) {
         float v_g = (v_grad[v_index] * v_clip[1u]);
@@ -13560,7 +13605,9 @@ kernel void blood_map_pre_direction(
     result[pos] = value;
 }
 inline float b_map_pre_transpose(device const float *v_x, device const uint *v_dims, uint v_index) {
-    return v_x[(((v_index % v_dims[0u]) * v_dims[1u]) + (v_index / v_dims[0u]))];
+    uint v_plane = (v_dims[0u] * v_dims[1u]);
+    uint v_base = ((v_index / v_plane) * v_plane);
+    return v_x[((v_base + ((v_index % v_dims[0u]) * v_dims[1u])) + ((v_index - v_base) / v_dims[0u]))];
 }
 kernel void blood_map_pre_transpose(
     device const float *v_x [[buffer(0)]],
@@ -15626,4 +15673,4 @@ kernel void blood_update_kd_gradient(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 238
+pub const METAL_KERNEL_COUNT: u64 = 240

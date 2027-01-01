@@ -165,8 +165,9 @@ priv fn declaration(mut p: Parser, id: u64) -> Definition fails { Error } {
             if kind == "bool" { fail err(p,"Boolean buffers are unsupported") }
             expect(mut p,"]")?
         }
-        if writable && !(name.starts_with("update_") && p.vars.is_empty() && slice && kind == "f32") {
-            fail err(p,"Only the first f32 slice of an update_ entry can be mutable")
+        if writable && !(slice && kind == "f32" && name.starts_with("update_") &&
+                         (p.vars.is_empty() || name.starts_with("update_multi_"))) {
+            fail err(p,"Mutable f32 slices require update_multi_ or the first argument of update_")
         }
         let v = Variable { name: move param, kind, slice, count, fixed: true, writable }
         declare(mut p,move v)?
