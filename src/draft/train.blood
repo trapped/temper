@@ -11,14 +11,20 @@ priv struct DraftTraining {
     weights_sha256: str = "", manifest_sha256: str = "",
 }
 
+// draft_next numbers sequences from one again on each cache replay.
+priv fn draft_phase(s: DraftSpec, sequence: u64, epoch: u64) -> u64 {
+    (sequence-1+epoch)%(s.block_size*s.unroll_steps)
+}
+
 priv fn draft_batch(w: Weights, shape: Shape, b: Backend, mut model: PreModel, s: DraftSpec, c: DraftCache, src: NvmeSource,
-                    mut r: DraftReplay, mix: KdMix, batch: u64, backward: bool)
+                    mut r: DraftReplay, mix: KdMix, batch: u64, backward: bool, epoch: u64 = 0)
     -> DraftScore needs { Apple,std.os.Libc,NvmeMemory } fails { Problem } {
     let count = std.num.min(batch,c.sequences-r.sequences%c.sequences)
     let score = DraftScore {}
     for _ in 0..count {
         let rows = draft_next(src,c,mut r)?
-        let result = draft_objective(w,shape,b,mut model,s,rows,mix,c.temperature,backward)?
+        let phase = draft_phase(s,r.sequences,epoch)
+        let result = draft_objective(w,shape,b,mut model,s,rows,mix,c.temperature,backward,phase)?
         score.tokens += result.tokens
         score.loss += result.loss
         score.matches += result.matches
@@ -33,8 +39,9 @@ priv fn draft_fit(w: Weights, shape: Shape, b: Backend, mut model: PreModel, s: 
         warmup_steps: train.warmup_steps,warmup_init: -1.0,min_lr: train.min_lr }
     clear_stats(b)
     let start = std.perf.now_ns()
+    let batches = (c.sequences-1)/train.batch_size+1
     for i in 0..train.iters {
-        let score = draft_batch(w,shape,b,mut model,s,c,src,mut r,mix,train.batch_size,true)?
+        let score = draft_batch(w,shape,b,mut model,s,c,src,mut r,mix,train.batch_size,true,i/batches)?
         if i == 0 { train.initial_loss = .Some(score.loss/score.tokens.to_f64()) }
         // Normalize once across the actual supervised positions. The last
         // batch of each epoch is allowed to be shorter.

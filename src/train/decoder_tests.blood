@@ -198,7 +198,8 @@ test "Gated DeltaNet gradients span two recurrent checkpoint boundaries and a sh
         let s = tiny_shape()
         s.family = "qwen3.5"
         s.kinds[0] = "linear_attention"
-        s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
+        s.hidden = 12; s.inter = 24; s.heads = 2; s.kv = 1; s.hd = 6; s.rotary = 6
+        s.kd = 4; s.vd = 4; s.key_heads = 1; s.value_heads = 2
         let w = derivative_fixture(s)?
         defer w.close()
         let c = Config { num_layers: 2, rank: 3, alpha: 4.5 }

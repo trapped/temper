@@ -84,6 +84,52 @@ test "draft numerical gradients cover unrolled Eagle, masked DFlash and the stan
     }
 }
 
+test "draft Eagle and DFlash rotate anchors across epochs without losing labels or crossing masks" {
+    provide { Apple } {
+        let w = Weights.empty()
+        defer w.close()
+        for arch in ["eagle","dflash"] {
+            let (s,rows,_) = draft_fixture(arch)?
+            if arch == "eagle" { s.unroll_steps = 4 } else { s.block_size = 4 }
+            let model = draft_init(s)?
+            let anchors = Vec.filled(4,false)
+            for epoch in 0..4u64 {
+                let phase = draft_phase(s,2,epoch)
+                assert phase == (epoch+1)%4 && draft_phase(s,1,epoch) == epoch
+                let parts = draft_windows(rows,4,phase)
+                assert parts[0].start == 1 && parts[0].count == 4-phase
+                let labels: Vec<u64> = []
+                for part in parts {
+                    assert part.count > 0 && part.count <= 4
+                    if part.start < 5 { anchors[part.start-1] = true }
+                    if part.start == 6 { assert part.count == std.num.min(2u64,4-phase) }
+                    for j in 0..part.count {
+                        assert rows[part.start+j].learn
+                        labels.push(part.start+j)
+                    }
+                }
+                assert labels == [1u64,2,3,4,6,7]
+                let t = draft_unroll(w,tiny_shape(),.Cpu,model,s,rows,phase)?
+                // Each new anchor must see only the taps preceding that
+                // span. Teacher-forced steps cannot read later taps.
+                let expected: Vec<f32> = []
+                for part in parts { expected.append_copy(rows[part.start-1].taps) }
+                assert t.inputs == plain_norm(expected,s.target.hidden)
+                let seen = Vec.filled(rows.len(),0u64)
+                for j in 0..t.labels.len() {
+                    let slot = t.slots[j]
+                    let part = parts[slot/s.block_size%parts.len()]
+                    let offset = slot/(s.block_size*parts.len())+slot%s.block_size
+                    assert offset < part.count && t.labels[j] == part.start+offset
+                    seen[t.labels[j]] += 1
+                }
+                assert seen == [0u64,1,1,1,1,0,1,1]
+            }
+            assert anchors == [true,true,true,true]
+        }
+    }
+}
+
 test "draft windows never reveal future target states or labels" {
     provide { Apple } {
         let w = Weights.empty()
@@ -179,6 +225,14 @@ test "draft numerical gradients through frozen untied embeddings and scaled soft
                     assert result.tokens == 6 && !model.index.contains("embed_tokens.weight")
                     if !dir.is_empty() {
                         draft_write_oracle(dir,s,rows,dense,"$mode-$name",model,result.loss,lookup,head)?
+                    }
+                    if mode == "shared" && name == "forward-kl" {
+                        let rotated = draft_init(s)?
+                        let probe = draft_objective(w,shape,.Cpu,mut rotated,s,rows,mix,1.25,true,2)?
+                        assert probe.tokens == result.tokens && probe.loss != result.loss
+                        if !dir.is_empty() {
+                            draft_write_oracle(dir,s,rows,dense,"rotated-$name",rotated,probe.loss,lookup,head)?
+                        }
                     }
                     for key in ["fusion","embed_proj","head_proj"] {
                         if mode == "direct" && key != "fusion" { continue }

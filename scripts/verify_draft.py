@@ -99,11 +99,15 @@ def standalone(w, inputs):
     return rms(x) * (w["norm.weight"] + 1)
 
 
-def conditioned(w, inputs, taps, flash):
+def conditioned(w, inputs, taps, flash, rotated):
     # The fixture has supervised runs [1..4] and [6..7]. Explicit
     # windows make this check independent of the native scheduler.
-    blocks = [(1, 3), (4, 1), (6, 2)]
-    prior = rms(taps[[0, 3, 5]]).reshape(3, -1) @ w["fusion.weight"].T
+    if rotated:  # phase 2 at width 3
+        blocks = [(1, 1), (2, 3), (6, 1), (7, 1)]
+    else:
+        blocks = [(1, 3), (4, 1), (6, 2)]
+    anchors = [start - 1 for start, _ in blocks]
+    prior = rms(taps[anchors]).reshape(len(blocks), -1) @ w["fusion.weight"].T
     result = np.zeros_like(inputs)
     for t in range(1 if flash else 3):
         h = inputs[[min(i + t, i + length - 1) for i, length in blocks]] + prior / np.sqrt(D)
@@ -124,7 +128,7 @@ def conditioned(w, inputs, taps, flash):
     return result
 
 
-def objective(data, arch, loss):
+def objective(data, arch, loss, rotated):
     ids = data["ids"].astype(int)
     learn = data["learn"].astype(bool)
     teacher = data["teacher"][learn]
@@ -153,7 +157,7 @@ def objective(data, arch, loss):
         if arch == "standalone":
             y = standalone(data, inputs)
         else:
-            y = conditioned(data, inputs, data["taps"], arch == "dflash")
+            y = conditioned(data, inputs, data["taps"], arch == "dflash", rotated)
         if "head_proj.weight" in data:
             y = y @ data["head_proj.weight"].T
         logits = y[learn] @ head.T
@@ -172,10 +176,11 @@ def objective(data, arch, loss):
 
 def verify(path):
     arch, loss = path.stem.split("-", 1)
-    if loss.startswith(("shared-", "direct-")):
+    rotated = loss.startswith("rotated-")
+    if rotated or loss.startswith(("shared-", "direct-")):
         loss = loss.split("-", 1)[1]
     data = {k: v.astype(np.float64) for k, v in load_file(path).items()}
-    score = objective(data, arch, loss)
+    score = objective(data, arch, loss, rotated)
     error = abs(score() - data["objective"][0])
     if not error <= 1e-5:
         raise ValueError(f"{path.stem} forward mismatch {error}")
@@ -219,6 +224,7 @@ def main():
             for mode in (("",) if arch == "standalone" else ("", "shared-", "direct-"))
             for loss in ("forward-kl", "reverse-kl", "js")
         }
+        expected.update({"eagle-rotated-forward-kl", "dflash-rotated-forward-kl"})
         if {p.stem for p in files} != expected:
             raise RuntimeError("Incomplete architecture, sharing mode or loss coverage")
         result = {p.stem: verify(p) for p in files}

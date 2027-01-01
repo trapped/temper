@@ -33,6 +33,8 @@ For Eagle and DFlash, `draft train --target MODEL` checks the target weights, ar
 
 The default learning rate is constant. Set `--warmup-steps N` for linear warmup to `--learning-rate`, then use `--schedule cosine` for cosine decay or `--schedule wsd` to hold the peak until the final fifth of updates before cosine decay. The floor is `--min-lr` (default zero). Warmup counts optimizer updates within `--iters`.
 
+Eagle and DFlash rotate their training anchors to match the shifts that follow corrections and bonus tokens during decoding. For a window of width `block_size × unroll_steps`, the phase is the zero-based sequence index plus the epoch, modulo the width. Each supervised span starts with a window shortened by that phase. Subsequent windows use the full width until the next mask or document boundary. Every supervised label contributes exactly once per epoch.
+
 Training defaults to one pass with a possibly shorter final batch. Use `--iters 0` for a seeded untrained control. The loss report compares the same first batch before and after training. `--device auto` selects Metal on macOS. Metal accelerates matrix products while the host handles loss reductions and AdamW.
 
 ## Greedy inference
@@ -67,11 +69,11 @@ python3 scripts/bench_draft.py parallel --target test/tiny-qwen3 --dataset promp
 
 The runner alternates `--order draft-first` and `--order target-first`. Each pair uses one loaded target and the same prompts, device and budget. Times include prompt prefill and generation, excluding model loading, checksum validation and tokenization. The runner requires exact ID and SHA-256 parity, zero replays and unchanged inputs across all rounds. Speedup is the target-only median divided by the speculative median.
 
-Run `uv run --script scripts/verify_draft.py` for independent FP64 central differences across all three architectures and losses, including projected and direct frozen heads. It writes per-tensor errors to `.build/draft/gradients.json`.
+Run `uv run --script scripts/verify_draft.py` for independent FP64 central differences across all three architectures and losses, including projected and direct frozen heads and rotated Eagle and DFlash windows. It writes per-tensor errors to `.build/draft/gradients.json`.
 
 ### M1 measurement
 
-On a 16 GB Apple M1, a shared DFlash draft for Qwen3.5-0.8B 4-bit **did not speed up greedy generation**. It accepted 18 guesses across 72 verifications per round (τ = 0.250). The first position matched 17/72 times (α₁ = 0.236) and the second 1/17 (α₂ = 0.059). Each round made exactly 72 target calls after prefill and replayed zero prefixes.
+This measurement used the fixed-anchor training recipe at `2263325`, before anchor rotation. On a 16 GB Apple M1, a shared DFlash draft for Qwen3.5-0.8B 4-bit **did not speed up greedy generation**. It accepted 18 guesses across 72 verifications per round (τ = 0.250). The first position matched 17/72 times (α₁ = 0.236) and the second 1/17 (α₂ = 0.059). Each round made exactly 72 target calls after prefill and replayed zero prefixes.
 
 The split uses Markdown files in `docs` at commit `6ba903f`. Split each file on blank lines, collapse whitespace, keep paragraphs starting with an ASCII capital and at least 96 characters, and deduplicate by the first 96 characters across both sets. Use raw `text` rows.
 

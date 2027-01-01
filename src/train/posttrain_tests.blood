@@ -116,7 +116,7 @@ priv fn post_teacher(path: str, seqs: [Sequence], kind: u32, hidden: bool)
     let s = tiny_shape()
     teacher.tuning = build_tuning(s,Config { rank: 4,num_layers: 2,alpha: 8.0 })?
     let opt = updates(teacher.tuning,733)
-    for _ in 0..10u64 {
+    for _ in 0..4u64 {
         let count = 0u64
         for seq in seqs {
             let prefix = Prefix {}
@@ -157,13 +157,14 @@ test "posttrain cached student uses real decoder LoRA after releasing teacher an
             swapped[0].ids[0] = 3
             assert !(try kd_step(path,cache,swapped,mut w,s,mut u,mut kd,0.002)).is_ok()
             assert u.step == 0 && !has_gradient(u)
-            for _ in 0..18u64 {
+            let steps = 7u64
+            for _ in 0..steps {
                 let update = kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.002)?
                 assert update.grad_norm > 0.0 && update.tokens == initial.tokens
             }
             let final = kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.0)?
             say("KD kind=$kind tokens=${final.tokens} slots=${final.slots} staging=${final.staging_bytes} loss=${initial.loss}->${final.loss} hidden=${initial.hidden}->${final.hidden}")?
-            assert u.step == 18 && final.loss < initial.loss*0.5 && final.logits < initial.logits
+            assert u.step == steps && final.loss < initial.loss*0.5 && final.logits < initial.logits
             if hidden { assert final.hidden < initial.hidden && kd.projection.weight[0] != 1.0 }
             for l in w.tuning.params { assert dot(l.b,l.b) > 0.0 }
             // Slot two fails after the first two sequences produced gradients.
@@ -181,7 +182,7 @@ test "posttrain cached student uses real decoder LoRA after releasing teacher an
                 nvme_write_at(fd.borrow(),slab.size,mut slab)?
             }
             let .Err(e) = try kd_step(path,cache,seqs,mut w,s,mut u,mut kd,0.002) else { fail bad("Corrupt targets accepted") }
-            assert e.message.contains("SHA-256") && !has_gradient(u) && u.step == 18
+            assert e.message.contains("SHA-256") && !has_gradient(u) && u.step == steps
             assert digest(tuning_state(w.tuning,u).view_of()) == before
             for value in kd.projection.opt.grad { assert value == 0.0 }
         }

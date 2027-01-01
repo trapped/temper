@@ -123,6 +123,7 @@ priv fn hybrid_fixture() -> Shape fails { Problem } {
 test "hybrid RoPE preserves cached and packed positions" {
     provide { Apple } {
         let s = hybrid_fixture()?
+        s.hidden = 12; s.inter = 24; s.hd = 6; s.rotary = 6
         let w = pre_weights(depth_fixture_weights(s)?,.Cpu)?
         defer w.close()
         let ids: Vec<u64> = [8,2,6,15,51,177,49,81,3]

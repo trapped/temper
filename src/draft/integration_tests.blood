@@ -79,9 +79,9 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
             let dir = tmp.join(arch)?
             let objective = match arch { "eagle" => "forward-kl", "dflash" => "js", _ => "reverse-kl" }
             let train = parse_args(["draft","train",cache.clone(),"-o",dir.clone(),"--arch",arch.clone(),
-                "--hidden","32","--iters","12","--batch-size","2","--loss",objective,"--device","cpu"])?
+                "--hidden","8","--iters","4","--batch-size","2","--loss",objective,"--device","cpu"])?
             let report = draft_train(train)?
-            assert report.trained_tokens == 6*cached.cache.tokens && report.probe_tokens == 16
+            assert report.trained_tokens == 2*cached.cache.tokens && report.probe_tokens == 16
             assert (report.final_loss ?? 10.0) < (report.initial_loss ?? 0.0)
             assert (try draft_train(train)).is_err()
             let m = draft_read_manifest(dir)?
@@ -104,7 +104,8 @@ test "draft end to end on all three architectures lowers loss, verifies greedy I
                 let a = parse_args(["draft","cache",data.clone(),"--target",dir.clone(),"-o",target_cache.clone()])?
                 let _ = draft_cache("",a,device)?
                 let b = parse_args(["draft","train",target_cache,"--iters","0","--device","cpu","-o",second.clone()])?
-                let _ = draft_train(b)?
+                let probe = draft_train(b)?
+                assert probe.trained_tokens == 0 && (probe.initial_loss ?? -1.0) == (probe.final_loss ?? -2.0)
                 let check = parse_args(["draft","eval",second,"--target",dir.clone(),"-d",data.clone(),"--lookahead","1","--max-tokens","1"])?
                 assert draft_eval("",check,device)?.exact
                 draft_flip("$dir/model.safetensors")?

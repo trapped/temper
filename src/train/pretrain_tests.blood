@@ -508,6 +508,7 @@ test "pretrain block attention residuals visit each block once and reload for ca
 test "pretrain block attention residuals pass independent packed finite differences" {
     provide { Apple } {
         let s = depth_fixture()
+        s.hidden = 12; s.inter = 24; s.hd = 6; s.rotary = 6
         let model = depth_fixture_weights(s)?
         let bins = pack_sequences(pre_examples(),s.context)?
         let w = pre_weights(model,.Cpu)?

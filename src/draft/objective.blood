@@ -89,11 +89,11 @@ priv fn draft_standalone(b: Backend, mut model: PreModel, s: DraftSpec, rows: [D
 }
 
 priv fn draft_objective(w: Weights, shape: Shape, b: Backend, mut model: PreModel, s: DraftSpec, rows: [DraftRow],
-                        mix: KdMix, temperature: f64, backward: bool)
+                        mix: KdMix, temperature: f64, backward: bool, phase: u64 = 0)
     -> DraftScore needs { Apple } fails { Problem } {
     if rows.len == 0 { fail bad("Empty draft sequence") }
     if s.arch == "standalone" { return draft_standalone(b,mut model,s,rows,mix,temperature,backward)? }
-    let t = draft_unroll(w,shape,b,model,s,rows)?
+    let t = draft_unroll(w,shape,b,model,s,rows,phase)?
     let hidden: Vec<f32> = []
     for frame in t.frames { hidden.append_copy(frame.hidden) }
     let (score,dh) = draft_head(w,shape,b,mut model,s,rows,hidden,t.slots,t.labels,mix,temperature,backward)?

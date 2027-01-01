@@ -112,6 +112,21 @@ priv struct InkTrace {
     qs: Vec<f32> = [], rs: Vec<f32> = [],
 }
 
+// Only distances reachable in this chunk can contribute to attention or
+// its adjoint. Read those columns directly from the 16 x 1024 bias bank.
+priv fn ink_profiles(w: Weights, name: str, tokens: u64) -> Vec<f32> fails { Problem } {
+    let t = w.tensor(name)?
+    let kind = scalar_format(t.dtype)
+    if kind == 0 || t.size != 16*1024*elem_size(t.dtype) { fail bad("Invalid relative bias bank $name") }
+    let bytes = w.bytes(t)
+    let count = std.num.min(tokens,1024u64)
+    let profiles = zeros(16*count)
+    for i in 0..16u64 {
+        for j in 0..count { profiles[j*16+i] = scalar(bytes,kind,i*1024+j) }
+    }
+    move profiles
+}
+
 priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin: [f32], vin: [f32], pos: u64,
                               mut mem: LayerState, mut trace: InkTrace) -> Vec<f32> needs { Apple } fails { Problem } {
     let d = s.hidden
@@ -147,8 +162,8 @@ priv fn ink_attention_forward(w: Weights, s: Shape, layer: u64, qin: [f32], kin:
     let sink = take_projection(mut inputs)?
     let qs = w.vector(ink_key(w,"$a.q_l2_clip.scale","$b.q_scale","$b.q_proj.norm.scale"),qd)?
     let rs = w.vector(ink_key(w,"$a.rel_l2_clip.scale","$b.rel_scale","$b.relative_position_bias.norm.scale"),s.heads*16)?
-    let bank = w.vector(ink_key(w,"$a.rel_logits_proj.proj","$b.rel_proj","$b.relative_position_bias.proj"),16*1024)?
-    let profiles = transpose(bank,1024)
+    let bank = ink_key(w,"$a.rel_logits_proj.proj","$b.rel_proj","$b.relative_position_bias.proj")
+    let profiles = ink_profiles(w,bank,n+mem.keys.len()/kv)?
     let empty: Vec<f32> = []
     if trace.record {
         trace.k_proj = move kp; trace.v_proj = move vp

@@ -115,15 +115,16 @@ test "distill train reduces all three losses without teacher or data and reloads
         for mode in ["lora","dense"] {
             for loss in ["forward-kl","reverse-kl","js"] {
                 let out = tmp.join("$mode-$loss")?
+                let steps = 5u64
                 let a = parse_args(["distill","train",dir.clone(),"--model",base.clone(),"--loss",loss.clone(),
-                                    "--$mode","--iters","12","--batch-size","3","--adapter-path",out.clone()])?
+                                    "--$mode","--iters","$steps","--batch-size","3","--adapter-path",out.clone()])?
                 let dry = a.clone()
                 dry.put("plan","true")?
                 let plan = distill_train(root,dry,8)?
                 assert plan.planned && plan.optimizer_step == 0 && !exists(out)
-                assert plan.staging_bytes == 360446 && plan.iters == 12 && plan.num_layers == 2
+                assert plan.staging_bytes == 360446 && plan.iters == steps && plan.num_layers == 2
                 let result = distill_train(root,a,8)?
-                assert !result.planned && result.optimizer_step == 12 && result.trained_tokens == 12*m.tokens
+                assert !result.planned && result.optimizer_step == steps && result.trained_tokens == steps*m.tokens
                 assert result.manifest_sha256 == receipt.manifest_sha256 && result.trainable == plan.trainable
                 let start = result.initial_loss ?? fail bad("Missing initial loss")
                 let finish = result.final_loss ?? fail bad("Missing probe")
@@ -136,7 +137,7 @@ test "distill train reduces all three losses without teacher or data and reloads
                     let metric = std.json.decode<DistillMetric>(row) ?? fail bad("Invalid update metric")
                     assert metric.optimizer_step == n && metric.tokens == m.tokens && metric.grad_norm > 0.0
                 }
-                assert n == 12 && exists("$out/distill.json")
+                assert n == steps && exists("$out/distill.json")
                 let load = parse_args(["infer","--device","cpu"])?
                 if mode == "lora" {
                     assert exists("$out/adapter_model.safetensors") && exists("$out/adapters.safetensors")

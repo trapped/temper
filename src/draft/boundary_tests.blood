@@ -15,6 +15,7 @@ priv fn draft_stop_fixture(s: DraftSpec) -> PreModel fails { Problem } {
 test "draft lookahead limits preserve every greedy ID with zero random inverted and perfect proposals" {
     provide { Apple,std.sys.Host } {
         let (base,_,_) = draft_fixture("standalone")?
+        base.hidden = 4
         let target = Session { model: lookup("test/tiny-qwen3")?,base_path: "",shape: draft_shape(base),
             shards: open_shards(),tok: Tokenizer { family: "tiny" },weights: pre_weights(draft_stop_fixture(base)?,.Cpu)? }
         defer target.close()
@@ -27,6 +28,7 @@ test "draft lookahead limits preserve every greedy ID with zero random inverted 
         let cases = 0u64
         for arch in ["eagle","standalone","dflash"] {
             let (s,_,_) = draft_fixture(arch)?
+            s.hidden = base.hidden
             s.target.hidden = base.hidden
             for mode in ["zero","random","invert","perfect"] {
                 if mode == "perfect" && arch != "standalone" { continue }

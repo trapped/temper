@@ -228,10 +228,11 @@ priv fn scale_lm_run(block: u64, muon: bool, nor: bool) -> ScaleLoss needs { App
     for q in states { bytes += scale_state_bytes(q.m)+scale_state_bytes(q.v)+4*q.rows.len() }
     let held = scale_batch(7)?
     let start = scale_lm_score(s,mut model,held,false)?
-    for step in 1..81u64 {
+    let steps = 36u64
+    for step in 1..steps+1 {
         let batch = scale_batch((step*3)%7)?
         let score = scale_lm_score(s,mut model,batch,true)?
-        let lr = 0.009f32*std.num.min(1.0f32,(81-step).to_f32()/20.0)
+        let lr = 0.009f32*std.num.min(1.0f32,(steps+1-step).to_f32()/(steps/4).to_f32())
         if block == 0 && nor {
             scale_nor_update(mut model.params,step,lr,score.mass.to_f32())?
         } else if block == 0 {

@@ -50,6 +50,7 @@ test "draft rollback restores every DeltaNet and full attention boundary includi
 test "draft rollback defers sliding eviction and isolates all LoopRes visits" {
     provide { Apple } {
         let s = lfm3_example()
+        s.hidden = 8; s.inter = 16; s.heads = 2; s.kv = 1; s.hd = 4; s.rotary = 2
         for passes in [0u64,3] {
             s.passes = passes
             let w = pre_weights(pre_init(s,731)?,.Cpu)?
@@ -66,6 +67,11 @@ test "draft rollback preserves all four Inkling and Neutrino filters across repe
                         inter: 8, experts: 2, top: 2, kinds: Vec.filled(24,"full_attention") }
         let w = packing_loop_weights(s)?
         defer w.close()
+        let key = "layers.0.attn.rel_logits_proj.proj"
+        let full = transpose(w.vector(key,16*1024)?,1024)
+        for n in [1u64,5,1023,1024,1025] {
+            assert ink_profiles(w,key,n)? == full.slice(0,16*std.num.min(n,1024u64))
+        }
         draft_check_prefix(w,s,[2,14],3)?
         s.family = "neutrino"
         draft_check_prefix(w,s,[3],3)?
@@ -75,6 +81,7 @@ test "draft rollback preserves all four Inkling and Neutrino filters across repe
 test "draft rollback restores Muse sliding and global attention" {
     provide { Apple } {
         let s = muse_fixture_shape()
+        s.hidden = 16; s.inter = 32; s.heads = 2; s.kv = 1; s.hd = 8; s.rotary = 8
         let w = derivative_fixture(s)?
         defer w.close()
         draft_check_prefix(w,s,[12,31],3)?
@@ -89,8 +96,8 @@ test "draft rollback preserves depth residuals and Qwen4 recurrent routing" {
         draft_check_prefix(w,depth,[4,7],4)?
         let s = tiny_shape()
         s.family = "qwen4"; s.layers = 1; s.kinds = ["linear_attention"]
-        s.hidden = 64; s.hc = 4; s.hc_rank = 16
-        s.top = 8; s.experts = 12; s.inter = 32; s.shared = 32
+        s.hidden = 32; s.hc = 4; s.hc_rank = 8
+        s.top = 2; s.experts = 4; s.inter = 32; s.shared = 32
         s.kd = 8; s.vd = 8; s.key_heads = 2; s.value_heads = 4
         let rng = Generator { state: 1694 }
         let q = qwen_tape_fixture(s,mut rng)?
