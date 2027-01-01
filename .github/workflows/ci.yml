@@ -87,5 +87,13 @@ jobs:
           done
       - run: make check-kernels lint
       # Hosted VMs have no GPU passthrough. Local make check stays unfiltered.
-      - run: TEMPER_HEADLESS_CI=1 blood --db .blood/build --frozen test --engine native --skip-tag gpu
+      - name: Run native CPU tests
+        # LLVM avoids the direct arm64 test backend's JIT overhead on hosted
+        # VMs. A cold query groups only selected tests, avoiding repeated
+        # links of overlapping decoder code across source directories.
+        env:
+          TEMPER_HEADLESS_CI: '1'
+          BLOOD_DEV_BACKEND: llvm
+          BLOOD_QUERY_V2_COLD: '1'
+        run: blood --db .blood/build --frozen test --engine native --skip-tag gpu --slowest 10
       - run: make smoke
