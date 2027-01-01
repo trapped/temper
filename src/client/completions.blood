@@ -19,7 +19,7 @@ priv fn remote_completion(cmd: str, verb: str) -> bool {
 
 priv fn completion_rule(mut rules: ShellRules, cmd: str, verb: str, actions: str) {
     let pattern = "$cmd:$verb"
-    let keys = command_keys(cmd,if verb == "*" { "" } else { verb })
+    let keys = cli_keys(cmd,if verb == "*" { "" } else { verb })
     let names = std.text.split_whitespace("$GLOBAL_KEYS $keys")
     if names.contains("thinking") && cmd != "edit" { names.push("no-thinking") }
     let opts: Vec<str> = []
@@ -27,7 +27,7 @@ priv fn completion_rule(mut rules: ShellRules, cmd: str, verb: str, actions: str
         if key == "remote" && !remote_completion(cmd,verb) { continue }
         opts.push("--$key")
         // --stop takes text for infer/chat and is a switch only for ui.
-        if key != "stop" && flag(key,cmd) && !rules.switches.contains("--$key") {
+        if key != "stop" && (flag(key,cmd) || (cmd == "edit" && prune_flag(key))) && !rules.switches.contains("--$key") {
             rules.switches.push("--$key")
         }
     }

@@ -48,7 +48,7 @@ priv fn can_route(w: Weights, s: Shape, n: u64, backward: bool) -> bool {
         // this range, so no loop over multiple host groups is needed.
         if s.experts > EXPERT_BATCH && n*s.top <= EXPERT_BATCH { return false }
     } else if (w.pack.is_empty() && s.family != "inkling") || s.hidden != 2304 ||
-        s.inter != 1152 || s.experts != 128 || s.top != 8 { return false }
+        s.inter != 1152 || s.experts < s.top || s.experts > 128 || s.top != 8 { return false }
     if w.tuning.enabled && !w.tuning.params.is_empty() && w.tuning.params[0].rank == 0 { return false }
     let bytes = n*s.top*s.hidden*4
     bytes > 0 && bytes <= ARENA_BYTES && bytes*(if backward { 18u64 } else { 9u64 })+16777216 <= activation_budget(w)

@@ -15,8 +15,15 @@ priv const EDIT_HELP: str = r#"temper edit
     --max-retain-delta F  Maximum absolute NLL drift of any retain row (0.05)
     Publication always requires both gates and a larger drop than the control.
 
+  temper edit prune MODEL -o DIR --keep M --calibration FILE
+    --ratio R             Fraction to remove instead of --keep
+    --transition-alpha F  Weight for predicting the end of reasoning (0.01)
+    --adaptive-alpha      Find a shared transition weight by bisection
+    --swap-samples N      Sample N ordinary positions plus every close (128)
+    --no-swaps            Stop after rounding the quadratic relaxation
+
   Common options
-    -o, --output DIR  Standalone checkpoint with selected writers in FP32
+    -o, --output DIR  Standalone checkpoint
     --layers SPEC     Zero-based list with inclusive ranges, e.g. 0,3-5 or all
     --alpha F         Projection strength in (0, 2], default 1
     --retain FILE     Labeled canaries, required for lobotomize
@@ -83,6 +90,7 @@ priv fn edit_cli(e: Endpoint, a: Args) needs {
     std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random,std.sys.Clock,LinuxFiles, Apple,objc.BlockRuntime,
 } fails { Problem } {
     if !e.remote.is_empty() { fail bad("Editing requires a local checkpoint") }
+    if a.word(1) == "prune" { prune_cli(e.root,a)?; return }
     let r = edit_model(e.root,a)?
     if a.has("json") { json_out(r)?; return }
     if r.planned || a.show_status() {

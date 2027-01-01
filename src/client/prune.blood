@@ -1,0 +1,29 @@
+namespace temper
+
+priv const PRUNE_KEYS: str = "output layers keep ratio calibration transition-alpha adaptive-alpha swap-samples no-swaps retain plan verify force"
+
+priv fn cli_keys(cmd: str, action: str) -> str {
+    if cmd == "edit" && action == "prune" { return PRUNE_KEYS }
+    command_keys(cmd,action)
+}
+
+priv fn prune_flag(name: str) -> bool { name == "adaptive-alpha" || name == "no-swaps" }
+
+// Normalize the two edit-only switches before the common argv parser.
+// Stop at the literal separator so filenames are never rewritten.
+priv fn cli_args(args: Vec<str>) -> Args fails { Problem } {
+    if !args.contains("prune") || !args.contains("edit") { return parse_args(args)? }
+    let argv = args.clone()
+    for i in 0..argv.len() {
+        let v = argv[i]
+        if v == "--" { break }
+        if !v.starts_with("--") { continue }
+        let name = option_name(v[2..].clone(),"edit")
+        if prune_flag(name) {
+            argv[i] = "--$name=true"
+        } else if (try std.text.split_once(name,"=")) is .Ok(pair) && prune_flag(pair.before) {
+            fail bad("Flag --${pair.before} takes no value")
+        }
+    }
+    parse_args(argv)?
+}

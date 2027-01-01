@@ -53,9 +53,11 @@ priv fn edit_verify(root: str, model: Session, data: EditInputs, plan: Repack, s
                     target: EditScores, retain: EditScores, mut r: EditReport)
     needs { std.sys.Fs,std.sys.Env,std.sys.Clock,Apple,objc.BlockRuntime } fails { Problem } {
     let gate = r.mode == "lobotomize"
-    let primary = distill_session(root,stage)?
+    let pruning = r.mode == "prune"
+    let primary = distill_session(root,stage,if pruning { "auto" } else { "cpu" })?
     defer primary.close()
     edit_compare(model,primary,plan,r.output_tensor_bytes)?
+    if pruning { prune_compare(model,primary,plan,r.layers)? }
     let after = edit_evidence(primary,data.positive,[],gate,true)?.scores
     let drift = 0.0f64
     if r.retain_rows > 0 {

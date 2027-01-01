@@ -34,7 +34,7 @@ priv fn edit_writers(model: Session, layers: Vec<u64>) -> Vec<Patch> fails { Pro
             let p = Patch { key: "${t.name}.weight", a: std.u64.MAX, input: t.input, output: t.output }
             if t.name.contains(".switch_mlp.") {
                 if !layout(model.weights,s,layer).separate { continue }
-                p.experts = s.experts
+                p.experts = expert_count(s,layer)
             }
             if s.family == "inkling" && t.name.ends_with(".o_proj") {
                 let name = ink_projection_name(model.weights,layer,"o")?

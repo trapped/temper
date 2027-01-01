@@ -10,10 +10,12 @@ priv struct Repack {
     format: u64, dtype: str, removed: u64 = 0, bytes: u64 = 0,
     replaced_bytes: u64 = 0, expanded_bytes: u64 = 0, mlx_affine: u64 = 0,
     affine_sources: Vec<AffineSource> = [],
+    // Pruning selects complete leading-axis records, preserving dtype.
+    slices: Vec<Vec<u64>> = [],
 }
 
 @derive(Copy)
-priv struct Region { source: Span, patch: u64 = std.u64.MAX }
+priv struct Region { source: Span, patch: u64 = std.u64.MAX, stride: u64 = 0 }
 
 priv fn repack_plan(w: Weights, list: Vec<Patch>, dtype: str) -> Repack fails { Problem } {
     let kind = if dtype == "auto" { "F16" } else { dtype.clone() }
@@ -114,11 +116,17 @@ priv fn repack_shard(w: Weights, file: u64, path: str, list: Vec<Patch>, mut cfg
         let area = Region { source: Span { file, start: h+e.data_offsets[0], size } }
         if (try cfg.replace.get(name)) is .Ok(index) {
             area.patch = index
-            let patch = list[index]
-            e.dtype = cfg.dtype.clone()
-            let last = e.shape.len()-1
-            e.shape[last] = patch.input
-            size = patch.input*matrix(w,patch.key,patch.input)?.rows*elem_size(e.dtype)
+            if !cfg.slices.is_empty() {
+                area.stride = size/e.shape[0]
+                e.shape[0] = cfg.slices[index].len()
+                size = area.stride*e.shape[0]
+            } else {
+                let patch = list[index]
+                e.dtype = cfg.dtype.clone()
+                let last = e.shape.len()-1
+                e.shape[last] = patch.input
+                size = patch.input*matrix(w,patch.key,patch.input)?.rows*elem_size(e.dtype)
+            }
         }
         e.data_offsets = [pos,pos+size]
         pos += size
@@ -137,6 +145,12 @@ priv fn repack_shard(w: Weights, file: u64, path: str, list: Vec<Patch>, mut cfg
     let count: u64 = 0
     for area in areas {
         if area.patch == std.u64.MAX { append_bytes(fd,parts(w,area.source))? }
+        else if area.stride > 0 {
+            let bytes = parts(w,area.source)
+            for id in cfg.slices[area.patch] {
+                append_bytes(fd,bytes[id*area.stride..(id+1)*area.stride])?
+            }
+        }
         else { count += expand_projection(w,list[area.patch],fd,cfg.format)? }
     }
     cfg.bytes += pos

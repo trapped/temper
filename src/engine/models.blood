@@ -72,7 +72,7 @@ pub struct Shape {
     kd: u64 = 0,
     vd: u64 = 0,
     kernel: u64 = 4,
-    experts: u64 = 0,
+    experts: u64 = 0, expert_counts: Vec<u64> = [],
     top: u64 = 0,
     shared: u64 = 0,
     hc: u64 = 1,
@@ -128,13 +128,31 @@ pub fn parse_shape(model: Model, raw: str) -> Shape fails { Problem } {
     if family == "lfm3" { configure_lfm3(mut s,c)? }
     if s.vocab < 256 || s.vocab > 1_000_000 || s.inter == 0 || s.inter > 131072 || s.rotary%2 != 0 || s.eps <= 0.0 || s.theta <= 0.0 || s.window > 1048576 { fail bad("Invalid decoder dimensions") }
     if family == "inkling" || family == "neutrino" {
-        if count != 24 || d != 2304 || hd != 128 || heads != 24 || kv != 8 || s.inter != 1152 || s.experts != 128 || s.top != 8 || s.vocab != 200058 {
+        if count != 24 || d != 2304 || hd != 128 || heads != 24 || kv != 8 || s.inter != 1152 || s.experts < s.top || s.experts > 128 || s.top != 8 || s.vocab != 200058 {
             fail bad("Expected the 24-layer Inkling-2-Mini loop configuration")
         }
     } else if s.kinds.len() != count { fail bad("Expected one attention type per layer") }
     if family.starts_with("qwen") && (s.key_heads == 0 || s.value_heads == 0 || s.key_heads > 256 || s.value_heads > 256 || s.value_heads % s.key_heads != 0 || s.kd == 0 || s.kd > 512 || s.vd == 0 || s.vd > 512 || s.kernel == 0 || s.kernel > 64) { fail bad("Invalid Gated DeltaNet configuration") }
-    if family == "qwen4" && (s.hc != 4 || s.hc_rank != 256 || s.experts != 256 || s.top != 8 || s.shared != 512 || d != 2048 || s.rotary != 64 || number(c,"indexer_budget",2048) != 2048 || number(c,"indexer_compress_ratio",4) != 4 || get_text(c,"output_gate_type") != "sigmoid") { fail bad("Expected Qwen4-35B-A3B hyper-connections and expert bank") }
+    if family == "qwen4" && (s.hc != 4 || s.hc_rank != 256 || s.experts < s.top || s.experts > 256 || s.top != 8 || s.shared != 512 || d != 2048 || s.rotary != 64 || number(c,"indexer_budget",2048) != 2048 || number(c,"indexer_compress_ratio",4) != 4 || get_text(c,"output_gate_type") != "sigmoid") { fail bad("Expected Qwen4-35B-A3B hyper-connections and expert bank") }
+    if (c.get_field("temper_experts_per_layer") ?? .None) is .Some(field) {
+        s.expert_counts = field.decode<Vec<u64>>() ?? fail bad("Invalid per-layer expert counts")
+        let maximum = if family == "qwen4" { 256u64 } else { 128u64 }
+        if s.top == 0 || s.expert_counts.len() != count { fail bad("Expected one expert count per MoE layer") }
+        for width in s.expert_counts {
+            if width < s.top || width > maximum { fail bad("Invalid per-layer expert count") }
+        }
+    }
     move s
+}
+
+priv fn expert_count(s: Shape, layer: u64) -> u64 {
+    if s.expert_counts.is_empty() { s.experts } else { s.expert_counts[layer] }
+}
+
+priv fn expert_shape(s: Shape, layer: u64) -> Shape {
+    let local = s.clone()
+    local.experts = expert_count(s,layer)
+    move local
 }
 
 test "model names resolve independently and mismatches are rejected" {

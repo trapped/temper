@@ -3,6 +3,7 @@ namespace temper
 // One cache per sequence. Loop models have a distinct slot for each visit to
 // a layer, even when they share the same parameters.
 pub struct LayerState {
+    capture_moe: bool = false, moe_input: Vec<f32> = [],
     keys: Vec<f32> = [], values: Vec<f32> = [],
     recurrent: Vec<f32> = [], input_conv: Vec<f32> = [],
     key_conv: Vec<f32> = [], value_conv: Vec<f32> = [],
@@ -29,7 +30,10 @@ pub fn History.create(s: Shape, keep: bool) -> History {
 }
 
 pub fn History.finish_layer(mut h: History, i: u64) {
-    if !h.keep { h.layers[i] = LayerState {} }
+    if !h.keep {
+        let input = std.mem.take(mut h.layers[i].moe_input)
+        h.layers[i] = LayerState { moe_input: move input }
+    }
 }
 
 // Give a convolution exactly the preceding taps it needs, independent of

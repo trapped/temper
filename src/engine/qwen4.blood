@@ -144,6 +144,9 @@ priv fn lexical_residual(w: Weights, s: Shape, p: str, x: [f32], ids: [u64], mut
 }
 
 priv fn qwen4_moe(w: Weights, s: Shape, layer: u64, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    if expert_count(s,layer) != s.experts {
+        return qwen4_moe(w,expert_shape(s,layer),layer,x)?
+    }
     let d = s.hidden
     let p = "layers.$layer.mlp"
     let logits = project(w,"$p.gate",x,d,s.experts)?

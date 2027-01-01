@@ -1,0 +1,196 @@
+namespace temper
+
+// Router rank is independent of the positive mixture coefficient. Store
+// G in lower triangular order so deeper ranks can be appended in place.
+@derive(std.Default)
+priv struct PurgeToken {
+    ids: Vec<u64>, p: Vec<f64>, phase: u64, x: Vec<f32> = [],
+    y: Vec<f64> = [], rows: Vec<Vec<f64>> = [], gram: Vec<f64> = [],
+}
+
+priv fn purge_rank(logits: [f32], bias: [f32], ink: bool, phase: u64) -> PurgeToken fails { Problem } {
+    let ids = Vec.from_fn(logits.len,{ i => i })
+    let score = zeros(logits.len)
+    let p = Vec.filled(logits.len,0.0f64)
+    for i in 0..logits.len {
+        let v = if ink { sigmoid(logits[i]) } else { logits[i] }
+        score[i] = if bias.len == 0 { v } else { v+bias[i] }
+        if !logits[i].is_finite() || !score[i].is_finite() { fail bad("Nonfinite router score") }
+    }
+    ids.sort_by { i,j => if score[i] > score[j] { .Less } else if score[i] < score[j] { .Greater } else { i.cmp(j) } }
+    // A common softmax denominator cancels under Eq. 1.
+    let peak = logits[argmax(logits)].to_f64()
+    for i in 0..ids.len() {
+        let v = logits[ids[i]].to_f64()
+        p[i] = if ink { 1.0/(1.0+(-v).exp()) } else { (v-peak).exp() }
+    }
+    PurgeToken { ids: move ids,p: move p,phase }
+}
+
+priv fn purge_append(mut t: PurgeToken, output: [f64]) fails { Problem } {
+    let p = t.p[t.rows.len()]
+    let row = Vec.from_fn(output.len,{ j => p*(output[j]-t.y[j]) })
+    for prev in t.rows { t.gram.push(basis_dot(row,prev)) }
+    let norm = basis_dot(row,row)
+    if !norm.is_finite() { fail bad("Nonfinite expert output") }
+    t.gram.push(norm)
+    t.rows.push(move row)
+}
+
+priv fn purge_center(mut t: PurgeToken, outputs: Vec<Vec<f64>>, k: u64) fails { Problem } {
+    let d = outputs[0].len()
+    t.y = Vec.filled(d,0.0f64)
+    let z = 0.0f64
+    for i in 0..k {
+        z += t.p[i]
+        for j in 0..d { t.y[j] += t.p[i]*outputs[i][j] }
+    }
+    if z <= 0.0 { fail bad("Zero routed probability") }
+    for j in 0..d { t.y[j] /= z }
+    for output in outputs { purge_append(mut t,output)? }
+}
+
+priv fn purge_g(t: PurgeToken, i: u64, j: u64) -> f64 {
+    let hi = std.num.max(i,j)
+    t.gram[hi*(hi+1)/2+std.num.min(i,j)]
+}
+
+priv fn purge_ratio(norm: f64, z: f64) -> f64 fails { Problem } {
+    let loss = norm/(z*z)
+    if z <= 0.0 || !loss.is_finite() { fail bad("Invalid rerouted loss") }
+    std.num.max(0.0f64,loss)
+}
+
+// The original K residuals sum to zero. A single deletion exchanges
+// i for K. A pair exchanges i,j for K,K+1 (including j == K).
+// All pairs outside this block have zero interaction, so Eq. 7 costs
+// O(K^2) per token after building the prefix Gram.
+priv fn purge_stream(mut q: Vec<f64>, t: PurgeToken, k: u64) fails { Problem } {
+    let n = t.ids.len()
+    let z = 0.0f64
+    for i in 0..k { z += t.p[i] }
+    let single = Vec.filled(k+1,0.0f64)
+    for i in 0..k {
+        let e = t.ids[i]
+        single[i] = purge_ratio(purge_g(t,i,i)+purge_g(t,k,k)-2.0*purge_g(t,i,k),z-t.p[i]+t.p[k])?
+        q[e*n+e] += single[i]
+    }
+    let h = k+1
+    let both = purge_g(t,k,k)+purge_g(t,h,h)+2.0*purge_g(t,k,h)
+    for i in 0..k {
+        let e = t.ids[i]
+        for j in i+1..k+1 {
+            let f = t.ids[j]
+            let norm = both+purge_g(t,i,i)+purge_g(t,j,j)+
+                2.0*(purge_g(t,i,j)-purge_g(t,i,k)-purge_g(t,i,h)-purge_g(t,j,k)-purge_g(t,j,h))
+            let pair = purge_ratio(norm,z-t.p[i]-t.p[j]+t.p[k]+t.p[h])?
+            let interaction = 0.5*(pair-single[i]-single[j])
+            q[e*n+f] += interaction
+            q[f*n+e] += interaction
+        }
+    }
+}
+
+priv fn purge_active(t: PurgeToken, mask: Vec<bool>, count: u64) -> Vec<u64> {
+    let ranks: Vec<u64> = []
+    for i in 0..t.ids.len() {
+        if mask[t.ids[i]] { ranks.push(i) }
+        if ranks.len() == count { break }
+    }
+    move ranks
+}
+
+priv fn purge_loss(t: PurgeToken, active: [u64]) -> f64 fails { Problem } {
+    let z = 0.0f64
+    let norm = 0.0f64
+    for i in active {
+        z += t.p[i]
+        for j in active { norm += purge_g(t,i,j) }
+    }
+    purge_ratio(norm,z)?
+}
+
+// With one removal at most one extra surviving rank is needed. If M=K
+// the incoming expert is mandatory, including the last rank.
+priv fn purge_extend(w: Weights, s: Shape, layer: u64, mut t: PurgeToken, depth: u64)
+    needs { Apple } fails { Problem } {
+    while t.rows.len() < depth {
+        let tape = ExpertTrace {}
+        let out = expert_forward(w,s,layer,t.ids[t.rows.len()],t.x,mut tape)?
+        purge_append(mut t,Vec.from_fn(out.len(),{ i => out[i].to_f64() }))?
+    }
+}
+
+// For each incoming expert, removing an inactive survivor gives the
+// same loss. Removing an active survivor fills its place with the
+// better of the incoming expert and the next survivor.
+priv fn purge_deltas(mut deltas: Vec<f64>, t: PurgeToken, mask: Vec<bool>, active: Vec<u64>,
+                     k: u64, weight: f64) -> f64 fails { Problem } {
+    let n = mask.len()
+    let ranks = active.slice(0,k)
+    let base = purge_loss(t,ranks)?
+    let backup = if active.len() > k { active[k] } else { n }
+    // Candidates below the backup all make exactly the same change.
+    let tail = Vec.filled(k,0.0f64)
+    if backup < n {
+        for i in 0..k {
+            ranks[i] = backup
+            tail[i] = weight*(purge_loss(t,ranks)?-base)
+            ranks[i] = active[i]
+        }
+    }
+    for j in 0..n {
+        let b = t.ids[j]
+        if mask[b] { continue }
+        let common = 0.0f64
+        if j < active[k-1] {
+            ranks[k-1] = j
+            common = weight*(purge_loss(t,ranks)?-base)
+            ranks[k-1] = active[k-1]
+            for a in 0..n { if mask[a] { deltas[a*n+b] += common } }
+        }
+        for i in 0..k {
+            let a = t.ids[active[i]]
+            if j > backup { deltas[a*n+b] += tail[i]; continue }
+            ranks[i] = j
+            deltas[a*n+b] += weight*(purge_loss(t,ranks)?-base)-common
+            ranks[i] = active[i]
+        }
+    }
+    weight*base
+}
+
+priv fn purge_swaps(w: Weights, s: Shape, layer: u64, mut tokens: Vec<PurgeToken>,
+                    weights: [f64], mut mask: Vec<bool>) -> Vec<f64> needs { Apple } fails { Problem } {
+    let n = mask.len()
+    let k = s.top
+    let history: Vec<f64> = []
+    while true {
+        let deltas = Vec.filled(n*n,0.0f64)
+        let loss = 0.0f64
+        for i in 0..tokens.len() {
+            let active = purge_active(tokens[i],mask,k+1)
+            let depth = if active.len() > k { active[k]+1 } else { n }
+            purge_extend(w,s,layer,mut tokens[i],depth)?
+            loss += purge_deltas(mut deltas,tokens[i],mask,active,k,weights[tokens[i].phase])?
+        }
+        history.push(loss)
+        let best = -1e-12f64
+        let remove = n
+        let add = n
+        for a in 0..n {
+            if !mask[a] { continue }
+            for b in 0..n {
+                if !mask[b] && deltas[a*n+b] < best {
+                    best = deltas[a*n+b]
+                    remove = a
+                    add = b
+                }
+            }
+        }
+        if remove == n { break }
+        mask[remove] = false
+        mask[add] = true
+    }
+    move history
+}

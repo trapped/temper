@@ -1,0 +1,126 @@
+namespace temper
+
+@derive(std.Json)
+priv struct PrunedLayer {
+    layer: u64, experts: u64, kept: Vec<u64> = [], shift: f64,
+    phase_counts: Vec<u64>, swap_counts: Vec<u64>, swap_losses: Vec<f64> = [],
+    heldout_tokens: u64 = 0, purge: f64 = 0.0, frequency: f64 = 0.0, reap: f64 = 0.0,
+}
+
+@derive(std.Json)
+priv struct PruneReport {
+    mode: str = "prune", planned: bool, output: str, previous_output: str = "",
+    layers: Vec<u64>, keep: u64, transition_alpha: f64, adaptive_alpha: bool,
+    calibration_tokens: u64, source_tensor_bytes: u64, output_tensor_bytes: u64,
+    verified: bool = false, canary: Option<EditCanary> = .None, results: Vec<PrunedLayer> = [],
+}
+
+priv fn prune_fit(model: Session, data: EditInputs, samples: u64, mut plan: Repack, mut report: PruneReport)
+    needs { Apple } fails { Problem } {
+    let keep = report.keep
+    let fit = purge_collect(model,data.positive,report.layers,samples,[])?
+    let masks: Vec<Vec<Vec<bool>>> = []
+    if report.adaptive_alpha {
+        report.transition_alpha = 0.0
+        for item in fit {
+            if item.counts[2] == 0 { continue }
+            let threshold = purge_threshold(purge_matrix(item,0.0),purge_matrix(item,1.0),item.frequency.len(),keep)?
+            report.transition_alpha = std.num.max(report.transition_alpha,threshold)
+        }
+    }
+    for i in 0..fit.len() {
+        let layer = fit[i].layer
+        let s = expert_shape(model.shape,layer)
+        let n = s.experts
+        let q = purge_matrix(fit[i],report.transition_alpha)
+        let shift = purge_shift(q,n)?
+        let mask = purge_mask(purge_solve(q,n,keep,shift)?,keep)
+        let result = PrunedLayer { layer,experts: n,shift,phase_counts: fit[i].counts.clone(),swap_counts: fit[i].sampled.clone() }
+        if samples > 0 {
+            let weights = purge_weights(fit[i].sampled,report.transition_alpha)
+            result.swap_losses = purge_swaps(model.weights,s,layer,mut fit[i].sample,weights,mut mask)?
+            fit[i].sample = []
+        }
+        for j in 0..n { if mask[j] { result.kept.push(j) } }
+        plan.slices.push(result.kept.clone())
+        report.results.push(move result)
+        masks.push([move mask,purge_mask(fit[i].frequency,keep),purge_mask(fit[i].reap,keep)])
+    }
+    if data.canaries.examples.is_empty() { return }
+    let held = purge_collect(model,data.canaries,report.layers,0,masks)?
+    for i in 0..held.len() {
+        let h = held[i]
+        let n = h.counts[0]+h.counts[1]+h.counts[2]
+        report.results[i].heldout_tokens = n
+        report.results[i].purge = h.errors[0]/n.to_f64()
+        report.results[i].frequency = h.errors[1]/n.to_f64()
+        report.results[i].reap = h.errors[2]/n.to_f64()
+    }
+}
+
+priv fn prune_cli(root: str, a: Args) needs {
+    std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,std.sys.Stdio,LinuxFiles,Apple,objc.BlockRuntime,
+} fails { Problem } {
+    a.accept(3,PRUNE_KEYS)?
+    let spec = a.required(2,"an MoE checkpoint")?
+    let planned = a.has("plan")
+    if !planned && !a.has("output") { fail bad("Use -o DIR to save the pruned checkpoint") }
+    if planned && a.has("verify") { fail bad("Omit --plan to verify a staged checkpoint") }
+    if a.has("keep") == a.has("ratio") { fail bad("Specify exactly one of --keep M and --ratio R") }
+    let ratio = edit_number(a,"ratio","0")?
+    if a.has("ratio") && (ratio <= 0.0 || ratio >= 1.0) { fail bad("Expected 0 < --ratio < 1") }
+    let alpha = edit_number(a,"transition-alpha","0.01")?
+    if alpha > 1.0 || (a.has("adaptive-alpha") && a.has("transition-alpha")) {
+        fail bad("Choose --transition-alpha in [0,1] or --adaptive-alpha")
+    }
+    let samples = a.uint("swap-samples",128)?
+    if samples == 0 || samples > 1048576 || (a.has("swap-samples") && a.has("no-swaps")) {
+        fail bad("Choose --swap-samples 1..1048576 or --no-swaps")
+    }
+    let dest = if a.has("output") { export_target(a.opt("output"))? } else { "" }
+    let model = distill_session(root,spec,if planned { "cpu" } else { "auto" })?
+    defer model.close()
+    let s = model.shape
+    if (s.family != "inkling" && s.family != "neutrino" && s.family != "qwen4") ||
+       !model.weights.tuning.params.is_empty() || !model.weights.pack.is_empty() {
+        fail bad("Pruning requires standalone Inkling, Neutrino or Qwen4 MoE safetensors")
+    }
+    let layers = edit_layers(a.opt("layers","all"),s.layers)?
+    let n = expert_count(s,layers[0])
+    if a.has("ratio") {
+        for layer in layers {
+            if expert_count(s,layer) != n { fail bad("Use --keep for unequal layer widths") }
+        }
+    }
+    let keep = if a.has("keep") { a.uint("keep")? } else { n-(ratio*n.to_f64()).to_u64() }
+    let plan = prune_plan(model.weights,s,layers,keep)?
+    if !dest.is_empty() { edit_separate(model,dest,"")? }
+    let replace = !planned && quant_destination(model.base_path,dest,a.has("force"))?
+    let data = EditInputs { positive: edit_rows(a,"calibration",model,false)?,negative: EditSet {},min_drop: 0.0,max_retain_delta: 0.0 }
+    if a.has("retain") { data.canaries = edit_rows(a,"retain",model,true)? }
+    let bytes = tensor_payload(model.weights)
+    let report = PruneReport { planned,output: dest.clone(),layers: layers.clone(),keep,transition_alpha: alpha,
+        adaptive_alpha: a.has("adaptive-alpha"),calibration_tokens: data.positive.targets,
+        source_tensor_bytes: bytes,output_tensor_bytes: bytes-plan.replaced_bytes+plan.expanded_bytes }
+    if !planned {
+        prune_fit(model,data,if a.has("no-swaps") { 0u64 } else { samples },mut plan,mut report)?
+        let r = EditReport { mode: "prune",planned,output: dest.clone(),layers: layers.clone(),alpha: report.transition_alpha,
+            rank: 0,retain_rank: 0,preserve_norm: false,positive_rows: data.positive.examples.len(),negative_rows: 0,
+            retain_rows: data.canaries.examples.len(),source_tensor_bytes: bytes,output_tensor_bytes: report.output_tensor_bytes }
+        prune_export(root,model,data,mut plan,keep,replace,mut r)?
+        report.verified = r.verified
+        report.canary = r.canary
+        report.previous_output = r.previous_output.clone()
+    }
+    if a.has("json") { json_out(report)?; return }
+    if a.show_status() || planned {
+        say("PURGE · keep $keep routed experts in ${layers.len()} layers · $bytes → ${report.output_tensor_bytes} tensor bytes")?
+        for item in report.results {
+            if item.heldout_tokens > 0 { say("Layer ${item.layer} held-out error · PURGE ${item.purge} · frequency ${item.frequency} · REAP ${item.reap}")? }
+        }
+        if report.canary is .Some(c) { say("Retain NLL ${c.before} → ${c.after}")? }
+    }
+    if planned { say("Plan only. No weights written.")?; return }
+    say("Verified reload and finite logits · saved $dest")?
+    if !report.previous_output.is_empty() { say("Previous directory kept at ${report.previous_output}")? }
+}

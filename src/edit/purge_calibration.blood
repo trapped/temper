@@ -1,0 +1,193 @@
+namespace temper
+
+// Phase labels refer to decoder inputs. The input before the delimiter
+// predicts the close. The delimiter itself predicts the first answer ID.
+priv const THINK_PHASE: u64 = 0
+priv const ANSWER_PHASE: u64 = 1
+priv const CLOSE_PHASE: u64 = 2
+
+priv fn purge_phases(t: Tokenizer, seq: Sequence) -> Vec<u64> {
+    let labels = Vec.filled(seq.ids.len()-1,ANSWER_PHASE)
+    let thinking = false
+    let open = t.special.get("<think>") ?? std.u64.MAX
+    let close = t.special.get("</think>") ?? std.u64.MAX
+    let reason = t.special.get("<|content_thinking|>") ?? std.u64.MAX
+    let end = t.special.get("<|end_message|>") ?? std.u64.MAX
+    for i in 0..labels.len() {
+        let id = seq.ids[i]
+        if id == open || id == reason { thinking = true }
+        if id == close || id == end { thinking = false }
+        let next = seq.ids[i+1]
+        if next == close || (thinking && next == end) { labels[i] = CLOSE_PHASE }
+        else if thinking { labels[i] = THINK_PHASE }
+    }
+    move labels
+}
+
+priv fn purge_transition(phases: [u64], i: u64) -> bool {
+    phases[i] == CLOSE_PHASE || (i > 0 && phases[i-1] == CLOSE_PHASE)
+}
+
+priv fn purge_weights(count: [u64], alpha: f64) -> Vec<f64> {
+    let total = count[0]+count[1]+count[2]
+    if count[2] == 0 || count[0]+count[1] == 0 {
+        return Vec.filled(3,1.0/total.to_f64())
+    }
+    let share = if count[0] == 0 || count[1] == 0 { 1.0-alpha } else { (1.0-alpha)*0.5 }
+    [share/std.num.max(count[0],1u64).to_f64(),share/std.num.max(count[1],1u64).to_f64(),alpha/count[2].to_f64()]
+}
+
+priv struct PurgeStats {
+    layer: u64, phases: Vec<Vec<f64>>, counts: Vec<u64> = [0,0,0],
+    sample: Vec<PurgeToken> = [], sampled: Vec<u64> = [0,0,0],
+    frequency: Vec<f64>, reap: Vec<f64>, ordinary: u64 = 0,
+    errors: Vec<f64> = [0.0,0.0,0.0],
+}
+
+priv fn purge_stats(layer: u64, n: u64) -> PurgeStats {
+    PurgeStats { layer,phases: Vec.from_fn(3,{ _ => Vec.filled(n*n,0.0f64) }),
+        frequency: Vec.filled(n,0.0f64),reap: Vec.filled(n,0.0f64) }
+}
+
+priv fn purge_matrix(stats: PurgeStats, alpha: f64) -> Vec<f64> {
+    let weights = purge_weights(stats.counts,alpha)
+    let result = Vec.filled(stats.phases[0].len(),0.0f64)
+    for i in 0..3u64 {
+        for j in 0..result.len() { result[j] += weights[i]*stats.phases[i][j] }
+    }
+    move result
+}
+
+// Independent top-K activation counts and REAP scores on the same fit
+// positions. These scores never enter the reconstruction optimization.
+priv fn purge_baselines(mut stats: PurgeStats, t: PurgeToken, outputs: Vec<Vec<f64>>, k: u64) {
+    let z = 0.0f64
+    for i in 0..k { z += t.p[i] }
+    for i in 0..k {
+        let id = t.ids[i]
+        stats.frequency[id] -= 1.0
+        stats.reap[id] -= t.p[i]/z*basis_dot(outputs[i],outputs[i]).sqrt()
+    }
+}
+
+// Use the existing grouped CPU / Metal projection path, before scatter
+// and before Qwen's shared branch. Keep a bounded tile of K+2 outputs.
+priv fn purge_tile(w: Weights, s: Shape, x: [f32], phases: [u64], sample: [bool],
+                   mut stats: PurgeStats, masks: Vec<Vec<bool>>) needs { Apple } fails { Problem } {
+    let d = s.hidden
+    let n = s.experts
+    let layer = stats.layer
+    let k = s.top
+    let ink = s.family != "qwen4"
+    let p = "layers.$layer.mlp"
+    let key = if ink { ink_key(w,"$p.gate.weight","$p.gate_weight","") } else { "$p.gate.weight" }
+    let logits = project_rows(w,key,x,d,n,0)?
+    let bias = if ink { ink_bias(w,s,layer)? } else { [] }
+    let tokens: Vec<PurgeToken> = []
+    let banks = Vec.from_fn(n,{ _ => Bank {} })
+    let slots: Vec<Vec<u64>> = Vec.from_fn(n,{ _ => [] })
+    let outputs: Vec<Vec<Vec<f64>>> = []
+    for i in 0..phases.len {
+        let t = purge_rank(logits.view_of()[i*n..(i+1)*n],bias,ink,phases[i])?
+        let rows: Vec<Vec<f64>> = []
+        for j in 0..k+2 {
+            let e = t.ids[j]
+            banks[e].tokens.push(i)
+            slots[e].push(j)
+            rows.push([])
+        }
+        outputs.push(move rows)
+        tokens.push(move t)
+    }
+    let cursor = 0u64
+    while cursor < n {
+        let calls = routed_group(w,s,layer,x,banks,mut cursor,false)?
+        for call in calls {
+            let e = call.index
+            for j in 0..banks[e].tokens.len() {
+                let i = banks[e].tokens[j]
+                outputs[i][slots[e][j]] = Vec.from_fn(d,{ c => call.y[j*d+c].to_f64() })
+            }
+        }
+    }
+    for i in 0..phases.len {
+        let phase = phases[i]
+        let t = std.mem.take(mut tokens[i])
+        purge_center(mut t,outputs[i],k)?
+        stats.counts[phase] += 1
+        if !masks.is_empty() {
+            t.x = x[i*d..(i+1)*d].to_vec()
+            for j in 0..masks.len() {
+                let active = purge_active(t,masks[j],k)
+                purge_extend(w,s,layer,mut t,active[k-1]+1)?
+                stats.errors[j] += purge_loss(t,active)?
+            }
+            continue
+        }
+        purge_stream(mut stats.phases[phase],t,k)?
+        purge_baselines(mut stats,t,outputs[i],k)
+        if sample[i] {
+            stats.sampled[phase] += 1
+            t.x = x[i*d..(i+1)*d].to_vec()
+            stats.sample.push(move t)
+        }
+    }
+}
+
+// Stream one unpruned teacher replay per row. Capture each physical
+// visit separately, including all three passes through loop layers.
+priv fn purge_collect(model: Session, data: EditSet, layers: Vec<u64>, budget: u64,
+                      masks: Vec<Vec<Vec<bool>>>) -> Vec<PurgeStats> needs { Apple } fails { Problem } {
+    let s = model.shape
+    let looped = s.family != "qwen4"
+    let stats: Vec<PurgeStats> = []
+    for layer in layers { stats.push(purge_stats(layer,expert_count(s,layer))) }
+    let ordinary = 0u64
+    for seq in data.examples {
+        let phases = purge_phases(model.tok,seq)
+        for i in 0..phases.len() {
+            if seq.mask[i+1] && !purge_transition(phases,i) { ordinary += 1 }
+        }
+    }
+    for seq in data.examples {
+        let phases = purge_phases(model.tok,seq)
+        let h = History.create(s,false)
+        for slot in 0..h.layers.len() {
+            h.layers[slot].capture_moe = layers.contains(if looped { physical(slot) } else { slot })
+        }
+        let _ = forward_chunk(model.weights,s,seq.ids.view_of()[0..phases.len()],mut h)?
+        for slot in 0..h.layers.len() {
+            let input = std.mem.take(mut h.layers[slot].moe_input)
+            if input.is_empty() { continue }
+            let layer = if looped { physical(slot) } else { slot }
+            let index = 0u64
+            while layers[index] != layer { index += 1 }
+            let local = expert_shape(s,layer)
+            let visits = if looped && layer >= 6 && layer < 18 { 3u64 } else { 1u64 }
+            let total = std.num.max(1u64,ordinary*visits)
+            let tests: Vec<Vec<bool>> = if masks.is_empty() { [] } else { masks[index].clone() }
+            let i = 0u64
+            while i < phases.len() {
+                let labels: Vec<u64> = []
+                let sample: Vec<bool> = []
+                let x: Vec<f32> = []
+                while i < phases.len() && labels.len() < 64 {
+                    if seq.mask[i+1] {
+                        let j = stats[index].ordinary
+                        let close = purge_transition(phases,i)
+                        sample.push(budget > 0 && (close || (j+1)*budget/total > j*budget/total))
+                        if !close { stats[index].ordinary += 1 }
+                        labels.push(phases[i])
+                        for c in 0..s.hidden { x.push(input[i*s.hidden+c]) }
+                    }
+                    i += 1
+                }
+                if !labels.is_empty() { purge_tile(model.weights,local,x,labels,sample,mut stats[index],tests)? }
+            }
+        }
+    }
+    for item in stats {
+        if item.counts == [0,0,0] { fail bad("Missing supervised MoE inputs") }
+    }
+    move stats
+}

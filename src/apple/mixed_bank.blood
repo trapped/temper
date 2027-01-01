@@ -21,6 +21,8 @@ priv fn grouped_layout(a: Matrix, width: u64, count: u64) -> bool {
 }
 
 priv fn resident_banks(w: Weights, s: Shape) -> bool fails { Problem } {
+    // A resident training tape has a fixed route stride across layers.
+    if !s.expert_counts.is_empty() { return false }
     if !w.pack.is_empty() { return true }
     for i in 0..s.layers {
         let e = expert_layout_for(w,s.family != "qwen4",i)

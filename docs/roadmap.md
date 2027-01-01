@@ -120,11 +120,17 @@ YOCO had the lowest BPB. CLA g=2 had the highest throughput. LCKV minimized reta
 
 **FP4 limits.** The [CPU codec](../src/engine/kv_compress.blood) uses nine bytes per group of up to 16 scalars and pads the last group of each row. Its largest magnitude is 6 × 448 = 2,688. In a 17-value test with one 10,000 and sixteen 0.001 values, the outlier saturated, the next 15 values rounded to zero, and the final value in its own group reconstructed as 0.0009765625. SNR on that row was 2.72 dB. Small padded rows can use more bytes than FP16.
 
+### Elastic GPU memory for MoE inference
+
+**Follow-up.** [ReFrame](https://arxiv.org/abs/2612.41967) shares a pool of typed GPU memory frames between routed expert weights and KV cache blocks. On Qwen3-235B-A22B the authors report 2.75× versus vLLM 0.29 and 2.94× versus SGLang 0.5.17. Test whether lending idle frames to the KV cache improves concurrent decoding on a single device. Measure expert reload traffic, cache evictions and tail latency at the same context length and request mix.
+
 ## 10. Weight-space editing: abliteration, thinkingless, and surgical capability removal
 
 **CLI.** [`temper edit`](editing.md) projects residual writers, constructs a matched orthogonal control for `thinkingless` and protects a retain subspace for `lobotomize`. Publication of a targeted edit requires a positive target NLL increase of at least 0.01 nats by default, a larger increase than the control, and at most 0.05 nats of absolute drift on every retain row. Both candidates are reloaded before the checks.
 
 **M1 and M4 Max CPU checks.** The [tiny fixtures](../src/edit/edit_tests.blood) cover rank-two projection, Q4 controls and rollback when either gate fails. On the merged M4 Max build the Q4 primary/control update norms were 1.255316592 and 1.255316591, with absolute cosine 2.963e−9. The targeted edit raised forget NLL by 0.170403117 versus 0.020435795 for the control. Worst retain drift was 0.005816972. Those examples also supplied the directions. The results verify the gates and give no evidence of general capability removal.
+
+**CLI.** [`temper edit prune`](editing.md#pruning-routed-experts) implements [PURGE](https://arxiv.org/abs/2612.50731). It fits a joint deletion mask from teacher-forced MoE inputs and refines it by rerouting after each swap. The exporter copies surviving expert records and quantization planes directly. Compare held-out reconstruction against frequency and REAP at the same budget with `--retain`.
 
 ## 11. Speculative draft model training
 

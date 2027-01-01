@@ -1,0 +1,2 @@
+{"messages":[{"role":"user","content":"What is six plus eight?"},{"role":"assistant","reasoning_content":"Add two to eight, then four more.","content":"Fourteen."}]}
+{"messages":[{"role":"user","content":"How many wheels on five tricycles?"},{"role":"assistant","reasoning_content":"Each tricycle has three wheels, so multiply five by three.","content":"Fifteen wheels."}]}

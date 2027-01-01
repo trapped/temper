@@ -17,7 +17,7 @@ priv fn patches(w: Weights, s: Shape) -> Vec<Patch> fails { Problem } {
         let p = Patch { key: "${t.name}.weight", a: i, input: t.input, output: t.output }
         if t.name.contains(".mlp.switch_mlp.") {
             let e = layout(w,s,layer)
-            p.experts = s.experts
+            p.experts = expert_count(s,layer)
             if !e.separate {
                 if t.name.ends_with(".down_proj") { p.key = e.down.clone() }
                 else {

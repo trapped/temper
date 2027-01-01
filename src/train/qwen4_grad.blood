@@ -20,9 +20,10 @@ priv fn q4_block(w: Weights, s: Shape, layer: u64, mut streams: Vec<f32>, ids: [
     let a = mix_streams(w,s,"$p.attn_hyper_connection",streams,true)?
     let y = if s.kinds[layer] == "linear_attention" { delta_net(w,s,layer,a.hidden,mut h.layers[layer])? }
         else { attention(w,s,layer,a.hidden,h.pos,h.keep,mut h.layers[layer])? }
-    h.finish_layer(layer)
     inject_streams(mut streams,y,a.inject,s.hidden)
     let m = mix_streams(w,s,"$p.mlp_hyper_connection",streams,true)?
+    if h.layers[layer].capture_moe { h.layers[layer].moe_input = m.hidden.clone() }
+    h.finish_layer(layer)
     let feed = qwen4_moe(w,s,layer,m.hidden)?
     inject_streams(mut streams,feed,m.inject,s.hidden)
 }

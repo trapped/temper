@@ -119,7 +119,9 @@ priv fn ink_layer(w: Weights, s: Shape, layer: u64, x: [f32], mut blocks: Vec<Ve
     let mix = mix_states(blocks,plain_norm(y,d),q,d)
     let gated = controller(w,layer,"mlp",mix,prior,queries,d)?
     let name = ink_key(w,"$p.mlp_norm.weight","$p.post_attention_layernorm.weight","$p.post_attention_layernorm.weight")
-    let expert = ink_moe(w,s,layer,norm(w,name,gated,d,s.eps,0.0)?)?
+    let input = norm(w,name,gated,d,s.eps,0.0)?
+    if mem.capture_moe { mem.moe_input = input.clone() }
+    let expert = ink_moe(w,s,layer,input)?
     let mlp = w.vector(ink_key(w,"$p.mlp_sconv.weight","$p.mlp_sconv.conv.weight","$p.post_mlp_convolution.conv1d.weight"),4*d)?
     residual(mut y,cached_conv(expert,mlp,d,mut mem.mlp_conv))
     move y

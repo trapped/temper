@@ -9,7 +9,7 @@ priv fn command_actions(cmd: str) -> str {
         "draft" => "cache train eval"
         "worker" => "diloco"
         "distill" => "cache train"
-        "edit" => "abliterate thinkingless lobotomize"
+        "edit" => "abliterate thinkingless lobotomize prune"
         "runs" => "plan create list counts get watch wait view cancel resume metrics checkpoints logs events"
         "projects" => "list create link current move"
         "artifacts" => "list get download export"
@@ -275,7 +275,7 @@ priv fn cli_guide(a: Args) -> str fails { Problem } {
     } else {
         if !std.text.split_whitespace(CLI_COMMANDS).contains(cmd) { fail unknown_command(cmd) }
         check_action(a)?
-        a.accept(a.pos.len(),command_keys(cmd,a.word(1)))?
+        a.accept(a.pos.len(),cli_keys(cmd,a.word(1)))?
     }
     if a.has("version") || (cmd == "version" && !a.has("help")) { return "temper $VERSION" }
     help_text(cmd,a.word(1))?

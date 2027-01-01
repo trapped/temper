@@ -1,0 +1,4 @@
+{"messages":[{"role":"user","content":"What is nine plus seven?"},{"role":"assistant","reasoning_content":"Add one to nine, then six more.","content":"Sixteen."}]}
+{"messages":[{"role":"user","content":"How many wheels on four bicycles?"},{"role":"assistant","reasoning_content":"Each bike has two wheels, so multiply four by two.","content":"Eight wheels."}]}
+{"messages":[{"role":"user","content":"What is half of fifty?"},{"role":"assistant","reasoning_content":"Divide fifty by two.","content":"Twenty-five."}]}
+{"messages":[{"role":"user","content":"Is seventeen even?"},{"role":"assistant","reasoning_content":"Dividing by two leaves one.","content":"No, seventeen is odd."}]}

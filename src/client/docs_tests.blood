@@ -41,7 +41,7 @@ priv fn guide_command(text: str) fails { Problem } {
         match words[i] { "|" | ">" | ">>" | "&&" | "&" => break, _ => {} }
         argv.push(words[i].clone())
     }
-    let a = parse_args(argv)?
+    let a = cli_args(argv)?
     let cmd = a.word(0)
     if !std.text.split_whitespace(CLI_COMMANDS).contains(cmd) { fail unknown_command(cmd) }
     check_action(a)?
@@ -50,7 +50,7 @@ priv fn guide_command(text: str) fails { Problem } {
         else if cmd == "doctor" && a.has("metal-profile") { "--metal-profile" }
         else if cmd == "doctor" && a.has("gradients") { "--gradients" }
         else { a.word(1) }
-    a.accept(a.pos.len(),command_keys(cmd,action))?
+    a.accept(a.pos.len(),cli_keys(cmd,action))?
 }
 
 priv fn check_guide(path: str) needs { std.sys.Fs } fails { Problem } {

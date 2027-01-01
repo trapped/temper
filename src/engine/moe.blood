@@ -63,6 +63,9 @@ priv fn ink_bias(w: Weights, s: Shape, layer: u64) -> Vec<f32> fails { Problem }
 }
 
 pub fn ink_moe(w: Weights, s: Shape, index: u64, x: [f32]) -> Vec<f32> needs { Apple } fails { Problem } {
+    if expert_count(s,index) != s.experts {
+        return ink_moe(w,expert_shape(s,index),index,x)?
+    }
     let d = s.hidden
     let p = "layers.$index.mlp"
     let gate = ink_key(w,"$p.gate.weight","$p.gate_weight","$p.gate.weight")

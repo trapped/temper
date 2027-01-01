@@ -48,6 +48,11 @@ priv fn edit_authorize(stage: str, ctrl: str, replace: bool, replace_ctrl: bool,
 
 priv fn edit_check_publication(r: EditReport) fails { Problem } {
     if r.planned { fail bad("Cannot publish an edit plan") }
+    if r.mode == "prune" {
+        if !r.verified || !r.control_output.is_empty() || r.output_tensor_bytes >= r.source_tensor_bytes ||
+           (r.retain_rows > 0 && r.canary.is_none()) { fail bad("Missing pruning verification") }
+        return
+    }
     if r.mode == "lobotomize" {
         let gate = r.gate ?? fail bad("Missing forget gate")
         let canary = r.canary ?? fail bad("Missing retain canary")

@@ -7,7 +7,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     terminal.HostSys, std.os.Libc, std.os.ExitCleanup, LinuxFiles, Apple, NvmeMemory, objc.BlockRuntime, http.Client, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Signals,
 } fails { Problem } {
     if args.len() == 3 && args[0] == "__worker" { dispatch_training_job(args[1],args[2])?; return 0 }
-    let a = parse_args(args)?
+    let a = cli_args(args)?
     let cmd = a.word(0)
     if cmd.is_empty() || cmd == "help" || cmd == "version" || a.has("help") || a.has("version") {
         let text = cli_guide(a)?
@@ -65,7 +65,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let pull = false
         let config = http.ClientFetchConfig {}
-        if (try parse_args(args)) is .Ok(a) {
+        if (try cli_args(args)) is .Ok(a) {
             pull = a.word(0) == "models" && a.word(1) == "pull"
             if a.has("remote") || a.opt("compute") == "remote" {
                 if (try endpoint(a)) is .Ok(e) {

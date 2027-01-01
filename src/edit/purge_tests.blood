@@ -1,0 +1,175 @@
+namespace temper
+
+test "PURGE switches, layer counts and native thinking boundaries" {
+    let a = cli_args(["edit","prune","model","--keep","8","--calibration","rows","--adaptive-alpha","--no-swaps","-q"])?
+    a.accept(3,cli_keys("edit","prune"))?
+    assert a.has("adaptive-alpha") && a.has("no-swaps") && !a.show_status()
+    assert (try cli_args(["edit","prune","model","--no-swaps=0"])).is_err()
+    let raw = r#"{"text_config":{"n_routed_experts":8,"num_experts_per_tok":2},"vision_config":{"num_experts":10}}"#
+    let edited = prune_config(std.json.Cursor.new(raw),[4,8],4)?
+    assert edited == r#"{"text_config":{"n_routed_experts":4,"num_experts_per_tok":2,"temper_experts_per_layer":[4,8]},"vision_config":{"num_experts":10}}"#
+    let tok = Tokenizer { family: "qwen4" }
+    tok.special.insert("<think>",3)
+    tok.special.insert("</think>",4)
+    tok.special.insert("<|content_thinking|>",5)
+    tok.special.insert("<|end_message|>",6)
+    for ids in [[3u64,9,9,4,9,9],[5u64,9,9,6,9,9]] {
+        assert purge_phases(tok,Sequence { ids: ids.to_vec() }) == [0,0,2,1,1]
+    }
+    assert purge_weights([0,5,0],0.7) == [0.2,0.2,0.2]
+    let t = purge_rank([0.0,1.0,2.0],[0.8,0.0,0.0],true,0)?
+    assert t.ids == [0,2,1] && t.p[0] == 0.5 && t.p[1] > t.p[2]
+}
+
+// This receipt lets the independent reference compare native values
+// without linking a solver, model runtime or numerical library.
+@derive(std.Json)
+priv struct PurgeReceipt {
+    q: Vec<f64>, shift: f64, m: Vec<f64>, history: Vec<f64>, mask: Vec<bool>,
+    weights: Vec<f64>, threshold: f64, projection: Vec<f64>,
+}
+
+test "PURGE native reference quadratic, projection, greedy rerouting and bisection" {
+    provide { Apple,std.sys.Host } {
+        assert (purge_shift([1.0,2.0,2.0,1.0],2)?-1.0).abs() < 1e-14
+        let q = Vec.filled(49,0.0f64)
+        let tokens: Vec<PurgeToken> = []
+        for i in 0..11u64 {
+            let ids = Vec.from_fn(7,{ j => (3*i+5*j)%7 })
+            let p = Vec.from_fn(7,{ j => (9-j).to_f64()/10.0 })
+            let t = PurgeToken { ids: move ids,p: move p,phase: 0 }
+            let out = Vec.from_fn(7,{ j => Vec.from_fn(4,{ c => ((i+1)*(j+3)*(c+5)%23).to_f64()/7.0 }) })
+            purge_center(mut t,out,2)?
+            purge_stream(mut q,t,2)?
+            tokens.push(move t)
+        }
+        for i in 0..49u64 { q[i] /= 11.0 }
+        let shift = purge_shift(q,7)?
+        let m = purge_solve(q,7,3,shift)?
+        let mass = 0.0f64
+        for v in m { assert v >= 0.0 && v <= 1.0; mass += v }
+        assert (mass-4.0).abs() < 1e-12
+        let mask = [true,true,true,false,false,false,false].to_vec()
+        let w = Weights.empty()
+        defer w.close()
+        let s = tiny_shape()
+        s.top = 2
+        let history = purge_swaps(w,s,0,mut tokens,[1.0/11.0],mut mask)?
+        assert history.len() > 1
+        for i in 1..history.len() { assert history[i] < history[i-1] }
+        let threshold = purge_threshold([1.0,0.0,0.0,4.0],[9.0,0.0,0.0,1.0],2,1)?
+        assert threshold > 0.0 && threshold < 1.0
+        let projection: Vec<f64> = [-3.0,0.5,0.5,0.75,2.0,4.0]
+        purge_project(mut projection,3)
+        let receipt = PurgeReceipt { q,shift,m,history,mask,threshold,projection,weights: purge_weights([4,3,2],0.1) }
+        if std.sys.Env.var("TEMPER_PURGE_FIXTURES") is .Some(dir) {
+            atom("$dir/native.json",std.json.encode(receipt))?
+        }
+    }
+}
+
+priv fn purge_fixture_plane(mut f: TensorFile, key: str, dtype: str, shape: Vec<u64>, bytes: std.bytes.Bytes) {
+    let start = f.body.len()
+    f.body.push_bytes(bytes.view_of())
+    f.header.push(",\"${key}\":{\"dtype\":\"$dtype\",\"shape\":${std.json.encode(shape)},\"data_offsets\":[$start,${f.body.len()}]}")
+}
+
+priv fn purge_fixture(dtype: str) -> Weights fails { Problem } {
+    let f = TensorFile {}
+    let rng = Generator { state: 1986 }
+    let p = "layers.0.mlp"
+    f.put("$p.gate.weight",[6,32],rng.init(192,0.12))
+    f.put("$p.gate.bias",[6],[0.0,0.1,0.0,0.2,0.0,0.3])
+    f.put("$p.shared_expert_gate.weight",[1,32],rng.init(32,0.1))
+    for name in ["gate_proj","up_proj","down_proj"] {
+        let key = "$p.switch_mlp.$name"
+        let bytes = std.bytes.Bytes.new()
+        if dtype == "Q4" || dtype == "Q8" {
+            let bits = if dtype == "Q4" { 4u64 } else { 8u64 }
+            for _ in 0..6*32*bits { bytes.push_u32_le((rng.next()&0xffffffff).to_u32()) }
+            purge_fixture_plane(mut f,"$key.weight","U32",[6,32,bits],bytes)
+            for plane in ["scales","biases"] {
+                let v = std.bytes.Bytes.new()
+                for i in 0..192u64 {
+                    let scale = (1.0f32+i.to_f32()/256.0)/(if bits == 4 { 128.0f32 } else { 2048.0f32 })
+                    let center = if bits == 4 { 7.5f32 } else { 127.5f32 }
+                    emit_float(mut v,if plane == "scales" { scale } else { -scale*center },3)
+                }
+                purge_fixture_plane(mut f,"$key.$plane","F16",[6,32,1],v)
+            }
+        } else {
+            for v in rng.init(6*32*32,0.12) { emit_float(mut bytes,v,scalar_format(dtype)) }
+            purge_fixture_plane(mut f,"$key.weight",dtype,[6,32,32],bytes)
+        }
+    }
+    let w = Weights.empty()
+    errdefer w.close()
+    w.add(std.ReadMap.from_bytes(f.finish()))?
+    move w
+}
+
+priv fn purge_shape() -> Shape {
+    let s = tiny_shape()
+    s.hidden = 32; s.inter = 32; s.experts = 6; s.top = 2; s.layers = 1; s.family = "inkling"
+    move s
+}
+
+test "PURGE native reference CPU slices float and packed banks and replays retained experts" {
+    provide { Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-purge")?
+        defer tmp.close_quiet()
+        let path = tmp.join("model.safetensors")?
+        for dtype in ["F32","F16","BF16","Q4","Q8"] {
+            let s = purge_shape()
+            let w = purge_fixture(dtype)?
+            defer w.close()
+            let plan = prune_plan(w,s,[0],3)?
+            plan.slices = [[1,3,5]]
+            atom(path,"")?
+            let _ = repack_shard(w,0,path,[],mut plan)?
+            let dest = Weights.empty()
+            defer dest.close()
+            dest.load_file(path)?
+            let x = Vec.from_fn(32,{ i => (i.to_f32()-16.0)/32.0 })
+            let scores = project_rows(w,"layers.0.mlp.gate.weight",x,32,6,0)?
+            let bias = ink_bias(w,s,0)?
+            for i in [0u64,2u64,4u64] { bias[i] = -10.0 }
+            let expected = zeros(32)
+            scatter_experts(w,s,0,x,route(scores,bias,6,2,8.0,true),mut expected)?
+            s.experts = 3
+            let y = ink_moe(dest,s,0,x)?
+            assert y == expected && y != zeros(32)
+            if std.sys.Env.var("TEMPER_PURGE_FIXTURES") is .Some(dir) {
+                atom("$dir/$dtype.src",w.files[0].view_of())?
+                atom("$dir/$dtype.dst",dest.files[0].view_of())?
+                atom("$dir/$dtype.json",std.json.encode(y))?
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+@tag("gpu")
+test "PURGE Metal K plus two calibration and lazy Gram extension agree with CPU" {
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let w = purge_fixture("Q4")?
+        defer w.close()
+        let s = purge_shape()
+        let x = Vec.from_fn(96,{ i => (i.to_f32()-48.0)/64.0 })
+        let cpu = purge_stats(0,6)
+        let gpu = purge_stats(0,6)
+        purge_tile(w,s,x,[0,1,2],[true,true,true],mut cpu,[])?
+        purge_extend(w,s,0,mut cpu.sample[0],6)?
+        w.backend = .Metal(m)
+        purge_tile(w,s,x,[0,1,2],[true,true,true],mut gpu,[])?
+        assert gpu.sample[0].rows.len() == 4
+        purge_extend(w,s,0,mut gpu.sample[0],6)?
+        assert gpu.sample[0].gram.len() == 21
+        for i in 0..21u64 { assert (gpu.sample[0].gram[i]-cpu.sample[0].gram[i]).abs() < 1e-7 }
+        for i in 0..3u64 {
+            for j in 0..36u64 { assert (gpu.phases[i][j]-cpu.phases[i][j]).abs() < 1e-7 }
+        }
+    }
+}

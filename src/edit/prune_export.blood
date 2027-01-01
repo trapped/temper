@@ -1,0 +1,113 @@
+namespace temper
+
+priv fn prune_plane(key: str, prefix: str) -> bool {
+    if !key.starts_with(prefix) { return false }
+    let name = key[prefix.len()..]
+    name == "gate_weight" || name == "e_score_correction_bias" || name.starts_with("gate.") ||
+        name.starts_with("switch_mlp.") || name.starts_with("experts.")
+}
+
+priv fn prune_plan(w: Weights, s: Shape, layers: Vec<u64>, keep: u64) -> Repack fails { Problem } {
+    let plan = Repack { format: 0,dtype: "source" }
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        let n = expert_count(s,layer)
+        if n < s.top+2 || keep < s.top || keep >= n { fail bad("Layer $layer needs E >= K+2 and K <= keep < E") }
+        let prefix = "layers.$layer.mlp."
+        let bank = layout(w,s,layer)
+        let gate = if bank.ink { ink_key(w,"${prefix}gate.weight","${prefix}gate_weight","") } else { "${prefix}gate.weight" }
+        if matrix(w,gate,s.hidden)?.rows != n || matrix(w,bank.down,s.inter)?.rows != n*s.hidden {
+            fail bad("Unexpected router or down projection width in layer $layer")
+        }
+        if bank.ink { let _ = ink_bias(w,expert_shape(s,layer),layer)? }
+        if bank.separate {
+            for name in ["gate_proj","up_proj"] {
+                if matrix(w,"${bank.prefix}.$name.weight",s.hidden)?.rows != n*s.inter { fail bad("Bad expert projection in layer $layer") }
+            }
+        } else if matrix(w,bank.gu,s.hidden)?.rows != 2*n*s.inter { fail bad("Bad combined projection in layer $layer") }
+        for key in w.tensors.keys() {
+            if !prune_plane(key,prefix) { continue }
+            let t = w.tensor(key)?
+            // A scalar global multiplier is shared by the whole bank.
+            if t.size == elem_size(t.dtype) && key.contains("scale") { continue }
+            if t.shape.is_empty() || t.shape[0] != n || t.size == 0 || t.size%n != 0 {
+                fail bad("Expected a leading expert axis on $key")
+            }
+            plan.replace.insert("${w.prefix}$key",i)
+            let _ = plan.dirty.insert(t.file)
+            plan.replaced_bytes += t.size
+            plan.expanded_bytes += t.size/n*keep
+        }
+    }
+    move plan
+}
+
+// Uniform exports use the original architecture's standard count.
+// A partial export also records exact widths for untouched layers.
+priv fn prune_config(cursor: std.json.Cursor, widths: Vec<u64>, keep: u64) -> str fails { Problem } {
+    let fields = cursor
+    let out = "{"
+    let found = false
+    while (fields.next_field() ?? fail bad("Malformed checkpoint config")) is .Some(field) {
+        let key = field.key_str() ?? fail bad("Invalid config key")
+        if key == "temper_experts_per_layer" { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(key)}:")
+        if key == "text_config" { out.push(prune_config(field.value,widths,keep)?) }
+        else if key == "num_experts" || key == "n_routed_experts" {
+            out.push("$keep")
+            found = true
+        } else {
+            out.push(std.text.from_utf8_lossy(field.value.raw() ?? fail bad("Malformed config field")))
+        }
+    }
+    if found {
+        for width in widths {
+            if width != keep {
+                out.push(",\"temper_experts_per_layer\":${std.json.encode(widths)}")
+                break
+            }
+        }
+    }
+    out.push("}")
+    move out
+}
+
+priv fn prune_compare(base: Session, candidate: Session, plan: Repack, layers: Vec<u64>) fails { Problem } {
+    let src = base.weights
+    let dst = candidate.weights
+    for layer in 0..base.shape.layers {
+        let count = if layers.contains(layer) { plan.slices[0].len() } else { expert_count(base.shape,layer) }
+        if expert_count(candidate.shape,layer) != count { fail bad("Incorrect expert count in layer $layer") }
+    }
+    for key in src.tensors.keys() {
+        let index = plan.replace.get("${src.prefix}$key") ?? continue
+        let a = src.tensor(key)?
+        let b = dst.tensor(key)?
+        let stride = a.size/a.shape[0]
+        let shape = a.shape.clone()
+        shape[0] = plan.slices[index].len()
+        if a.dtype != b.dtype || shape != b.shape { fail bad("Incorrect pruned layout for $key") }
+        for i in 0..shape[0] {
+            let id = plan.slices[index][i]
+            if src.bytes(a)[id*stride..(id+1)*stride] != dst.bytes(b)[i*stride..(i+1)*stride] {
+                fail bad("Retained expert $id changed in $key")
+            }
+        }
+    }
+}
+
+priv fn prune_export(root: str, model: Session, data: EditInputs, mut plan: Repack, keep: u64, replace: bool,
+                     mut r: EditReport) needs { std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock,LinuxFiles,Apple,objc.BlockRuntime } fails { Problem } {
+    let before = if r.retain_rows == 0 { EditScores {} } else { edit_evidence(model,data.canaries,[],true)?.scores }
+    let stage = export_stage(r.output,if replace { "previous" } else { "prune" })?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    edit_stage(model,stage,"",[],mut plan)?
+    let widths = Vec.from_fn(model.shape.layers,{ i => if r.layers.contains(i) { keep } else { expert_count(model.shape,i) } })
+    let raw = read_text("$stage/config.json")?
+    atom("$stage/config.json",prune_config(std.json.Cursor.new(raw),widths,keep)?)?
+    edit_verify(root,model,data,plan,stage,"",EditScores {},before,mut r)?
+    let edit = edit_authorize(stage,"",replace,false,r.clone())?
+    let discard = false
+    r = edit_commit(move edit,mut discard)?
+}

@@ -172,6 +172,9 @@ priv fn shared_adjoint(w: Weights, s: Shape, p: str, x: [f32], dy: [f32], mut u:
 // The additive top-k selection bias does not enter the output probabilities.
 priv fn experts_adjoint(w: Weights, s: Shape, layer: u64, x: [f32], dy: [f32], mut u: Updates)
     -> Vec<f32> needs { Apple } fails { Problem } {
+    if expert_count(s,layer) != s.experts {
+        return experts_adjoint(w,expert_shape(s,layer),layer,x,dy,mut u)?
+    }
     let p = "layers.$layer.mlp"
     let d = s.hidden
     let ink = s.family != "qwen4"

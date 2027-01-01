@@ -79,7 +79,10 @@ priv fn plan_fusion(session: Session, dest: str, dtype: str) -> FusionPlan fails
         dtype: dtype.clone(), adapter_sha256: sha, output: dest.clone(), source_tensor_bytes: tensor_payload(w) }
     for t in w.tuning.targets {
         info.modules.push(t.name.clone())
-        let copies = if t.name.contains(".mlp.switch_mlp.") { session.shape.experts } else { 1u64 }
+        let copies = if t.name.contains(".mlp.switch_mlp.") {
+            let layer = std.num.parse_u64(std.text.split(t.name,".")[1]) ?? fail bad("Invalid expert layer")
+            expert_count(session.shape,layer)
+        } else { 1u64 }
         info.parameters += t.input*t.output*copies
     }
     let list: Vec<Patch> = []

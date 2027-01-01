@@ -1,6 +1,6 @@
 # Weight-space editing
 
-`temper edit` reads a local safetensors checkpoint on CPU and publishes a standalone model. Start with `--plan` to check the data, selected layers, writer names and output tensor bytes. Use `--verify` to reload the staged model, check the tokenizer and frozen tensors, and probe for finite logits.
+`temper edit` reads a local safetensors checkpoint and publishes a standalone model. Start with `--plan` to check the data, selected layers, writer names and output tensor bytes. Use `--verify` to reload the staged model, check the tokenizer and frozen tensors, and probe for finite logits.
 
 ```sh
 temper edit abliterate ./model --positive pos.jsonl --negative neg.jsonl \
@@ -13,6 +13,54 @@ temper edit lobotomize ./model --forget target.jsonl --retain canaries.jsonl \
   --retain-rank 2 --alpha 0.25 --min-drop 0.01 --max-retain-delta 0.05 \
   -o ./candidate --json
 ```
+
+## Pruning routed experts
+
+[PURGE](https://arxiv.org/abs/2612.50731) removes whole routed experts from standalone Inkling, Neutrino and Qwen4 safetensors checkpoints. Run a plan first to check the tensor layouts, calibration rows and expected payload size. A plan writes nothing and does not fit the mask.
+
+```sh
+temper edit prune ./model --keep 64 --layers 0,1 \
+  --calibration tests/fixtures/purge-fit.jsonl --plan --json
+
+temper edit prune ./model --keep 64 --layers 0,1 \
+  --calibration tests/fixtures/purge-fit.jsonl \
+  --retain tests/fixtures/purge-held.jsonl -o .build/pruned --verify --json
+```
+
+Choose `--keep M` or `--ratio R`. The latter removes `floor(R × E)` experts from each selected layer of width E. Layers are zero-based, with inclusive ranges and a default of `all`. Each source needs at least K + 2 experts, where K is the native number selected per token. Keep at least K and fewer than E. Shared experts stay unchanged.
+
+Use JSONL text, prompt/completion or chat messages. For reasoning traces, give the assistant both `reasoning_content` and `content`. A prompt alone contributes its last prediction position. Each row runs through the unpruned decoder. Temper captures the input to each selected router, including each visit to a repeated layer. The existing Metal expert projections run on macOS and the CPU path runs on Linux.
+
+- The position predicting the closing delimiter gets transition weight. The delimiter itself starts the answer phase. By default the three phase means receive 49.5% for thinking, 49.5% for answering and 1% for closing. Set `--transition-alpha F` in [0, 1] or use `--adaptive-alpha` to bisect the surrogate loss gap and take the largest layer threshold. If no close occurs, every supervised position has equal weight.
+- Temper ranks by native router score, including selection bias where applicable. It builds centered Gram matrices for K + 2 experts and accumulates exact single and pair deletion losses in FP64. A symmetric Jacobi solve supplies the minimum PSD shift. Accelerated projected gradient enforces the deletion budget and box constraints. The M smallest relaxed deletion scores survive.
+- Greedy swaps use exact rerouting and renormalization on a deterministic sample. `--swap-samples N` defaults to 128 ordinary positions per layer plus all closes and transitions. Gram prefixes grow on demand. Refinement stops when no exchange lowers the sampled loss by more than 1e−12. Use `--no-swaps` to keep the rounded solution.
+- Optional labeled `--retain` rows measure NLL before and after pruning. The JSON report also compares mean squared routed-output distance on these held-out inputs against independent calibration frequency and REAP rankings. REAP sums each active expert’s output norm times its normalized gate. All three use the same unpruned inputs, uniform held-out weights and Eq. 1 normalization, before fixed output gain. These are local reconstruction measurements. Evaluate downstream tasks separately.
+
+The exporter slices router rows, selection biases, expert banks and their scales and offsets in original ID order. FP32, FP16, BF16, MLX affine Q4/Q8 and per-expert NVFP4 records retain their original bytes. Uniform exports update the standard expert count. Partial exports also store `temper_experts_per_layer` in the text config so Temper can load untouched layers at their original widths. Other runtimes need support for mixed widths. Every prune export reloads the staged model and checks tensor bytes, tokenizer and finite logits, even without `--verify`. With `--force`, the atomic swap leaves the previous directory at the reported backup path.
+
+### Pruning checks
+
+Run `python3 tests/purge_reference.py` from the repository root. The standard-library reference compares native Blood output with direct FP64 mixtures. Across 7 single and 21 paired deletions the maximum absolute error was 6.66133814775e−16. The KKT exchange gap was 3.10471093279e−12. Greedy search reduced the direct loss from 1.555164202397937 to 1.064813700944771 with maximum discrepancy 8.881784197e−16. The adaptive threshold differed from the analytic value by 5.1999068551e−8 after 24 bisections.
+
+| Synthetic bank | Retained bytes | Max absolute replay error vs FP64 |
+| --- | --- | ---: |
+| FP32 | Identical | 5.39783886686e−9 |
+| FP16 | Identical | 4.20483615982e−9 |
+| BF16 | Identical | 5.07896869614e−9 |
+| MLX Q4 | Identical | 2.12647734664e−9 |
+| MLX Q8 | Identical | 1.85880817682e−9 |
+
+### M4 Max Inkling results
+
+The commands above used Inkling-2-Mini-MLX-4bit (NVFP4), keeping 64 of 128 experts in layers 0 and 1 with K = 8. Four fit prompts contributed 35 thinking, 43 answer and 4 closing positions per layer. All 82 fit positions participated in swaps. The plan and verified export agreed on the payload change from 17,265,666,048 to 16,691,765,248 bytes. An independent check of the four shards found 1,627 tensors and byte-exact retained records across all 22 sliced tensors. The staged reload produced finite logits.
+
+| Layer | Fit loss before swaps | Fit loss after swaps | Held-out PURGE | Held-out frequency | Held-out REAP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.09399737875042476 | 0.08945442951951392 | 0.20821077119985879 | 0.16749209656633693 | 0.17083927541455637 |
+| 1 | 0.11486109460469543 | 0.1111050158058779 | 0.2524817502564231 | 0.28657684588221993 | 0.3355721201733265 |
+| Mean | | | 0.23034626072814096 | 0.22703447122427844 | 0.2532056977939414 |
+
+Lower error is better. PURGE improved the fit loss in both layers. On 45 held-out positions from two different prompts it beat both baselines in layer 1 and trailed both in layer 0. The mean beat REAP and trailed frequency. End-to-end retain NLL rose from 2.586950182809686 to 2.641038673127376 nats per token. The largest absolute row change was 0.06288482493043412. This small arithmetic sample checks the implementation and does not establish a general quality advantage.
 
 ## What goes into the contrast
 
