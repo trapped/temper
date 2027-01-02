@@ -43,6 +43,10 @@ Use `temper infer MODEL PROMPT --draft DIR` with a base or merged checkpoint and
 
 ## Loader compatibility
 
+Inference caches the ordered weight digest under `$TEMPER_HOME/draft-receipts`. A changed shard path, device, inode, length, nanosecond modification time or change time forces a fresh hash. Keep the local receipt directory trusted. Use `--verify-target` to recompute the full digest, for example on a shared filesystem. Cache creation, training and evaluation always hash any supplied target directly.
+
+For unscaled, uncapped dense Metal heads, two reductions return a 16-byte result per row. Ties choose the lowest token ID. Nonfinite or subnormal logits take the host path. Compare speculative timings with plain decoding on the same prompts because acceptance and hardware determine the overall gain.
+
 All three exports work with `temper draft eval` and `temper infer MODEL --draft DIR`. The conditioned formats are native to Temper. The standalone export also works as an ordinary checkpoint with `temper infer`, `temper quantize`, Inferrax `decode` and MLX-LM.
 
 **Inferrax 0.1.1 cannot use a generic standalone checkpoint with `batch --draft`.** Its speculative loader expects a DFlash2 companion or a supported MTP format. With the standalone Qwen3.5 export it exited with `DFlash2 config.json missing dflash_config`. Temper's conditioned DFlash export has its own layout. Use `temper draft eval` for speculative verification.

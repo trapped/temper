@@ -7,6 +7,7 @@ namespace temper
 priv struct Repack {
     replace: Map<str,u64> = Map.new(), omit: Set<str> = Set.new(),
     promoted: Set<str> = Set.new(), dirty: Set<u64> = Set.new(),
+    writer_types: Vec<str> = [],
     format: u64, dtype: str, removed: u64 = 0, bytes: u64 = 0,
     replaced_bytes: u64 = 0, expanded_bytes: u64 = 0, mlx_affine: u64 = 0,
     affine_sources: Vec<AffineSource> = [],
@@ -38,7 +39,13 @@ priv fn repack_plan(w: Weights, list: Vec<Patch>, dtype: str) -> Repack fails { 
         if out.replace.contains(name) { fail bad("Duplicate projection ${p.key}") }
         out.replace.insert(name.clone(),i)
         out.replaced_bytes += m.data.size
-        out.expanded_bytes += m.rows*m.cols*elem_size(kind)
+        let width = elem_size(kind)
+        if dtype == "native" {
+            let storage = if m.kind == 2 { "BF16" } else if m.kind == 3 { "F16" } else { "F32" }
+            width = elem_size(storage)
+            out.writer_types.push(move storage)
+        }
+        out.expanded_bytes += m.rows*m.cols*width
         let _ = out.promoted.insert("${w.prefix}$base")
         let _ = out.dirty.insert(m.data.file)
         if m.kind > 3 {
@@ -122,7 +129,7 @@ priv fn repack_shard(w: Weights, file: u64, path: str, list: Vec<Patch>, mut cfg
                 size = area.stride*e.shape[0]
             } else {
                 let patch = list[index]
-                e.dtype = cfg.dtype.clone()
+                e.dtype = if cfg.writer_types.is_empty() { cfg.dtype.clone() } else { cfg.writer_types[index].clone() }
                 let last = e.shape.len()-1
                 e.shape[last] = patch.input
                 size = patch.input*matrix(w,patch.key,patch.input)?.rows*elem_size(e.dtype)
@@ -151,7 +158,10 @@ priv fn repack_shard(w: Weights, file: u64, path: str, list: Vec<Patch>, mut cfg
                 append_bytes(fd,bytes[id*area.stride..(id+1)*area.stride])?
             }
         }
-        else { count += expand_projection(w,list[area.patch],fd,cfg.format)? }
+        else {
+            let format = if cfg.writer_types.is_empty() { cfg.format } else { scalar_format(cfg.writer_types[area.patch]) }
+            count += expand_projection(w,list[area.patch],fd,format)?
+        }
     }
     cfg.bytes += pos
     count

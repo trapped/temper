@@ -9,7 +9,10 @@ temper quantize MODEL --plan [options]
   --format mlx|fp8|int4    MLX affine (default), E4M3 or signed block Int4
   --bits 4|8               MLX bit width, default 4. FP8 and Int4 fix the width.
   --group-size 32|64|128   Values per row group, default 32
-  --dtype f16|bf16         Scale and offset precision, default f16
+  --dtype f16|bf16         Scale and offset precision, default BF16 for BF16 sources, else F16
+  --calibrate FILE          Measure channel RMS on JSONL prompts for MLX Q4
+  --auto-protect-budget F   Extra tensor bytes as a fraction of Q4 (default 0.15)
+  --awq / --no-awq          Fold shared RMSNorm scales (on with calibration)
   --protect-spectral-top K  Protect the K highest-scoring global attention layers
   --protect-spectral-frac F Protect a fraction instead (0 < F <= 1, round up)
   --protect-precision q8|bf16
@@ -89,9 +92,36 @@ priv fn quantize_run(root: str, a: Args) -> (QuantReport,SpectralReport)
     let cfg = if source.is_empty() { pre_config(tiny_shape()) } else { read_text("$source/config.json")? }
     let w = if source.is_empty() { tiny_weights()? } else { load_weights(source)? }
     defer w.close()
+    if !a.has("dtype") {
+        let bf = 0u64
+        let other = 0u64
+        for key in w.tensors.keys() {
+            let t = w.tensor(key)?
+            if t.dtype == "BF16" { bf += t.size }
+            else if t.dtype == "F16" || t.dtype == "F32" { other += t.size }
+        }
+        if bf > other { q.dtype = "BF16" }
+    }
     let selected: Set<str> = Set.new()
     let spectral = spectral_analyze(w,cfg,opts,mut selected)?
-    let p = quant_plan(w,cfg,q,dest,selected,opts.precision)?
+    let auto = Calibration {}
+    if a.has("calibrate") {
+        if q.format != "mlx" || q.bits != 4 { fail bad("Calibration requires MLX Q4") }
+        if a.has("awq") && a.has("no-awq") { fail bad("Choose --awq or --no-awq") }
+        let none: Set<str> = Set.new()
+        let uniform = quant_plan(w,cfg,q,dest,none,opts.precision,auto)?
+        let shape = if source.is_empty() { tiny_shape() } else { read_shape(local_model(source)?,source)? }
+        let data = labeled_rows(a,"calibrate",tokenizer(source,shape)?,shape,false)?
+        if std.os.target() == .MacOs && !headless_ci() { w.backend = .Metal(open_metal()?) }
+        defer { close_backend(w.backend); w.backend = .Cpu }
+        calibrate(w,shape,data,uniform,a,selected,opts.precision,mut auto)?
+    } else if a.has("auto-protect-budget") || a.has("awq") || a.has("no-awq") {
+        fail bad("Provide --calibrate FILE for activation-aware quantization")
+    }
+    let p = quant_plan(w,cfg,q,dest,selected,opts.precision,auto)?
+    p.report.calibration = move auto.scores
+    p.report.uniform_bytes = auto.uniform
+    p.report.budget_bytes = auto.budget
     let report = p.report.clone()
     if plan { return (move report,move spectral) }
     let stage = export_stage(dest,if replace { "previous" } else { "quantize" })?
@@ -122,6 +152,14 @@ priv fn quantize_cli(e: Endpoint, a: Args) needs { std.sys.Fs,std.sys.Stdio,std.
         say("${q.format} · ${q.bits} bits · groups of ${q.group_size} · ${q.dtype}")?
         say("${q.source_bytes} → ${q.quantized_bytes} tensor bytes (${fixed(q.compression_ratio.to_f32(),2)}× compression)")?
         say("${q.quantized_tensors} quantized · ${q.kept_tensors} unchanged · ${q.restored_tensors} restored to float · ${q.unaligned_tensors} unaligned")?
+        if !q.calibration.is_empty() {
+            say("Uniform Q4 ${q.uniform_bytes} bytes · extra budget ${q.budget_bytes} bytes")?
+            if a.show_status() {
+                for score in q.calibration {
+                    say("${score.name} · ${score.bits} bits · α ${score.alpha} · Q4 error ${score.q4} · Q8 ${score.q8} · BF16 ${score.bf16}")?
+                }
+            }
+        }
         let promotion = "protect ${spectral.precision}"
         for layer in spectral.layers {
             let precision = if layer.selected { promotion } else { "base" }

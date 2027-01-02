@@ -2,7 +2,7 @@ namespace temper
 
 @derive(std.Json)
 priv struct LoopExport {
-    passes: u64, prelude: u64, core: u64, coda: u64, visits: u64,
+    gated: bool = false, passes: u64, prelude: u64, core: u64, coda: u64, visits: u64,
     routing_parameters: u64, output: str, planned: bool, verified: bool = false,
 }
 
@@ -34,7 +34,7 @@ priv fn loop_stage(base: Session, s: Shape, stage: str) needs { std.sys.Fs,Apple
     } else {
         let raw = read_text("$stage/config.json")?
         let config = raw.trim()
-        atom("$stage/config.json","{\"temper_loop_passes\":${s.passes},${config[1..]}")?
+        atom("$stage/config.json","{\"temper_loop_gated\":${s.loop_gated},\"temper_loop_passes\":${s.passes},${config[1..]}")?
     }
 }
 
@@ -52,9 +52,10 @@ priv fn edit_loop(root: str, a: Args) -> LoopExport needs {
     }
     let s = base.shape.clone()
     let passes = a.uint("passes",3)?
-    configure_loop(mut s,std.json.Cursor.new("{\"temper_loop_passes\":$passes}"))?
+    let gated = a.has("gated")
+    configure_loop(mut s,std.json.Cursor.new("{\"temper_loop_gated\":$gated,\"temper_loop_passes\":$passes}"))?
     let edge = s.layers/4
-    let report = LoopExport { passes,prelude: edge,core: core_layers(s),coda: edge,
+    let report = LoopExport { gated,passes,prelude: edge,core: core_layers(s),coda: edge,
         visits: 2*edge+passes*core_layers(s),routing_parameters: loop_rows(s)*s.hidden,output: output.clone(),planned }
     if planned { return move report }
     let stage = export_stage(output,"loop")?
@@ -62,8 +63,9 @@ priv fn edit_loop(root: str, a: Args) -> LoopExport needs {
     loop_stage(base,s,stage)?
     let candidate = distill_session(root,stage)?
     defer candidate.close()
-    if candidate.shape.passes != passes { fail bad("Failed to reload LoopRes configuration") }
+    if candidate.shape.passes != passes || candidate.shape.loop_gated != gated { fail bad("Failed to reload LoopRes configuration") }
     let y = decoder(candidate.weights,candidate.shape,[0])?
+    if gated && y != decoder(base.weights,base.shape,[0])? { fail bad("Initial gated loop changed the base decoder") }
     for z in base_scores(candidate.weights,candidate.shape,y)? {
         if !z.is_finite() { fail bad("Nonfinite LoopRes logits") }
     }

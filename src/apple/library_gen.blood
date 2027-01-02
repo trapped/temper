@@ -8502,6 +8502,50 @@ inline float b_gpu_cap(float v_value, device const uint *v_dims) {
     }
     return v_v;
 }
+inline float4 b_reduce_draft_top(device const float *v_x, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
+    uint v_width = v_dims[0u];
+    uint v_start = (v_row * v_dims[1u]);
+    uint v_base = (((v_sample * v_width) * v_dims[2u]) + v_start);
+    uint v_count = min(v_dims[1u], (v_width - v_start));
+    uint v_top = cooperative_argmax(v_x, v_base, v_count, v_lane);
+    float v_suspect = 0.0f;
+    uint v_i = v_lane;
+    while ((v_i < v_count)) {
+        if ((v_dims[2u] == 1u)) {
+            uint v_bits = (as_type<uint>(v_x[(v_base + v_i)]) & 2147483647u);
+            if (((v_bits >= 2139095040u) || ((v_bits > 0u) && (v_bits < 8388608u)))) {
+                v_suspect = 1.0f;
+            }
+        } else if ((v_x[((v_base + (2u * v_width)) + v_i)] != 0.0f)) {
+            v_suspect = 1.0f;
+        }
+        v_i = (v_i + 32u);
+    }
+    if ((v_lane == 0u)) {
+        float v_id = float((v_start + v_top));
+        if ((v_dims[2u] == 4u)) {
+            v_id = v_x[((v_base + v_width) + v_top)];
+        }
+        return float4(v_x[(v_base + v_top)], v_id, v_suspect, 0.0f);
+    }
+    return float4(0.0f, 0.0f, v_suspect, 0.0f);
+}
+kernel void blood_reduce_draft_top(
+    device const float *v_x [[buffer(0)]],
+    device const uint *v_dims [[buffer(1)]],
+    device float *result [[buffer(2)]],
+    uint2 pos [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float4 value = b_reduce_draft_top(v_x, v_dims, pos.x, pos.y, lane);
+    float4 sum = simd_sum(value);
+    if (lane == 0) {
+        uint at = pos.y * 4u * size.x + pos.x;
+        result[at + 0u * size.x] = sum[0];
+        result[at + 1u * size.x] = sum[1];
+        result[at + 2u * size.x] = sum[2];
+        result[at + 3u * size.x] = sum[3];
+    }
+}
 inline float4 b_reduce_vocab_tiles(device const float *v_x, device const uint *v_dims, uint v_row, uint v_sample, uint v_lane) {
     uint v_width = v_dims[0u];
     uint v_start = (v_row * v_dims[1u]);
@@ -15673,4 +15717,4 @@ kernel void blood_update_kd_gradient(
 "#
 
 pub const METAL_IR: str = ""
-pub const METAL_KERNEL_COUNT: u64 = 240
+pub const METAL_KERNEL_COUNT: u64 = 241

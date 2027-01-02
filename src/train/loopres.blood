@@ -13,7 +13,8 @@ priv fn core_layers(s: Shape) -> u64 { s.layers-2*(s.layers/4) }
 priv fn configure_loop(mut s: Shape, root: std.json.Cursor) fails { Problem } {
     if (root.get_field("temper_loop_passes") ?? .None) is .None { return }
     s.passes = number(root,"temper_loop_passes",0)
-    if s.passes == 0 || s.passes > 16 || core_layers(s) < 2 || s.block_attnres ||
+    s.loop_gated = root.bool_or("temper_loop_gated",false) ?? fail bad("Invalid LoopRes gate setting")
+    if s.hidden == 0 || s.passes == 0 || s.passes > 16 || core_layers(s) < 2 || s.block_attnres ||
        (s.family != "lfm3" && s.family != "tiny" && s.family != "qwen3.5" && s.family != "muse") {
         fail bad("LoopRes requires two core blocks, a dense decoder and 1–16 passes")
     }
@@ -21,11 +22,19 @@ priv fn configure_loop(mut s: Shape, root: std.json.Cursor) fails { Problem } {
 
 // One row per source key, two per read (including the exit), then
 // one RMS scale per physical sublayer and one for the exit.
-priv fn loop_rows(s: Shape) -> u64 { 3*(2*core_layers(s)*s.passes+1)+2*core_layers(s)+1 }
+priv fn loop_rows(s: Shape) -> u64 {
+    if s.loop_gated {
+        // Each extra pass holds a channel vector, bias and residual gain.
+        let count = (s.passes-1)*(s.hidden+2)
+        return std.num.max(1u64,(count+s.hidden-1)/s.hidden)
+    }
+    3*(2*core_layers(s)*s.passes+1)+2*core_layers(s)+1
+}
 
 priv fn loop_initial(s: Shape) -> Vec<f32> {
     let n = 2*core_layers(s)*s.passes+1
     let x = zeros(loop_rows(s)*s.hidden)
+    if s.loop_gated { return move x }
     let rng = Generator { state: 42 }
     for i in 0..n*s.hidden {
         let radius = (-2.0f32*(1.0-rng.uniform()).ln()).sqrt()
@@ -154,20 +163,9 @@ priv fn loop_magnitude(nodes: Vec<Vec<f32>>, split: u64, d: u64) -> f64 {
     total
 }
 
-priv fn loop_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut tape: Checkpoints)
+priv fn routed_core(w: Weights, s: Shape, move x: Vec<f32>, phi: [f32], mut h: History, mut tape: Checkpoints)
     -> Vec<f32> needs { Apple } fails { Problem } {
-    let edge = s.layers/4
     let width = 2*core_layers(s)
-    let phi = loop_parameters(w,s)?
-    let x = dense_embeddings(w,s,ids)?
-    for i in 0..edge {
-        let t = DenseTrace {}
-        let y = dense_block(w,s,i,x,h.pos,h.keep,mut h.layers[i],mut t,tape.layout)?
-        if tape.record { tape.inputs.push(move x) }
-        x = move y
-        h.taps.capture(i,x)
-        h.finish_layer(i)
-    }
     let nodes: Vec<Vec<f32>> = [move x]
     for j in 0..width*s.passes {
         let r = loop_read_plan(s,j)
@@ -189,6 +187,24 @@ priv fn loop_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut tape:
     }
     let top = loop_value(loop_read_plan(s,width*s.passes),s.hidden,phi,nodes)
     if tape.record { tape.nodes = move nodes }
+    move top
+}
+
+priv fn loop_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let edge = s.layers/4
+    let phi = loop_parameters(w,s)?
+    let x = dense_embeddings(w,s,ids)?
+    for i in 0..edge {
+        let t = DenseTrace {}
+        let y = dense_block(w,s,i,x,h.pos,h.keep,mut h.layers[i],mut t,tape.layout)?
+        if tape.record { tape.inputs.push(move x) }
+        x = move y
+        h.taps.capture(i,x)
+        h.finish_layer(i)
+    }
+    let top = if s.loop_gated { gated_core(w,s,move x,phi,mut h,mut tape)? }
+        else { routed_core(w,s,move x,phi,mut h,mut tape)? }
     for i in s.layers-edge..s.layers {
         let visit = i+(s.passes-1)*core_layers(s)
         let t = DenseTrace {}
@@ -203,23 +219,10 @@ priv fn loop_decoder(w: Weights, s: Shape, ids: [u64], mut h: History, mut tape:
     move out
 }
 
-// A full model accumulates directly into physical weights. Adapter
-// training reuses the same reverse graph, including frozen projections.
-priv fn loop_reverse(w: Weights, s: Shape, tape: Checkpoints, move dy: Vec<f32>,
-                     mut u: Updates, mut model: PreModel) -> Vec<f32> needs { Apple } fails { Problem } {
+priv fn routed_reverse(w: Weights, s: Shape, tape: Checkpoints, dy: [f32], phi: [f32], mut dp: Vec<f32>,
+                       mut u: Updates, mut model: PreModel) -> Vec<f32> needs { Apple } fails { Problem } {
     let full = !model.params.is_empty()
-    let edge = s.layers/4
-    let i = edge
-    while i > 0 {
-        i -= 1
-        let x = tape.inputs[edge+i]
-        let layer = s.layers-edge+i
-        dy = if full { pre_block_backward(w,mut model,s,layer,x,dy,tape.layout)? }
-             else { dense_backward(w,s,layer,x,dy,mut u,tape.layout)? }
-    }
-    let phi = loop_parameters(w,s)?
-    let dp = zeros(phi.len())
-    let grads = Vec.from_fn(tape.nodes.len(),{ _ => zeros(dy.len()) })
+    let grads = Vec.from_fn(tape.nodes.len(),{ _ => zeros(dy.len) })
     let j = tape.nodes.len()-1
     let _ = loop_mix(loop_read_plan(s,j),s.hidden,phi,tape.nodes,dy,mut grads,mut dp)
     while j > 0 {
@@ -240,13 +243,33 @@ priv fn loop_reverse(w: Weights, s: Shape, tape: Checkpoints, move dy: Vec<f32>,
         }
         let _ = loop_mix(r,s.hidden,phi,tape.nodes,dx,mut grads,mut dp)
     }
+    grads.pop() ?? fail bad("Missing prelude gradient")
+}
+
+// A full model accumulates directly into physical weights. Adapter
+// training reuses the same reverse graph, including frozen projections.
+priv fn loop_reverse(w: Weights, s: Shape, tape: Checkpoints, move dy: Vec<f32>,
+                     mut u: Updates, mut model: PreModel) -> Vec<f32> needs { Apple } fails { Problem } {
+    let full = !model.params.is_empty()
+    let edge = s.layers/4
+    let i = edge
+    while i > 0 {
+        i -= 1
+        let x = tape.inputs[edge+i]
+        let layer = s.layers-edge+i
+        dy = if full { pre_block_backward(w,mut model,s,layer,x,dy,tape.layout)? }
+             else { dense_backward(w,s,layer,x,dy,mut u,tape.layout)? }
+    }
+    let phi = loop_parameters(w,s)?
+    let dp = zeros(phi.len())
+    dy = if s.loop_gated { gated_reverse(w,s,tape,move dy,phi,mut dp,mut u,mut model)? }
+        else { routed_reverse(w,s,tape,dy,phi,mut dp,mut u,mut model)? }
     if full {
         let id = pre_id(model,"loopres.weight")?
         residual(mut model.params[id].opt.grad,dp)
     } else if w.tuning.enabled && (try w.tuning.index.get("loopres")) is .Ok(id) {
         residual(mut u.states[id].b.grad,dp)
     }
-    dy = grads.pop() ?? fail bad("Missing prelude gradient")
     i = edge
     while i > 0 {
         i -= 1

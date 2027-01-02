@@ -256,3 +256,35 @@ test "edit refuses identical evidence, empty rows and impossible ranks before re
         assert read_text("$out/sentinel")? == "original" && !exists("$out/config.json")
     }
 }
+
+test "edit auto selects separable layers, uses independent retain axes and gates the rounded checkpoint" {
+    let dir = edit_directions([1.0,2.0,3.0,0.0],[0.0,2.0,0.0,0.0],4,1,1,0,true,[1.0,0.0,1.0,0.0])?
+    let v = dir.target[0]
+    assert (v[0]+v[2]).abs() < 1e-12 && (v[0]+0.5f64.sqrt()).abs() < 1e-12
+    assert v[1].abs() < 1e-12 && v[3].abs() < 1e-12
+    provide { LinuxFiles, Apple, std.sys.Host, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-auto")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        edit_fixture(root)?
+        let a = cli_args(["edit","thinkingless","test/tiny-qwen3","--auto","--thinking","$root/pos","--direct","$root/neg",
+            "--retain","$root/retain","--max-retain-delta","0.001","-o","$root/out"])?
+        let r = edit_model(root,a)?
+        assert r.layers.len() == 1 && r.retain_rank == 1 && r.retain_cosine < 1e-10
+        assert auto_accept(r) && r.attempts > 1 && r.alpha < 1.0
+        r.canary = .Some(EditCanary { before: 1.0,after: 1.0,max_abs_delta: 0.00101,rows: 1 })
+        assert (try edit_check_publication(r)).is_err()
+        for dtype in ["bf16","f16","f32"] {
+            let b = cli_args(["edit","abliterate","test/tiny-qwen3","--positive","$root/pos","--negative","$root/neg",
+                "--dtype",dtype.clone(),"--verify","-o","$root/$dtype"])?
+            let initial = edit_model(root,b)?
+            let next = cli_args(["edit","abliterate","$root/$dtype","--positive","$root/pos","--negative","$root/neg",
+                "--verify","-o","$root/next-$dtype"])?
+            let result = edit_model(root,next)?
+            assert result.output_tensor_bytes == initial.output_tensor_bytes
+            let w = load_weights(result.output)?
+            defer w.close()
+            for key in result.writers { assert lower(w.tensor(key)?.dtype) == dtype }
+        }
+    }
+}

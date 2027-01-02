@@ -4,26 +4,32 @@ priv const PRUNE_KEYS: str = "output layers keep ratio calibration transition-al
 
 priv fn cli_keys(cmd: str, action: str) -> str {
     if cmd == "edit" && action == "prune" { return PRUNE_KEYS }
-    if cmd == "edit" && action == "loop" { return "output passes plan verify" }
+    if cmd == "edit" && action == "loop" { return "output passes gated plan verify" }
     let keys = command_keys(cmd,action)
-    if cmd == "infer" { return "$keys draft lookahead" }
+    if cmd == "infer" { return "$keys draft lookahead verify-target" }
     if cmd == "draft" && action == "eval" { return "$keys order" }
     if cmd == "draft" && action == "train" { return "$keys target schedule warmup-steps min-lr" }
     if cmd == "train" && action != "--resume" { return "$keys $BODYWASH_KEYS" }
-    if cmd == "quantize" { return "$keys protect-spectral-top protect-spectral-frac protect-precision" }
+    if cmd == "edit" && action == "lobotomize" { return "$keys auto dtype" }
+    if cmd == "edit" && (action == "thinkingless" || action == "abliterate") { return "$keys auto dtype retain-rank max-retain-delta" }
+    if cmd == "quantize" { return "$keys calibrate awq no-awq auto-protect-budget protect-spectral-top protect-spectral-frac protect-precision" }
     move keys
 }
 
 priv fn extension_flag(cmd: str, name: str) -> bool {
     if cmd == "train" { return name == "bodywash" }
-    cmd == "edit" && (name == "adaptive-alpha" || name == "no-swaps")
+    if cmd == "infer" { return name == "verify-target" }
+    if cmd == "quantize" { return name == "awq" || name == "no-awq" }
+    cmd == "edit" && (name == "auto" || name == "gated" || name == "adaptive-alpha" || name == "no-swaps")
 }
 
 // Normalize command extension switches before the common argv parser.
 // Stop at the literal separator so filenames are never rewritten.
 priv fn cli_args(args: Vec<str>) -> Args fails { Problem } {
-    let cmd = if args.contains("prune") && args.contains("edit") { "edit" }
-        else if args.contains("train") { "train" } else { return parse_args(args)? }
+    let cmd = for arg in args {
+        if arg == "--" { return parse_args(args)? }
+        if arg == "edit" || arg == "infer" || arg == "quantize" || arg == "train" { break arg.clone() }
+    } else { return parse_args(args)? }
     let argv = args.clone()
     for i in 0..argv.len() {
         let v = argv[i]

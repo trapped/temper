@@ -1,0 +1,78 @@
+namespace temper
+
+@target(os: "macos")
+@tag("gpu")
+test "draft Metal winners match first greedy IDs at ties, tile boundaries and partial rows" {
+    provide { Apple } {
+        let m = open_metal()?
+        defer close_metal(m)
+        let rng = Generator { state: 1905 }
+        for width in [2u64,31u64,32u64,1023u64,1024u64,1025u64,248320u64] {
+            let count = 9u64
+            let raw = rng.init(count*width,6.0)
+            raw[0] = 50.0
+            raw[width-1] = 50.0
+            raw[2*width-1] = 50.0
+            raw[2*width+width/2] = 50.0
+            raw[3*width-1] = 50.0
+            for j in 3*width..4*width { raw[j] = -1.0 }
+            let batch = begin_metal(m)?
+            defer batch.close()
+            let source = batch.upload(raw)?
+            let result = draft_top_rows(mut batch,source,width,count)?
+            batch.finish()?
+            let before = load_stats(m)[5]
+            let ids = draft_top_ids(batch,result,width)? ?? fail bad("Expected compact greedy IDs")
+            assert load_stats(m)[5]-before == 16*count
+            assert ids.len() == count
+            for i in 0..count {
+                let first = 0u64
+                for j in 1..width {
+                    if raw[i*width+j].to_f64() > raw[i*width+first].to_f64() { first = j }
+                }
+                assert ids[i] == first && ids[i] == draft_greedy(raw.view_of()[i*width..(i+1)*width])?
+            }
+        }
+        // A non-winning NaN, infinity or subnormal still triggers fallback.
+        for bits in [0x7fc00000u32,0xff800000u32,0x7f800000u32,1u32,0x80000001u32] {
+            let raw = zeros(2*2049)
+            raw[0] = 3.0
+            raw[2049] = 9.0
+            raw[2049+1055] = std.f32.from_bits(bits)
+            let batch = begin_metal(m)?
+            defer batch.close()
+            let source = batch.upload(raw)?
+            let result = draft_top_rows(mut batch,source,2049,2)?
+            batch.finish()?
+            assert draft_top_ids(batch,result,2049)? is .None
+        }
+    }
+}
+
+@target(os: "macos")
+@tag("gpu")
+test "draft Metal head returns compact winners in one submission only for identity logit transforms" {
+    provide { Apple } {
+        let w = tiny_weights()?
+        defer w.close()
+        let m = open_metal()?
+        defer close_metal(m)
+        let s = tiny_shape()
+        let rng = Generator { state: 2143 }
+        let x = rng.init(s.hidden*5,0.2)
+        assert draft_metal_ids(w,s,x)? is .None
+        w.backend = .Metal(m)
+        clear_stats(w.backend)
+        let ids = draft_metal_ids(w,s,x)? ?? fail bad("Missing direct Metal draft head")
+        assert load_stats(m)[0] == 1 && load_stats(m)[5] == 5*16
+        let z = base_scores(w,s,x)?
+        for i in 0..5u64 {
+            assert ids[i] == draft_greedy(z.view_of()[s.vocab*i..s.vocab*(i+1)])?
+        }
+        s.logit_scale = 0.1
+        assert draft_metal_ids(w,s,x)? is .None
+        s.logit_scale = 1.0
+        s.softcap = 4.0
+        assert draft_metal_ids(w,s,x)? is .None
+    }
+}

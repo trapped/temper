@@ -28,12 +28,12 @@ priv fn contrast_basis(pos: [f32], neg: [f32], d: u64, rank: u64) -> Vec<Vec<f64
     move basis
 }
 
-priv fn edit_directions(pos: [f32], neg: [f32], d: u64, rank: u64, retain_rank: u64, layer: u64, control: bool)
+priv fn edit_directions(pos: [f32], neg: [f32], d: u64, rank: u64, retain_rank: u64, layer: u64, control: bool, retain: [f32] = [])
     -> Directions fails { Problem } {
     let dir = Directions {}
     let keep: Vec<Vec<f64>> = []
     if retain_rank > 0 {
-        keep = thin_right(neg,d,retain_rank)?
+        keep = thin_right(if retain.len == 0 { neg } else { retain },d,retain_rank)?
         if keep.len() != retain_rank { fail bad("Insufficient independent retain activations for --retain-rank $retain_rank") }
     }
     let raw = contrast_basis(pos,neg,d,rank)?

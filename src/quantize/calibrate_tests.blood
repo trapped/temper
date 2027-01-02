@@ -1,0 +1,95 @@
+namespace temper
+
+test "CPU clipped grids never increase FP64 SSE and folded channels preserve the dense product" {
+    let rng = Generator { state: 287 }
+    let wins = 0u64
+    for format in [2u64,3] {
+        for limit in [15u64,255] {
+            for i in 0..96u64 {
+                let x = rng.init(32*(1+i%4),0.125)
+                x[0] *= 5.0
+                let errors: Vec<f64> = []
+                for grid in [endpoint_grid(x,limit,format)?,fit_affine(x,limit,format)?] {
+                    let sum = 0.0f64
+                    for v in x {
+                        let decoded = grid.offset.to_f64()+grid.scale.to_f64()*code(v,grid,limit).to_f64()
+                        sum += (v.to_f64()-decoded)*(v.to_f64()-decoded)
+                    }
+                    errors.push(sum)
+                }
+                assert errors[1] <= errors[0]
+                if errors[1] < errors[0] { wins += 1 }
+            }
+        }
+    }
+    assert wins > 0
+    for format in [2u64,3] {
+        for kind in [BLOCK_INT4,BLOCK_FP8] {
+            let int4 = kind == BLOCK_INT4
+            let range = if int4 { 7.0f32 } else { 448.0f32 }
+            for _ in 0..32u64 {
+                let row = rng.init(64,0.2)
+                row[0] = 0.6
+                let base = quant_step(row[0]/range,format)
+                let tile = FusedTile {}
+                encode_block(mut tile,row,kind,format)?
+                let step = scalar(tile.scales.view_of(),format,0)
+                let decoded = zeros(64)
+                unpack_block(tile.data.view_of(),0,kind,1.0,mut decoded.slice_mut(0,64))
+                let before = 0.0f64
+                let after = 0.0f64
+                for j in 0..row.len() {
+                    let t = std.num.min(1.0f32,(row[j].abs()/base)/range)
+                    let code = if int4 { qat_code(t,.Int4,false,mut rng).to_f64() }
+                        else { fp8_e4m3(qat_code(t,.E4M3,false,mut rng)).to_f64() }
+                    let e = row[j].abs().to_f64()-code*base.to_f64()
+                    let f = row[j].to_f64()-decoded[j].to_f64()*step.to_f64()
+                    before += e*e
+                    after += f*f
+                }
+                assert after <= before
+            }
+        }
+    }
+    let x = rng.init(128,0.9)
+    let weight = rng.init(128,0.3)
+    let norm = rng.init(128,1.0)
+    let rms = Vec.from_fn(128,{ j => 0.125+j.to_f64()/64.0 })
+    for alpha in [0.0f32,0.2,0.4,0.6,0.8,1.0] {
+        let scale = channel_scale(rms,alpha)
+        for bias in [0.0f32,1.0] {
+            let ref = 0.0f64
+            let folded = 0.0f64
+            for j in 0..x.len() {
+                let gain = (norm[j]+bias)/scale[j]-bias
+                ref += (bias.to_f64()+norm[j].to_f64())*x[j].to_f64()*weight[j].to_f64()
+                folded += (gain.to_f64()+bias.to_f64())*x[j].to_f64()*(weight[j]*scale[j]).to_f64()
+            }
+            assert (ref-folded).abs() < 1e-5
+        }
+    }
+}
+
+test "calibration visits all dense and hybrid inputs and reloads a budgeted mixed checkpoint" {
+    provide { LinuxFiles,Apple,std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-calibration")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        edit_fixture(root)?
+        let shape = lfm3_example()
+        shape.vocab = 262
+        let src = "$root/hybrid"
+        spectral_fixture(src,shape,shape.layers,false)?
+        for awq in [true,false] {
+            let a = cli_args(["quantize",src.clone(),"-o","$root/out-$awq","--calibrate","$root/pos",
+                if awq { "--awq" } else { "--no-awq" },"--verify"])?
+            let r = quantize_model(root,a)?
+            assert r.decoder_verified && r.calibration.len() == 26
+            assert r.quantized_bytes > r.uniform_bytes && r.quantized_bytes <= r.uniform_bytes+r.budget_bytes
+            for item in r.calibration {
+                assert item.q4 > 0.0 && item.q8 < item.q4
+                if !awq { assert item.alpha == 0.0 }
+            }
+        }
+    }
+}

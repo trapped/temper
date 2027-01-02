@@ -76,18 +76,37 @@ priv fn draft_tokenizer_config(s: Session) -> str needs { std.sys.Fs } fails { P
     "{\"tokenizer_class\":\"PreTrainedTokenizerFast\",\"eos_token\":${std.json.encode(stop)}}"
 }
 
-priv fn draft_identity(s: Session, layers: Vec<u64>, tok: str, config: str) -> DraftTarget {
+// One digest covers the ordered concatenation, including shard boundaries
+// in the cache key only. Compare the live path with the descriptor we mapped.
+priv fn draft_receipt(w: Weights, root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if root.is_empty() || w.files.is_empty() || w.file_stats.len() != w.files.len() || w.paths.len() != w.files.len() { return "" }
+    let key = ""
+    for i in 0..w.paths.len() {
+        let path = std.sys.Fs.resolve(w.paths[i]) ?? fail bad("Cannot resolve draft target")
+        let st = std.sys.Fs.stat(path) ?? fail bad("Cannot stat draft target")
+        if st != w.file_stats[i] || st.len != w.files[i].view_of().len { fail bad("Frozen target changed since mapping") }
+        if st.inode == 0 || st.modified.ns == 0 { return "" }
+        key.push("${std.json.encode(path)}:${st.dev}:${st.inode}:${st.inode_hi}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+    }
+    let dir = "$root/draft-receipts"
+    if (try make_dir(dir)).is_err() { return "" }
+    "$dir/${digest(key)}.sha256"
+}
+
+priv fn draft_identity(s: Session, layers: Vec<u64>, tok: str, config: str, cached: str = "") -> DraftTarget {
     let sha = std.crypto.Sha256.new()
     let bytes = 0u64
     for i in 0..s.weights.files.len() {
         let data = s.weights.files[i].view_of()
         bytes += data.len
-        sha.update(data)
+        if cached.is_empty() { sha.update(data) }
     }
+    // Preserve the architecture digest of pre-gate draft manifests.
+    let shape = std.json.encode(s.shape).replace(",\"loop_gated\":false","")
     DraftTarget { model: s.model.id.clone(),vocab_size: s.shape.vocab,hidden: s.shape.hidden,
         layers: s.shape.layers,context: s.shape.context,eos: eos(s.tok),tokenizer_family: s.tok.family.clone(),
         tokenizer_sha256: digest(tok),tokenizer_config_sha256: digest(config),
-        architecture_sha256: digest(std.json.encode(s.shape)),weights_sha256: std.enc.hex_str(sha.finish()),
+        architecture_sha256: digest(shape),weights_sha256: if cached.is_empty() { std.enc.hex_str(sha.finish()) } else { cached.clone() },
         bytes,tap_layers: layers.clone() }
 }
 

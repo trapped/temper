@@ -32,24 +32,23 @@ priv fn draft_decode(target: Session, s: DraftSpec, w: Weights, id: u64, prior: 
     norm(w,"norm.weight",x,d,1e-6,0.0)?
 }
 
-priv fn draft_logits(target: Session, s: DraftSpec, w: Weights, x: [f32])
-    -> Vec<f32> needs { Apple } fails { Problem } {
-    if !s.shared { return project(w,"embed_tokens",x,s.hidden,s.target.vocab_size)? }
+priv fn draft_predictions(target: Session, s: DraftSpec, w: Weights, x: [f32])
+    -> Vec<u64> needs { Apple } fails { Problem } {
+    if !s.shared { return draft_choices(w,draft_shape(s),x,target.tok,true)? }
     let h = target.shape.hidden
-    let z = if h == s.hidden { base_scores(target.weights,target.shape,x)? }
-        else { base_scores(target.weights,target.shape,project(w,"head_proj",x,s.hidden,h)?)? }
-    finish_logits(target.shape,mut z.slice_mut(0,z.len()))
-    move z
+    if h == s.hidden { return draft_choices(target.weights,target.shape,x,target.tok,true)? }
+    let z = project(w,"head_proj",x,s.hidden,h)?
+    draft_choices(target.weights,target.shape,z,target.tok,true)?
 }
 
-priv fn draft_infer(target: Session, a: Args, ids: [u64], c: Sampling)
+priv fn draft_infer(target: Session, a: Args, ids: [u64], c: Sampling, root: str = "")
     -> Completion needs { Apple,std.sys.Stdio,std.sys.Fs,std.sys.Env } fails { Problem } {
     if c.temperature != 0.0 { fail bad("--draft requires greedy decoding (--temperature 0)") }
     let k = draft_lookahead(a)?
     let g = generation(target,ids,c,a.uint("top-logits")?)?
     let dir = expand_home(a.opt("draft"))
     let m = draft_read_manifest(dir)?
-    draft_match(target,m.spec.target)?
+    draft_match(target,m.spec.target,root,a.has("verify-target"))?
     let w = draft_load(dir,m)?
     defer w.close()
     w.backend = target.weights.backend

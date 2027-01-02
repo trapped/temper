@@ -1,0 +1,52 @@
+namespace temper
+
+// Fisher separation with a trace denominator. For single-example sets
+// the energy term breaks the zero-variance tie without favoring high-gain blocks.
+priv fn separation(a: [f32], b: [f32], d: u64) -> f64 {
+    let between = 0.0f64
+    let within = 0.0f64
+    let energy = 0.0f64
+    for j in 0..d {
+        let x = 0.0f64
+        let y = 0.0f64
+        for i in 0..a.len/d { x += a[i*d+j].to_f64() }
+        for i in 0..b.len/d { y += b[i*d+j].to_f64() }
+        x /= (a.len/d).to_f64()
+        y /= (b.len/d).to_f64()
+        between += (x-y)*(x-y)
+        energy += x*x+y*y
+        for i in 0..a.len/d {
+            let v = a[i*d+j].to_f64()-x
+            within += v*v/(a.len/d).to_f64()
+        }
+        for i in 0..b.len/d {
+            let v = b[i*d+j].to_f64()-y
+            within += v*v/(b.len/d).to_f64()
+        }
+    }
+    if energy > 0.0 { between/(within+1e-8*energy) } else { 0.0 }
+}
+
+priv fn auto_layers(model: Session, data: EditInputs, layers: Vec<u64>) -> Vec<u64> needs { Apple } fails { Problem } {
+    let a = edit_evidence(model,data.positive,layers,false)?
+    let b = edit_evidence(model,data.negative,layers,false)?
+    let scores = Vec.from_fn(layers.len(),{ i => separation(a.features[i],b.features[i],model.shape.hidden) })
+    let count = layers.len().to_f64().sqrt().to_u64()
+    for _ in 0..count {
+        let best = 0u64
+        for i in 1..scores.len() { if scores[i] > scores[best] { best = i } }
+        if scores[best] <= 0.0 { break }
+        scores[best] = -1.0
+    }
+    let chosen: Vec<u64> = []
+    for i in 0..layers.len() { if scores[i] < 0.0 { chosen.push(layers[i]) } }
+    if chosen.is_empty() { fail bad("No separable contrast layers") }
+    move chosen
+}
+
+priv fn auto_accept(r: EditReport) -> bool {
+    let .Some(c) = r.canary else { return false }
+    let .Some(limit) = r.max_retain_delta else { return false }
+    r.verified && c.rows > 0 && c.rows == r.retain_rows && c.max_abs_delta <= limit &&
+        (c.after-c.before).abs() <= limit && (r.mode != "lobotomize" || r.gate.is_some())
+}

@@ -18,7 +18,7 @@ priv fn quant_error_summary(s: ErrorSums, name: str) -> QuantError {
     move metric
 }
 
-priv fn quant_measure(a: Weights, b: Weights, original: Matrix, actual: Matrix, name: str)
+priv fn quant_measure(a: Weights, b: Weights, original: Matrix, actual: Matrix, name: str, fold: [f32] = [])
     -> ErrorSums fails { Problem } {
     if original.rows != actual.rows || original.cols != actual.cols { fail bad("Shape changed for $name") }
     let d = original.cols
@@ -30,7 +30,7 @@ priv fn quant_measure(a: Weights, b: Weights, original: Matrix, actual: Matrix, 
         unpack(b,actual,i,mut y.slice_mut(0,d))
         for j in 0..d {
             let v = x[j].to_f64()
-            let delta = v-y[j].to_f64()
+            let delta = v-y[j].to_f64()/(if fold.len == 0 { 1.0f64 } else { fold[j].to_f64() })
             if !delta.is_finite() { fail bad("Nonfinite reconstructed value in $name") }
             sums.power += v*v
             sums.noise += delta*delta
@@ -63,7 +63,7 @@ priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut re
                     else if p.options.format == "mlx" { f.bits } else { block_kind(f.bits) }
                 if actual.kind != kind || (f.bits != 0 && (actual.group != p.options.group_size ||
                    actual.scale_kind != scalar_format(p.options.dtype))) { fail bad("Incorrect output layout for ${f.name}") }
-                let s = quant_measure(w,result,m,actual,f.name)?
+                let s = quant_measure(w,result,m,actual,f.name,f.fold)?
                 all.elements += s.elements
                 all.noise += s.noise
                 all.power += s.power
@@ -71,7 +71,8 @@ priv fn verify_quantized(w: Weights, source: str, dir: str, p: QuantPlan, mut re
                 report.tensors.push(quant_error_summary(s,f.name))
             } else {
                 let from = offset+f.weight.start
-                if parts(w,f.source) != payload[from..from+f.weight.size] { fail bad("Unchanged tensor ${f.name} differs") }
+                let expected = if f.norm_data.len() == 0 { parts(w,f.source) } else { f.norm_data.view_of() }
+                if expected != payload[from..from+f.weight.size] { fail bad("Unchanged tensor ${f.name} differs") }
             }
         }
     }

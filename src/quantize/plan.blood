@@ -30,11 +30,13 @@ priv struct QuantReport {
     source_file_bytes: u64 = 0, output_file_bytes: u64 = 0,
     quantized_tensors: u64 = 0, kept_tensors: u64 = 0, restored_tensors: u64 = 0, unaligned_tensors: u64 = 0,
     verified: bool = false, decoder_verified: bool = false,
+    calibration: Vec<QuantScore> = [], uniform_bytes: u64 = 0, budget_bytes: u64 = 0,
     aggregate: Option<QuantError> = .None, tensors: Vec<QuantError> = [],
 }
 
 priv struct QuantField {
     name: str, key: str, dtype: str, shape: Vec<u64>, source: Span,
+    fold: Vec<f32> = [], norm_data: std.bytes.Bytes = std.bytes.Bytes.new(),
     matrix: Option<Matrix> = .None, bits: u64 = 0,
     weight: Span = Span {}, scales: Span = Span {}, biases: Span = Span {},
 }
@@ -103,7 +105,7 @@ priv fn quant_matrix(w: Weights, key: str, t: Tensor, cfg: std.json.Cursor, name
     fail bad("Cannot convert ${t.dtype} matrix $name. Use a float, MLX affine or Temper block checkpoint.")
 }
 
-priv fn quant_shards(w: Weights, raw: str, selected: Set<str>, precision: str, mut p: QuantPlan) -> Set<str> fails { Problem } {
+priv fn quant_shards(w: Weights, raw: str, selected: Set<str>, precision: str, auto: Calibration, mut p: QuantPlan) -> Set<str> fails { Problem } {
     let cfg = std.json.Cursor.new(raw)
     let omit: Set<str> = Set.new()
     // Look up normalized engine keys by extent. Original, possibly
@@ -139,6 +141,16 @@ priv fn quant_shards(w: Weights, raw: str, selected: Set<str>, precision: str, m
             let source = Span { file,start: offset+e.data_offsets[0],size: e.data_offsets[1]-e.data_offsets[0] }
             let key = keys.get("$file:${source.start}") ?? ""
             let field = QuantField { name: name.clone(),key: key.clone(),source,dtype: move e.dtype,shape: move e.shape }
+            if (try auto.folds.get(key)) is .Ok(index) { field.fold = auto.scales[index].clone() }
+            if (try auto.norms.get(key)) is .Ok(index) {
+                let kind = scalar_format(field.dtype)
+                let scale = auto.scales[index]
+                let v = w.vector(key,scale.len())?
+                for j in 0..v.len() {
+                    let value = (v[j]+auto.bias)/scale[j]-auto.bias
+                    emit_float(mut field.norm_data,value,kind)
+                }
+            }
             if !key.is_empty() && key.ends_with(".weight") && field.shape.len() >= 2 && source.size > 0 {
                 let eligible = quant_linear(name,field.shape)
                 let packed = scalar_format(field.dtype) == 0
@@ -152,11 +164,12 @@ priv fn quant_shards(w: Weights, raw: str, selected: Set<str>, precision: str, m
                         if m.biases.size > 0 { let _ = omit.insert("$base.biases") }
                     }
                     let protect = selected.contains(key)
-                    if protect && precision == "bf16" {
+                    let bits = auto.bits.get(key) ?? p.options.bits
+                    if (protect && precision == "bf16") || bits == 16 {
                         field.dtype = "BF16"
                         field.matrix = .Some(m)
                     } else if eligible && m.cols%p.options.group_size == 0 {
-                        field.bits = if protect { 8 } else { p.options.bits }
+                        field.bits = if protect { 8 } else { bits }
                         field.matrix = .Some(m)
                     } else {
                         if eligible { p.report.unaligned_tensors += 1 }
@@ -192,12 +205,12 @@ priv fn quant_place(mut p: QuantPlan, file: u64, name: str, dtype: str, move sha
     Span { file,start,size: bytes }
 }
 
-priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str, selected: Set<str>, precision: str) -> QuantPlan fails { Problem } {
+priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str, selected: Set<str>, precision: str, auto: Calibration) -> QuantPlan fails { Problem } {
     if !w.pack.is_empty() { fail bad("Expected a safetensors checkpoint, not a native pack") }
     let report = QuantReport { output: output.clone(),format: q.format.clone(),bits: q.bits,
                                group_size: q.group_size,dtype: lower(q.dtype) }
     let p = QuantPlan { options: q.clone(),report: move report,config: "" }
-    let omit = quant_shards(w,raw,selected,precision,mut p)?
+    let omit = quant_shards(w,raw,selected,precision,auto,mut p)?
     let overrides = ""
     for file in 0..p.shards.len() {
         let fields = std.mem.take(mut p.shards[file].fields)
@@ -243,7 +256,7 @@ priv fn quant_plan(w: Weights, raw: str, q: QuantOptions, output: str, selected:
         p.report.output_file_bytes += 8+p.shards[file].header.len()+p.shards[file].bytes
     }
     p.config = quant_config(raw,q,overrides)?
-    if p.report.quantized_tensors == 0 { fail bad("No linear projections divisible by group size ${q.group_size}. Try --group-size 32.") }
+    if p.report.quantized_tensors == 0 && auto.bits.is_empty() { fail bad("No linear projections divisible by group size ${q.group_size}. Try --group-size 32.") }
     p.report.compression_ratio = p.report.source_bytes.to_f64()/p.report.quantized_bytes.to_f64()
     p.index.push("}")
     move p

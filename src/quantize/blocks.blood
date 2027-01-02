@@ -57,6 +57,7 @@ priv fn encode_block(mut out: FusedTile, group: [f32], kind: u64, format: u64) f
     let range = if int4 { 7.0f32 } else { 448.0f32 }
     let step = if peak == 0.0 { 1.0f32 } else { quant_step(peak/range,format) }
     if !(step*range).is_finite() { fail bad("Unrepresentable block range") }
+    if peak > 0.0 { step = fit_block(group,step,int4,range,format) }
     emit_float(mut out.scales,step,format)
     let rng = Generator { state: 0 }
     let lo = 0u8
@@ -72,7 +73,7 @@ priv fn encode_block(mut out: FusedTile, group: [f32], kind: u64, format: u64) f
 // Choose the minimum squared-error grid among the rounded endpoint grid
 // and successive least-squares refits. Keep the previous candidate if
 // rounding the resulting scale or bias to the checkpoint dtype hurts it.
-priv fn fit_affine(values: [f32], limit: u64, format: u64) -> AffineGrid fails { Problem } {
+priv fn endpoint_grid(values: [f32], limit: u64, format: u64) -> AffineGrid fails { Problem } {
     let lo = values[0]
     let hi = values[0]
     for v in values { lo = std.num.min(lo,v); hi = std.num.max(hi,v) }
@@ -97,6 +98,82 @@ priv fn fit_affine(values: [f32], limit: u64, format: u64) -> AffineGrid fails {
     let span = grid.scale*limit.to_f32()
     if !span.is_finite() || !(span+grid.offset).is_finite() { fail bad("Affine reconstruction overflows FP32") }
     grid
+}
+
+// Keep the legacy endpoint trajectory intact (including FP32 stopping
+// decisions). Score every challenger in FP64 against that exact result.
+priv fn grid_sse(x: [f32], g: AffineGrid, limit: u64) -> f64 {
+    let sum = 0.0f64
+    for v in x {
+        let diff = code(v,g,limit).to_f64()*g.scale.to_f64()+g.offset.to_f64()-v.to_f64()
+        sum += diff*diff
+    }
+    sum
+}
+
+priv fn fit_affine(values: [f32], limit: u64, format: u64) -> AffineGrid fails { Problem } {
+    let best = endpoint_grid(values,limit,format)?
+    let cost = grid_sse(values,best,limit)
+    if cost == 0.0 || best.scale == 0.0 { return best }
+    let lo = values[0]
+    let hi = values[0]
+    for v in values { lo = std.num.min(lo,v); hi = std.num.max(hi,v) }
+    for p in [0.96f32,0.92,0.88,0.84,0.80] {
+        let grid = AffineGrid { scale: quant_step((hi-lo)*p/limit.to_f32(),format),
+            offset: represented(lo+0.5*(hi-lo)*(1.0-p),format) }
+        let prior = std.f64.MAX
+        for _ in 0..7u64 {
+            let span = grid.scale*limit.to_f32()
+            if !span.is_finite() || !(span+grid.offset).is_finite() { break }
+            let err = grid_sse(values,grid,limit)
+            if err >= prior { break }
+            if err < cost {
+                // Limit the clipped tails to three quarters of one
+                // original bin so rare values cannot absorb all the error.
+                let cap = (hi-lo)/limit.to_f32()*0.75
+                if grid.offset-lo <= cap && hi-(span+grid.offset) <= cap { best = grid; cost = err }
+            }
+            prior = err
+            let next = refit(values,grid,limit,format)
+            if next.scale == grid.scale && next.offset == grid.offset { break }
+            grid = next
+        }
+    }
+    best
+}
+
+// Symmetric formats fit only a multiplier. Use the same signed codes and
+// saturation as the byte writer, including E4M3 subnormal spacing.
+priv fn fit_block(x: [f32], initial: f32, int4: bool, range: f32, format: u64) -> f32 {
+    let best = initial
+    let cost = std.f64.MAX
+    let rng = Generator { state: 0 }
+    for p in [1.0f32,0.96,0.92,0.88,0.84,0.80] {
+        let step = quant_step(initial*p,format)
+        let prior = std.f64.MAX
+        for _ in 0..7u64 {
+            let xy = 0.0f64
+            let xx = 0.0f64
+            let err = 0.0f64
+            for v in x {
+                let t = std.num.min(1.0f32,(v.abs()/step)/range)
+                let q = if int4 { qat_code(t,.Int4,false,mut rng).to_f64() }
+                    else { fp8_e4m3(qat_code(t,.E4M3,false,mut rng)).to_f64() }
+                let diff = q*step.to_f64()-v.abs().to_f64()
+                err += diff*diff
+                xy += q*v.abs().to_f64()
+                xx += q*q
+            }
+            if err >= prior { break }
+            if err < cost && (!int4 || (initial-step)*range <= 0.625*initial) { best = step; cost = err }
+            if xx == 0.0 { break }
+            prior = err
+            let next = quant_step((xy/xx).to_f32(),format)
+            if next == step || !(next*range).is_finite() { break }
+            step = next
+        }
+    }
+    best
 }
 
 // Metal has no kernel for the two portable block formats. Decode just

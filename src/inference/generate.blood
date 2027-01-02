@@ -210,6 +210,7 @@ pub fn inference_cli(e: Endpoint, a: Args) needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Apple, objc.BlockRuntime,
 } fails { Problem } {
     a.accept(3,cli_keys("infer",""))?
+    if a.has("verify-target") && !a.has("draft") { fail bad("--verify-target requires --draft DIR") }
     if a.has("lookahead") && !a.has("draft") { fail bad("--lookahead requires --draft DIR") }
     if a.has("stream") && (a.has("json") || a.has("top-logits")) { fail bad("Streaming requires text output without --top-logits") }
     if !e.remote.is_empty() { fail bad("Use temper serve on the model host for HTTP inference") }
@@ -228,7 +229,7 @@ pub fn inference_cli(e: Endpoint, a: Args) needs {
         let prompt = prompt_text(a)?
         ids = prompt_ids(session.tok,prompt,a.opt("system"),c,a.has("raw"))?
     }
-    let result = if a.has("draft") { draft_infer(session,a,ids,c)? }
+    let result = if a.has("draft") { draft_infer(session,a,ids,c,e.root)? }
         else if a.has("stream") { print_generation(session,ids,c)? }
         else { generate(session,ids,c,a.uint("top-logits")?)? }
     if a.has("stream") { return }

@@ -103,11 +103,18 @@ priv fn draft_eval(root: str, a: Args, target_device: str = "auto") -> DraftEval
     move r
 }
 
-priv fn draft_match(target: Session, t: DraftTarget) needs { std.sys.Fs } fails { Problem } {
+priv fn draft_match(target: Session, t: DraftTarget, root: str = "", verify: bool = false) needs { std.sys.Fs } fails { Problem } {
     if target.weights.tuning.training || !target.weights.tuning.targets.is_empty() {
         fail bad("Draft decoding requires a base or merged checkpoint")
     }
-    let current = draft_identity(target,t.tap_layers,draft_tokenizer_text(target)?,draft_tokenizer_config(target)?)
+    let receipt = draft_receipt(target.weights,root)?
+    let cached = if receipt.is_empty() || verify { "" } else { draft_file(receipt,64) ?? "" }
+    let current = draft_identity(target,t.tap_layers,draft_tokenizer_text(target)?,draft_tokenizer_config(target)?,
+        if cached == t.weights_sha256 { cached } else { "" })
+    if !receipt.is_empty() {
+        if receipt != draft_receipt(target.weights,root)? { fail bad("Frozen target changed while verifying") }
+        if verify || cached != current.weights_sha256 { std.sys.Fs.write_atomic(receipt,current.weights_sha256) ?? () }
+    }
     if t.tokenizer_sha256 != current.tokenizer_sha256 || t.tokenizer_config_sha256 != current.tokenizer_config_sha256 {
         fail bad("Target and draft tokenizers differ")
     }

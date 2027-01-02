@@ -68,12 +68,14 @@ priv fn edit_export(root: str, model: Session, data: EditInputs, list: Vec<Patch
     let control = r.mode != "abliterate"
     let pos = edit_evidence(model,data.positive,r.layers,gate)?
     let neg = edit_evidence(model,data.negative,r.layers,gate)?
-    let retain = if gate { neg.scores.clone() } else if r.retain_rows > 0 {
-        edit_evidence(model,data.canaries,[],true)?.scores
-    } else { EditScores {} }
+    let canaries = if !gate && r.retain_rows > 0 {
+        edit_evidence(model,data.canaries,r.layers,true)?
+    } else { EditEvidence {} }
+    let retain = if gate { neg.scores.clone() } else { canaries.scores.clone() }
     let dirs: Vec<Directions> = []
     for i in 0..r.layers.len() {
-        let dir = edit_directions(pos.features[i],neg.features[i],model.shape.hidden,r.rank,r.retain_rank,r.layers[i],control)?
+        let dir = edit_directions(pos.features[i],neg.features[i],model.shape.hidden,r.rank,r.retain_rank,r.layers[i],control,
+            if canaries.features.is_empty() { neg.features[i].view_of() } else { canaries.features[i].view_of() })?
         r.control_cosine = std.num.max(r.control_cosine,dir.control_cosine)
         r.retain_cosine = std.num.max(r.retain_cosine,dir.retain_cosine)
         dirs.push(move dir)
@@ -85,8 +87,18 @@ priv fn edit_export(root: str, model: Session, data: EditInputs, list: Vec<Patch
     let discard_ctrl = control
     errdefer { if discard_ctrl { std.sys.Fs.remove_tree(ctrl) ?? () } }
     edit_stage(model,stage,ctrl,list,mut plan)?
-    edit_apply(model,stage,ctrl,list,dirs,mut r)?
-    if gate || verify || r.retain_rows > 0 { edit_verify(root,model,data,plan,stage,ctrl,pos.scores,retain,mut r)? }
+    loop {
+        // Always start from the original writers, never the previous trial.
+        r.attempts += 1
+        edit_apply(model,stage,ctrl,list,dirs,mut r)?
+        if gate || verify || r.retain_rows > 0 { edit_verify(root,model,data,plan,stage,ctrl,pos.scores,retain,mut r)? }
+        if !r.automatic || auto_accept(r) { break }
+        if r.attempts >= 10 { fail bad("No tested alpha satisfied the edit gates. No output published.") }
+        r.alpha *= 0.5
+        r.verified = false
+        r.gate = .None
+        r.canary = .None
+    }
     if r.mode == "thinkingless" {
         // Keep the unit axes even when the caller doesn't want to retain
         // a second large checkpoint. No raw examples are exported.

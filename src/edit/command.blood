@@ -15,7 +15,8 @@ priv const EDIT_HELP: str = r#"temper edit
     --max-retain-delta F  Maximum absolute NLL drift of any retain row (0.05)
     Publication always requires both gates and a larger drop than the control.
 
-  temper edit loop MODEL -o DIR [--passes 3] [--plan]
+  temper edit loop MODEL -o DIR [--passes 3] [--gated] [--plan]
+    --gated starts extra passes at zero residual write strength.
     Share two middle blocks across passes. Always reload before publishing.
 
   temper edit prune MODEL -o DIR --keep M --calibration FILE
@@ -29,6 +30,10 @@ priv const EDIT_HELP: str = r#"temper edit
     -o, --output DIR  Standalone checkpoint
     --layers SPEC     Zero-based list with inclusive ranges, e.g. 0,3-5 or all
     --alpha F         Projection strength in (0, 2], default 1
+    --dtype TYPE      f32, bf16 or f16. Default preserves each float writer.
+    --auto            Select separable layers and back off alpha on retain drift
+    --retain-rank K   Orthogonalize against K canary axes (thinkingless default 1)
+    --max-retain-delta F  Worst absolute row NLL change (0.02 with --auto)
     --retain FILE     Labeled canaries, required for lobotomize
     --plan            Check rows, layers and tensor sizes without writing
     --verify          Reload staged checkpoints and check finite logits
@@ -52,6 +57,7 @@ priv struct EditGate {
 
 @derive(std.Json)
 priv struct EditReport {
+    automatic: bool = false, attempts: u64 = 0, dtype: str = "native",
     mode: str, planned: bool, output: str, control_output: str = "",
     previous_output: str = "", previous_control: str = "",
     layers: Vec<u64>, alpha: f64, rank: u64, retain_rank: u64, preserve_norm: bool,
@@ -111,7 +117,7 @@ priv fn edit_cli(e: Endpoint, a: Args) needs {
         if r.min_drop is .Some(drop) && r.max_retain_delta is .Some(drift) {
             say("Require NLL increase ≥ $drop and above control · worst retain drift ≤ $drift")?
         }
-        say("Plan only. No weights written or outcomes measured.")?
+        say("Plan only. No weights written.")?
         return
     }
     if r.control_delta_norm > 0.0 { say("Orthogonal control · max |cos| ${r.control_cosine} · update norms ${r.delta_norm} / ${r.control_delta_norm}")? }

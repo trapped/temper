@@ -1195,6 +1195,35 @@ priv fn gpu_cap(value: f32, dims: [u32]) -> f32 {
     v
 }
 
+// The first pass reduces consecutive logit tiles. The second pass
+// reduces their maxima and carries the winning token ID. Ties always
+// select the first ID. Report exceptional bits from *every* lane so
+// the host can use the scalar path for nonfinite or subnormal logits.
+pub fn reduce_draft_top(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
+    let width = dims[0]
+    let start = row*dims[1]
+    let base = sample*width*dims[2]+start
+    let count = std.num.min(dims[1],width-start)
+    let top = simd_argmax(x,base,count,lane)
+    let suspect: f32 = 0.0
+    let i = lane
+    while i < count {
+        if dims[2] == 1 {
+            let bits = x[base+i].to_bits() & 2147483647
+            if bits >= 2139095040 || (bits > 0 && bits < 8388608) { suspect = 1.0 }
+        } else if x[base+2*width+i] != 0.0 {
+            suspect = 1.0
+        }
+        i += 32
+    }
+    if lane == 0 {
+        let id = as_float(start+top)
+        if dims[2] == 4 { id = x[base+width+top] }
+        return [x[base+top],id,suspect,0.0]
+    }
+    return [0.0,0.0,suspect,0.0]
+}
+
 pub fn reduce_vocab_tiles(x: [f32], dims: [u32], row: u32, sample: u32, lane: u32) -> [f32;4] {
     let width = dims[0]
     let start = row*dims[1]

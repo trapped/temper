@@ -44,23 +44,23 @@ priv fn project_writer(w: Weights, m: Matrix, first: u64, d: u64, dir: Direction
 }
 
 @derive(Copy)
-priv struct EditDistance { target: f64 = 0.0, control: f64 = 0.0, dot: f64 = 0.0 }
+priv struct EditDistance { tolerance: f64 = 0.0001, target: f64 = 0.0, control: f64 = 0.0, dot: f64 = 0.0 }
 
 priv fn writer_delta(mut tile: std.bytes.Bytes, mut ctrl: std.bytes.Bytes, row: [f32], i: u64,
-                     dir: Directions, proj: WriterProjection, alpha: f64, mut distance: EditDistance) fails { Problem } {
+                     dir: Directions, proj: WriterProjection, alpha: f64, format: u64, mut distance: EditDistance) fails { Problem } {
     for j in 0..row.len {
         let x = row[j].to_f64()
         let correction = 0.0f64
         for k in 0..dir.target.len() { correction += dir.target[k][i]*proj.target[k*row.len+j] }
-        let y = ((x-alpha*correction)*proj.rescale).to_f32()
-        if !y.is_finite() { fail bad("Edited writer exceeds FP32 range") }
-        tile.push_u32_le(y.to_bits())
+        let y = represented(((x-alpha*correction)*proj.rescale).to_f32(),format)
+        if !y.is_finite() { fail bad("Edited writer exceeds the selected dtype") }
+        emit_float(mut tile,y,format)
         let dy = y.to_f64()-x
         distance.target += dy*dy
         if !dir.control.is_empty() {
-            let c = (x-proj.control_strength*dir.control[0][i]*proj.control[j]).to_f32()
-            if !c.is_finite() { fail bad("Control writer exceeds FP32 range") }
-            ctrl.push_u32_le(c.to_bits())
+            let c = represented((x-proj.control_strength*dir.control[0][i]*proj.control[j]).to_f32(),format)
+            if !c.is_finite() { fail bad("Control writer exceeds the selected dtype") }
+            emit_float(mut ctrl,c,format)
             let dc = c.to_f64()-x
             distance.control += dc*dc
             distance.dot += dy*dc
@@ -72,9 +72,13 @@ priv fn edit_weight(w: Weights, dest: Weights, paths: Vec<str>, ctrl_paths: Vec<
                     alpha: f64, preserve: bool, mut dist: EditDistance) needs { std.sys.Fs } fails { Problem } {
     let m = matrix(w,p.key,p.input)?
     let out = matrix(dest,p.key,p.input)?
-    if out.kind != 1 || out.rows != m.rows || dir.control.len() > 1 || (ctrl_paths.is_empty() != dir.control.is_empty()) {
+    if out.kind > 3 || out.rows != m.rows || dir.control.len() > 1 || (ctrl_paths.is_empty() != dir.control.is_empty()) {
         fail bad("Invalid writer layout for ${p.key}")
     }
+    // The projected axes are checked in FP64. For stored update energies
+    // allow rounding in the actual output mantissa, including the control.
+    if out.kind == 2 { dist.tolerance = 0.05 }
+    if out.kind == 3 { dist.tolerance = std.num.max(dist.tolerance,0.01f64) }
     let n = p.input
     let d = p.output
     let row = zeros(n)
@@ -88,7 +92,7 @@ priv fn edit_weight(w: Weights, dest: Weights, paths: Vec<str>, ctrl_paths: Vec<
             let ctrl = std.bytes.Bytes.with_capacity(if ctrl_paths.is_empty() { 0u64 } else { 4*count*n })
             for i in start..start+count {
                 unpack(w,m,first+i,mut row.slice_mut(0,n))
-                writer_delta(mut tile,mut ctrl,row,i,dir,projection,alpha,mut dist)?
+                writer_delta(mut tile,mut ctrl,row,i,dir,projection,alpha,out.kind,mut dist)?
             }
             let span_out = row_span(out.data,first+start,count,m.rows)
             write_span(paths,span_out,tile.view_of())?
@@ -100,12 +104,12 @@ priv fn edit_weight(w: Weights, dest: Weights, paths: Vec<str>, ctrl_paths: Vec<
 
 priv fn edit_distance(dist: EditDistance, mut r: EditReport) fails { Problem } {
     r.delta_norm = dist.target.sqrt()
-    if !(r.delta_norm > 0.0 && r.delta_norm.is_finite()) { fail bad("The entire edit vanished at FP32 precision") }
+    if !(r.delta_norm > 0.0 && r.delta_norm.is_finite()) { fail bad("The entire edit vanished at the selected precision") }
     if r.mode == "abliterate" { return }
     r.control_delta_norm = dist.control.sqrt()
     if !(r.control_delta_norm > 0.0 && r.control_delta_norm.is_finite()) { fail bad("Invalid control norm") }
     r.delta_cosine = (dist.dot/(r.delta_norm*r.control_delta_norm)).abs()
-    if r.delta_cosine >= 1e-4 || (r.control_delta_norm/r.delta_norm-1.0).abs() >= 1e-4 {
-        fail bad("Stored FP32 deltas failed the equal-norm orthogonal control check")
+    if r.delta_cosine >= dist.tolerance || (r.control_delta_norm/r.delta_norm-1.0).abs() >= dist.tolerance {
+        fail bad("Stored deltas failed the equal-norm orthogonal control check. Try --dtype f32.")
     }
 }

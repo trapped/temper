@@ -14,6 +14,17 @@ temper edit lobotomize ./model --forget target.jsonl --retain canaries.jsonl \
   -o ./candidate --json
 ```
 
+### Choose layers and strength from canaries
+
+```sh
+temper edit thinkingless ./model --thinking reasoning.jsonl --direct short.jsonl \
+  --retain canaries.jsonl --auto --max-retain-delta 0.02 -o ./candidate --json
+```
+
+For `thinkingless`, `--retain` protects the leading right singular vector of the pooled canary activations. Use `--retain-rank K` for more axes or zero to measure drift only. For `abliterate`, protection requires an explicit positive rank. The contrast and its control are orthogonalized against these axes before writing.
+
+All three projection commands support `--auto` with labeled retain rows. Temper ranks the candidate layers by squared mean separation relative to within-set variance and keeps the top floor of the square root of the candidate count. It starts at `--alpha` (default 1), halves it after a failed gate, and tests at most ten strengths. Each attempt starts from the original weights and reloads the rounded output. Both the token-weighted mean and every retain row must stay within the absolute NLL limit, default 0.02 nats for automatic selection. The forget and control gates still apply to `lobotomize`. Failure leaves the destination untouched. Include representative math and code canaries and check independent tasks too.
+
 ## Add recurrent depth with LoopRes
 
 [ReDAPT](https://arxiv.org/pdf/2612.44397v1) reuses the middle layers of a trained decoder. Convert a standalone LFM3, plain transformer, Qwen3.5 or Muse safetensors checkpoint. Fuse existing adapters first.
@@ -21,12 +32,15 @@ temper edit lobotomize ./model --forget target.jsonl --retain canaries.jsonl \
 ```sh
 temper edit loop ./lfm3 --passes 3 --plan --json
 temper edit loop ./lfm3 -o ./loop --passes 3
+temper edit loop ./lfm3 -o ./gated --passes 3 --gated
 temper infer ./loop "What is 23 times 17?" --max-tokens 32
 ```
 
 The first and last `floor(L/4)` layers run once. Each pass runs two consecutive blocks from the remaining layers, with the extra layer in the second block for odd core depths. LFM3 runs layers 0–5, then 6–11 and 12–17 three times, then 18–23. That gives 48 layer visits with 24 physical layers. Token positions repeat across passes. Each visit has private KV, convolution or recurrent state.
 
-Each attention or convolution branch and each feed-forward branch reads a weighted mixture of the prelude, both previous blocks when available, the completed block in this pass and the partial sum in the current block. The coda reads the prelude and both blocks from each of the last two passes. The score combines a learned source key and query with a content score on the RMS-normalized source (Appendix B.1). Zero queries and content vectors, unit scales and seeded Gaussian keys initialize uniform reads. A one-pass conversion still uses these reads. Keep the original checkpoint as the ordinary decoder baseline.
+With `--gated`, the first pass runs the unmodified core. Each later pass computes a candidate `F(x)` and writes `x + a sigmoid(wᵀ RMSNorm(x) + b) (F(x) − x)` per token. Each pass has its own vector, bias and gain. All start at zero, so conversion preserves the original logits exactly and the gain can learn immediately. CPU and Metal share this pass boundary. The config records `temper_loop_gated`.
+
+Without `--gated`, each attention or convolution branch and each feed-forward branch reads a weighted mixture of the prelude, both previous blocks when available, the completed block in this pass and the partial sum in the current block. The coda reads the prelude and both blocks from each of the last two passes. The score combines a learned source key and query with a content score on the RMS-normalized source (Appendix B.1). Zero queries and content vectors, unit scales and seeded Gaussian keys initialize uniform reads. A one-pass conversion still uses these reads. Keep the original checkpoint as the ordinary decoder baseline.
 
 `--passes` defaults to 3 and accepts 1–16. The output must be new. Temper preserves the source tensor files, adds `loopres.safetensors` and an index, and records `temper_loop_passes` in the config. LFM3 with three passes adds 499,712 FP32 coefficients. The exporter reloads the staged model and checks finite logits before publication. Use a runtime that understands these residual reads. Continue with [SFT and offline distillation](training.md#train-a-loopres-decoder).
 
@@ -84,11 +98,11 @@ Supply JSONL with `text`, `prompt` and `completion`, or chat `messages`. Pair th
 
 Layer indices start at zero. Ranges include both ends. The default is `all`. At rank one each layer uses its own difference of means. Higher ranks use right singular vectors of row-aligned differences, so the two files must have the same number of rows. Small problems use Jacobi SVD. Large problems use a deterministic randomized range finder followed by Jacobi SVD.
 
-For an orthonormal basis `U`, the update is `W ← W − α U (Uᵀ W)`. The default `α = 1` removes that component. `--preserve-norm` rescales each projected matrix to its original Frobenius norm. Selected attention, linear-attention, convolution and MLP output weights become FP32, even with a Q4 source. Separate routed down projections are processed expert by expert. Native packed expert banks without standalone writer tensors stay frozen. Fuse adapters first.
+For an orthonormal basis `U`, the update is `W ← W − α U (Uᵀ W)`. The default `α = 1` removes that component. `--preserve-norm` rescales each projected matrix to its original Frobenius norm. Selected writers preserve their F16, BF16 or F32 dtype. Packed writers expand to F32. Use `--dtype f32|bf16|f16` to override the writer dtype. Separate routed down projections are processed expert by expert. Native packed expert banks without standalone writer tensors stay frozen. Fuse adapters first.
 
 ## Controls and publication
 
-`thinkingless` writes its orthogonal control axes to `temper_control.json` in layer order. `--control-out` keeps a separate control checkpoint. The random directions are deterministic and the actual update norm is matched per matrix. Temper checks both directional and stored FP32 update cosines and the relative update-norm difference against `10⁻⁴`. Budget space for two staged models when using controls.
+`thinkingless` writes its orthogonal control axes to `temper_control.json` in layer order. `--control-out` keeps a separate control checkpoint. The random directions are deterministic and the actual update norm is matched per matrix. Temper checks both directional and stored FP32 update cosines and the relative update-norm difference against `10⁻⁴`. Stored F16 and BF16 updates allow 1% and 5% respectively for rounding. Budget space for two staged models when using controls.
 
 `lobotomize` removes the leading retain directions from the forget contrast and re-orthogonalizes it. The retain rank defaults to one. The control is also orthogonal to the protected space. Temper reloads both candidates, even without `--verify`, and requires both checks below.
 

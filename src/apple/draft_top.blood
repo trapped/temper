@@ -1,0 +1,52 @@
+namespace temper
+
+// One float4 per row reaches the CPU. Keeping the validation flag in
+// its own plane lets the reduction handle ties without encoding flags
+// in the score or the token ID.
+priv fn draft_top_rows(mut b: MetalBatch, raw: Binding, vocab: u64, n: u64) -> Binding
+    needs { Apple } fails { Problem } {
+    if n == 0 || vocab == 0 || vocab > 0xffffff || raw.bytes != 4*n*vocab {
+        fail bad("Invalid draft Metal head dimensions")
+    }
+    let tile = 1024u64
+    let cols = (vocab+tile-1)/tile
+    let a: [u32;3] = [vocab.to_u32(),tile.to_u32(),1]
+    let tiles = dispatch_fields(mut b,b.m.draft_top,[raw],a,cols,n,4,2)?
+    let z: [u32;3] = [cols.to_u32(),cols.to_u32(),4]
+    dispatch_fields(mut b,b.m.draft_top,[tiles],z,1,n,4,2)?
+}
+
+priv fn draft_top_ids(b: MetalBatch, top: Binding, vocab: u64)
+    -> Option<Vec<u64>> needs { Apple } fails { Problem } {
+    let values = read_result(b,top)?
+    let ids: Vec<u64> = []
+    for i in 0..values.len()/4 {
+        let id = values[4*i+1]
+        if values[4*i+2] != 0.0 || !values[4*i].is_finite() { return .None }
+        if !id.is_finite() || id < 0.0 || id >= vocab.to_f32() { fail bad("Invalid draft Metal token ID") }
+        ids.push(id.to_u64())
+    }
+    .Some(move ids)
+}
+
+// Match project_rows' exact dense Metal path. Scaling or soft-capping
+// can create new fp32 ties, so those heads keep the full logit path.
+priv fn draft_metal_ids(w: Weights, s: Shape, x: [f32])
+    -> Option<Vec<u64>> needs { Apple } fails { Problem } {
+    let .Metal(device) = w.backend else { return .None }
+    if s.logit_scale != 1.0 || s.softcap != 0.0 || !w.pack.is_empty() ||
+       s.hidden == 0 || x.len == 0 || x.len%s.hidden != 0 { return .None }
+    let n = x.len/s.hidden
+    if n > 9 || n*s.vocab > ARENA_BYTES/4 { return .None }
+    // vocab_matrix also excludes heads with active low-rank adapters.
+    let head = vocab_matrix(w,s)?
+    let .Some(.Dense(m)) = head else { return .None }
+    if block_format(m.kind) { return .None }
+    let batch = begin_metal(device)?
+    defer batch.close()
+    let input = batch.upload(x)?
+    let raw = encode_matrix(mut batch,w,m,input,0,s.vocab,false)?
+    let rows = draft_top_rows(mut batch,raw,s.vocab,n)?
+    batch.finish()?
+    draft_top_ids(batch,rows,s.vocab)?
+}

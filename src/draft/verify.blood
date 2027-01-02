@@ -34,23 +34,22 @@ priv fn draft_propose(target: Session, s: DraftSpec, w: Weights, mut history: Hi
         history.begin_block(k)
         let shape = draft_shape(s)
         for _ in 0..k {
-            let z = decoder_logits(w,shape,[token],mut history)?
-            token = draft_greedy(z)?
+            let state = forward_chunk(w,shape,[token],mut history)?
+            token = draft_choices(w,shape,state,target.tok,true)?[0]
             proposals.push(token)
             if stop_token(target.tok,token) { break }
         }
         return move proposals
     }
     let features = project(w,"fusion",plain_norm(taps,s.target.hidden),draft_width(s.target),s.hidden)?
-    let width = s.target.vocab_size
     loop {
         features = draft_decode(target,s,w,token,features)?
         // All masks participate in attention, but only requested rows
         // need the expensive vocabulary projection.
         let rows = std.num.min(k,s.block_size)
-        let z = draft_logits(target,s,w,features.view_of()[0..rows*s.hidden])?
-        for i in 0..rows {
-            token = draft_greedy(z.view_of()[i*width..(i+1)*width])?
+        let guesses = draft_predictions(target,s,w,features.view_of()[0..rows*s.hidden])?
+        for id in guesses {
+            token = id
             proposals.push(token)
             if stop_token(target.tok,token) || proposals.len() == k { return move proposals }
         }
@@ -58,14 +57,18 @@ priv fn draft_propose(target: Session, s: DraftSpec, w: Weights, mut history: Hi
     }
 }
 
-priv fn draft_choices(target: Session, x: [f32]) -> Vec<u64> needs { Apple } fails { Problem } {
-    let scores = base_scores(target.weights,target.shape,x)?
-    let v = target.shape.vocab
+priv fn draft_choices(w: Weights, s: Shape, x: [f32], tok: Tokenizer, proposal: bool)
+    -> Vec<u64> needs { Apple } fails { Problem } {
+    if std.os.target() == .MacOs && draft_metal_ids(w,s,x)? is .Some(fast) { return move fast }
+    let scores = base_scores(w,s,x)?
+    let v = s.vocab
     let ids: Vec<u64> = []
     for i in 0..scores.len()/v {
         let a = i*v
-        finish_logits(target.shape,mut scores.slice_mut(a,a+v))
-        ids.push(draft_greedy(scores.view_of()[a..a+v])?)
+        finish_logits(s,mut scores.slice_mut(a,a+v))
+        let id = draft_greedy(scores.view_of()[a..a+v])?
+        ids.push(id)
+        if proposal && stop_token(tok,id) { break }
     }
     move ids
 }
@@ -115,9 +118,7 @@ priv fn draft_prefill(target: Session, s: DraftSpec, w: Weights, prompt: [u64], 
         }
     }
     h.taps.values.clear()
-    let scores = base_scores(target.weights,target.shape,last)?
-    finish_logits(target.shape,mut scores.slice_mut(0,target.shape.vocab))
-    move scores
+    move last
 }
 
 priv fn draft_block(target: Session, s: DraftSpec, w: Weights, mut h: History, mut state: DraftDecoder,
@@ -131,7 +132,7 @@ priv fn draft_block(target: Session, s: DraftSpec, w: Weights, mut h: History, m
     for j in 0..std.num.min(guesses.len(),remaining-1) { input.push(guesses[j]) }
     h.begin_block(input.len())
     let states = draft_forward(target,input,mut h)?
-    let truth = draft_choices(target,states)?
+    let truth = draft_choices(target.weights,target.shape,states,target.tok,false)?
     let count = draft_accept(target.tok,guesses,truth,remaining,mut out,mut r)?
     let calls = h.forwards-before
     r.target_forwards += calls
@@ -153,7 +154,13 @@ priv fn draft_block(target: Session, s: DraftSpec, w: Weights, mut h: History, m
 priv fn draft_advance(target: Session, s: DraftSpec, w: Weights, mut g: Generation, mut state: DraftDecoder,
                       mut r: DraftEval) -> str needs { Apple } fails { Problem } {
     if g.history.pos == 0 {
-        let scores = draft_prefill(target,s,w,g.ids,mut g.history,mut state)?
+        let last = draft_prefill(target,s,w,g.ids,mut g.history,mut state)?
+        if g.inspect == 0 {
+            let first = draft_choices(target.weights,target.shape,last,target.tok,false)?
+            return g.consume(target,first[0])
+        }
+        let scores = base_scores(target.weights,target.shape,last)?
+        finish_logits(target.shape,mut scores.slice_mut(0,target.shape.vocab))
         g.inspect_first(target,scores)
         return g.consume(target,draft_greedy(scores)?)
     }

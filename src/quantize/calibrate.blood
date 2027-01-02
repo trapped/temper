@@ -1,0 +1,236 @@
+namespace temper
+
+@derive(std.Json)
+priv struct QuantScore {
+    name: str, alpha: f32, elements: u64, q4: f64, q8: f64, bf16: f64, bits: u64 = 4,
+}
+
+priv struct Calibration {
+    uniform: u64 = 0, budget: u64 = 0, scores: Vec<QuantScore> = [],
+    bits: Map<str,u64> = Map.new(), folds: Map<str,u64> = Map.new(), norms: Map<str,u64> = Map.new(),
+    scales: Vec<Vec<f32>> = [], bias: f32 = 0.0,
+}
+
+// The input of a sibling set is observed once. Keep all second moments
+// and a bounded sample of actual rows for the correlated output objective.
+priv struct ChannelStats {
+    norm: str, keys: Vec<str>, rng: Generator = Generator { state: 42 }, count: u64 = 0, rms: Vec<f64> = [], sample: Vec<f32> = [],
+}
+
+priv fn observe(mut groups: Vec<ChannelStats>, mut at: u64, prefix: str, names: [str],
+                norm: str, x: [f32], n: u64) fails { Problem } {
+    if n == 0 || x.len == 0 || x.len%n != 0 { fail bad("Missing calibration activations for $prefix") }
+    let d = x.len/n
+    if groups.len() == at {
+        let keys: Vec<str> = []
+        for name in names { keys.push("$prefix$name.weight") }
+        groups.push(ChannelStats { keys: move keys,norm: norm.clone(),rms: Vec.filled(d,0.0f64) })
+    }
+    observe_rows(mut groups[at],x,n,d)?
+    at += 1
+}
+
+priv fn observe_rows(mut g: ChannelStats, x: [f32], n: u64, d: u64) fails { Problem } {
+    for i in 0..n {
+        // Reservoir sampling gives later prompts the same chance as the first.
+        let slot = if g.count < 32 { g.count } else { g.rng.next()%(g.count+1) }
+        for j in 0..d {
+            let v = x[i*d+j]
+            if !v.is_finite() { fail bad("Nonfinite calibration activation") }
+            g.rms[j] += v.to_f64()*v.to_f64()
+            if !g.norm.is_empty() && slot < 32 {
+                if g.count < 32 { g.sample.push(v) } else { g.sample[slot*d+j] = v }
+            }
+        }
+        g.count += 1
+    }
+}
+
+priv fn channel_stats(w: Weights, s: Shape, data: EditSet) -> Vec<ChannelStats> needs { Apple } fails { Problem } {
+    if s.experts > 0 || s.passes > 0 || s.block_attnres || s.hc != 1 {
+        fail bad("Calibration requires a dense, single-pass decoder")
+    }
+    let groups: Vec<ChannelStats> = []
+    let names = dense_layout(s)
+    for row in data.examples {
+        let n = row.ids.len()-1
+        let x = dense_embeddings(w,s,row.ids.view_of()[0..n])?
+        let at = 0u64
+        for layer in 0..s.layers {
+            let t = DenseTrace { record: true }
+            let state = LayerState {}
+            x = dense_block(w,s,layer,x,0,false,mut state,mut t)?
+            let p = "layers.$layer."
+            let norm = "$p${names.input}.weight"
+            if s.kinds[layer] == "conv" {
+                observe(mut groups,mut at,p,["conv.in_proj"],norm,t.input,n)?
+                observe(mut groups,mut at,p,["conv.out_proj"],"",t.attention.short.output,n)?
+            } else if s.kinds[layer] == "linear_attention" {
+                observe(mut groups,mut at,"${p}linear_attn.",["in_proj_qkv","in_proj_z","in_proj_a","in_proj_b"],norm,t.input,n)?
+                observe(mut groups,mut at,p,["linear_attn.out_proj"],"",t.attention.delta.out,n)?
+            } else {
+                let keys: Vec<str> = ["q_proj","k_proj","v_proj"]
+                if w.has("${p}self_attn.gate_proj.weight") { keys.push("gate_proj") }
+                observe(mut groups,mut at,"${p}self_attn.",keys,norm,t.input,n)?
+                observe(mut groups,mut at,p,["self_attn.o_proj"],"",t.attention.full.output,n)?
+            }
+            observe(mut groups,mut at,p,[names.gate.clone(),names.up.clone()],"$p${names.mid}.weight",t.v,n)?
+            observe(mut groups,mut at,p,[names.down.clone()],"",t.product,n)?
+        }
+        if !s.tied {
+            let h = norm(w,final_norm(s),x,s.hidden,s.eps,final_bias(w,s))?
+            observe(mut groups,mut at,"",["lm_head"],"",h,n)?
+        }
+    }
+    for g in mut groups {
+        for j in 0..g.rms.len() { g.rms[j] = (g.rms[j]/g.count.to_f64()).sqrt() }
+    }
+    move groups
+}
+
+// Reconstruct the exact grids that quant_tile will serialize.
+priv fn simulate_quant(x: [f32], scale: [f32], q: QuantOptions, bits: u64, mut y: Vec<f32>) fails { Problem } {
+    let n = q.group_size
+    let limit = (1u64<<bits)-1
+    for j in 0..x.len { y[j] = x[j]*scale[j] }
+    for i in 0..x.len/n {
+        let a = i*n
+        let grid = fit_affine(y.view_of()[a..a+n],limit,scalar_format(q.dtype))?
+        for j in a..a+n { y[j] = (code(y[j],grid,limit).to_f32()*grid.scale+grid.offset)/scale[j] }
+    }
+}
+
+priv fn channel_scale(rms: [f64], alpha: f32) -> Vec<f32> {
+    Vec.from_fn(rms.len,{ j => if rms[j] == 0.0 { 1.0f32 } else { rms[j].to_f32().pow(alpha) } })
+}
+
+// Bound the grid sweep by sampling evenly spaced output rows. Final
+// promotion scores below use every weight in every eligible projection.
+priv fn fold_alpha(w: Weights, g: ChannelStats, q: QuantOptions) -> f32 fails { Problem } {
+    let d = g.rms.len()
+    let x = zeros(d)
+    let y = zeros(d)
+    let best = std.f64.MAX
+    let alpha = 0.0f32
+    for a in [0.0f32,0.2,0.4,0.6,0.8,1.0] {
+        let scale = channel_scale(g.rms,a)
+        let cost = 0.0f64
+        for key in g.keys {
+            let m = matrix(w,key,d)?
+            let rows = std.num.min(64u64,m.rows)
+            let sum = 0.0f64
+            for i in 0..rows {
+                unpack(w,m,i*m.rows/rows,mut x.slice_mut(0,d))
+                simulate_quant(x,scale,q,4,mut y)?
+                for t in 0..g.sample.len()/d {
+                    let diff = 0.0f64
+                    for j in 0..d { diff += (x[j].to_f64()-y[j].to_f64())*g.sample[t*d+j].to_f64() }
+                    sum += diff*diff
+                }
+            }
+            cost += sum*m.rows.to_f64()/rows.to_f64()
+        }
+        if cost < best { best = cost; alpha = a }
+    }
+    alpha
+}
+
+priv fn measure_projection(w: Weights, key: str, g: ChannelStats, q: QuantOptions, scale: [f32], alpha: f32)
+    -> QuantScore fails { Problem } {
+    let d = g.rms.len()
+    let m = matrix(w,key,d)?
+    let x = zeros(d)
+    let low = zeros(d)
+    let high = zeros(d)
+    let power = 0.0f64
+    let noise = Vec.filled(3,0.0f64)
+    let reuse = alpha == 0.0 && m.group == q.group_size && m.scale_kind == scalar_format(q.dtype)
+    for i in 0..m.rows {
+        unpack(w,m,i,mut x.slice_mut(0,d))
+        if !reuse || m.kind != 4 { simulate_quant(x,scale,q,4,mut low)? }
+        if !reuse || m.kind != 8 { simulate_quant(x,scale,q,8,mut high)? }
+        for j in 0..d {
+            let v = x[j].to_f64()*g.rms[j]
+            power += v*v
+            let bf = represented(x[j]*scale[j],2)/scale[j]
+            let values = [if reuse && m.kind == 4 { x[j] } else { low[j] },
+                          if reuse && m.kind == 8 { x[j] } else { high[j] },bf]
+            for k in 0..3u64 {
+                let diff = v-values[k].to_f64()*g.rms[j]
+                noise[k] += diff*diff
+            }
+        }
+    }
+    if power == 0.0 { power = 1.0 }
+    for e in noise { if !e.is_finite() { fail bad("Nonfinite calibration error for $key") } }
+    QuantScore { name: key.clone(),elements: d*m.rows,alpha,q4: noise[0]/power,q8: noise[1]/power,bf16: noise[2]/power }
+}
+
+priv fn promotion_bytes(score: QuantScore, bits: u64, group: u64) -> u64 {
+    let n = score.elements
+    if bits == 16 { 2*n } else { n*bits/8+4*(n/group) }
+}
+
+priv fn allocate_precision(mut c: Calibration, group: u64, selected: Set<str>, precision: str) {
+    let left = c.budget
+    for s in mut c.scores {
+        if selected.contains(s.name) {
+            s.bits = if precision == "bf16" { 16 } else { 8 }
+            left = sub(left,promotion_bytes(s,s.bits,group)-promotion_bytes(s,4,group))
+        }
+    }
+    while left > 0 {
+        let best = 0.0f64
+        let index = 0u64
+        let bits = 0u64
+        let bytes = 0u64
+        for i in 0..c.scores.len() {
+            let s = c.scores[i]
+            if selected.contains(s.name) { continue }
+            for b in [8u64,16] {
+                if b <= s.bits { continue }
+                let extra = promotion_bytes(s,b,group)-promotion_bytes(s,s.bits,group)
+                if extra > left { continue }
+                let gain = (if s.bits == 4 { s.q4 } else { s.q8 })-(if b == 8 { s.q8 } else { s.bf16 })
+                let ratio = gain/extra.to_f64()
+                if ratio > best { best = ratio; index = i; bits = b; bytes = extra }
+            }
+        }
+        if best == 0.0 { break }
+        c.scores[index].bits = bits
+        left -= bytes
+    }
+    for s in c.scores { c.bits.insert(s.name.clone(),s.bits) }
+}
+
+priv fn calibrate(w: Weights, s: Shape, data: EditSet, p: QuantPlan, a: Args, selected: Set<str>,
+                  precision: str, mut c: Calibration) needs { Apple } fails { Problem } {
+    let budget = edit_number(a,"auto-protect-budget","0.15")?
+    if budget > 1.0 { fail bad("Expected --auto-protect-budget in [0,1]") }
+    c.uniform = p.report.quantized_bytes
+    c.budget = (budget*c.uniform.to_f64()).to_u64()
+    c.bias = decoder_bias(w,s)
+    let eligible: Set<str> = Set.new()
+    for shard in p.shards {
+        for f in shard.fields {
+            if f.bits != 0 { let _ = eligible.insert(f.key.clone()) }
+        }
+    }
+    let groups = channel_stats(w,s,data)?
+    for g in groups {
+        let fold = !a.has("no-awq") && !g.norm.is_empty()
+        for key in g.keys { if !eligible.contains(key) { fold = false } }
+        let alpha = if fold { fold_alpha(w,g,p.options)? } else { 0.0f32 }
+        let scale = channel_scale(g.rms,alpha)
+        if alpha > 0.0 {
+            c.norms.insert(g.norm.clone(),c.scales.len())
+            for key in g.keys { c.folds.insert(key.clone(),c.scales.len()) }
+            c.scales.push(scale.clone())
+        }
+        for key in g.keys {
+            if eligible.contains(key) { c.scores.push(measure_projection(w,key,g,p.options,scale,alpha)?) }
+        }
+    }
+    if c.scores.len() != eligible.len() { fail bad("Incomplete calibration coverage for this decoder") }
+    allocate_precision(mut c,p.options.group_size,selected,precision)
+}

@@ -11,7 +11,7 @@ pub struct Tensor {
 }
 
 pub linear struct Weights {
-    files: Vec<std.ReadMap>, paths: Vec<str> = [],
+    files: Vec<std.ReadMap>, paths: Vec<str> = [], file_stats: Vec<std.sys.Stat> = [],
     descriptors: Vec<i32> = [], mapped_bytes: u64 = 0,
     tensors: Map<str, Tensor>,
     backend: Backend = .Cpu,
@@ -167,7 +167,10 @@ pub fn Weights.add(mut w: Weights, move f: std.ReadMap) fails { Problem } {
 }
 
 pub fn Weights.load_file(mut w: Weights, path: str) from {} needs { std.sys.Fs } fails { Problem } {
-    let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? fail bad("Cannot map $path")
+    let fd = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open $path")
+    defer std.sys.Fs.close(move fd) ?? ()
+    w.file_stats.push(std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat $path"))
+    let f = std.sys.Fs.mmap_ro_fd(fd) ?? fail bad("Cannot map $path")
     let size = f.len()
     w.add(move f)?
     w.mapped_bytes += size
@@ -180,6 +183,7 @@ priv fn load_shard(mut w: Weights, path: str, mut shards: Shards, windows: bool)
     if !windows { return w.load_file(path)? }
     let fd = std.sys.Fs.open(path,.Read) ?? fail bad("Cannot open $path")
     errdefer std.sys.Fs.close(move fd) ?? ()
+    w.file_stats.push(std.sys.Fs.stat_fd(fd) ?? fail bad("Cannot stat $path"))
     let f = std.sys.Fs.mmap_ro_fd(fd) ?? fail bad("Cannot map $path")
     let size = f.len()
     w.add(move f)?

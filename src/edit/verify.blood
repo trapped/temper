@@ -72,7 +72,11 @@ priv fn edit_verify(root: str, model: Session, data: EditInputs, plan: Repack, s
         defer control.close()
         edit_compare(model,control,plan,r.output_tensor_bytes)?
         let reference = edit_evidence(control,data.positive,[],gate,true)?.scores
-        if gate { r.gate = .Some(edit_gate(target.nll,after.nll,reference.nll,drift,data.min_drop,data.max_retain_delta)?) }
+        if gate {
+            let result = try edit_gate(target.nll,after.nll,reference.nll,drift,data.min_drop,data.max_retain_delta)
+            if result is .Ok(g) { r.gate = .Some(g) }
+            else if !r.automatic && result is .Err(err) { fail bad(err.message.clone()) }
+        }
     } else if gate { fail bad("Missing mandatory control checkpoint") }
     r.verified = true
 }

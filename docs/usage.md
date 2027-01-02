@@ -134,16 +134,29 @@ temper quantize ./model -o ./model-int4 --format int4 --verify
 | Format | Codes | Parameters per group |
 | --- | --- | --- |
 | `mlx`, the default | 4 or 8 bits per value packed into U32 words | Scale and bias. Temper refits both by least squares and retains the grid with the lowest squared error after rounding. |
-| `fp8` | Finite E4M3, safetensors `F8_E4M3` | One scale, absolute maximum divided by 448 |
-| `int4` | Signed integers from −7 to 7, two per U8, low nibble first | One scale, absolute maximum divided by 7 |
+| `fp8` | Finite E4M3, safetensors `F8_E4M3` | One fitted scale starting at the absolute maximum divided by 448 |
+| `int4` | Signed integers from −7 to 7, two per U8, low nibble first | One fitted scale starting at the absolute maximum divided by 7 |
 
-`--group-size` takes 32 (default), 64 or 128 consecutive values from one row. `--dtype` selects `f16` (default) or `bf16` for the grid parameters and restored floating-point tensors. MLX affine exports use `weight`, `scales` and `biases` with an affine `quantization` block. The two symmetric block formats use `weight` and `scales` with `temper_quantization` metadata. They require a reader familiar with these layouts. Temper decodes their rows for computation.
+`--group-size` takes 32 (default), 64 or 128 consecutive values from one row. `--dtype` selects `f16` or `bf16` for the grid parameters and restored floating-point tensors. By default Temper uses BF16 when BF16 accounts for most floating-point bytes, and F16 otherwise. The encoder checks clipped ranges down to 80% with least-squares refits and compares squared error in FP64 against the original grid. MLX affine exports use `weight`, `scales` and `biases` with an affine `quantization` block. The two symmetric block formats use `weight` and `scales` with `temper_quantization` metadata. They require a reader familiar with these layouts. Temper decodes their rows for computation.
 
 Norms, biases, embeddings, routers and rows that cannot form full groups stay in floating point. At least one projection must fit the group size. Existing supported packed weights are decoded before conversion. Restoring a large packed embedding can **increase** the size of an already quantized model.
 
 `--plan` creates no files. The compression ratio divides source tensor bytes by output tensor bytes, including scales and biases. The separate file byte counts include safetensors headers. `--verify` reopens the staged checkpoint, compares unchanged bytes, and measures RMSE, maximum absolute error and SNR for each converted tensor and globally. A noiseless result has a null dB value. Supported decoders must also load the tokenizer and produce logits. Check `decoder_verified` for unfamiliar architectures and evaluate task quality separately.
 
 Publication requires a fresh directory. On macOS, `--force` swaps the completed export with the old directory and reports the retained backup in `previous_output`. Keep room for both versions.
+
+### Calibrate MLX Q4
+
+```sh
+temper quantize ./model --calibrate prompts.jsonl --plan --json
+temper quantize ./model --calibrate prompts.jsonl --auto-protect-budget 0.15 -o ./mixed --verify
+```
+
+Supply representative JSONL prompts, text or labeled examples. Calibration runs the dense, single-pass decoder and measures input-channel RMS over all positions. It requires a trace for every eligible projection. The JSON `calibration` list reports each matrix's relative activation-weighted squared error for Q4, Q8 and BF16, its selected bit width and the shared exponent.
+
+`--awq` is on by default with calibration. It searches exponents from 0 to 1 in steps of 0.2 on up to 32 activation rows and 64 evenly spaced output rows per matrix. Siblings share one exponent. Temper multiplies the weight columns by the selected channel factors and divides the preceding RMSNorm gains by the same factors, accounting for centered norms. This leaves the floating-point function unchanged before storage rounding. Use `--no-awq` to measure promotions alone.
+
+Every promotion competes on error reduction per additional byte, including scale and bias storage. The default allowance is 15% above the uniform Q4 tensor payload. Set `--auto-protect-budget 0` for folding alone. Explicit spectral selections take priority and consume the allowance first, even if they exceed it. Check `uniform_bytes`, `budget_bytes` and `quantized_bytes` in the plan. Evaluate quality on held-out prompts before deploying.
 
 ### Protect high-energy, high-rank attention layers
 

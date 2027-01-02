@@ -1,0 +1,88 @@
+namespace temper
+
+priv fn gate_reference(x: [f64], y: [f64], phi: [f64], g: [f64]) -> f64 {
+    let d = x.len
+    let inv = 1.0f64/(basis_dot(x,x)/d.to_f64()+1e-6).sqrt()
+    let prob = 1.0f64/(1.0+(-basis_dot(x,phi[0..d])*inv-phi[d]).exp())
+    let value = 0.0f64
+    for j in 0..d { value += g[j]*(x[j]+phi[d+1]*prob*(y[j]-x[j])) }
+    value
+}
+
+test "gated LoopRes write and all three adjoints match an independent FP64 scalar objective" {
+    let x: Vec<f32> = [0.2,-0.5,0.75]
+    let y: Vec<f32> = [1.0,-0.8,0.3]
+    let g: Vec<f32> = [-0.8,0.7,0.4]
+    let grad = Vec.from_fn(3,{ j => g[j].to_f64() })
+    for gain in [0.0f32,0.7] {
+        let p: Vec<f32> = [0.25,-0.35,0.9,-0.4,gain]
+        let vars = [Vec.from_fn(3,{ j => x[j].to_f64() }),Vec.from_fn(3,{ j => y[j].to_f64() }),
+                    Vec.from_fn(5,{ j => p[j].to_f64() })]
+        let dp = zeros(5)
+        let dy: Vec<f32> = []
+        let out = gated_write(x,y,3,1e-6,p,0,mut dy,mut dp)
+        assert (dot(out,g).to_f64()-gate_reference(vars[0],vars[1],vars[2],grad)).abs() < 1e-6
+        dy = g.clone()
+        let dx = gated_write(x,y,3,1e-6,p,0,mut dy,mut dp)
+        let grads = [move dx,move dy,move dp]
+        for i in 0..3u64 {
+            for j in 0..vars[i].len() {
+                let v = vars[i][j]
+                vars[i][j] = v+1e-6
+                let plus = gate_reference(vars[0],vars[1],vars[2],grad)
+                vars[i][j] = v-1e-6
+                let minus = gate_reference(vars[0],vars[1],vars[2],grad)
+                vars[i][j] = v
+                assert ((plus-minus)/2e-6-grads[i][j].to_f64()).abs() < 1e-6
+            }
+        }
+    }
+}
+
+priv fn gate_decoder_check(device: Backend) needs { Apple } fails { Problem } {
+    let s = pre_fixture("tiny")
+    let base = s.clone()
+    s.loop_gated = true
+    s.passes = 3
+    let model = pre_init(s,731)?
+    let w = pre_weights(model,device)?
+    defer w.close()
+    let ids: Vec<u64> = [8,3,7,8,2]
+    let plain = base_scores(w,base,decoder(w,base,ids)?)?
+    assert base_scores(w,s,decoder(w,s,ids)?)? == plain
+    let seq = pack_sequences(pre_examples(),s.context)?[0]
+    let before = pre_objective(w,base,seq,mut model,false)?
+    let after = pre_objective(w,s,seq,mut model,true)?
+    assert before.nll == after.nll
+    let index = pre_id(model,"loopres.weight")?
+    assert model.params[index].opt.grad[s.hidden+1] != 0.0
+    let probe = pre_probes(s,device,seq,mut model)?
+    assert probe.checked == 2*model.params.len()
+    // Open both writes. Recheck the chain rule through earlier passes
+    // and shared core parameters with token-dependent scores.
+    for p in mut model.params { p.opt.grad = zeros(p.value.len()) }
+    let rng = Generator { state: 708 }
+    model.params[index].value = rng.init(loop_rows(s)*s.hidden,0.3)
+    let opened = pre_weights(model,device)?
+    defer opened.close()
+    let changed = pre_objective(opened,s,seq,mut model,true)?
+    assert changed.nll != before.nll
+    assert pre_probes(s,device,seq,mut model)?.checked == probe.checked
+}
+
+test "gated LoopRes preserves base logits and loss and passes full CPU and Metal parameter differences" {
+    provide { Apple,std.sys.Host,objc.BlockSys,objc.DarwinBlockRuntime } {
+        gate_decoder_check(.Cpu)?
+        if std.os.target() == .MacOs && !headless_ci() {
+            let m = open_metal()?
+            defer close_metal(m)
+            gate_decoder_check(.Metal(m))?
+        }
+        let tmp = std.r#test.TempDir.with_prefix("temper-loop-write")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let a = cli_args(["edit","loop","test/tiny-qwen3","--gated","--passes","3","-o","$root/out"])?
+        let r = edit_loop(root,a)?
+        assert r.gated && r.verified
+    }
+}

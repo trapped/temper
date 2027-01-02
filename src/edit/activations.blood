@@ -8,6 +8,11 @@ priv struct EditSet {
 // placeholder label on those rows as evidence for either publication gate.
 priv fn edit_rows(a: Args, key: str, model: Session, labeled: bool) -> EditSet
     needs { std.sys.Fs,std.sys.Env } fails { Problem } {
+    labeled_rows(a,key,model.tok,model.shape,labeled)?
+}
+
+priv fn labeled_rows(a: Args, key: str, tok: Tokenizer, shape: Shape, labeled: bool) -> EditSet
+    needs { std.sys.Fs,std.sys.Env } fails { Problem } {
     if !a.has(key) { fail bad("Provide --$key FILE.jsonl. See temper edit --help.") }
     let path = expand_home(a.opt(key))
     let st = std.sys.Fs.stat(path) ?? fail bad("Cannot find --$key dataset")
@@ -16,17 +21,17 @@ priv fn edit_rows(a: Args, key: str, model: Session, labeled: bool) -> EditSet
     let reader = std.io.FdLineReader.new(move fd,path,std.io.Options.bounded(16777216))
     defer reader.close_quiet()
     let data = EditSet {}
-    let limit = std.num.min(model.shape.context,8192u64)
+    let limit = std.num.min(shape.context,8192u64)
     let line = 0u64
     while (reader.next_line() ?? fail bad("Expected UTF-8 JSONL with at most 16 MiB per line")) is .Some(raw) {
         line += 1
         if raw.trim().is_empty() { continue }
-        let (seq,one) = cache_example(model.tok,raw.trim(),limit) catch {
+        let (seq,one) = cache_example(tok,raw.trim(),limit) catch {
             Problem { message } => fail bad("--$key line $line — $message")
         }
         if seq.truncated { fail bad("--$key line $line exceeds the $limit token limit") }
         if labeled && one { fail bad("--$key line $line needs text or a labeled completion for NLL") }
-        data.targets += kd_sequence_tokens(seq,model.shape)?
+        data.targets += kd_sequence_tokens(seq,shape)?
         data.tokens += seq.ids.len()-1
         if data.tokens > 1048576 { fail bad("--$key exceeds one million input tokens. Sample a smaller contrast set.") }
         data.examples.push(move seq)

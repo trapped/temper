@@ -16,7 +16,7 @@ priv fn write_checked_tensor(fd: std.os.Fd, header: u64, area: Span, first: u64,
     }
 }
 
-priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first: u64, last: u64)
+priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first: u64, last: u64, fold: [f32] = [])
     -> FusedTile fails { Problem } {
     let tile = FusedTile {}
     let row = zeros(m.cols)
@@ -24,9 +24,10 @@ priv fn quant_tile(w: Weights, m: Matrix, q: QuantOptions, convert: bool, first:
     // The existing grid already has zero reconstruction error. Fitting
     // endpoints again can move a group that uses only interior codes.
     let target = if q.format == "mlx" { q.bits } else { block_kind(q.bits) }
-    let reuse = convert && m.kind == target && m.group == q.group_size && m.scale_kind == kind
+    let reuse = fold.len == 0 && convert && m.kind == target && m.group == q.group_size && m.scale_kind == kind
     for i in first..last {
         unpack(w,m,i,mut row.slice_mut(0,m.cols))
+        if fold.len != 0 { for j in 0..m.cols { row[j] *= fold[j] } }
         for x in row {
             if !x.is_finite() { fail bad("Nonfinite source weight at row $i") }
             if !convert {
@@ -102,12 +103,14 @@ priv fn quant_write_shard(w: Weights, q: QuantOptions, shard: QuantShard, stage:
             let rows = std.num.max(1u64,1048576/m.cols)
             while first < m.rows {
                 let n = std.num.min(rows,m.rows-first)
-                let tile = quant_tile(w,m,target,f.bits != 0,first,first+n)?
+                let tile = quant_tile(w,m,target,f.bits != 0,first,first+n,f.fold)?
                 quant_write_part(fd,header,f.weight,m.rows,first,n,tile.data.view_of(),f.dtype,f.name)?
                 quant_write_part(fd,header,f.scales,m.rows,first,n,tile.scales.view_of(),q.dtype,f.name)?
                 quant_write_part(fd,header,f.biases,m.rows,first,n,tile.biases.view_of(),q.dtype,f.name)?
                 first += n
             }
+        } else if f.norm_data.len() > 0 {
+            write_checked_tensor(fd,header,f.weight,0,f.norm_data.view_of(),f.dtype,f.name)?
         } else {
             let data = parts(w,f.source)
             write_checked_tensor(fd,header,f.weight,0,data,f.dtype,f.name)?

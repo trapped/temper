@@ -66,7 +66,7 @@ pub struct Shape {
     logit_scale: f32 = 1.0,
     softcap: f32 = 0.0,
     relu2: bool = false,
-    block_attnres: bool = false, passes: u64 = 0,
+    block_attnres: bool = false, passes: u64 = 0, loop_gated: bool = false,
     key_heads: u64 = 0,
     value_heads: u64 = 0,
     kd: u64 = 0,

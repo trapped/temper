@@ -13,7 +13,7 @@ priv fn edit_inputs(a: Args, model: Session) -> EditInputs needs { std.sys.Fs,st
     let negative = if gate { "retain" } else if think { "direct" } else { "negative" }
     let data = EditInputs {
         positive: edit_rows(a,positive,model,gate)?, negative: edit_rows(a,negative,model,gate)?,
-        min_drop: edit_number(a,"min-drop","0.01")?, max_retain_delta: edit_number(a,"max-retain-delta","0.05")?,
+        min_drop: edit_number(a,"min-drop","0.01")?, max_retain_delta: edit_number(a,"max-retain-delta",if a.has("auto") { "0.02" } else { "0.05" })?,
     }
     if !gate && a.has("retain") { data.canaries = edit_rows(a,"retain",model,true)? }
     move data
@@ -53,7 +53,7 @@ priv fn edit_model(root: str, a: Args) -> EditReport needs {
 } fails { Problem } {
     let mode = a.word(1)
     if !std.text.split_whitespace(command_actions("edit")).contains(mode) { fail bad("Choose abliterate, thinkingless or lobotomize. See temper edit --help.") }
-    a.accept(3,command_keys("edit",mode))?
+    a.accept(3,cli_keys("edit",mode))?
     let spec = a.required(2,"a model name or checkpoint path")?
     let planned = a.has("plan")
     if !planned && !a.has("output") { fail bad("Use -o DIR to save the edited checkpoint") }
@@ -67,7 +67,18 @@ priv fn edit_model(root: str, a: Args) -> EditReport needs {
     }
     let gate = mode == "lobotomize"
     let rank = a.uint("rank",1)?
-    let retain_rank = if gate { a.uint("retain-rank",1)? } else { 0u64 }
+    let automatic = a.has("auto")
+    if !a.has("retain") && (automatic || a.has("retain-rank") || a.has("max-retain-delta")) {
+        fail bad("Provide --retain FILE with labeled canaries")
+    }
+    let dtype = match lower(a.opt("dtype","native")) {
+        "native" => "native"
+        "bf16" => "BF16"
+        "f16" => "F16"
+        "f32" => "F32"
+        _ => fail bad("Expected --dtype f32, bf16 or f16")
+    }
+    let retain_rank = a.uint("retain-rank",if gate || (mode == "thinkingless" && a.has("retain")) { 1u64 } else { 0u64 })?
     let layers = edit_layers(a.opt("layers","all"),model.shape.layers)?
     let alpha = edit_number(a,"alpha","1")?
     if alpha == 0.0 || alpha > 2.0 { fail bad("Expected 0 < --alpha <= 2") }
@@ -79,12 +90,13 @@ priv fn edit_model(root: str, a: Args) -> EditReport needs {
     let n = data.positive.examples.len()
     let m = data.negative.examples.len()
     if rank > 1 && (n != m || rank > n) { fail bad("--rank $rank needs at least $rank matched pairs") }
-    if retain_rank > m { fail bad("--retain-rank exceeds the number of retain rows") }
+    if retain_rank > (if gate { m } else { data.canaries.examples.len() }) { fail bad("--retain-rank exceeds the number of retain rows") }
+    if automatic { layers = auto_layers(model,data,layers)? }
     let list = edit_writers(model,layers)?
-    let plan = repack_plan(model.weights,list,"F32")?
+    let plan = repack_plan(model.weights,list,dtype)?
     let bytes = tensor_payload(model.weights)
     let r = EditReport {
-        mode, planned, output: dest, control_output: control, layers, alpha, rank, retain_rank,
+        automatic, dtype: lower(dtype), mode, planned, output: dest, control_output: control, layers, alpha, rank, retain_rank,
         preserve_norm: a.has("preserve-norm"), positive_rows: n, negative_rows: m,
         retain_rows: if gate { m } else { data.canaries.examples.len() },
         source_tensor_bytes: bytes, output_tensor_bytes: bytes-plan.replaced_bytes+plan.expanded_bytes,
@@ -92,6 +104,8 @@ priv fn edit_model(root: str, a: Args) -> EditReport needs {
     for p in list { r.writers.push(p.key.clone()) }
     if gate {
         r.min_drop = .Some(data.min_drop)
+    }
+    if gate || automatic || a.has("max-retain-delta") {
         r.max_retain_delta = .Some(data.max_retain_delta)
     }
     if !r.output.is_empty() { edit_separate(model,r.output,r.control_output)? }

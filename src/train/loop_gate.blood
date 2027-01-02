@@ -1,0 +1,109 @@
+namespace temper
+
+// F is a complete shared core pass. Write x + a sigmoid(w RMS(x)+b)(F(x)-x).
+// a starts at exactly zero and receives a gradient on the first update.
+// The same host boundary operates between CPU or Metal dense block calls.
+priv fn gated_write(x: [f32], y: [f32], d: u64, eps: f32, phi: [f32], at: u64,
+                    mut dy: Vec<f32>, mut dp: Vec<f32>) -> Vec<f32> {
+    let w = phi[at..at+d]
+    let bias = phi[at+d]
+    let gain = phi[at+d+1]
+    let out = zeros(x.len)
+    for t in 0..x.len/d {
+        let start = t*d
+        let v = x[start..start+d]
+        let inv = 1.0f32/(dot(v,v)/d.to_f32()+eps).sqrt()
+        let score = dot(w,v)*inv
+        let prob = sigmoid(score+bias)
+        let write = gain*prob
+        if dy.is_empty() {
+            for j in start..start+d {
+                out[j] = if write == 0.0 { x[j] } else { x[j]+write*(y[j]-x[j]) }
+            }
+            continue
+        }
+        let delta = 0.0f32
+        for j in start..start+d { delta += dy[j]*(y[j]-x[j]) }
+        let ds = delta*write*(1.0-prob)
+        dp[at+d] += ds
+        dp[at+d+1] += delta*prob
+        for j in 0..d {
+            let k = start+j
+            let z = x[k]*inv
+            dp[at+j] += ds*z
+            out[k] = (1.0-write)*dy[k]+ds*inv*(w[j]-z*score/d.to_f32())
+            dy[k] *= write
+        }
+    }
+    move out
+}
+
+priv fn gated_core(w: Weights, s: Shape, move x: Vec<f32>, phi: [f32], mut h: History, mut tape: Checkpoints)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let edge = s.layers/4
+    let width = core_layers(s)
+    let empty: Vec<f32> = []
+    let unused: Vec<f32> = []
+    for pass in 0..s.passes {
+        let y = x.clone()
+        for i in 0..width {
+            let layer = edge+i
+            let visit = layer+pass*width
+            let t = DenseTrace {}
+            let next = dense_block(w,s,layer,y,h.pos,h.keep,mut h.layers[visit],mut t,tape.layout)?
+            if tape.record { tape.nodes.push(move y) }
+            y = move next
+            if pass+1 == s.passes && i+1 < width { h.taps.capture(layer,y) }
+            h.finish_layer(visit)
+        }
+        let before = if tape.measure { x.clone() } else { [] }
+        if pass == 0 { x = move y }
+        else {
+            x = gated_write(x,y,s.hidden,s.eps,phi,(pass-1)*(s.hidden+2),mut empty,mut unused)
+            if tape.record { tape.nodes.push(move y) }
+        }
+        if tape.measure {
+            let total = 0.0f64
+            for t in 0..x.len()/s.hidden {
+                let change = 0.0f64
+                let energy = 0.0f64
+                for j in t*s.hidden..(t+1)*s.hidden {
+                    let v = before[j].to_f64()
+                    let diff = x[j].to_f64()-v
+                    change += diff*diff
+                    energy += v*v
+                }
+                if energy > 0.0 { total += (change/energy).sqrt() }
+            }
+            tape.magnitudes.push(total)
+        }
+    }
+    h.taps.capture(edge+width-1,x)
+    move x
+}
+
+priv fn gated_reverse(w: Weights, s: Shape, tape: Checkpoints, move dy: Vec<f32>, phi: [f32],
+                      mut dp: Vec<f32>, mut u: Updates, mut model: PreModel)
+    -> Vec<f32> needs { Apple } fails { Problem } {
+    let width = core_layers(s)
+    let pass = s.passes
+    while pass > 0 {
+        pass -= 1
+        let base = pass*width+sub(pass,1)
+        let skip: Vec<f32> = []
+        if pass > 0 {
+            skip = gated_write(tape.nodes[base],tape.nodes[base+width],s.hidden,s.eps,phi,
+                               (pass-1)*(s.hidden+2),mut dy,mut dp)
+        }
+        let i = width
+        while i > 0 {
+            i -= 1
+            let layer = s.layers/4+i
+            let x = tape.nodes[base+i]
+            dy = if model.params.is_empty() { dense_backward(w,s,layer,x,dy,mut u,tape.layout)? }
+                else { pre_block_backward(w,mut model,s,layer,x,dy,tape.layout)? }
+        }
+        if pass > 0 { residual(mut dy,skip) }
+    }
+    move dy
+}

@@ -731,6 +731,7 @@ priv fn pre_config(s: Shape, math: PreMath = PreMath {}) -> str {
     // byte-identical to earlier exports.
     let extra = ""
     if s.passes > 0 { extra.push(",\"temper_loop_passes\":${s.passes}") }
+    if s.loop_gated { extra.push(",\"temper_loop_gated\":true") }
     if s.block_attnres { extra.push(",\"block_attnres\":true") }
     if s.relu2 { extra.push(",\"hidden_act\":\"relu2\"") }
     if s.softcap != 0.0 { extra.push(",\"final_logit_softcapping\":${std.json.encode(s.softcap)}") }

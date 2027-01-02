@@ -79,3 +79,33 @@ test "draft cache matches unobserved decoder logits, FP32 taps, labels and direc
         assert (try draft_cache("",args,device)).is_err()
     }
 }
+
+test "draft inference receipts bind the mapped shard and strict verification bypasses hits" {
+    provide { std.sys.Host,LinuxFiles,Apple,objc.BlockSys,objc.DarwinBlockRuntime,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("temper-receipt")?
+        defer tmp.close_quiet()
+        let dir = tmp.join("model")?
+        let root = tmp.join("root")?
+        let _ = quantize_model(root,cli_args(["quantize","test/tiny-qwen3","-o",dir.clone()])?)?
+        let model = distill_session(root,dir)?
+        defer model.close()
+        let target = draft_identity(model,[0],draft_tokenizer_text(model)?,draft_tokenizer_config(model)?)
+        draft_match(model,target,root)?
+        let receipt = draft_receipt(model.weights,root)?
+        assert read_text(receipt)? == target.weights_sha256
+        let fake = target.clone()
+        fake.weights_sha256 = digest("wrong")
+        atom(receipt,fake.weights_sha256)?
+        draft_match(model,fake,root)?
+        assert (try draft_match(model,fake)).is_err()
+        assert (try draft_match(model,fake,root,true)).is_err()
+        assert read_text(receipt)? == target.weights_sha256
+        let path = model.weights.paths[0]
+        atom(path,model.weights.files[0].view_of())?
+        assert (try draft_match(model,target,root)).is_err()
+        let next = load_weights(dir)?
+        defer next.close()
+        assert draft_receipt(next,root)? != receipt
+        assert cli_args(["infer","model","--draft","dir","--verify-target"])?.has("verify-target")
+    }
+}
